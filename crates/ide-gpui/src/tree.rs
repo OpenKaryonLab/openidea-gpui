@@ -1496,10 +1496,11 @@ impl Tree {
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
         let known = self.libs.is_some();
-        let caches = self.caches.clone();
+        let mut caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
+            caches.build_cache = project.as_ref().map(|p| p.build_cache_dir());
             Ok(tokio::task::spawn_blocking(move || {
                 // The last good roots stay while a manifest is half-typed or has merge markers.
                 if known && crate::modules::manifests_unreadable(&root) {

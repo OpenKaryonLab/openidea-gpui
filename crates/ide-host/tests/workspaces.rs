@@ -41,11 +41,11 @@ async fn java_launch_builds_the_owning_workspace_reactor() {
 set -eu
 printf '%s\n' "$*" >> calls
 mkdir -p app/target/classes
-case " $* " in *" test-compile "*) mkdir -p app/target/test-classes;; esac
+case " $* " in *" process-test-classes "*) mkdir -p app/target/test-classes;; esac
 scope=runtime
 for arg in "$@"; do
   case "$arg" in
-    -Dmdep.includeScope=*) scope="${arg#*=}";;
+    -DincludeScope=*) scope="${arg#*=}";;
   esac
 done
 for arg in "$@"; do
@@ -94,6 +94,7 @@ done
             false,
             BuildPolicy::Make,
             RequestId::next(),
+            false,
             channel,
         )
         .await

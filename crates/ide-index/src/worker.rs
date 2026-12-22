@@ -1066,6 +1066,7 @@ impl Shared {
                     kind: t.kind,
                     container: t.container,
                     range: t.range,
+                    definition: t.definition,
                     bases: t.bases,
                 })
                 .collect();

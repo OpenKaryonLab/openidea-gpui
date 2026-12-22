@@ -408,8 +408,40 @@ pub struct FsBatch {
     /// below ignored folders. Kept apart from worktree changes (no Local History,
     /// deployment or `fsChanged`): the index tracks their filenames, not contents.
     pub ignored: Vec<PathBuf>,
+    /// The ignored entries language servers follow (files, plus removed paths whose kind
+    /// is no longer known), with the change that produced them. A generated type file
+    /// that appears reloads the server's project; an edited one only updates its snapshot.
+    pub ignored_changes: PathChanges,
     /// Subtrees whose ignore rules changed (including repository-level rules).
     pub ignore_rules: Vec<PathBuf>,
+    /// Files changed, created or removed in generated source folders below excluded or
+    /// ignored build output (see [`is_generated_source`]). Only language servers hear of
+    /// them: a code generator's output reaches a running server without a restart, while
+    /// the rest of the build folder stays out of the project's views and index.
+    pub generated: PathChanges,
+}
+
+/// Files created, modified or removed in one batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathChanges {
+    pub created: Vec<PathBuf>,
+    pub modified: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+}
+
+impl PathChanges {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.modified.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Whether `rel` (relative to a project folder) is in a folder build tools write generated
+/// sources to: Maven's `generated-sources` / `generated-test-sources` and Gradle's
+/// `build/generated`.
+pub fn is_generated_source(rel: &Path) -> bool {
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str()).collect();
+    parts.iter().any(|p| *p == "generated-sources" || *p == "generated-test-sources")
+        || parts.windows(2).any(|w| w[0] == "build" && w[1] == "generated")
 }
 
 impl FsBatch {
@@ -420,7 +452,9 @@ impl FsBatch {
             && self.vcs.is_empty()
             && self.excluded_dirs.is_empty()
             && self.ignored.is_empty()
+            && self.ignored_changes.is_empty()
             && self.ignore_rules.is_empty()
+            && self.generated.is_empty()
     }
 }
 

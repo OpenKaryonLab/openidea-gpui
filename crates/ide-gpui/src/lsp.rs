@@ -1619,6 +1619,8 @@ pub enum IntelEvent {
     Open(PathBuf, Option<Pos>),
     /// Autoscroll to Source: shows the place and leaves the keyboard where it is.
     Reveal(PathBuf, Pos),
+    /// A text that is not the user's to edit, such as a source the debug adapter supplied.
+    OpenReadOnly(PathBuf, Option<Pos>),
     Show(ToolId),
     /// A short list to choose from: label, file, position.
     Pick(String, Vec<(String, PathBuf, Pos)>),
@@ -1863,6 +1865,10 @@ impl Intel {
 
     pub fn reveal(&mut self, path: PathBuf, pos: Pos, cx: &mut Context<Self>) {
         cx.emit(IntelEvent::Reveal(path, pos));
+    }
+
+    pub fn open_read_only(&mut self, path: PathBuf, pos: Option<Pos>, cx: &mut Context<Self>) {
+        cx.emit(IntelEvent::OpenReadOnly(path, pos));
     }
 
     pub fn quick_fixes(&mut self, path: PathBuf, at: Pos, cx: &mut Context<Self>) {

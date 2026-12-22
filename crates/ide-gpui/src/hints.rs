@@ -1173,7 +1173,7 @@ impl Hints {
         let sig = help.signatures.get(help.active_signature as usize).or(help.signatures.first())?;
         let active = sig
             .parameters
-            .get(help.active_parameter as usize)
+            .get(parameter_at(&sig.label, &sig.parameters, help.active_parameter as usize))
             .map(|&(from, to)| utf16_to_byte(&sig.label, from)..utf16_to_byte(&sig.label, to));
         let mut text = StyledText::new(sig.label.clone());
         if let Some(range) = active.filter(|r| r.start < r.end) {
@@ -1280,14 +1280,31 @@ pub async fn super_methods(
     owner: Pos,
     name: &str,
 ) -> ide_core::IdeResult<Vec<(String, std::path::PathBuf, Pos)>> {
-    let supers =
-        ide_host::ops::lsp::lsp_type_hierarchy(host, window, doc, owner, ide_lsp::types::HierarchyDirection::Incoming)
-            .await?;
+    let supers = ide_host::ops::lsp::lsp_type_hierarchy(
+        host,
+        window,
+        ide_core::RequestId::next(),
+        doc,
+        owner,
+        ide_lsp::types::HierarchyDirection::Incoming,
+    )
+    .await?;
     Ok(supers.iter().filter(|s| s.uri.is_none()).filter_map(|s| method_in(host, s, name)).collect())
 }
 
 pub const GOTO_IMPLEMENTATION: GotoKind = GotoKind::Implementation;
 pub const GOTO_TYPE: GotoKind = GotoKind::TypeDefinition;
+
+/// The parameter that takes argument `index`: a variadic last one (`...`, `*args`, C# `params`) takes all the rest,
+/// which Roslyn counts past it.
+fn parameter_at(label: &str, parameters: &[(u32, u32)], index: usize) -> usize {
+    let Some(&(from, to)) = parameters.last().filter(|_| index >= parameters.len()) else { return index };
+    static PARAMS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[(\[,]\s*params\s").unwrap());
+    let last = label.get(utf16_to_byte(label, from)..utf16_to_byte(label, to)).unwrap_or_default();
+    let variadic = last.contains("...") || last.trim_start().starts_with('*') || PARAMS.is_match(label);
+    if variadic { parameters.len() - 1 } else { index }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1519,5 +1536,18 @@ mod tests {
             act("off", "quickfix", true, true),
         ]);
         assert_eq!(got.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["fix1", "fix2", "extract"]);
+    }
+
+    #[test]
+    fn a_variadic_last_parameter_takes_the_arguments_past_it() {
+        let at = |label: &str, last: &str, index| {
+            let from = label.find(last).unwrap() as u32;
+            super::parameter_at(label, &[(0, 1), (from, from + last.len() as u32)], index)
+        };
+        assert_eq!(at("Format(string f, params object[] args)", "object[] args", 4), 1);
+        assert_eq!(at("f(a, ...rest)", "...rest", 3), 1);
+        assert_eq!(at("f(a, *args)", "*args", 2), 1);
+        assert_eq!(at("f(a, b)", "b", 2), 2, "one argument too many");
+        assert_eq!(at("f(a, ...rest)", "...rest", 0), 0);
     }
 }

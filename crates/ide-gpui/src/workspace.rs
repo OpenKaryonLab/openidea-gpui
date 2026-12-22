@@ -1133,6 +1133,17 @@ impl Workspace {
                 IntelEvent::Reveal(path, pos) => {
                     this.editors.update(cx, |area, cx| area.reveal_source(path.clone(), *pos, window, cx))
                 }
+                IntelEvent::OpenReadOnly(path, pos) => {
+                    this.open_file(path.clone(), *pos, window, cx);
+                    this.with_synced_view(
+                        path.clone(),
+                        true,
+                        window,
+                        cx,
+                        |view, _, cx| view.update(cx, |v, cx| v.set_read_only(true, cx)),
+                        |_| {},
+                    );
+                }
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
@@ -5046,9 +5057,14 @@ impl Workspace {
             return;
         }
         let Some(root) = self.project.as_ref().filter(|p| p.trusted).map(|p| p.root.clone()) else { return };
+        let project = self.backend.host.project(&self.backend.window).ok();
+        let manager = project.map(|p| p.settings.read_effective(|s| s.languages.node.package_manager.clone()));
         let task = cx.background_spawn({
             let root = root.clone();
-            async move { crate::npminstall::check(&root, changed.as_deref()) }
+            async move {
+                let found = crate::npminstall::check(&root, changed.as_deref());
+                crate::npminstall::with_manager(found, manager.as_deref().unwrap_or_default())
+            }
         });
         cx.spawn(async move |this, cx| {
             let found = task.await;

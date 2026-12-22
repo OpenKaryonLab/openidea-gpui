@@ -560,7 +560,7 @@ fn type_hierarchy_lists_the_implementing_classes_and_the_supertypes(cx: &mut Tes
     let mut subtypes = Vec::new();
     wait_for(&mut rig, "the implementing classes", 60, |rig| {
         subtypes = ask(rig, move |host, w| async move {
-            ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, doc, shape, Outgoing).await
+            ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, ide_core::RequestId::next(), doc, shape, Outgoing).await
         })
         .unwrap()
         .into_iter()
@@ -572,7 +572,7 @@ fn type_hierarchy_lists_the_implementing_classes_and_the_supertypes(cx: &mut Tes
     assert_eq!(subtypes, ["Circle", "Square"]);
     let circle = at("Circle extends");
     let supers = ask(&mut rig, move |host, w| async move {
-        ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, doc, circle, Incoming).await
+        ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, ide_core::RequestId::next(), doc, circle, Incoming).await
     })
     .unwrap();
     let names: Vec<_> = supers.iter().map(|i| (i.name.as_str(), i.kind)).collect();

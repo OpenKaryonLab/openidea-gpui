@@ -5957,6 +5957,7 @@ dependencies = [
  "roxmltree 0.21.2",
  "serde",
  "serde_json",
+ "simd_cesu8",
  "specta",
  "tempfile",
  "tracing",
@@ -5978,6 +5979,7 @@ dependencies = [
 name = "ide-core"
 version = "0.1.56"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "dirs 6.0.0",
  "dunce",
@@ -6026,6 +6028,8 @@ dependencies = [
  "ide-run",
  "libc",
  "memchr",
+ "memmap2",
+ "object",
  "parking_lot 0.12.5",
  "percent-encoding",
  "portable-pty",
@@ -6037,6 +6041,8 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "tree-sitter",
+ "tree-sitter-java",
  "windows-sys 0.61.2",
 ]
 
@@ -6522,8 +6528,10 @@ dependencies = [
  "ignore",
  "jiff 0.2.38",
  "lsp-types",
+ "memchr",
  "parking_lot 0.12.5",
  "percent-encoding",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "specta",
@@ -6662,6 +6670,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.25.17+spec-1.1.0",
  "tracing",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -492,6 +492,9 @@ fn styles_servers(key: &str) -> bool {
         || key.starts_with("editor.codeStyle.")
         || key == "editor.inlay"
         || key.starts_with("editor.inlay.")
+        // The project encoding is java-analyzer's `encoding`.
+        || key == "editor.encodings"
+        || key == "editor.encodings.project"
         || key == "inspections"
         || key.starts_with("inspections.")
         || key == "files"
@@ -626,6 +629,8 @@ fn apply_written(
     // A new interpreter / toolchain / server executable restarts the language servers it affects.
     // So do inspections that are compiler options (`ide-sdk` `configure_java_compiler`).
     let (code_style, toolchain) = (styles_servers(key), sets_toolchain(key));
+    // Changing the UI language restarts running language servers so they re-initialize with the new locale.
+    let appearance_locale = key == "appearance" || key == "appearance.locale";
     // A run target chosen as the Python interpreter (or changed) needs a snapshot of its libraries.
     if ["languages", "languages.python", "languages.python.interpreter", "runTargets"].contains(&key) {
         for project in affected() {
@@ -633,9 +638,11 @@ fn apply_written(
         }
     }
     // Code style only reaches servers as settings (e.g. jdtls' formatter profile); builds don't depend on it.
-    if code_style || toolchain {
+    if code_style || toolchain || appearance_locale {
         for project in affected() {
-            if toolchain && let Some(bridge) = &project.kotlin_bridge {
+            if (toolchain || appearance_locale)
+                && let Some(bridge) = &project.kotlin_bridge
+            {
                 bridge.schedule();
             }
             let lsp = project.lsp.clone();

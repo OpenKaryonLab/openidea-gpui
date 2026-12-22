@@ -1003,7 +1003,7 @@ fn a_session_that_ended_before_its_start_was_reported_can_be_rerun(cx: &mut Test
     let dbg = debugger(&mut rig);
     let id = ide_core::DebugSessionId(8);
     let started = E::Started { name: "t".into(), adapter: "lldb-dap".into(), parent: None };
-    for event in [started, E::Exited { code: 7 }, E::Terminated] {
+    for event in [started, E::Exited { code: 7, signal: None }, E::Terminated] {
         rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.deliver(id, &event, cx)));
     }
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.started_for_test(id, config(&["run"]), cx)));

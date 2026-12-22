@@ -422,8 +422,9 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
                     None
                 }
             };
-            let lenses =
-                async { if server { ide_host::ops::lsp::lsp_code_lens(&host, &w, doc).await.ok() } else { None } };
+            let lenses = async {
+                if server { ide_host::ops::lsp::lsp_code_lens(&host, &w, doc, true).await.ok() } else { None }
+            };
             let (counts, blame, server) = futures::future::join3(counts, blamed, lenses).await;
             Ok(Answer { targets, counts, blame, server, rev })
         },

@@ -17,6 +17,47 @@ use ide_lsp::jdtls::{JavaBuildStatus, JavaLaunchInfo};
 use ide_run::BuildPolicy;
 use std::path::{Path, PathBuf};
 
+/// Converts a WHATWG encoding label to the Java charset name `javac -encoding` expects.
+pub(super) fn javac_charset(label: &str) -> String {
+    match encoding_rs::Encoding::for_label(label.as_bytes()).map_or("UTF-8", |encoding| encoding.name()) {
+        // `UTF-16` reads the byte order mark; the LE/BE charsets reject it.
+        "UTF-16LE" | "UTF-16BE" => "UTF-16".to_owned(),
+        name => name.to_owned(),
+    }
+}
+
+/// The editor’s encoding for a single Java source, expressed as a Java charset name.
+pub(super) fn source_encoding(documents: &ide_workspace::Documents, file: &Path) -> String {
+    let label = match documents.by_path(file) {
+        Some(id) => documents.snapshot(id).map(|doc| doc.encoding),
+        None => documents.load_file(file).map(|loaded| loaded.encoding),
+    };
+    label.map_or_else(|_| "UTF-8".to_owned(), |label| javac_charset(&label))
+}
+
+/// Fallback `javac` encoding for `path` inside `canonical_root` from Settings › File Encodings:
+/// path mapping first, else the project's encoding (never the outside-project global fallback).
+fn javac_encoding_from_defaults(
+    defaults: &ide_workspace::file_defaults::FileDefaults,
+    canonical_root: &Path,
+    path: &Path,
+) -> String {
+    let target = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let configured = defaults.configured_encoding_for(&target);
+    let label = match configured.source {
+        ide_workspace::file_defaults::EncodingSource::Global => defaults.project_encoding_for(canonical_root).label,
+        _ => configured.label,
+    };
+    javac_charset(label)
+}
+
+#[cfg(test)]
+pub(super) fn javac_encoding_for(root: &Path, settings: &Settings, path: &Path) -> String {
+    let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let defaults = ide_workspace::file_defaults::FileDefaults::from_settings(settings, Some(&canonical_root));
+    javac_encoding_from_defaults(&defaults, &canonical_root, path)
+}
+
 /// Cancellable with `cancel_request(request)`.
 /// Builds according to `policy`, then resolves the runtime (or test)
 /// classpath and the JDK of the module at `module` (absolute, or relative to the project root).
@@ -35,6 +76,7 @@ pub async fn java_resolve_launch(
     debug: bool,
     policy: BuildPolicy,
     request: RequestId,
+    include_provided: bool,
     on_event: Channel<BuildEvent>,
 ) -> IdeResult<JavaLaunchInfo> {
     // Resources a Gradle build filters or renames are processed by Gradle, replacing the language
@@ -44,7 +86,8 @@ pub async fn java_resolve_launch(
     let events: LaunchEvents = std::sync::Arc::new(move |event| {
         let _ = on_event.send(event);
     });
-    let result = resolve_launch(host, window, module, test, debug, policy, &cancel, Some(events)).await;
+    let result =
+        resolve_launch(host, window, module, test, debug, policy, include_provided, &cancel, Some(events)).await;
     host.end_request(request);
     result
 }
@@ -57,6 +100,7 @@ pub(crate) async fn resolve_launch(
     test: bool,
     debug: bool,
     policy: BuildPolicy,
+    include_provided: bool,
     cancel: &CancellationToken,
     events: Option<LaunchEvents>,
 ) -> IdeResult<JavaLaunchInfo> {
@@ -76,7 +120,18 @@ pub(crate) async fn resolve_launch(
             .map_err(|e| IdeError::internal(e.to_string()))??
     });
     if !project.lsp.java_served_by_jdtls(&module) {
-        return resolve_launch_without_jdtls(host, &project, module, scope, test, policy, cancel, events).await;
+        return resolve_launch_without_jdtls(
+            host,
+            &project,
+            module,
+            scope,
+            test,
+            policy,
+            include_provided,
+            cancel,
+            events,
+        )
+        .await;
     }
     let launches = project.java_launches.for_cache(&scope.cache);
     let prefer_maven = scope.settings.languages.java.maven.delegate_build;
@@ -106,7 +161,18 @@ pub(crate) async fn resolve_launch(
     };
     // A dependency-only POM has no Java project in jdtls, but is a valid launch classpath.
     if is_maven_aggregator(&scope.root, &model, &module) {
-        return resolve_launch_without_jdtls(host, &project, module, scope, test, policy, cancel, events).await;
+        return resolve_launch_without_jdtls(
+            host,
+            &project,
+            module,
+            scope,
+            test,
+            policy,
+            include_provided,
+            cancel,
+            events,
+        )
+        .await;
     }
     // A Maven or Gradle module is built by the IDE's Java build ([`served_by_service`]), unless
     // the launch debugs with java-debug, whose HotSwap reloads what jdtls compiles (ecj's
@@ -130,7 +196,18 @@ pub(crate) async fn resolve_launch(
                     }
                 };
                 let kind = build.then_some(build_kind);
-                build_with_service(&service, &data_dir, &scope, &model, &module, test, kind, &cancel, &on_event)
+                build_with_service(
+                    &service,
+                    &data_dir,
+                    &scope,
+                    &model,
+                    &module,
+                    test,
+                    kind,
+                    include_provided,
+                    &cancel,
+                    &on_event,
+                )
             })
             .await
             .map_err(|e| IdeError::internal(e.to_string()))??
@@ -244,7 +321,8 @@ pub(crate) async fn resolve_launch(
             // m2e runs inside jdtls on the server JDK and can resolve a different
             // Maven profile/classifier than the module build. Ask the same Maven
             // process that built the module for its runtime/test dependencies.
-            let maven_cp = compile::module_classpaths(root, &model, &probed, test, local_repo, cache, &cancel);
+            let maven_cp =
+                compile::module_classpaths(root, &model, &probed, test, include_provided, local_repo, cache, &cancel);
             merge_maven_launch_classpath(&mut class_paths, &mut info, maven_cp, &snapshotted)?;
         } else {
             append_unique_class_paths(&mut class_paths, std::mem::take(&mut info.class_paths));
@@ -295,16 +373,17 @@ fn build_with_service(
     module: &Path,
     test: bool,
     kind: Option<compile::BuildKind>,
+    include_provided: bool,
     cancel: &CancellationToken,
     on_event: &(dyn Fn(BuildEvent) + Sync),
 ) -> IdeResult<Option<LaunchOutputs>> {
     let service =
         ServiceBuild { service, data_dir, root: &scope.root, cache: &scope.cache, settings: &scope.settings, model };
     match kind {
-        Some(kind) => service.build(Target::Launch { module, test }, kind, cancel, on_event),
+        Some(kind) => service.build(Target::Launch { module, test, include_provided }, kind, cancel, on_event),
         // No build: the outputs of the last one, when there was one.
         None => Ok(service
-            .with(module, |build| build.recorded_launch(module, test))
+            .with(module, |build| build.recorded_launch(module, test, include_provided))
             .flatten()
             .map(|class_paths| LaunchOutputs { class_paths, ..Default::default() })),
     }
@@ -331,6 +410,9 @@ impl ServiceBuild<'_> {
                 .or_else(|| ide_sdk::java::pick_jdk(&ide_sdk::java::installed_jdks(), release).cloned())
                 .map(|jdk| jdk.home)
         };
+        let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let file_defaults = ide_workspace::file_defaults::FileDefaults::from_settings(settings, Some(&canonical_root));
+        let fallback_encoding = |path: &Path| Some(javac_encoding_from_defaults(&file_defaults, &canonical_root, path));
         let version = ide_sdk::java::java_build_version();
         let build = JavaBuild {
             root,
@@ -343,6 +425,7 @@ impl ServiceBuild<'_> {
             javac_heap_mb: settings.build.javac_heap_mb,
             service: self.service,
             jdk: &jdk,
+            fallback_encoding: Some(&fallback_encoding),
         };
         Some(f(&build))
     }
@@ -464,6 +547,7 @@ async fn resolve_launch_without_jdtls(
     scope: std::sync::Arc<workspace::Scope>,
     test: bool,
     policy: BuildPolicy,
+    include_provided: bool,
     cancel: &CancellationToken,
     events: Option<LaunchEvents>,
 ) -> IdeResult<JavaLaunchInfo> {
@@ -472,6 +556,7 @@ async fn resolve_launch_without_jdtls(
     let (model, built, by_service) = {
         let (scope, module, cancel, events) = (scope.clone(), module.clone(), cancel.clone(), events.clone());
         let (service, data_dir) = (host.java_build.clone(), host.local_data_dir.clone());
+        let structure_project = project.clone();
         tokio::task::spawn_blocking(move || {
             let model = load_launch_model(&scope);
             let aggregator = is_maven_aggregator(&scope.root, &model, &module);
@@ -494,11 +579,16 @@ async fn resolve_launch_without_jdtls(
                     &module,
                     test,
                     (policy != BuildPolicy::NoBuild).then_some(kind),
+                    include_provided,
                     &cancel,
                     &on_event,
                 ) {
                     Ok(Some(outputs)) => {
-                        let built = compile::LaunchBuild { class_dirs: outputs.class_paths, failure: outputs.failure };
+                        let built = compile::LaunchBuild {
+                            class_dirs: outputs.class_paths,
+                            failure: outputs.failure,
+                            written_classes: outputs.written_classes,
+                        };
                         return (model, Some(Ok(built)), true);
                     }
                     Ok(None) => {}
@@ -508,7 +598,49 @@ async fn resolve_launch_without_jdtls(
             if policy == BuildPolicy::NoBuild {
                 return (model, None, false);
             }
-            let built = compile::build_for_launch(&scope.root, &model, &module, test, kind, &cancel, &on_event);
+            let (root, cache_dir) = (&scope.root, &scope.cache);
+            let local_repo = ide_sdk::apply::maven_local_repository(root, &scope.settings);
+            let inputs = || cache::fingerprint(root, &model, &module, test, &local_repo, &cancel).ok().flatten();
+            let before = inputs();
+            if kind == compile::BuildKind::Build
+                && let Some(class_dirs) =
+                    before.as_ref().and_then(|current| cache::unchanged_build(root, cache_dir, &module, test, current))
+            {
+                tracing::info!(module = %module.display(), "Maven launch build is up to date");
+                let built = compile::LaunchBuild { class_dirs, failure: None, written_classes: Vec::new() };
+                return (model, Some(Ok(built)), false);
+            }
+            let built = match compile::build_for_launch(root, &model, &module, test, kind, &cancel, &on_event) {
+                // No build tool: a Java project builds from its Project Structure.
+                Err(e) if e.kind == ErrorKind::NotFound => {
+                    let detected = if *root == structure_project.root {
+                        structure_project.detected_roots.read().clone()
+                    } else {
+                        ide_workspace::roots::detect(root)
+                    };
+                    let built = super::build::structure_launch_build(
+                        root,
+                        &scope.settings,
+                        &detected,
+                        cache_dir,
+                        &data_dir,
+                        &service,
+                        test,
+                        kind,
+                        &cancel,
+                        &on_event,
+                    );
+                    match built {
+                        Some(built) => return (model, Some(built), false),
+                        None => Err(e),
+                    }
+                }
+                built => built,
+            };
+            let succeeded = built.as_ref().ok().filter(|b| b.failure.is_none());
+            let unchanged = succeeded.and(before).filter(|before| inputs().as_ref() == Some(before));
+            let class_dirs = succeeded.map(|b| b.class_dirs.clone()).unwrap_or_default();
+            cache::record_build(root, cache_dir, &module, test, unchanged, &class_dirs);
             (model, Some(built), false)
         })
         .await
@@ -563,9 +695,17 @@ async fn resolve_launch_without_jdtls(
             || {
                 let local_repo = ide_sdk::apply::maven_local_repository(root, settings);
                 if aggregator && policy == BuildPolicy::NoBuild {
-                    compile::module_classpath_without_build(root, &model, &module, test, cache, &cancel)
+                    compile::module_classpath_without_build(
+                        root,
+                        &model,
+                        &module,
+                        test,
+                        include_provided,
+                        cache,
+                        &cancel,
+                    )
                 } else {
-                    compile::module_classpath(root, &model, &module, test, local_repo, cache, &cancel)
+                    compile::module_classpath(root, &model, &module, test, include_provided, local_repo, cache, &cancel)
                 }
             },
         )?;
@@ -991,11 +1131,10 @@ fn use_snapshot_on(
 /// The debug adapter for the JVMs of `module`: `java-debug` inside jdtls, or `java-analyzer`
 /// (`java-analyzer dap`) when jdtls doesn't serve the module and java-analyzer does.
 #[command(trust = trusted)]
-pub fn java_debug_adapter(host: &Host, window: &str, module: PathBuf) -> IdeResult<String> {
+pub async fn java_debug_adapter(host: &Host, window: &str, module: PathBuf) -> IdeResult<String> {
     let project = host.project(window)?;
     let module = project.root.join(module);
-    let lsp = &project.lsp;
-    Ok(if !lsp.java_served_by_jdtls(&module) && lsp.java_analyzer_binary(&module).is_some() {
+    Ok(if project.lsp.java_debug_uses_analyzer(&module).await? {
         ide_dap::adapter::JAVA_ANALYZER
     } else {
         "java-debug"
@@ -1010,6 +1149,21 @@ pub async fn java_debug_server(host: &Host, window: &str, module: PathBuf) -> Id
     let project = host.project(window)?;
     let module = project.root.join(module);
     project.lsp.java_debug_server(&module).await
+}
+
+/// The name jdtls imported `module`'s Java project under, from java-debug's main-class resolution
+/// (`main_class` picks among several); `None` when it found no main class to tell.
+#[command(trust = trusted)]
+pub async fn java_project_name(
+    host: &Host,
+    window: &str,
+    module: PathBuf,
+    main_class: Option<String>,
+) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let module = project.root.join(module);
+    project.lsp.java_project_name(&module, main_class.as_deref()).await
 }
 
 /// Incremental build of the jdtls workspace serving `module` (e.g. before HotSwap).
@@ -1055,7 +1209,15 @@ pub async fn java_junit_runner(
         let surefire = model
             .maven
             .as_ref()
-            .and_then(|maven| ide_build::surefire::surefire_config(&scope.root, &scope.cache, maven, &module))
+            .and_then(|maven| {
+                ide_build::surefire::surefire_config(
+                    &scope.root,
+                    &scope.cache,
+                    maven,
+                    &module,
+                    ide_sdk::apply::maven_local_repository(&scope.root, &scope.settings).as_deref(),
+                )
+            })
             .unwrap_or_default();
         let runner = ide_sdk::java::junit_runner_jar(&data_dir)
             .ok_or_else(|| IdeError::internal("Cannot install the JUnit runner"))?;
@@ -1184,6 +1346,33 @@ fn drop_processor_recreate_errors(info: &mut JavaLaunchInfo) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn library_constants_read_back_as_source() {
+        use ide_build::jbuild::ConstantValue as V;
+        let constants = [
+            ("API_MANAGE".to_owned(), V::String("/manage/api".into())),
+            ("QUOTE".to_owned(), V::String("a\"b\\c\n".into())),
+            ("PORT".to_owned(), V::Integer(8080)),
+            ("ON".to_owned(), V::Boolean(true)),
+            ("SEP".to_owned(), V::Char('/')),
+            ("RATIO".to_owned(), V::Float(0.5)),
+        ];
+        assert_eq!(
+            super::constants_source("com.example.api.ApiConstant$Paths", &constants),
+            [
+                "package com.example.api;",
+                "public final class Paths {",
+                "  public static final String API_MANAGE = \"/manage/api\";",
+                "  public static final String QUOTE = \"a\\\"b\\\\c\\n\";",
+                "  public static final long PORT = 8080L;",
+                "  public static final boolean ON = true;",
+                "  public static final double RATIO = 0.5;",
+                "}\n",
+            ]
+            .join("\n")
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1679,4 +1868,91 @@ mod tests {
     }
 }
 
-ide_command::domain!(java: java_build_workspace, java_debug_adapter, java_debug_server, java_junit_runner, java_resolve_launch);
+/// The compile-time constants of library class `class_name` (`com.acme.Api`, `com.acme.Api$Paths`)
+/// as Java source (`package com.acme; public final class Api { public static final String BASE = "/api"; }`), read from
+/// the first library jar of the project that has it; `None` when none does. Lets source
+/// scans (Spring mapping paths) resolve constants a dependency declares.
+#[command(trust = trusted)]
+pub async fn java_library_constants(host: &Host, window: &str, class_name: String) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let valid = !class_name.is_empty()
+        && class_name
+            .split(['.', '$'])
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    if !valid {
+        return Ok(None);
+    }
+    let (root, cache, settings) = (project.root.clone(), project.build_cache_dir(), project.settings.effective());
+    host.blocking(move || {
+        let model = load(&root, &cache, &settings);
+        let deps: Vec<ide_sdk::libraries::BuildDependency> = ide_build::dependency_coordinates(&root, &model, &cache)
+            .into_iter()
+            .map(|c| ide_sdk::libraries::BuildDependency {
+                gradle: c.gradle,
+                group: c.group_id,
+                artifact: c.artifact_id,
+                version: c.version,
+            })
+            .collect();
+        let groups = [
+            ide_sdk::libraries::dependency_groups(&root, &settings, &deps),
+            ide_sdk::libraries::project_libraries(&root, &settings, &[]),
+        ]
+        .concat();
+        let entry = format!("{}.class", class_name.replace('.', "/"));
+        for library in groups.iter().flat_map(|g| &g.roots) {
+            let path = Path::new(&library.path.0);
+            let bytes = match ide_vfs::split_archive_path(path) {
+                Some((archive, _)) => ide_vfs::read_archive_entry(&archive, &entry).ok().map(|(bytes, _)| bytes),
+                None => std::fs::read(path.join(&entry)).ok(),
+            };
+            let Some(bytes) = bytes else { continue };
+            let Some(constants) = ide_build::jbuild::constant_fields(&bytes) else { continue };
+            return Ok(Some(constants_source(&class_name, &constants)));
+        }
+        Ok(None)
+    })
+    .await
+}
+
+/// `constants` of `class` as the source of a class declaring them.
+fn constants_source(class: &str, constants: &[(String, ide_build::jbuild::ConstantValue)]) -> String {
+    use ide_build::jbuild::ConstantValue as V;
+    let (package, name) = class.rsplit_once('.').unwrap_or(("", class));
+    let name = name.rsplit('$').next().unwrap_or(name);
+    let mut out = if package.is_empty() { String::new() } else { format!("package {package};\n") };
+    out.push_str(&format!("public final class {name} {{\n"));
+    for (field, value) in constants {
+        let (ty, literal) = match value {
+            V::String(s) => ("String", java_string_literal(s)),
+            V::Integer(n) => ("long", format!("{n}L")),
+            V::Float(f) => ("double", format!("{f:?}")),
+            V::Boolean(b) => ("boolean", b.to_string()),
+            V::Char(_) => continue,
+        };
+        out.push_str(&format!("  public static final {ty} {field} = {literal};\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn java_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+ide_command::domain!(java: java_build_workspace, java_debug_adapter, java_debug_server, java_junit_runner, java_library_constants, java_project_name, java_resolve_launch);

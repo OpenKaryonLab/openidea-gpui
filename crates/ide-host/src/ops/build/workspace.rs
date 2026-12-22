@@ -32,7 +32,7 @@ pub(super) fn scopes(project: &Project, config: &Path) -> IdeResult<Vec<Scope>> 
     scopes_at(&project.root, &project.build_cache_dir(), config, project.settings.effective())
 }
 
-fn scopes_at(root: &Path, cache: &Path, config: &Path, settings: Settings) -> IdeResult<Vec<Scope>> {
+pub(in crate::ops) fn scopes_at(root: &Path, cache: &Path, config: &Path, settings: Settings) -> IdeResult<Vec<Scope>> {
     let window_root = root;
     Ok(match ide_workspace::workspace::Workspace::load(root)? {
         Some(workspace) => workspace
@@ -52,6 +52,15 @@ fn scopes_at(root: &Path, cache: &Path, config: &Path, settings: Settings) -> Id
 fn absolute(root: &Path, path: &str) -> String {
     let path = if path.is_empty() { root.to_owned() } else { root.join(path) };
     ide_core::ipc_path::to_ipc(&path)
+}
+
+/// The hashed build files changed since the last sync.
+fn maven_changed(maven: &ide_build::MavenModel) -> bool {
+    maven.stale
+}
+
+fn needs_maven_reload(maven: &ide_build::MavenModel) -> bool {
+    maven.stale || maven.sync_error.is_some() || maven.untracked_inputs
 }
 
 pub(super) fn load_scopes(root: &Path, scopes: &[Scope]) -> BuildModel {
@@ -78,6 +87,8 @@ pub(super) fn load_scopes(root: &Path, scopes: &[Scope]) -> BuildModel {
             }
         }
         if let Some(maven) = model.maven {
+            let reload = maven.synced_at.is_some() && needs_maven_reload(&maven);
+            let changed = maven.synced_at.is_some() && maven_changed(&maven);
             match &mut combined.maven {
                 None => combined.maven = Some(maven),
                 Some(all) => {
@@ -94,6 +105,15 @@ pub(super) fn load_scopes(root: &Path, scopes: &[Scope]) -> BuildModel {
                             None => error,
                         });
                     }
+                }
+            }
+            if let Some(all) = &mut combined.maven {
+                let owner = ide_core::ipc_path::to_ipc(&scope.root);
+                if changed {
+                    all.changed_roots.get_or_insert_default().push(owner.clone());
+                }
+                if reload {
+                    all.stale_roots.get_or_insert_default().push(owner);
                 }
             }
         }
@@ -129,11 +149,18 @@ pub(super) fn selected(scope: &Scope, window_root: &Path, tool: BuildTool, dir: 
 }
 
 /// Build files select their member's language server, including independent nested builds.
-pub(super) fn update_files(root: &Path, scopes: &[Scope], model: &BuildModel, tool: BuildTool) -> Vec<PathBuf> {
+/// `dir` keeps those of the build a reload selected, as [`selected`] does (all when `None`).
+pub(super) fn update_files(
+    root: &Path,
+    scopes: &[Scope],
+    model: &BuildModel,
+    tool: BuildTool,
+    dir: Option<&str>,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     match tool {
         BuildTool::Maven => {
-            for scope in scopes {
+            for scope in scopes.iter().filter(|scope| selected(scope, root, tool, dir)) {
                 // A reactor with unlinked modules must not be imported as a whole again.
                 let imported = crate::project::jdtls_maven_import(&scope.root, &scope.settings).1;
                 let paths: Vec<_> = match imported {
@@ -146,7 +173,11 @@ pub(super) fn update_files(root: &Path, scopes: &[Scope], model: &BuildModel, to
                         .maven
                         .iter()
                         .flat_map(|m| &m.projects)
-                        .filter(|p| p.project_root.as_ref().is_none_or(|owner| Path::new(owner) == scope.root))
+                        .filter(|p| match &p.project_root {
+                            Some(owner) => Path::new(owner) == scope.root,
+                            // The window's own projects: for a reload of one member, only that one's.
+                            None => dir.is_none() || scope.root == root,
+                        })
                         .map(|p| root.join(&p.pom))
                         .collect(),
                 };
@@ -158,7 +189,13 @@ pub(super) fn update_files(root: &Path, scopes: &[Scope], model: &BuildModel, to
             }
         }
         BuildTool::Gradle => {
-            for file in model.gradle.iter().flat_map(|g| &g.projects).filter_map(|p| p.build_file.as_ref()) {
+            for file in model
+                .gradle
+                .iter()
+                .filter(|g| dir.is_none_or(|dir| root.join(dir) == root.join(&g.dir)))
+                .flat_map(|g| &g.projects)
+                .filter_map(|p| p.build_file.as_ref())
+            {
                 let path = root.join(file);
                 if !files.contains(&path) {
                     files.push(path);
@@ -172,6 +209,115 @@ pub(super) fn update_files(root: &Path, scopes: &[Scope], model: &BuildModel, to
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_reload_uses_the_actual_parent_even_with_matching_local_coordinates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let parent = "<project><groupId>g</groupId><artifactId>parent</artifactId><packaging>pom</packaging>";
+        std::fs::write(
+            root.join("pom.xml"),
+            format!("{parent}<version>2</version><modules><module>child</module></modules></project>"),
+        )
+        .unwrap();
+        std::fs::write(other.join("pom.xml"), format!("{parent}<version>1</version></project>")).unwrap();
+        std::fs::write(
+            root.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <relativePath>../../other/pom.xml</relativePath></parent><artifactId>child</artifactId></project>",
+        )
+        .unwrap();
+        let maven = ide_build::maven::load(&root);
+        assert_eq!(maven.projects.len(), 2);
+        // Maven reads that parent, so the sync hash covers it.
+        assert!(!needs_maven_reload(&maven));
+        // Of another version, Maven takes the parent from the repository instead.
+        std::fs::write(
+            root.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>3</version>\
+             <relativePath>../../other/pom.xml</relativePath></parent><artifactId>child</artifactId></project>",
+        )
+        .unwrap();
+        assert!(needs_maven_reload(&ide_build::maven::load(&root)));
+    }
+
+    #[test]
+    fn external_reload_keeps_a_member_whose_parent_comes_from_the_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        // The reactor root has the parent's coordinates but another version, so Maven reads the
+        // declared parent from the local repository.
+        std::fs::write(
+            root.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>2</version>\
+             <packaging>pom</packaging><modules><module>child</module></modules></project>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent>\
+             <artifactId>child</artifactId></project>",
+        )
+        .unwrap();
+        let maven = ide_build::maven::load(&root);
+        assert!(needs_maven_reload(&maven));
+        // Listed for an input the hash can't see: a follow-up reload doesn't repeat it.
+        assert!(!maven_changed(&maven));
+        // Without the mismatch, every input is a hashed reactor POM.
+        std::fs::write(
+            root.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>2</version></parent>\
+             <artifactId>child</artifactId></project>",
+        )
+        .unwrap();
+        assert!(!needs_maven_reload(&ide_build::maven::load(&root)));
+    }
+
+    #[test]
+    fn external_reload_skips_a_reactor_made_only_of_its_own_poms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><modules><module>child</module></modules></project>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("child/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent>\
+             <artifactId>child</artifactId></project>",
+        )
+        .unwrap();
+        let maven = ide_build::maven::load(&root);
+        assert_eq!(maven.projects.len(), 2);
+        assert!(!needs_maven_reload(&maven));
+    }
+
+    #[test]
+    fn external_reload_keeps_stale_and_failed_members() {
+        let mut model = ide_build::MavenModel::default();
+        assert!(!needs_maven_reload(&model));
+        model.stale = true;
+        assert!(needs_maven_reload(&model) && maven_changed(&model));
+        model.stale = false;
+        model.sync_error = Some("failed".into());
+        assert!(needs_maven_reload(&model) && !maven_changed(&model));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_member_is_selected_by_its_ipc_path() {
+        for path in [r"C:\ws\app", r"\\server\share\ws\app"] {
+            let member = Path::new(path);
+            assert!(maven_selected(member, &ide_core::ipc_path::to_ipc(member)), "{path}");
+        }
+    }
 
     #[test]
     fn attached_primary_keeps_its_cache_and_combines_build_models() {
@@ -195,6 +341,12 @@ mod tests {
         assert_eq!(projects.len(), 2);
         assert_eq!(projects[0].pom, "pom.xml");
         assert_eq!(projects[1].pom, absolute(&other, "pom.xml"));
+        let model = load_scopes(&root, &scopes);
+        let (primary, attached) = (root.join("pom.xml"), other.join("pom.xml"));
+        assert_eq!(update_files(&root, &scopes, &model, BuildTool::Maven, None), [primary.clone(), attached.clone()]);
+        let reload = |dir: &Path| update_files(&root, &scopes, &model, BuildTool::Maven, Some(&absolute(dir, "")));
+        assert_eq!(reload(&other), [attached]);
+        assert_eq!(reload(&root), [primary]);
     }
 
     #[test]
@@ -238,10 +390,17 @@ mod tests {
         assert!(maven.projects.iter().all(|p| Path::new(&p.pom).is_absolute() && Path::new(&p.dir).is_absolute()));
         assert_eq!(maven.profiles.len(), 2);
         assert_ne!(maven.profiles[0].project_root, maven.profiles[1].project_root);
-        let updates = update_files(&workspace, &scopes, &model, BuildTool::Maven);
+        let updates = update_files(&workspace, &scopes, &model, BuildTool::Maven, None);
         assert_eq!(updates.len(), 3);
         assert!(updates.iter().all(|p| members.iter().any(|root| p.starts_with(root))));
-        assert_eq!(update_files(&workspace, &scopes, &model, BuildTool::Gradle), [members[0].join("build.gradle")]);
+        let first = absolute(&members[0], "");
+        let reloaded = update_files(&workspace, &scopes, &model, BuildTool::Maven, Some(&first));
+        assert_eq!(reloaded, [members[0].join("pom.xml"), members[0].join("extra/pom.xml")]);
+        let gradle = [members[0].join("build.gradle")];
+        assert_eq!(update_files(&workspace, &scopes, &model, BuildTool::Gradle, None), gradle);
+        assert_eq!(update_files(&workspace, &scopes, &model, BuildTool::Gradle, Some(&model.gradle[0].dir)), gradle);
+        let second = absolute(&members[1], "");
+        assert!(update_files(&workspace, &scopes, &model, BuildTool::Gradle, Some(&second)).is_empty());
         assert_eq!(model.gradle.len(), 1);
         assert_eq!(model.gradle[0].dir, absolute(&members[0], ""));
         assert!(selected(&scopes[0], &workspace, BuildTool::Maven, Some(&absolute(&members[0], ""))));
@@ -278,6 +437,6 @@ mod tests {
         settings.languages.java.maven.unlinked_projects = vec!["hidden/pom.xml".into()];
         let scope = Scope { root: root.clone(), cache: root.join("cache"), settings };
         let model = load(&scope.root, &scope.cache, &scope.settings);
-        assert_eq!(update_files(&root, &[scope], &model, BuildTool::Maven), [root.join("enabled/pom.xml")]);
+        assert_eq!(update_files(&root, &[scope], &model, BuildTool::Maven, None), [root.join("enabled/pom.xml")]);
     }
 }

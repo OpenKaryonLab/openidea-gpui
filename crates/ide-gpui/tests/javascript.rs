@@ -961,7 +961,7 @@ mod js_debug {
             loop {
                 let until = grace.unwrap_or(deadline);
                 match tokio::time::timeout_at(until, self.ends.recv()).await {
-                    Ok(Some((_, DebugEvent::Exited { code }))) => assert_eq!(code, 0, "the program's exit code"),
+                    Ok(Some((_, DebugEvent::Exited { code, .. }))) => assert_eq!(code, 0, "the program's exit code"),
                     Ok(Some((_, DebugEvent::Output { category, output }))) if category == "stdout" => {
                         printed.push_str(&output);
                     }
