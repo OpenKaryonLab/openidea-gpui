@@ -185,8 +185,15 @@ pub(crate) const LIMITS_UPDATE: &str = "openidea_limits";
 pub(crate) const BACKGROUND_TASKS_UPDATE: &str = "openidea_background_tasks";
 /// A native agent's diagnostic, including warnings emitted before a session exists.
 pub(crate) const WARNING_NOTIFICATION: &str = "_openidea/warning";
-/// Referenced files up to this size are embedded in the prompt (when the agent takes it).
-const MAX_EMBED: u64 = 256 * 1024;
+/// Small UTF-8 referenced files up to this size are embedded in the prompt when the agent
+/// requests `embeddedContext`. Larger files (CSVs, Markdown, logs, large sources) are sent as
+/// `resource_link` references with `mimeType` and `size` so coding agents inspect them on demand.
+const MAX_EMBED: u64 = 32 * 1024;
+/// Maximum audio file size inlined as an ACP `audio` block when `promptCapabilities.audio` is advertised.
+const MAX_AUDIO_INLINE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum PDF size inlined as an ACP `resource` blob when native document support is advertised;
+/// larger PDFs stay `resource_link` so agent tools can paginate them on disk.
+const MAX_DOCUMENT_INLINE_BYTES: u64 = 10 * 1024 * 1024;
 /// How long a probe waits for the agent to answer `initialize`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long deleting a task waits for its agent to exit before removing the worktree.
@@ -5396,7 +5403,14 @@ impl Task {
     async fn content(&self, live: &Live, prompt: &AgentPrompt) -> Vec<Value> {
         let prepared = if !prompt.files.is_empty() {
             let files: Vec<PathBuf> = prompt.files.iter().map(|f| f.0.clone()).collect();
-            tokio::task::spawn_blocking(move || files.iter().map(|f| embeddable(f)).collect()).await.unwrap_or_default()
+            let options = PrepareOptions {
+                embedded: live.embedded,
+                audio: live.capabilities.audio,
+                documents: live.capabilities.documents,
+            };
+            tokio::task::spawn_blocking(move || files.iter().map(|f| prepare_file(f, options)).collect())
+                .await
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -6833,8 +6847,26 @@ fn asked_questions(params: &Value) -> (Vec<AgentQuestion>, bool) {
     (Vec::new(), false)
 }
 
+/// Capability flags that govern inline file encoding for a connected agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PrepareOptions {
+    embedded: bool,
+    audio: bool,
+    documents: bool,
+}
+
+/// Inline representation prepared for a referenced file when the agent supports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreparedInline {
+    Text(String),
+    Audio { mime_type: &'static str, data: String },
+    Blob { mime_type: &'static str, data: String },
+}
+
+/// On-disk metadata and optional inline payload gathered for a referenced file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct PreparedFile {
+    inline: Option<PreparedInline>,
     mime_type: Option<&'static str>,
     size: Option<u64>,
 }
@@ -6879,9 +6911,35 @@ fn blocks(prompt: &AgentPrompt, prepared: &[PreparedFile], editor: Option<String
     }
     for (i, f) in prompt.files.iter().enumerate() {
         let uri = file_uri(&f.0);
-        out.push(match contents.get(i).cloned().flatten() {
-            Some(text) => json!({ "type": "resource", "resource": { "uri": uri, "text": text } }),
-            None => json!({ "type": "resource_link", "uri": uri, "name": file_name(&f.0) }),
+        let file = prepared.get(i);
+        let mime_type = match file {
+            Some(p) => p.mime_type,
+            None => mime_type_for_path(&f.0),
+        };
+        out.push(match file.and_then(|p| p.inline.as_ref()) {
+            Some(PreparedInline::Text(text)) => {
+                let mut resource = json!({ "uri": uri, "text": text });
+                if let Some(mime) = mime_type {
+                    resource["mimeType"] = json!(mime);
+                }
+                json!({ "type": "resource", "resource": resource })
+            }
+            Some(PreparedInline::Audio { mime_type, data }) => {
+                json!({ "type": "audio", "mimeType": mime_type, "data": data })
+            }
+            Some(PreparedInline::Blob { mime_type, data }) => {
+                json!({ "type": "resource", "resource": { "uri": uri, "mimeType": mime_type, "blob": data } })
+            }
+            None => {
+                let mut link = json!({ "type": "resource_link", "uri": uri, "name": file_name(&f.0) });
+                if let Some(mime) = mime_type {
+                    link["mimeType"] = json!(mime);
+                }
+                if let Some(size) = file.and_then(|p| p.size) {
+                    link["size"] = json!(size);
+                }
+                link
+            }
         });
     }
     out.extend(prompt.images.iter().filter(|i| i.inline_number.is_none()).map(images::content));
@@ -6894,7 +6952,167 @@ fn prompt_editor(prompt: &AgentPrompt) -> Option<EditorContext> {
     if editor.path.0.components().any(|c| c == std::path::Component::ParentDir) {
         return None;
     }
-    String::from_utf8(std::fs::read(path).ok()?).ok()
+    let first = prompt.text.split_whitespace().next().unwrap_or_default();
+    let command = first.strip_prefix('/').is_some_and(|word| {
+        word.starts_with(|c: char| c.is_ascii_alphabetic())
+            && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+    });
+    (!command).then(|| editor.clone())
+}
+
+/// What the `<ide-context>` block says about the open file. The path is the one the agent
+/// can use from its working folder: a task in a worktree works on a copy of the project, so
+/// the file is named by its place in that copy, and when the copy lacks it the project's
+/// file is named with a note, so the agent doesn't look for it in the worktree.
+fn editor_context_text(editor: &EditorContext, cwd: &Path, project_root: Option<&Path>) -> String {
+    let shown = |p: &Path| ide_core::ipc_path::to_ipc(p);
+    let path = &editor.path.0;
+    let place = if let Ok(rel) = path.strip_prefix(cwd) {
+        shown(rel)
+    } else if let Some(rel) = project_root.and_then(|root| path.strip_prefix(root).ok()) {
+        if cwd.join(rel).is_file() { shown(rel) } else { format!("{} (in the main checkout)", shown(rel)) }
+    } else {
+        shown(path)
+    };
+    // The path is text a repository's author chose: it must not end the block or start a line.
+    let place: String = place
+        .chars()
+        .flat_map(|c| match c {
+            '<' => "&lt;".chars().collect::<Vec<_>>(),
+            '>' => "&gt;".chars().collect(),
+            '&' => "&amp;".chars().collect(),
+            c if c.is_control() => vec!['\u{FFFD}'],
+            c => vec![c],
+        })
+        .collect();
+    let dirty = if editor.dirty { " (unsaved changes)" } else { "" };
+    if editor.visible {
+        format!("The user has {place} open in the editor{dirty}.")
+    } else {
+        format!("The user last had {place} open in the editor{dirty}; another tab is shown now.")
+    }
+}
+
+/// MIME type inferred from a path's extension for ACP `resource_link` / `resource` metadata.
+pub(crate) fn mime_type_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        // Documents
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "rtf" => "application/rtf",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        // Structured & plain text
+        "md" | "markdown" | "mdx" => "text/markdown",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "txt" | "log" => "text/plain",
+        "json" | "jsonc" | "jsonl" => "application/json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "sql" => "application/sql",
+        // Source code
+        "rs" => "text/x-rust",
+        "ts" | "tsx" => "text/typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "text/javascript",
+        "py" => "text/x-python",
+        "java" => "text/x-java-source",
+        "kt" | "kts" => "text/x-kotlin",
+        "go" => "text/x-go",
+        "c" | "h" => "text/x-c",
+        "cpp" | "cc" | "cxx" | "hpp" => "text/x-c++",
+        "cs" => "text/x-csharp",
+        "rb" => "text/x-ruby",
+        "php" => "text/x-php",
+        "swift" => "text/x-swift",
+        "sh" | "bash" | "zsh" => "text/x-shellscript",
+        // Images
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        // Audio
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "weba" => "audio/webm",
+        // Video
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        // Archives
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        _ => return None,
+    })
+}
+
+fn is_non_text_mime(mime: &str) -> bool {
+    mime == "application/pdf"
+        || mime == "application/msword"
+        || mime == "application/rtf"
+        || mime == "application/zip"
+        || mime == "application/gzip"
+        || mime == "application/x-tar"
+        || mime == "application/x-7z-compressed"
+        || mime.starts_with("application/vnd.")
+        || (mime.starts_with("image/") && mime != "image/svg+xml")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+}
+
+/// Metadata (MIME type, size) and capability-gated inline representation for a referenced file.
+fn prepare_file(path: &Path, options: PrepareOptions) -> PreparedFile {
+    let mime_type = mime_type_for_path(path);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return PreparedFile { inline: None, mime_type, size: None };
+    };
+    if !meta.is_file() {
+        return PreparedFile { inline: None, mime_type: None, size: None };
+    }
+    let size = Some(meta.len());
+    let inline = if options.audio
+        && let Some(mime) = mime_type.filter(|m| m.starts_with("audio/"))
+        && meta.len() <= MAX_AUDIO_INLINE_BYTES
+    {
+        std::fs::read(path).ok().filter(|b| !b.is_empty()).map(|bytes| PreparedInline::Audio {
+            mime_type: mime,
+            data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        })
+    } else if options.documents && mime_type == Some("application/pdf") && meta.len() <= MAX_DOCUMENT_INLINE_BYTES {
+        std::fs::read(path).ok().filter(|b| !b.is_empty()).map(|bytes| PreparedInline::Blob {
+            mime_type: "application/pdf",
+            data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        })
+    } else if options.embedded && meta.len() <= MAX_EMBED && !mime_type.is_some_and(is_non_text_mime) {
+        std::fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()).map(PreparedInline::Text)
+    } else {
+        None
+    };
+    PreparedFile { inline, mime_type, size }
 }
 
 /// A task file from before a field existed, with that field's empty value.
@@ -7135,6 +7353,8 @@ fn capabilities_of(init: &acp::Negotiated) -> (AgentCapabilities, bool) {
         steer: steer_method(init).is_some(),
         background_tasks: meta("/openidea/backgroundTasks"),
         context_usage: meta("/openidea/contextUsage"),
+        audio: init.prompt("audio"),
+        documents: init.prompt("documents") || meta("/openidea/documents"),
     };
     (capabilities, init.prompt("embeddedContext"))
 }

@@ -2923,8 +2923,16 @@ fn prompts_become_acp_content_blocks() {
         ]
     );
     assert_eq!(
-        blocks(&p, &[Some("fn a() {}".into())])[1],
-        json!({"type": "resource", "resource": {"uri": "file:///p/my%20file.rs", "text": "fn a() {}"}})
+        blocks(
+            &p,
+            &[PreparedFile {
+                inline: Some(PreparedInline::Text("fn a() {}".into())),
+                mime_type: Some("text/x-rust"),
+                size: Some(9),
+            }],
+            None
+        )[1],
+        json!({"type": "resource", "resource": {"uri": "file:///p/my%20file.rs", "text": "fn a() {}", "mimeType": "text/x-rust"}})
     );
     // A slash command goes through as typed: the agent runs it.
     let skill = clean(text(" /triage dry-run\n")).unwrap();
@@ -2969,6 +2977,11 @@ fn prepare_file_populates_mime_and_size_and_caps_eager_text_embedding() {
         ],
         ..Default::default()
     };
+    let prepared: Vec<_> = prompt
+        .files
+        .iter()
+        .map(|f| prepare_file(&f.0, PrepareOptions { embedded: true, audio: false, documents: false }))
+        .collect();
     let out = blocks(&prompt, &prepared, None);
 
     // Small UTF-8 text embeds when allowed.
@@ -2981,6 +2994,7 @@ fn prepare_file_populates_mime_and_size_and_caps_eager_text_embedding() {
     assert_eq!(out[2]["mimeType"], "text/csv");
     assert_eq!(out[2]["size"], 40_000);
 
+    // Even a small ASCII PDF is never embedded as raw text when documents capability is off.
     assert_eq!(out[3]["type"], "resource_link");
     assert_eq!(out[3]["mimeType"], "application/pdf");
     assert_eq!(out[3]["size"], 15);
@@ -2996,8 +3010,69 @@ fn prepare_file_populates_mime_and_size_and_caps_eager_text_embedding() {
     assert!(out[5].get("size").is_none());
 
     // When allow_embed is false, small UTF-8 files stay resource_link with mimeType and size.
+    let no_embed = prepare_file(&small_md, PrepareOptions::default());
+    assert_eq!(no_embed.inline, None);
     assert_eq!(no_embed.mime_type, Some("text/markdown"));
     assert_eq!(no_embed.size, Some(8));
+}
+
+#[test]
+fn prepare_file_emits_audio_and_pdf_blocks_when_agent_supports_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("spec.pdf");
+    std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+    let wav = dir.path().join("clip.wav");
+    std::fs::write(&wav, b"RIFFdata").unwrap();
+
+    let prompt = AgentPrompt {
+        text: "review".into(),
+        files: vec![IpcPath(pdf.clone()), IpcPath(wav.clone())],
+        ..Default::default()
+    };
+
+    // With audio + documents enabled, emit ACP `resource` blob for PDF and ACP `audio` block for audio.
+    let full_opts = PrepareOptions { embedded: true, audio: true, documents: true };
+    let prepared: Vec<_> = prompt.files.iter().map(|f| prepare_file(&f.0, full_opts)).collect();
+    let out = blocks(&prompt, &prepared, None);
+    assert_eq!(
+        out[1],
+        json!({
+            "type": "resource",
+            "resource": {
+                "uri": file_uri(&pdf),
+                "mimeType": "application/pdf",
+                "blob": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"%PDF-1.4\n%%EOF\n"),
+            }
+        })
+    );
+    assert_eq!(
+        out[2],
+        json!({
+            "type": "audio",
+            "mimeType": "audio/wav",
+            "data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"RIFFdata"),
+        })
+    );
+
+    // Without audio or documents capabilities, both cleanly fall back to resource_link with metadata.
+    let fallback: Vec<_> = prompt.files.iter().map(|f| prepare_file(&f.0, PrepareOptions::default())).collect();
+    let out_fallback = blocks(&prompt, &fallback, None);
+    assert_eq!(out_fallback[1]["type"], "resource_link");
+    assert_eq!(out_fallback[1]["mimeType"], "application/pdf");
+    assert_eq!(out_fallback[2]["type"], "resource_link");
+    assert_eq!(out_fallback[2]["mimeType"], "audio/wav");
+
+    // Capabilities wire audio and documents from Negotiated initialize response.
+    let init = acp::Negotiated::from_initialize(&json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {
+            "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+            "_meta": { "openidea": { "documents": true } }
+        }
+    }));
+    let (caps, embedded) = capabilities_of(&init);
+    assert!(embedded);
+    assert!(caps.images && caps.audio && caps.documents);
 }
 
 fn editor_at(path: &Path, visible: bool, dirty: bool) -> EditorContext {

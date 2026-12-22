@@ -1288,3 +1288,24 @@ fn native_copilot_passes_the_editor_context_block_as_text() {
     assert_eq!(text, "fix it\n\n<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>");
     assert!(attachments.is_empty());
 }
+
+#[test]
+fn native_copilot_forwards_resource_blobs_as_blob_attachments() {
+    let (text, attachments, _) = build_prompt_payload(
+        "s",
+        &[
+            json!({"type": "text", "text": "summarize"}),
+            json!({"type": "resource", "resource": {"uri": "file:///p/my%20spec.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}}),
+        ],
+    );
+    assert_eq!(text, "summarize");
+    assert_eq!(
+        attachments,
+        vec![json!({
+            "type": "blob",
+            "data": "JVBERi0=",
+            "mimeType": "application/pdf",
+            "displayName": "my spec.pdf",
+        })]
+    );
+}

@@ -44,8 +44,13 @@ impl AgentPanel {
         if item.text().is_some_and(|t| !t.trim().is_empty()) {
             return false;
         }
+        let mut taken = false;
         for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                self.attach_picture(image.format.mime_type().into(), image.bytes.clone(), None, cx);
+                taken = true;
             }
         }
+        taken
     }
 }

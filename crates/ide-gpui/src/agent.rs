@@ -17,6 +17,7 @@ pub mod mcp_catalog;
 pub mod memory;
 mod openfile;
 pub mod organize;
+mod pictures;
 pub mod plugins;
 pub mod preview;
 pub mod recovery;
@@ -352,6 +353,8 @@ pub struct AgentPanel {
     _editors: Option<Subscription>,
     shown_file: Option<PathBuf>,
     removed_file: Option<openfile::Removed>,
+    /// Pictures still being made small enough to send.
+    preparing: usize,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -553,6 +556,7 @@ impl AgentPanel {
             _editors: None,
             shown_file: None,
             removed_file: None,
+            preparing: 0,
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -1168,6 +1172,10 @@ impl AgentPanel {
     /// Sends the composer's message: to the selected task, or as a new task.
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pinned.is_some() && self.selected_task().is_none() {
+            return;
+        }
+        // The message waits for its pictures.
+        if self.preparing > 0 {
             return;
         }
         let raw = self.composer.read(cx).value().to_string();
@@ -2347,7 +2355,11 @@ impl Render for AgentPanel {
         let settings = self.settings_row(cx);
         let context = if self.recalling(cx) { "AgentComposer recalling" } else { "AgentComposer" };
         let shell = self.selected.as_ref().is_some_and(|t| self.shell.contains_key(t));
-        let composer = div()
+        let statusline = self.statusline_row(cx);
+        let open_file = self.open_file_chip(cx);
+        let pasted = cx.entity();
+        let preparing = self.preparing > 0;
+        let composer = dropin::accept_files(div().debug_selector(|| "agent-composer".into()), cx)
             .key_context(context)
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| this.send(window, cx)))
             .on_action(cx.listener(|this, _: &CompletionUp, _, cx| this.move_completion(false, cx)))
@@ -2367,7 +2379,19 @@ impl Render for AgentPanel {
             .children(self.schedule_strip(cx))
             .children(queue)
             .children(completion)
-            .when(!chips.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap_1().children(chips)))
+            .when(!chips.is_empty() || open_file.is_some() || preparing, |d| {
+                d.child(div().flex().flex_row().flex_wrap().gap_1().children(open_file).children(chips).when(
+                    preparing,
+                    |d| {
+                        d.child(
+                            div()
+                                .text_size(metrics::fs_small())
+                                .text_color(p.fg_muted)
+                                .child(crate::locale::text("Preparing image\u{2026}")),
+                        )
+                    },
+                ))
+            })
             .child(
                 div().when(completing, |d| d.key_context("AgentCompletion")).child(
                     Textarea::new(&self.composer)
