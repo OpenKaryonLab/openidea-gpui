@@ -2470,6 +2470,8 @@ impl Tree {
         else {
             return;
         };
+        // Asked now: the watcher may close the tab of the file that goes before the undo reports back.
+        let open = self.editors.read(cx).tabs().iter().any(|v| v.read(cx).path == to);
         self.editors.update(cx, |a, cx| a.pause_for(id, true, cx));
         let task = self
             .backend
@@ -2480,7 +2482,6 @@ impl Tree {
             this.update_in(cx, |this, window, cx| {
                 match &result {
                     Ok(outcome) => {
-                        let open = editors.read(cx).tabs().iter().any(|v| v.read(cx).path == to);
                         editors.update(cx, |a, cx| a.forget_under(&to, window, cx));
                         if open && this.backend.is_file(&from) {
                             editors.update(cx, |a, cx| a.open(from.clone(), None, window, cx));
