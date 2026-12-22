@@ -2216,6 +2216,41 @@ async fn navigation_waits_for_a_server_that_is_still_loading() {
     }
 }
 
+/// A picked action that a loading server resolves to nothing, or withdraws, is asked again instead of doing nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picked_action_waits_for_a_server_that_is_still_loading() {
+    let mut caps = incremental_caps();
+    caps["codeActionProvider"] = json!({ "resolveProvider": true });
+    let lazy = json!({ "title": "Generate", "kind": "refactor", "data": 1 });
+    for withdrawn in [false, true] {
+        let h = harness(&[("mock", caps.clone())]);
+        let (doc, path) = h.open("a.mk", "x");
+        h.wait_status("mock", ServerStatus::Ready).await;
+        let s = h.launcher.state("mock");
+        s.respond("textDocument/codeAction", json!([lazy]));
+        s.respond("codeAction/resolve", lazy.clone());
+        if withdrawn {
+            s.errors.lock().insert("codeAction/resolve".into(), (-32801, "content modified".into()));
+        }
+        let status = |quiescent| json!({ "health": "ok", "quiescent": quiescent });
+        s.peer().notify("experimental/serverStatus", status(false)).unwrap();
+        h.wait_status("mock", ServerStatus::Busy).await;
+        let action = h.mgr.code_actions(doc, rng(0, 0, 0, 0), Vec::new()).await.unwrap().remove(0);
+        let mgr = h.mgr.clone();
+        let picked = tokio::spawn(async move { mgr.resolve_code_action(doc, action).await });
+        eventually(|| !s.requested("codeAction/resolve").is_empty()).await;
+
+        let mut done = lazy.clone();
+        let edit = json!({ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }, "newText": "y" });
+        done["edit"] = json!({ "changes": { (uri_of(&path)): [edit] } });
+        s.respond("codeAction/resolve", done);
+        s.errors.lock().clear();
+        s.peer().notify("experimental/serverStatus", status(true)).unwrap();
+        let picked = tokio::time::timeout(Duration::from_secs(10), picked).await.unwrap().unwrap().unwrap();
+        assert_eq!(picked.edit.expect("the action's edit").files.len(), 1, "withdrawn {withdrawn}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn progress_titled_with_an_executable_path_shows_the_program_name() {
     let h = harness(&[("mock", incremental_caps())]);

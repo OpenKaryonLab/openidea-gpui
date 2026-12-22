@@ -4,6 +4,7 @@ mod common;
 
 use gpui_kit::component::input::Position;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use ide_core::event::ServerStatus;
 use ide_gpui::editor::DocView;
 use std::time::{Duration, Instant};
 
@@ -93,6 +94,13 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
     rig.until("the stubs", |cx| {
         let t = text(cx);
         t.contains("fn area(&self) -> f64 {") && t.contains("fn name(&self) -> String {")
+    });
+
+    // Until the standard library is loaded rust-analyzer can't tell that f64 is Copy, and its getter returns `&f64`.
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let project = backend.host.project(&backend.window).unwrap();
+    rig.until("the loaded project", |_| {
+        project.lsp.servers().iter().any(|s| s.name == "rust-analyzer" && s.status == ServerStatus::Ready)
     });
 
     let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");

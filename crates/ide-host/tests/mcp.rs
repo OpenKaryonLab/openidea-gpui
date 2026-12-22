@@ -569,10 +569,11 @@ async fn git_status_and_diff_on_a_temporary_repository() {
     git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Initial"]);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let helper = h.tmp.path().join("fsmonitor");
-        std::fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\n", h.tmp.path().join("executed").display())).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &helper,
+            format!("#!/bin/sh\ntouch '{}'\n", h.tmp.path().join("executed").display()),
+        );
         git(&["config", "core.fsmonitor", helper.to_str().unwrap()]);
     }
     std::fs::write(h.root.join("src/a.txt"), "changed\n").unwrap();
@@ -772,15 +773,16 @@ async fn paths_reach_an_attached_worktree_the_repository_ignores() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn reformat_uses_the_formatter_chain_and_preserves_a_dirty_buffer() {
-    use std::os::unix::fs::PermissionsExt;
     let h = Harness::new();
     h.trust().await;
     std::fs::create_dir_all(h.root.join("vendor/bin")).unwrap();
     std::fs::write(h.root.join("vendor/bin/php-cs-fixer"), "").unwrap();
     std::fs::write(h.root.join(".php-cs-fixer.dist.php"), "<?php").unwrap();
     let php = h.root.join("fake-php");
-    std::fs::write(&php, "#!/bin/sh\nfor last; do :; done\nsed 's/  echo/    echo/' \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n").unwrap();
-    std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &php,
+        "#!/bin/sh\nfor last; do :; done\nsed 's/  echo/    echo/' \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n",
+    );
     let p = h.host.project("main").unwrap();
     p.settings.set(ide_workspace::SettingsScope::Project, "languages.php.interpreter", json!(php)).unwrap();
     let path = h.root.join("src/Example.php");
@@ -811,16 +813,13 @@ async fn optimize_imports_is_a_write_tool_with_only_a_files_argument() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn optimize_imports_removes_unused_imports_without_reformatting() {
-    use std::os::unix::fs::PermissionsExt;
     let h = Harness::new();
     h.trust().await;
     let ruff = h.root.join("fake-ruff");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &ruff,
         "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"check --extend-select I --fixable I,F401\" ] || exit 2\nsed '/^import sys$/d'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&ruff, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let p = h.host.project("main").unwrap();
     p.settings
         .set(ide_workspace::SettingsScope::Project, "languages.ruff.path", json!(ruff.to_string_lossy()))

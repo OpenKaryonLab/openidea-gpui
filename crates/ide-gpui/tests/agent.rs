@@ -643,8 +643,7 @@ fn a_worktree_task_starts_from_the_chosen_branch(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
     let project = a.rig.project();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").args(args).current_dir(&project).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        common::git_cli(&project, args);
     };
     git(&["branch", "feature"]);
     a.click_until("agent-isolation", "a worktree task", |p, _| p.isolation == ide_agent::Isolation::Worktree);

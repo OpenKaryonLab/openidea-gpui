@@ -396,7 +396,7 @@ impl Backend {
         });
         let routes: Rc<RefCell<HashMap<Arc<str>, WeakEntity<Events>>>> = Rc::default();
         let router = routes.clone();
-        cx.spawn(async move |cx| {
+        let mut routing = Some(cx.spawn(async move |cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
                 while let Ok(next) = rx.try_recv() {
@@ -421,10 +421,11 @@ impl Backend {
                     }
                 }
             }
-        })
-        .detach();
+        }));
         let on_quit = core.clone();
         cx.on_app_quit(move |_| {
+            // The host's threads still send while they stop; the app those events were for may be gone by then.
+            routing.take();
             let core = on_quit.clone();
             async move {
                 if !core.quitting() {

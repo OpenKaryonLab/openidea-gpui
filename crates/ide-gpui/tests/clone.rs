@@ -8,18 +8,9 @@ use common::{Rig, rig};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::clone::CloneDialog;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    common::git_cli(dir, args)
 }
 
 /// A bare repository `name.git` under `dir` with a commit on `main` and one more on `feature`.

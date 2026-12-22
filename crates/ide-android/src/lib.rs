@@ -321,12 +321,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_emulator_that_fails_at_once_says_why_and_one_that_runs_is_left_running() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = |name: &str, body: &str| {
             let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&path, format!("#!/bin/sh\n{body}"));
             path
         };
         let broken = script("broken", "echo \"PANIC: Missing emulator engine for $2\" >&2\nexit 1\n");

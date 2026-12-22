@@ -9,12 +9,13 @@ use ide_workspace::SettingsScope;
 use std::path::Path;
 
 fn fake_jdk(home: &Path, major: u32) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(home.join("bin")).unwrap();
     std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{major}.0.1\"\n")).unwrap();
     let java = home.join("bin/java");
-    std::fs::write(&java, format!("#!/bin/sh\necho 'openjdk version \"{major}.0.1\"' >&2\n")).unwrap();
-    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &java,
+        format!("#!/bin/sh\necho 'openjdk version \"{major}.0.1\"' >&2\n"),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

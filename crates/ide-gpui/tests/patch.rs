@@ -2,23 +2,10 @@
 
 mod common;
 
-use common::{Rig, rig, rig_prepared};
+use common::{Rig, git_cli, rig, rig_prepared};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::git::{ApplyPatchDialog, Git, RepoState};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();

@@ -2144,8 +2144,8 @@ impl Project {
     }
 
     fn file_encoding(&self, path: &Path, rev: Option<&str>) -> IdeResult<&'static encoding_rs::Encoding> {
-        if let Some(id) = self.documents.by_path(path) {
-            let info = self.documents.snapshot(id)?;
+        // A document that closes just now leaves the file to ask.
+        if let Some(info) = self.documents.by_path(path).and_then(|id| self.documents.snapshot(id).ok()) {
             return encoding_rs::Encoding::for_label(info.encoding.as_bytes())
                 .ok_or_else(|| ide_core::IdeError::invalid("unknown document encoding"));
         }

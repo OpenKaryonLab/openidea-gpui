@@ -226,7 +226,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_container_without_a_server_to_install_fails_before_its_build() {
-        use std::os::unix::fs::PermissionsExt as _;
         if std::env::var_os("OPENIDEA_SERVER_BINARY").is_some() {
             return;
         }
@@ -234,8 +233,7 @@ mod tests {
         // An architecture this machine has no local server build for.
         let arch = if std::env::consts::ARCH == "aarch64" { "x86_64" } else { "aarch64" };
         let docker = tmp.path().join("docker");
-        std::fs::write(&docker, format!("#!/bin/sh\necho 'linux {arch}'\n")).unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&docker, format!("#!/bin/sh\necho 'linux {arch}'\n"));
         assert_eq!(daemon_platform(&docker).as_deref(), Some(format!("Linux {arch}").as_str()));
 
         let unpublished = ide_tools::server::ReleaseSource {
@@ -261,12 +259,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn docker_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt as _;
         ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("docker");
-        std::fs::write(&bin, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n");
         let up = Up { container: "c".into(), user: "dev".into(), folder: "/work".into() };
         for mut cmd in [docker(&bin), command(&bin, &up)] {
             let out = cmd.output().await.unwrap();

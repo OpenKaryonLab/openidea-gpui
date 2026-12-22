@@ -2,12 +2,11 @@
 
 mod common;
 
-use common::{Rig, git_cli, rig};
+use common::{Rig, git_cli, git_conflict, rig};
 use gpui_kit::{Entity, Modifiers, TestAppContext};
 use ide_gpui::difftab::DiffTab;
 use ide_gpui::git::{Git, RepoState};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();
@@ -278,8 +277,7 @@ fn conflicted(rig: &mut Rig) -> (Entity<Git>, PathBuf) {
     git_cli(&dir, &["checkout", "-q", &base]);
     edit("from main");
     git_cli(&dir, &["commit", "-qam", "main edit"]);
-    let merged = Command::new("git").args(["merge", "side"]).current_dir(&dir).output().unwrap();
-    assert!(!merged.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     git_cli(&dir, &["checkout", "--ours", "a.txt"]);
     git_cli(&dir, &["add", "a.txt"]);
     refresh(rig, &git);

@@ -10,18 +10,11 @@ use ide_gpui::github::actions::{ActionsPanel, Outcome, Rerun, Selected};
 use ide_gpui::workspace::ToolId;
 use serde_json::json;
 use std::path::Path;
-use std::process::Command;
 
 fn git_cli(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let args: Vec<&str> =
+        ["-c", "user.name=T", "-c", "user.email=t@example.com"].into_iter().chain(args.iter().copied()).collect();
+    common::git_cli(dir, &args);
 }
 
 fn run(id: u64, number: u64, branch: &str, status: &str, conclusion: Option<&str>) -> serde_json::Value {

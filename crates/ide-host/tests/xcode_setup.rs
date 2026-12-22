@@ -7,14 +7,12 @@ use ide_core::error::ErrorKind;
 use ide_host::ops::xcode_bsp::{XcodeBspSetup, xcode_bsp_generate, xcode_bsp_setup};
 use ide_host::{Host, HostConfig};
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 fn script(path: &Path, body: &str) {
-    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(path, format!("#!/bin/sh\n{body}"));
 }
 
 #[test]

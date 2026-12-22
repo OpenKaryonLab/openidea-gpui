@@ -239,7 +239,6 @@ async fn plugin_debug_uses_the_source_language_and_revalidates_its_owned_program
 async fn plugin_run_targets_register_prompt_route_revalidate_and_withdraw() {
     use ide_host::plugins::{Consent, PluginEvent, PluginHost, run_targets};
     use ide_plugin::{Invocation, Limits};
-    use std::os::unix::fs::PermissionsExt;
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
     let plugins = Arc::new(
@@ -255,8 +254,10 @@ async fn plugin_run_targets_register_prompt_route_revalidate_and_withdraw() {
     let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/execution");
     plugins.install_from_dir(&package, &Consent::all()).unwrap();
     let tool = f.root.with_file_name("wrapper");
-    std::fs::write(&tool, "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nprintf '<%s>\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &tool,
+        "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nprintf '<%s>\\n' \"$@\"\n",
+    );
     let invocation =
         || Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };
     assert!(plugins.run_command("execution", "target", None, invocation()).is_err());
@@ -508,7 +509,6 @@ async fn plugin_run_output_mode_precedence_and_disallowed_combinations() {
 async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop() {
     use ide_host::plugins::{Consent, PluginEvent, PluginHost, WindowRequest};
     use ide_plugin::{Invocation, Limits};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     let f = Harness::new();
@@ -516,7 +516,7 @@ async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop(
     std::fs::write(f.root.join("execution-output.marker"), "").unwrap();
 
     let tool = f.root.with_file_name("exec-output-tool");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &tool,
         "#!/bin/sh\n\
          if [ \"$1\" = \"wait\" ]; then\n\
@@ -533,9 +533,7 @@ async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop(
          printf 'out-line\\n'\n\
          printf 'err-line\\n' >&2\n\
          exit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let captured = events.clone();
@@ -730,7 +728,6 @@ async fn plugin_run_output_mode_executes_pty_and_pipes_with_input_exit_and_stop(
 async fn run_target_api15_overrides_and_frozen_api14_registration() {
     use ide_host::plugins::{Consent, PluginHost};
     use ide_plugin::{Invocation, Limits, PluginEngine};
-    use std::os::unix::fs::PermissionsExt;
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
     let plugins = Arc::new(
@@ -743,8 +740,7 @@ async fn run_target_api15_overrides_and_frozen_api14_registration() {
     let legacy = engine.compile(&fixtures.join("run-target-api14/dist/plugin.wasm")).unwrap();
     assert_eq!(engine.check_component(&legacy).unwrap().unwrap().to_string(), "1.4.0");
     let tool = f.root.with_file_name("wrapper");
-    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&tool, "#!/bin/sh\nexit 0\n");
     let invocation =
         || Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };
     let config: ide_run::RunConfig = serde_json::from_value(serde_json::json!({
@@ -816,7 +812,6 @@ async fn run_target_api15_overrides_and_frozen_api14_registration() {
 async fn run_target_validation_gates_launches_and_preserves_selection() {
     use ide_host::plugins::{Consent, PluginHost};
     use ide_plugin::{Invocation, Limits, RunTargetOperation};
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
@@ -839,8 +834,7 @@ async fn run_target_validation_gates_launches_and_preserves_selection() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/execution");
     plugins.install_from_dir(&fixture, &Consent::all()).unwrap();
     let tool = f.root.with_file_name("wrapper");
-    std::fs::write(&tool, "#!/bin/sh\ntouch spawned\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&tool, "#!/bin/sh\ntouch spawned\n");
     plugins.choose_program("execution", "process:execution-tool", Some(&f.root), Some(&tool)).unwrap();
     let invocation =
         || Invocation { client: Some("main".into()), workspace_root: Some(f.root.clone()), ..Default::default() };

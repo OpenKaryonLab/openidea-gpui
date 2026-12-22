@@ -612,7 +612,10 @@ fn unreachable_servers_and_rejected_logins_are_told_apart() {
         let dest = base.join(format!("wc{}", free_port()));
         WorkingCopy::checkout(url, None, &dest, Depth::Infinity, ctx.clone(), &cancel).unwrap_err()
     };
-    let closed = free_port();
+    // A client's end of a connection: nobody listens there, and no parallel test's server can be given the port.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(taken.local_addr().unwrap()).unwrap();
+    let closed = client.local_addr().unwrap().port();
     // The reason as svn passes it on, in any of the system's words (Windows: Winsock's;
     // a name lookup: APR's E670xxx from getaddrinfo, E731001 on Windows).
     let refused: &[&str] = &["Connection refused", "actively refused"];

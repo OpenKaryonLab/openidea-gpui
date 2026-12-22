@@ -913,9 +913,7 @@ impl Workspace {
                         this.check_npm_install(Some(manifests), cx);
                     }
                     for gone in removed.iter().filter(|g| open.iter().any(|t| t.starts_with(&***g))) {
-                        if back.iter().any(|b| b == &**gone) {
-                            continue;
-                        }
+                        // A folder that is back (replaced as a whole) may lack files that have a tab.
                         for tab in open.iter().filter(|t| t.starts_with(&**gone) && !back.contains(t) && !t.exists()) {
                             this.editors.update(cx, |a, cx| a.forget_under(tab, window, cx));
                         }
