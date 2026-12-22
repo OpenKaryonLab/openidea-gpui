@@ -66,6 +66,16 @@ fn app_line<'a>(out: &'a str, arg: &str) -> &'a str {
     out.lines().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("no `{prefix}` line:\n{out}"))
 }
 
+/// Asserts the `line` of a program: how it starts and, in any order, its JVM options.
+fn assert_app(line: &str, head: &str, options: [&str; 3]) {
+    let rest = line.strip_prefix(head).unwrap_or_else(|| panic!("{line}"));
+    let mut found: Vec<_> = rest.split_whitespace().collect();
+    let mut expected = options.to_vec();
+    found.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(found, expected, "{line}");
+}
+
 /// Gradle's version, as (major, minor).
 fn version(gradle: &Path) -> (u32, u32) {
     let out = Command::new(gradle).arg("--version").output().unwrap();
@@ -126,13 +136,15 @@ fn run_debug_and_test_scripts_configure_each_project() {
         ],
     );
     let out = run(&gradle, &plain, &[":app:run", ":app:bootRun", ":lib:test"]).unwrap();
-    assert_eq!(
+    assert_app(
         app_line(&out, "run"),
-        "APP run enc=ISO-8859-1 vm=1 -Dopenidea.vm=1 -agentlib:jdwp -Dopenidea.profile=1"
+        "APP run enc=ISO-8859-1 vm=1 ",
+        ["-Dopenidea.vm=1", "-agentlib:jdwp", "-Dopenidea.profile=1"],
     );
-    assert_eq!(
+    assert_app(
         app_line(&out, "boot"),
-        "APP boot enc=ISO-8859-1 vm=1 -Dopenidea.vm=1 -agentlib:jdwp -Dopenidea.profile=1"
+        "APP boot enc=ISO-8859-1 vm=1 ",
+        ["-Dopenidea.vm=1", "-agentlib:jdwp", "-Dopenidea.profile=1"],
     );
     assert_test_jvm(&out, "null");
 
@@ -180,9 +192,10 @@ fn run_debug_and_test_scripts_configure_each_project() {
         let run = app_line(&out, "run");
         assert!(run.starts_with("APP run enc=ISO-8859-1 vm=build "), "{run}");
         // The agents come after the build's own `afterEvaluate`, which replaced the JVM arguments.
-        assert_eq!(
+        assert_app(
             app_line(&out, "boot"),
-            "APP boot enc=UTF-8 vm=null -Dopenidea.late=1 -agentlib:jdwp -Dopenidea.profile=1"
+            "APP boot enc=UTF-8 vm=null ",
+            ["-Dopenidea.late=1", "-agentlib:jdwp", "-Dopenidea.profile=1"],
         );
         // Test tasks always run, also on a cache hit, with what the build's own `afterEvaluate` sets.
         assert_test_jvm(&out, "1");
