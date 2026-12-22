@@ -215,7 +215,7 @@ fn three_slashes_insert_the_documentation_stub(cx: &mut TestAppContext) {
     });
     rig.cx.simulate_input("/");
     let (s, want) = (state.clone(), stub.clone());
-    rig.until("the stub", |cx| s.read_with(cx, |s, _| text(s) == want));
+    rig.until_clocked("the stub", |cx| s.read_with(cx, |s, _| text(s) == want));
     let caret = stub.find("/// \n").unwrap() + 4;
     assert_eq!(state.read_with(&rig.cx, |s, _| s.cursor()), caret);
     rig.cx.simulate_input("Adds");
