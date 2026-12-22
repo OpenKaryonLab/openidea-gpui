@@ -463,3 +463,16 @@ async fn related_rows_compare_the_bare_column_and_decode_binary_keys() -> IdeRes
     db.execute("m", "DROP DATABASE oi_rel", 1, &c).await?;
     Ok(())
 }
+
+// #9326: the handshake sends no `SET sql_mode=(SELECT …)`, which OceanBase and StarRocks reject,
+// so `||` keeps the server's meaning (logical OR by default), as with the MySQL JDBC driver.
+#[tokio::test]
+async fn the_session_does_not_add_pipes_as_concat() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let sql =
+        "SELECT FIND_IN_SET('PIPES_AS_CONCAT', @@SESSION.sql_mode) = FIND_IN_SET('PIPES_AS_CONCAT', @@GLOBAL.sql_mode)";
+    let r = db.execute("m", sql, 10, &CancellationToken::new()).await?;
+    assert_eq!(r.rows, vec![vec![Some("1".to_owned())]]);
+    Ok(())
+}
