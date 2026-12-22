@@ -183,7 +183,7 @@ pub struct DocView {
     /// A Gemfile: its bundle's check and the locked versions (`bundler.rs`).
     pub bundle: Option<Entity<crate::bundler::Bundle>>,
     /// Counts edit events, so an answer to a question asked before an edit can tell the text moved.
-    edits: u64,
+    pub(crate) edits: u64,
     /// `edits` at the last save: a `go.mod` saved with edits since then may need `go mod tidy`.
     edits_at_save: u64,
     /// A `go.mod` was edited and saved since the last `go mod tidy`: its banner offers to run it.
@@ -762,6 +762,11 @@ impl DocView {
     /// The byte ranges plugins marked.
     pub fn plugin_marked(&self) -> Vec<std::ops::Range<usize>> {
         self.plugin_marks.ranges()
+    }
+
+    /// The byte ranges plugins coloured from the syntax tree.
+    pub fn plugin_coloured(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.plugin_marks.coloured(cx)
     }
 
     fn show_plugin_messages(&mut self, cx: &mut Context<Self>) {
@@ -3113,6 +3118,7 @@ impl DocView {
             cx.notify();
         }
         if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
+            self.plugin_marks.ask_again();
             let settings = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window);
             self.features = theme::code_features(settings.editor.ligatures);
             let (known, editorconfig, detected) = &self.format_inputs;
@@ -3741,6 +3747,7 @@ impl Render for DocView {
         crate::rename::tick(self, window, cx);
         decor::tick(self, cx);
         crate::rainbow::tick(self, cx);
+        crate::plugins::decorations::tick(self, cx);
         crate::vim::tick(self, cx);
         lens::tick(self, cx);
         crate::find::tick(self, cx);

@@ -12,7 +12,7 @@ use std::{
 use gpui::{HighlightStyle, SharedString, Task};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit as BaseInputEdit, InputHighlighter,
-    InputHighlighterFactory, RopeExt as _,
+    InputHighlighterFactory, RopeExt as _, SyntaxNode,
 };
 use ropey::{LineType, Rope};
 use tree_sitter::{InputEdit, ParseOptions, Point};
@@ -37,6 +37,8 @@ const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
 struct TreeSitterInputHighlighter {
     inner: Rc<RefCell<SyntaxHighlighter>>,
     parse_task: Rc<RefCell<Option<Task<()>>>>,
+    /// OpenIDEA: a background parse is on its way.
+    parsing: Rc<std::cell::Cell<bool>>,
 }
 
 impl TreeSitterInputHighlighter {
@@ -44,6 +46,7 @@ impl TreeSitterInputHighlighter {
         Self {
             inner: Rc::new(RefCell::new(SyntaxHighlighter::new(language))),
             parse_task: Rc::new(RefCell::new(None)),
+            parsing: Rc::default(),
         }
     }
 
@@ -57,6 +60,7 @@ impl TreeSitterInputHighlighter {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<EditorState>,
     ) {
+        self.parsing.set(!completed);
         if completed {
             self.parse_task.borrow_mut().take();
             return;
@@ -64,6 +68,7 @@ impl TreeSitterInputHighlighter {
 
         let highlighter = self.inner.clone();
         let parse_task = self.parse_task.clone();
+        let parsing = self.parsing.clone();
         let language = highlighter.borrow().language().clone();
         let old_tree = highlighter.borrow().tree().cloned();
         let injection_data = highlighter.borrow().injection_parse_data();
@@ -128,6 +133,8 @@ impl TreeSitterInputHighlighter {
                 })
                 .await;
 
+            // A newer parse replaces this task, so the flag is this one's.
+            parsing.set(false);
             if let Some((tree, injections, folds)) = result {
                 highlighter
                     .borrow_mut()
@@ -199,6 +206,39 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         let Some(tree) = inner.tree() else { return false };
         let Some(node) = tree.root_node().descendant_for_byte_range(offset, offset + 1) else { return false };
         matches!(node.kind(), "<" | ">" | "</" | "/>") && node.parent().is_some_and(|p| PARENTS.contains(&p.kind()))
+    }
+
+    fn syntax_nodes(&self, ranges: &[Range<usize>], limit: usize) -> Option<Vec<SyntaxNode>> {
+        if self.parsing.get() {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        let mut nodes = Vec::new();
+        let Some(tree) = inner.tree() else { return Some(nodes) };
+        let mut cursor = tree.walk();
+        let mut parents: Vec<usize> = Vec::new();
+        loop {
+            let node = cursor.node();
+            let at = node.byte_range();
+            let touches = !at.is_empty() && ranges.iter().any(|r| at.start < r.end && at.end > r.start);
+            if touches {
+                if nodes.len() == limit {
+                    break;
+                }
+                nodes.push(SyntaxNode { name: node.kind(), range: at, parent: parents.last().copied() });
+                if cursor.goto_first_child() {
+                    parents.push(nodes.len() - 1);
+                    continue;
+                }
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Some(nodes);
+                }
+                parents.pop();
+            }
+        }
+        Some(nodes)
     }
 
     fn tag_names_at(&self, at: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {

@@ -23,6 +23,14 @@ impl HighlightStyleResolver for NoHighlightStyles {
     }
 }
 
+/// OpenIDEA: see [`InputHighlighter::syntax_nodes`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxNode {
+    pub name: &'static str,
+    pub range: std::ops::Range<usize>,
+    pub parent: Option<usize>,
+}
+
 /// Parser-independent syntax highlighting seam consumed by the Base editor.
 ///
 /// Implementations own parsing, incremental state, and language-specific
@@ -39,6 +47,12 @@ pub trait InputHighlighter {
     /// templates) or a markup tag, as the syntax tree says; a comparison or a shift is not.
     fn is_angle_delimiter(&self, _offset: usize) -> bool {
         false
+    }
+
+    /// OpenIDEA: the syntax tree's nodes that touch `ranges`, at most `limit`, each after its parent: name, byte
+    /// range and the parent's place in the list. `None` while the text is being parsed.
+    fn syntax_nodes(&self, _ranges: &[std::ops::Range<usize>], _limit: usize) -> Option<Vec<SyntaxNode>> {
+        Some(Vec::new())
     }
 
     /// OpenIDEA: the names of the opening and the closing tag (HTML, JSX) the byte range `at` touches.

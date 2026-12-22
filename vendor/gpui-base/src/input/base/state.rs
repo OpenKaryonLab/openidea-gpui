@@ -1335,6 +1335,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         h.styles(range, self.editor_style.highlight_styles.as_ref())
     }
 
+    /// OpenIDEA: see [`InputHighlighter::syntax_nodes`](crate::input::InputHighlighter::syntax_nodes).
+    pub fn syntax_nodes(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        limit: usize,
+    ) -> Option<Vec<crate::input::SyntaxNode>> {
+        match self.mode.highlighter().and_then(|h| h.borrow().as_ref().map(|h| h.syntax_nodes(ranges, limit))) {
+            Some(nodes) => nodes,
+            None => Some(Vec::new()),
+        }
+    }
+
     /// OpenIDEA: the open and the close tag name of the HTML / JSX element whose tag `at` touches.
     pub fn tag_names_at(
         &self,

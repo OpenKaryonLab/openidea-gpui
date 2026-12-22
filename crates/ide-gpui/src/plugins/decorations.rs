@@ -3,6 +3,8 @@
 
 use super::ui::{self, RunCommand};
 use crate::backend::Backend;
+use crate::editor::DocView;
+use crate::lsp::Slot;
 use crate::theme::{self, Palette, metrics};
 use gpui_kit::component::input::{
     EditorState, InlayHint, Rope, RopeExt as _, TextDecoration, TextDecorationCollection,
@@ -12,28 +14,39 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::*;
+use ide_host::plugins::commands;
 use ide_host::plugins::ui_points::file_icon_asset;
 use ide_host::plugins::{DecorationSet, PluginHost};
-use ide_plugin::{CardAction, Decoration, DecorationColors, FileDecoration};
+use ide_plugin::{CardAction, Decoration, DecorationColors, FileDecoration, SyntaxNodeSnapshot};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
-/// The published sets by plugin.
+/// How long the text rests before the plugins are asked to colour it, and the wait for a parse under way.
+const SYNTAX_DELAY: Duration = Duration::from_millis(50);
+const PARSE_POLL: Duration = Duration::from_millis(100);
+const MAX_SYNTAX_NODES: usize = 8192;
+
+/// The published sets by plugin, the languages whose text plugins colour, and a count of the plugin changes.
 #[derive(Default)]
-struct Published(BTreeMap<String, Vec<DecorationSet>>);
+struct Published {
+    sets: BTreeMap<String, Vec<DecorationSet>>,
+    languages: Vec<String>,
+    rev: u64,
+}
 
 impl Global for Published {}
 
 /// Replaces what `plugin` published.
 pub fn set(plugin: &str, sets: Vec<DecorationSet>, cx: &mut App) {
-    let known = cx.try_global::<Published>().and_then(|p| p.0.get(plugin));
+    let known = cx.try_global::<Published>().and_then(|p| p.sets.get(plugin));
     if known == Some(&sets) || (known.is_none() && sets.is_empty()) {
         return;
     }
-    let all = &mut cx.default_global::<Published>().0;
+    let all = &mut cx.default_global::<Published>().sets;
     if sets.is_empty() {
         all.remove(plugin);
     } else {
@@ -44,8 +57,15 @@ pub fn set(plugin: &str, sets: Vec<DecorationSet>, cx: &mut App) {
 /// Catches up with everything published, for a window opened later or a plugin that went away.
 pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     let sets: BTreeMap<_, _> = plugins.decoration_sets().into_iter().filter(|(_, s)| !s.is_empty()).collect();
-    if cx.try_global::<Published>().map_or(!sets.is_empty(), |p| p.0 != sets) {
-        cx.default_global::<Published>().0 = sets;
+    let languages = plugins.syntax_decoration_languages();
+    let known = cx.try_global::<Published>();
+    let same = known.map_or(sets.is_empty() && languages.is_empty(), |p| {
+        p.sets == sets && p.languages.is_empty() && languages.is_empty()
+    });
+    if !same {
+        let all = cx.default_global::<Published>();
+        (all.sets, all.languages) = (sets, languages);
+        all.rev += 1;
     }
 }
 
@@ -58,7 +78,7 @@ pub fn observe<T: 'static>(cx: &mut Context<T>, f: impl FnMut(&mut T, &mut Conte
 /// What plugins say about the file or folder at `path` of the project at `root`, each with its plugin.
 pub fn of_file(root: &Path, path: &Path, cx: &App) -> Vec<(String, FileDecoration)> {
     let Some(all) = cx.try_global::<Published>() else { return Vec::new() };
-    all.0
+    all.sets
         .iter()
         .flat_map(|(plugin, sets)| sets.iter().map(move |s| (plugin, s)))
         .filter(|(_, s)| s.tree && *s.path == *path && *s.root == *root)
@@ -148,6 +168,7 @@ pub struct Marks {
     marks: Vec<Mark>,
     text: TextDecorationCollection,
     card: Rc<RefCell<Option<Card>>>,
+    syntax: Syntax,
 }
 
 impl Marks {
@@ -159,7 +180,13 @@ impl Marks {
             let lsp_types::HoverContents::Markup(m) = &hover.contents else { return None };
             (m.value == card.markdown).then(|| action_row(&card, &weak))
         }));
-        Self { marks: Vec::new(), text: state.create_decorations_collection(Vec::new(), cx), card }
+        let syntax = Syntax {
+            text: state.create_decorations_collection(Vec::new(), cx),
+            seen: None,
+            slot: Slot::default(),
+            task: None,
+        };
+        Self { marks: Vec::new(), text: state.create_decorations_collection(Vec::new(), cx), card, syntax }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -168,6 +195,17 @@ impl Marks {
 
     pub fn ranges(&self) -> Vec<Range<usize>> {
         self.marks.iter().map(|m| m.range.clone()).collect()
+    }
+
+    pub fn coloured(&self, cx: &App) -> Vec<Range<usize>> {
+        self.syntax.text.get_ranges(cx)
+    }
+
+    /// A setting changed: the plugins may colour the text differently.
+    pub fn ask_again(&mut self) {
+        if self.syntax.seen.is_some() {
+            self.syntax.seen = Some((u64::MAX, 0..0, 0, 0));
+        }
     }
 
     /// Takes the published items of `path` again, placed in the text as it is now.
@@ -186,7 +224,7 @@ impl Marks {
         self.marks = cx
             .try_global::<Published>()
             .into_iter()
-            .flat_map(|all| &all.0)
+            .flat_map(|all| &all.sets)
             .flat_map(|(plugin, sets)| sets.iter().map(move |s| (plugin, s)))
             .filter(|(_, s)| !s.tree && *s.path == *path)
             .flat_map(|(plugin, s)| s.items.iter().map(move |item| (plugin, item)))
@@ -298,6 +336,112 @@ impl Marks {
         let hover = mark.map(|m| self.card_of(m, popover.hover.range));
         state.update(cx, |s, cx| s.replace_hover(hover, cx));
     }
+}
+
+/// The colours plugins gave the text on screen from its syntax tree.
+struct Syntax {
+    text: TextDecorationCollection,
+    /// The edits, the lines on screen, the theme and the plugins of the last question.
+    seen: Option<(u64, Range<usize>, u32, u64)>,
+    slot: Slot,
+    task: Option<Task<()>>,
+}
+
+/// Asks the plugins again when what they colour changed.
+pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
+    let Some(all) = cx.try_global::<Published>() else { return };
+    let active = all.languages.iter().any(|l| *l == "*" || *l == view.language);
+    let rev = all.rev;
+    let provider = view.provider().filter(|_| active);
+    let Some(provider) = provider else {
+        if view.plugin_marks.syntax.seen.take().is_some() {
+            view.plugin_marks.syntax.task = None;
+            view.plugin_marks.syntax.text.clone().set(Vec::new(), cx);
+        }
+        return;
+    };
+    let Some(rows) = view.state.read(cx).visible_row_range() else { return };
+    let seen = (view.edits, rows, theme::generation(), rev);
+    if view.plugin_marks.syntax.seen.as_ref() == Some(&seen) {
+        return;
+    }
+    view.plugin_marks.syntax.seen = Some(seen);
+    view.plugin_marks.syntax.task = Some(cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(SYNTAX_DELAY).await;
+        let (text, range, nodes) = loop {
+            let Ok(found) = this.update(cx, |v, cx| snapshot(&v.state, cx)) else { return };
+            match found {
+                Some(found) => break found,
+                None => cx.background_executor().timer(PARSE_POLL).await,
+            }
+        };
+        let batch = if nodes.is_empty() {
+            None
+        } else {
+            let Ok(ask) = this.update(cx, |v, cx| {
+                let plugins = v.backend.plugins()?;
+                Some(provider.ask(&v.plugin_marks.syntax.slot, text.len(), cx, move |host, w, id, doc| async move {
+                    commands::plugin_syntax_decorations(&host, &plugins, &w, id, doc, vec![range], nodes, 0).await
+                }))
+            }) else {
+                return;
+            };
+            match ask {
+                Some(ask) => ask.await.ok(),
+                None => None,
+            }
+        };
+        this.update(cx, |v, cx| {
+            if batch.as_ref().is_some_and(|b| b.stale) {
+                v.plugin_marks.syntax.seen = None;
+                return cx.notify();
+            }
+            let (p, dark) = (*theme::palette(cx), theme::is_dark(cx));
+            let marks = batch.into_iter().flat_map(|b| b.marks).filter_map(|m| {
+                let color = match &m.foreground {
+                    Some(own) => hex(Some(if dark { &own.dark } else { &own.light }))?,
+                    None => p.rainbow()[m.token.strip_prefix("rainbow-")?.parse::<usize>().ok()?.checked_sub(1)?],
+                };
+                let range = crate::lsp::offset_of(&text, m.range.start)..crate::lsp::offset_of(&text, m.range.end);
+                Some(TextDecoration::new(range, HighlightStyle { color: Some(color), ..Default::default() }))
+            });
+            let marks = marks.collect();
+            v.plugin_marks.syntax.text.clone().set(marks, cx);
+        })
+        .ok();
+    }));
+}
+
+/// The text, the lines on screen and the syntax tree over them; `None` while the text is being parsed.
+fn snapshot(state: &Entity<EditorState>, cx: &App) -> Option<(Rope, ide_core::Range, Vec<SyntaxNodeSnapshot>)> {
+    let s = state.read(cx);
+    let (text, map) = (s.text(), s.display_map());
+    let last = map.display_row_count().saturating_sub(1);
+    let rows = s.visible_row_range()?;
+    let line = |row: usize| map.display_row_to_buffer_line(row.min(last));
+    let bytes = text.line_start_offset(line(rows.start))..text.line_end_offset(line(rows.end.saturating_sub(1)));
+    let nodes = s.syntax_nodes(std::slice::from_ref(&bytes), MAX_SYNTAX_NODES)?;
+    let at = |r: &Range<usize>| ide_core::Range {
+        start: crate::lsp::pos_at(text, r.start),
+        end: crate::lsp::pos_at(text, r.end),
+    };
+    // Plugins get the nodes by position.
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|i| (nodes[*i].range.start, nodes[*i].range.end, nodes[*i].name));
+    let mut place = vec![0; nodes.len()];
+    for (to, from) in order.iter().enumerate() {
+        place[*from] = to as u32;
+    }
+    let list = order
+        .iter()
+        .map(|i| &nodes[*i])
+        .map(|n| SyntaxNodeSnapshot {
+            name: n.name.to_owned(),
+            range: at(&n.range),
+            parent: n.parent.map(|p| place[p]),
+        })
+        .collect();
+    Some((text.clone(), at(&bytes), list))
 }
 
 fn line_end(text: &Rope, offset: usize) -> usize {

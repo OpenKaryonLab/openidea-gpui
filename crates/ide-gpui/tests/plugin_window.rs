@@ -25,6 +25,8 @@ fn with_plugin(cx: &mut TestAppContext, files: &[(&str, &[u8])], fixture: &str) 
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
     let ws = rig.ws.clone();
+    // This one only provides colours.
+    let commands = fixture != "syntax-decorations";
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures").join(fixture);
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(fixture, window, cx)));
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
@@ -36,7 +38,9 @@ fn with_plugin(cx: &mut TestAppContext, files: &[(&str, &[u8])], fixture: &str) 
         })
     });
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Install", window, cx)));
-    rig.until("its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+    if commands {
+        rig.until("its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+    }
     rig
 }
 
@@ -801,4 +805,42 @@ fn a_plugin_marks_text_and_its_card_has_buttons(cx: &mut TestAppContext) {
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("tree-badge-0").is_some(), "the file has the plugin's badge");
+}
+
+#[gpui_kit::test]
+fn a_plugin_colours_text_from_the_syntax_tree(cx: &mut TestAppContext) {
+    let files: [(&str, &[u8]); 2] = [("a.js", b"const a = 1;\n"), ("a.py", b"a = 1\n")];
+    let mut rig = with_plugin(cx, &files, "syntax-decorations");
+    let ws = rig.ws.clone();
+    let open = |rig: &mut Rig, name: &str| {
+        let path = rig.project().join(name);
+        rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+        rig.until("the editor", |cx| {
+            ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == path))
+        });
+        ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap()
+    };
+    let view = open(&mut rig, "a.js");
+    let coloured = |cx: &gpui_kit::VisualTestContext| view.read_with(cx, |v, cx| v.plugin_coloured(cx));
+    // The fixture colours the first node inside another, the `const` keyword, once the text was edited.
+    rig.cx.update(|window, cx| {
+        view.read(cx).state.clone().update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), window, cx);
+        })
+    });
+    rig.cx.simulate_input("  ");
+    rig.until("the colour", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        coloured(cx) == [2..7]
+    });
+    rig.cx.simulate_input("/**/ ");
+    rig.until("the colour of the new tree", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        coloured(cx) == [2..6]
+    });
+
+    let other = open(&mut rig, "a.py");
+    rig.settle(std::time::Duration::from_millis(300));
+    assert!(other.read_with(&rig.cx, |v, cx| v.plugin_coloured(cx)).is_empty(), "not a language of the plugin");
 }
