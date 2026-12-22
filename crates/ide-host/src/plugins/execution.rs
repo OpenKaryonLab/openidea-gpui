@@ -542,6 +542,9 @@ fn validate_env(env: &[(String, String)]) -> Result<(), HostError> {
         if value.len() > 4096 || value.contains('\0') {
             return Err(HostError::Invalid(format!("the value of {name:?} is too long or holds a NUL")));
         }
+        if is_loader_env(name) {
+            return Err(HostError::Invalid(format!("environment variable {name:?} controls program loading")));
+        }
         let key = if cfg!(windows) { name.to_ascii_uppercase() } else { name.clone() };
         if !names.insert(key) || inherited_env(name) {
             return Err(HostError::Invalid(format!(
@@ -550,6 +553,36 @@ fn validate_env(env: &[(String, String)]) -> Result<(), HostError> {
         }
     }
     Ok(())
+}
+
+/// A variable that decides what a program loads or runs besides itself.
+pub(super) fn is_loader_env(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || matches!(
+            name.as_str(),
+            "GCONV_PATH"
+                | "PYTHONSTARTUP"
+                | "GIT_SSH_COMMAND"
+                | "GIT_SSH"
+                | "GIT_EXEC_PATH"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "PYTHONPATH"
+                | "PYTHONHOME"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "BASH_ENV"
+                | "ENV"
+        )
 }
 
 fn inherited_env(name: &str) -> bool {
