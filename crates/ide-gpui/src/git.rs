@@ -1650,8 +1650,12 @@ impl Git {
         let mut query = self.filter.query(skip);
         query.limit = limit;
         query.branch = query.branch.map(|name| branch_ref(&self.branches, name));
-        if let Some(author) = &query.author {
-            query.authors = people::others(author, self.identities().iter().map(String::as_str));
+        let picked = self.filter.authors();
+        if !picked.is_empty() {
+            let identities = self.identities();
+            for author in &picked {
+                query.authors.extend(people::others(author, identities.iter().map(String::as_str)));
+            }
             query.authors_exact = true;
         }
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log(&host, &w, None, query).await });
