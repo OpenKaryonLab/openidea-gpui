@@ -419,19 +419,6 @@ pub(crate) fn error_summary(output: &Output) -> String {
                 in Settings › Build, Execution, Deployment › Gradle."
             .to_owned();
     }
-    // Gradle's own explanation, including the nested "> Cannot find a Java installation ..." cause lines.
-    if let Some((_, after)) = text.split_once("* What went wrong:") {
-        let cause: Vec<&str> = after
-            .lines()
-            .take_while(|l| !l.starts_with("* Try:") && !l.starts_with("BUILD FAILED"))
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(6)
-            .collect();
-        if !cause.is_empty() {
-            return cause.join("\n");
-        }
-    }
     if let Some(mut summary) = gradle_failure(text) {
         if output.truncated {
             summary.push_str("\n[the build printed more than the retained output; this summary may miss lines]");
@@ -786,7 +773,7 @@ FAILURE: Build failed with an exception.\n* What went wrong:\n> Could not resolv
         assert!(!kept.contains("> Task") && !kept.contains("> Configure project"), "{kept}");
         assert_eq!(
             error_summary(&Output { success: false, text: kept, truncated: false }),
-            "> Could not resolve com.example:lib:1.0."
+            "Could not resolve com.example:lib:1.0."
         );
     }
 
@@ -856,7 +843,7 @@ BUILD FAILED in 4s\n";
             gradle_jvm_hint("> Unsupported class file major version 69"),
             Some("Gradle runs on an older Java, but this build needs JDK 25 or newer.".into())
         );
-        assert_eq!(gradle_jvm_hint("> Could not resolve com.example:lib:1.0."), None);
+        assert_eq!(gradle_jvm_hint("Could not resolve com.example:lib:1.0."), None);
     }
 
     #[cfg(unix)]
@@ -1022,7 +1009,6 @@ BUILD FAILED in 4s\n";
         let script = gradle::cache_dir(&cache, "").join("openidea-model.gradle").to_string_lossy().into_owned();
         let expected = [
             "--console=plain",
-            "-q",
             "-Dorg.gradle.configuration-cache=false",
             "--init-script",
             script.as_str(),
