@@ -115,6 +115,16 @@ pub struct Documents {
     /// The project's external libraries: their files open read-only. Kept with the number of the scan
     /// that found them, so an older scan finishing late changes nothing.
     libraries: RwLock<(u64, LibraryRoots)>,
+
+    /// Integration-test stall of the next save's disk write. Empty in production.
+    save_io_block: Mutex<Option<SaveIoBlock>>,
+}
+
+/// Holds the next [`Documents::save`] in its disk write until `release` delivers a message.
+#[doc(hidden)]
+pub struct SaveIoBlock {
+    pub entered: std::sync::mpsc::Sender<()>,
+    pub release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Hook so other subsystems (LSP sync, local history) observe document life-cycle
@@ -122,7 +132,9 @@ pub struct Documents {
 ///
 /// Callbacks run synchronously while the document is locked (which keeps them
 /// in version order); they must be quick and must not call back into
-/// [`Documents`] for the same document. Binary and too-large documents are
+/// [`Documents`]: `saved` may run without the project-wide operations lock, and a
+/// thread holding that lock may be waiting for this document. Callbacks for
+/// different documents may run concurrently. Binary and too-large documents are
 /// not reported to observers.
 pub trait DocumentObserver: Send + Sync {
     fn opened(&self, _info: &DocumentInfo) {}
@@ -402,6 +414,21 @@ impl Documents {
             editorconfig: EditorConfig::new(),
             defaults: RwLock::default(),
             libraries: RwLock::default(),
+            save_io_block: Mutex::new(None),
+        }
+    }
+
+    /// Stalls the next save's disk write. For integration tests only.
+    #[doc(hidden)]
+    pub fn test_block_save_io(&self, block: SaveIoBlock) {
+        *self.save_io_block.lock() = Some(block);
+    }
+
+    fn wait_save_io_block(&self) {
+        let block = self.save_io_block.lock().take();
+        if let Some(block) = block {
+            let _ = block.entered.send(());
+            let _ = block.release.recv();
         }
     }
 
@@ -1222,27 +1249,44 @@ impl Documents {
     /// Writes the document with its original encoding, BOM and line ending.
     /// A clean document is not rewritten.
     pub fn save(&self, doc: DocId) -> IdeResult<()> {
-        self.with_doc(doc, |st| {
-            // An explicit save writes a deleted file's buffer again even when it holds the text the buffer was
-            // opened with: recovered empty text of a missing file is still a file to create.
-            if !st.dirty && st.disk_conflict && st.uri.is_none() && !st.path.exists() {
-                st.dirty = true;
-            }
-            self.write(doc, st)
-        })
-        .map(|_| ())
+        self.save_document(doc, false).map(|_| ())
     }
 
     /// An automatic save (switching tabs, the window losing focus): `false` when the file changed
     /// on disk after this buffer was edited, which only an explicit save may overwrite.
     pub fn autosave(&self, doc: DocId) -> IdeResult<bool> {
-        self.with_doc(doc, |st| {
-            self.check_disk_conflict(doc, st);
-            if st.dirty && st.disk_conflict {
-                return Ok(false);
+        self.save_document(doc, true)
+    }
+
+    /// Checks under `operations`, then writes, records the save and notifies observers holding only
+    /// the document lock, so edits of other documents can proceed meanwhile.
+    fn save_document(&self, doc: DocId, autosave: bool) -> IdeResult<bool> {
+        let slot;
+        let mut st;
+        {
+            let _operation = self.operations.lock();
+            slot = self.slot(doc)?;
+            st = slot.lock();
+            if st.closed {
+                return Err(IdeError::not_found(format!("document {doc} is not open")));
             }
-            self.write(doc, st).map(|_| true)
-        })
+            if autosave {
+                self.check_disk_conflict(doc, &mut st);
+                if st.dirty && st.disk_conflict {
+                    return Ok(false);
+                }
+            } else if !st.dirty && st.disk_conflict && st.uri.is_none() && !st.path.exists() {
+                // An explicit save writes a deleted file's buffer again even when it holds the text the buffer was
+                // opened with: recovered empty text of a missing file is still a file to create.
+                st.dirty = true;
+            }
+            if !st.dirty || st.uri.is_some() {
+                return Ok(true);
+            }
+        }
+        self.wait_save_io_block();
+        self.write(doc, &mut st)?;
+        Ok(true)
     }
 
     /// An unsaved buffer whose file another program wrote or deleted: the watcher event may not
