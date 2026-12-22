@@ -533,7 +533,9 @@ impl Shared {
     fn config_for_new_task(&self, mut config: Vec<AgentConfigOption>, provider: &str) -> Vec<AgentConfigOption> {
         // Model-specific options are offered separately, never as provider-wide defaults.
         config.retain(|o| !config::is_per_model_option(o));
-        config::add_client_options(provider, &mut config);
+        if let Some(spec) = self.spec(provider) {
+            config::add_client_options(&spec, &mut config);
+        }
         let hook = self.new_task_approvals.read().clone();
         if hook.is_some_and(|ask| ask() == ide_core::settings::NewTaskApprovals::Ask) {
             config::ask_for_approvals(&mut config);
@@ -2320,7 +2322,7 @@ impl AgentManager {
             model_options = true;
         }
         let mut fresh_reported = false;
-        if let Some(live) = live.filter(|_| option != config::CURSOR_APPROVAL) {
+        if let Some(live) = live.filter(|_| !config::is_client_approval(option)) {
             let (method, mut params) = config::set_request(&target, &value);
             params["sessionId"] = json!(live.session);
             let reply: Value = match live.peer.request(method, params, None).await {
@@ -2336,7 +2338,7 @@ impl AgentManager {
                 return Ok(());
             }
             if let Some(options) = reply.get("configOptions") {
-                config::merge_update(&mut task.state.lock().task.config, options);
+                task.merge_session_config(&mut task.state.lock(), options, Some(live.driver));
                 model_options = true;
                 fresh_reported = true;
             } else if target.category.as_deref() == Some("model") {
@@ -2446,7 +2448,7 @@ impl AgentManager {
                 entries.truncate(cut);
             }
             let now = now_ms();
-            let task = AgentTask {
+            let mut task = AgentTask {
                 comparison: None,
                 expired_checkpoints: s.task.expired_checkpoints.as_deref().cloned().map(|mut expired| {
                     expired.turns = expired.turns.min(keep);
@@ -2467,11 +2469,17 @@ impl AgentManager {
                 unread: false,
                 ..s.task.clone()
             };
+            // Client approval bypass is granted to one task ID.
+            if let Some(approval) = task.config.iter_mut().find(|option| option.id == config::CLIENT_APPROVAL) {
+                approval.current = Some("ask".into());
+            }
+            let mut wanted = s.wanted.clone();
+            wanted.retain(|choice| choice.id != config::CLIENT_APPROVAL);
             TaskFile {
                 task,
                 session_id: session,
                 entries,
-                wanted: s.wanted.clone(),
+                wanted,
                 pending_model: None,
                 pending_switch: None,
                 before: (*s.before).clone(),
@@ -4128,7 +4136,9 @@ impl Task {
     /// The task from the parts of `file` other than its history, which `history` holds.
     fn assemble(file: TaskFile, history: StoredHistory, adopt: bool, shared: Arc<Shared>) -> Arc<Self> {
         let mut task = file.task;
-        config::add_client_options(&task.provider, &mut task.config);
+        if let Some(spec) = shared.spec(&task.provider) {
+            config::add_client_options(&spec, &mut task.config);
+        }
         let mut wanted = file.wanted;
         let mut pending_model = file.pending_switch.or_else(|| {
             let id = file.pending_model?;
@@ -4941,7 +4951,7 @@ impl Task {
                 let Some(target_opt) = self.state.lock().task.config.iter().find(|o| o.id == opt_id).cloned() else {
                     continue;
                 };
-                if opt_id == config::CURSOR_APPROVAL {
+                if config::is_client_approval(&opt_id) {
                     if let Some(o) = self.state.lock().task.config.iter_mut().find(|o| o.id == opt_id) {
                         o.current = Some(val);
                     }
@@ -4957,7 +4967,7 @@ impl Task {
                     ))
                 })?;
                 if let Some(options) = reply.get("configOptions") {
-                    config::merge_update(&mut self.state.lock().task.config, options);
+                    self.merge_session_config(&mut self.state.lock(), options, Some(live.driver));
                 } else if let Some(o) = self.state.lock().task.config.iter_mut().find(|o| o.id == opt_id) {
                     o.current = Some(val);
                 }
@@ -5000,7 +5010,7 @@ impl Task {
                 Ok(reply) => {
                     let mut s = self.state.lock();
                     if let Some(options) = reply.get("configOptions") {
-                        config::merge_update(&mut s.task.config, options);
+                        self.merge_session_config(&mut s, options, Some(live.driver));
                     } else if let Some(o) = s.task.config.iter_mut().find(|o| o.id == choice.id) {
                         o.current = Some(choice.value);
                     }
@@ -5519,7 +5529,7 @@ impl Task {
                         return Err(IdeError::invalid("the task is archived"));
                     }
                     if let Some(options) = reply.get("configOptions") {
-                        config::merge_update(&mut s.task.config, options);
+                        self.merge_session_config(&mut s, options, live.as_ref().map(|live| live.driver));
                     } else if s.task.model.as_deref() != Some(value.as_str()) {
                         s.task.config.retain(|o| !config::is_per_model_option(o));
                     }
@@ -6488,7 +6498,7 @@ impl Task {
             let effective_perm_mode = sched_perm.unwrap_or(auto_perm);
             (options, wanted, ceiling_active, effective_perm_mode)
         };
-        config::add_client_options(provider_id, &mut options);
+        config::add_client_options(&spec, &mut options);
         let interactive = self
             .shared
             .new_task_approvals
@@ -6573,7 +6583,7 @@ impl Task {
                 },
                 None => continue,
             };
-            if o.id == config::CURSOR_APPROVAL {
+            if config::is_client_approval(&o.id) {
                 if o.values.iter().any(|v| v.value == choice.value) {
                     options.iter_mut().find(|o| o.id == choice.id).unwrap().current = Some(choice.value.clone());
                 }
@@ -6605,7 +6615,7 @@ impl Task {
                         )));
                     }
                     if let Some(fresh) = report.get("configOptions") {
-                        config::merge_update(&mut options, fresh);
+                        config::merge_session_update(&spec, &mut options, fresh, &[]);
                         if explicit
                             && !options.iter().any(|option| {
                                 option.id == choice.id && option.current.as_deref() == Some(choice.value.as_str())
@@ -6668,7 +6678,7 @@ impl Task {
                     && let Some(update) = opening.as_mut().and_then(|o| o.options.take())
                     && let Some(fresh) = update.get("configOptions")
                 {
-                    config::merge_update(&mut options, fresh);
+                    config::merge_session_update(&spec, &mut options, fresh, &[]);
                 }
                 *opening = None;
             }
@@ -6723,7 +6733,7 @@ impl Task {
             s.wanted
                 .iter()
                 .filter_map(|c| {
-                    let o = s.task.config.iter().find(|o| o.id == c.id && o.id != config::CURSOR_APPROVAL)?;
+                    let o = s.task.config.iter().find(|o| o.id == c.id && !config::is_client_approval(&o.id))?;
                     let due = o.current.as_deref() != Some(c.value.as_str())
                         && o.values.iter().any(|v| v.value == c.value)
                         && sent.insert((c.id.clone(), c.value.clone()));
@@ -6751,7 +6761,7 @@ impl Task {
                             return;
                         }
                         if let Some(fresh) = reply.get("configOptions") {
-                            config::merge_update(&mut s.task.config, fresh);
+                            task.merge_session_config(&mut s, fresh, Some(live.driver));
                         } else if option.category.as_deref() == Some("model") {
                             s.task.config.retain(|o| !config::is_per_model_option(o));
                         }
@@ -6808,6 +6818,21 @@ impl Task {
             }
             RpcError::Timeout => "The agent timed out. Try again in a moment.".into(),
             e => e.to_string(),
+        }
+    }
+
+    fn merge_session_config(&self, state: &mut TaskState, options: &Value, driver: Option<provider::Driver>) {
+        if let Some(mut spec) = self.shared.spec(&state.task.provider) {
+            if let Some(driver) = driver {
+                spec.driver = driver;
+            }
+            let interactive = state.active_scheduled_turn.is_none()
+                && state.task.automation.is_none()
+                && !state.task.batch.as_deref().is_some_and(|batch| batch.role == AgentBatchRole::Judge);
+            let wanted = if interactive { state.wanted.as_slice() } else { &[] };
+            config::merge_session_update(&spec, &mut state.task.config, options, wanted);
+        } else {
+            config::merge_update(&mut state.task.config, options);
         }
     }
 
@@ -6927,12 +6952,13 @@ impl Task {
         }
         // Session state (also while `session/load` replays history).
         let provider = self.state.lock().task.provider.clone();
+        let driver = self.live.lock().as_ref().map(|live| live.driver);
         let task_changed = {
             let mut s = self.state.lock();
             match kind {
                 "config_option_update" => {
                     if let Some(options) = update.get("configOptions") {
-                        config::merge_update(&mut s.task.config, options);
+                        self.merge_session_config(&mut s, options, driver);
                         s.task.model = model_of(&s.task.config).or(s.task.model.take());
                     }
                     true
