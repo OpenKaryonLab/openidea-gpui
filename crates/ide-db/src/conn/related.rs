@@ -16,7 +16,7 @@ impl DbManager {
             return Err(IdeError::invalid("No related rows for a NULL or missing key"));
         }
         let pool = self.pool(id).await?;
-        let details = Self::table_details_on(&pool, None, schema, table).await?;
+        let details = Box::pin(Self::table_details_on(&pool, None, schema, table)).await?;
         let d = pool.driver();
         let name = sql::qualified(d, schema, table);
         let text = |s: &str| {

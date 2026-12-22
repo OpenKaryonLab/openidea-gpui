@@ -136,6 +136,15 @@ pub enum Isolation {
     Local,
 }
 
+/// File copies removed by checkpoint retention. Turn indices are zero-based.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiredCheckpoints {
+    pub baseline: bool,
+    /// The number of expired turns at the start of the conversation.
+    pub turns: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentTask {
@@ -165,6 +174,10 @@ pub struct AgentTask {
     pub error: Option<String>,
     pub created_ms: f64,
     pub updated_ms: f64,
+    /// Which file rollback points were removed by checkpoint retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub expired_checkpoints: Option<Box<ExpiredCheckpoints>>,
     /// The session's settings (model, mode, thinking effort…) as last reported, with the
     /// user's choices applied.
     pub config: Vec<AgentConfigOption>,
@@ -745,13 +758,21 @@ pub enum AgentEntry {
         started_ms: Option<f64>,
         #[serde(default)]
         ended_ms: Option<f64>,
-        /// The command an `execute` call runs, from its structured input; `None` when the agent gave none.
+        /// The command an `execute` call runs, from its structured input with a shell wrapper
+        /// (`sh -c`, `pwsh -Command`) unwrapped; `None` when the agent gave none.
         #[serde(default)]
         command: Option<String>,
         /// Set on the call that stands for a compaction of the conversation.
         #[serde(default)]
         #[specta(optional)]
         compaction: Option<Box<AgentCompaction>>,
+        /// The command line from the structured input before that unwrapping, for Copy Command
+        /// and the tooltip; `None` when the agent gave no command or it was saved before this was kept.
+        #[serde(default)]
+        raw_command: Option<Box<String>>,
+        /// The purpose the agent supplied for this command.
+        #[serde(default)]
+        description: Option<String>,
     },
     Plan {
         items: Vec<AgentPlanItem>,
@@ -814,6 +835,10 @@ pub enum AgentEntry {
     },
     Error {
         message: String,
+        /// A notice the agent reported (a config warning) rather than a failure.
+        #[serde(default)]
+        #[specta(optional)]
+        warning: bool,
     },
 }
 
@@ -1684,6 +1709,9 @@ pub struct AgentPluginCapabilities {
     pub hook_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stdio_commands: Vec<String>,
+    /// Language server commands (`.lsp.json`, `lsp.json`, a manifest's `lspServers`) the agent starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lsp_commands: Vec<String>,
     #[serde(default)]
     pub has_lsp: bool,
     #[serde(default)]
@@ -1691,7 +1719,7 @@ pub struct AgentPluginCapabilities {
     /// Harnesses that have native non-portable components (hooks, subagents, canvases/apps, LSP) in this bundle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_harnesses: Vec<String>,
-    /// Deterministic BLAKE3 hex digest of executable capabilities (`stdio_commands` + `hook_files` contents).
+    /// Deterministic BLAKE3 hex digest of executable capabilities (`stdio_commands`, `lsp_commands` and `hook_files` contents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     pub capability_hash: Option<String>,

@@ -131,7 +131,7 @@ fn path_options(args: &[String]) -> (Option<usize>, Option<usize>) {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if matches!(a, "-jar" | "-m" | "--module") || !a.starts_with('-') {
+        if matches!(a, "-jar" | "-m" | "--module") || !a.starts_with(['-', '@']) {
             break;
         }
         if WITH_VALUE.contains(&a) {
@@ -452,6 +452,9 @@ mod tests {
         assert_eq!(path_options(&a), (Some(3), Some(1)));
         assert_eq!(path_options(&strings(&["-jar", "app.jar", "-cp", "x"])), (None, None));
         assert_eq!(path_options(&strings(&["Main", "-cp", "x"])), (None, None));
+        // An argument file is one of the VM options (#8815).
+        let a = strings(&[r"@C:\opts.vmoptions", "-cp", "x.jar", "Main"]);
+        assert_eq!(path_options(&a), (Some(2), None));
     }
 
     #[test]

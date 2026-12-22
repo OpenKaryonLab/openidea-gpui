@@ -715,7 +715,9 @@ impl Documents {
             for key in &keys {
                 registry.by_key.insert(key.clone(), *id);
             }
-            registry.docs.insert(*id, RegEntry { slot: Arc::new(Mutex::new(state)), refs: 1, keys });
+            let syncable_path = (state.uri.is_none() && !state.binary && !ide_vfs::is_archive_path(&state.path))
+                .then(|| state.path.clone());
+            registry.docs.insert(*id, RegEntry { slot: Arc::new(Mutex::new(state)), refs: 1, keys, syncable_path });
         }
         let files = edit
             .files
@@ -954,6 +956,19 @@ impl Documents {
     pub fn clear_workspace_edit_history(&self) {
         let _operation = self.operations.lock();
         self.workspace_edits.lock().records.clear();
+    }
+
+    /// Holds the workspace `operations` lock until `release` delivers a message.
+    /// For `ide-host` integration tests only.
+    #[doc(hidden)]
+    pub fn test_hold_operations_until(
+        &self,
+        ready: &std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        let _operation = self.operations.lock();
+        let _ = ready.send(());
+        let _ = release.recv();
     }
 
     /// Refuse to overwrite work made after the refactoring; keep the undo record on failure.

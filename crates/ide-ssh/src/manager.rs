@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 pub struct SshManager {
     files: SshFiles,
-    saved: SecretFile,
+    saved: Arc<SecretFile>,
     startup_migration: std::sync::Once,
     /// Secrets entered this session (not saved, or not yet), by configuration id.
     entered: Mutex<HashMap<String, String>>,
@@ -35,7 +35,7 @@ impl SshManager {
     pub fn with_files(secrets: PathBuf, files: SshFiles) -> Self {
         Self {
             files,
-            saved: SecretFile::ssh_passwords(secrets),
+            saved: Arc::new(SecretFile::ssh_passwords(secrets)),
             startup_migration: std::sync::Once::new(),
             entered: Mutex::default(),
             configs: RwLock::default(),
@@ -139,6 +139,18 @@ impl SshManager {
         config.save_secret.then(|| self.saved.get(&config.id)).flatten()
     }
 
+    async fn secret_async(&self, config: &SshConfiguration) -> Option<String> {
+        if let Some(s) = self.entered.lock().get(&config.id) {
+            return Some(s.clone());
+        }
+        if !config.save_secret {
+            return None;
+        }
+        let saved = self.saved.clone();
+        let id = config.id.clone();
+        tokio::task::spawn_blocking(move || saved.get(&id)).await.ok().flatten()
+    }
+
     /// The shared session of configuration `id`, connecting first if needed.
     pub async fn session(&self, id: &str) -> IdeResult<Arc<Session>> {
         if let Some(s) = self.live(id) {
@@ -150,7 +162,7 @@ impl SshManager {
             return Ok(s);
         }
         let config = self.config(id)?;
-        let secret = self.secret(&config);
+        let secret = self.secret_async(&config).await;
         let session = Arc::new(self.connect(id, &SshTarget::from(&config), secret.as_deref()).await?);
         // The shared session carries the config's port forwards, restarted on every reconnect.
         session.start_forwards().await;
@@ -186,7 +198,10 @@ impl SshManager {
 
     /// Connects with `config` as given (not necessarily saved) and describes the host.
     pub async fn test(&self, config: &SshConfiguration, secret: Option<String>) -> IdeResult<String> {
-        let secret = secret.or_else(|| self.secret(config));
+        let secret = match secret {
+            Some(s) => Some(s),
+            None => self.secret_async(config).await,
+        };
         let session = self.connect(&config.id, &SshTarget::from(config), secret.as_deref()).await?;
         let out = session.exec("uname -srm 2>/dev/null || ver", None).await?;
         let os = out.stdout_str().trim().to_owned();
@@ -227,5 +242,84 @@ impl SshManager {
     /// Whether connecting to `config` will need a secret the user has not given.
     pub fn needs_secret(&self, config: &SshConfiguration) -> bool {
         config.auth == SshAuth::Password && self.secret(config).is_none()
+    }
+}
+
+#[cfg(test)]
+impl SshManager {
+    fn with_saved(saved: SecretFile) -> Self {
+        Self {
+            files: SshFiles::default(),
+            saved: Arc::new(saved),
+            startup_migration: std::sync::Once::new(),
+            entered: Mutex::default(),
+            configs: RwLock::default(),
+            sessions: Mutex::default(),
+            opening: Mutex::default(),
+            unknown: Mutex::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::Vault;
+    use keyring_core::{Error as StoreError, Result as StoreResult};
+    use std::collections::BTreeMap;
+
+    struct ThreadRecordingVault {
+        thread_on_get: Mutex<Option<std::thread::ThreadId>>,
+        entries: Mutex<BTreeMap<(String, String), String>>,
+    }
+
+    impl Vault for ThreadRecordingVault {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn get(&self, service: &str, key: &str) -> StoreResult<String> {
+            *self.thread_on_get.lock() = Some(std::thread::current().id());
+            self.entries.lock().get(&(service.to_owned(), key.to_owned())).cloned().ok_or(StoreError::NoEntry)
+        }
+
+        fn set(&self, service: &str, key: &str, secret: &str) -> StoreResult<()> {
+            self.entries.lock().insert((service.to_owned(), key.to_owned()), secret.to_owned());
+            Ok(())
+        }
+
+        fn delete(&self, service: &str, key: &str) -> StoreResult<()> {
+            self.entries.lock().remove(&(service.to_owned(), key.to_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn secret_async_reads_store_off_worker_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(ThreadRecordingVault { thread_on_get: Mutex::default(), entries: Mutex::default() });
+        let saved = SecretFile::with_vault(
+            dir.path().join("ssh-passwords.json"),
+            |v| serde_json::from_value(v).ok(),
+            vault.clone(),
+        );
+        saved.set("cfg", "secret").unwrap();
+        let manager = SshManager::with_saved(saved);
+        let config = SshConfiguration {
+            id: "cfg".into(),
+            name: "cfg".into(),
+            host: "example".into(),
+            port: None,
+            user: "me".into(),
+            auth: SshAuth::Password,
+            key_file: String::new(),
+            save_secret: true,
+        };
+
+        let worker_id = std::thread::current().id();
+        let secret = manager.secret_async(&config).await;
+        assert_eq!(secret.as_deref(), Some("secret"));
+        let store_thread = vault.thread_on_get.lock().take().expect("vault should be read");
+        assert_ne!(store_thread, worker_id, "credential store read on the tokio worker");
     }
 }

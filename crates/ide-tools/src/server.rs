@@ -65,7 +65,10 @@ pub fn fetch(
     std::fs::create_dir_all(dir)?;
     let staging = tempfile_dir(dir)?;
     let result = (|| {
-        let http = Http::new(&ide_core::tool_path::search_path())?;
+        let mut http = Http::new(&ide_core::tool_path::search_path())?;
+        if !source.base.starts_with("https://") {
+            http = http.allow_insecure();
+        }
         if let Some(pubkey) = source.updater_pubkey.as_deref()
             && let Some(archive) =
                 fetch_signed(&http, &[source.base.as_str()], version, &name, pubkey, &staging, cancel, emit)?

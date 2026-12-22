@@ -4116,6 +4116,11 @@ impl LspManager {
             self.configuration_cache.lock().invalidate_paths();
         }
         let servers: Vec<Arc<Server>> = self.servers.lock().clone();
+        let reload = if servers.iter().any(|s| s.name == roslyn::NAME) {
+            roslyn::projects_under_new_editorconfigs(created)
+        } else {
+            Vec::new()
+        };
         let open: HashMap<(ide_core::ServerId, u64), HashSet<PathBuf>> = {
             let docs = self.docs.lock();
             let mut open: HashMap<_, HashSet<_>> = HashMap::new();
@@ -4150,7 +4155,7 @@ impl LspManager {
                 .flat_map(|(paths, change)| paths.iter().map(move |p| (p, change)));
             let watchers = run.watchers.read();
             let roots = self.server_workspace_roots(&s);
-            let changes: Vec<(&PathBuf, Change)> = if watchers.is_empty() {
+            let mut changes: Vec<(&PathBuf, Change)> = if watchers.is_empty() {
                 // Dart watches the filesystem itself and rejects this unregistered notification.
                 if s.name == "dart" {
                     continue;
@@ -4168,6 +4173,9 @@ impl LspManager {
                     .collect()
             };
             drop(watchers);
+            if s.name == roslyn::NAME {
+                changes.extend(reload.iter().map(|p| (p, Change::Changed)));
+            }
             if changes.is_empty() {
                 continue;
             }

@@ -512,6 +512,35 @@ async fn java_sources_changed_on_disk_send_the_open_files_to_jdtls_again() {
     h.mgr.shutdown_all().await;
 }
 
+/// A project reload re-imports on jdtls through its command and on java-analyzer, which has none,
+/// through the build files it watches, even when they did not change.
+#[tokio::test(flavor = "multi_thread")]
+async fn project_reload_reimports_on_jdtls_and_java_analyzer() {
+    for name in ["jdtls", "java-analyzer"] {
+        let h = harness_for("java", "java", &[(name, incremental_caps())], &[]);
+        let pom = h.root.join("pom.xml");
+        std::fs::write(&pom, "<project/>").unwrap();
+        h.open("Main.java", "class Main {}");
+        h.wait_status(name, ServerStatus::Ready).await;
+        let s = h.launcher.state(name);
+
+        h.mgr.java_analyzer_reimport(std::slice::from_ref(&pom));
+        h.mgr.java_update_project_configs(std::slice::from_ref(&pom), None).await.unwrap();
+        let watched = || s.notified("workspace/didChangeWatchedFiles");
+        let updated = || s.notified("java/projectConfigurationsUpdate");
+        if name == "jdtls" {
+            eventually(|| updated().len() == 1).await;
+            assert_eq!(updated()[0]["identifiers"], json!([{ "uri": uri_of(&pom) }]));
+            assert!(watched().is_empty(), "{:?}", watched());
+        } else {
+            eventually(|| watched().len() == 1).await;
+            assert_eq!(watched()[0]["changes"], json!([{ "uri": uri_of(&pom), "type": 2 }]));
+            assert!(updated().is_empty(), "{:?}", updated());
+        }
+        h.mgr.shutdown_all().await;
+    }
+}
+
 // ------------------------------------------------------------------ tests
 
 #[tokio::test(flavor = "multi_thread")]

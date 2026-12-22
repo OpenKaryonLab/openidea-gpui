@@ -155,6 +155,8 @@ struct RegEntry {
     slot: Slot,
     refs: u32,
     keys: Vec<PathBuf>,
+    /// Disk path eligible for external sync (`None` for virtual, untitled, binary or archive buffers).
+    syncable_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -550,10 +552,9 @@ impl Documents {
         Ok(loaded.with_code_insight_limit(defaults.max_code_insight_bytes))
     }
 
-    pub fn load_file_as(&self, path: &Path, encoding: &str) -> IdeResult<ide_vfs::LoadedText> {
-        let defaults = self.file_defaults();
-        Self::load_as(path, encoding, defaults.native_to_ascii_for(path))
-            .map(|loaded| loaded.with_code_insight_limit(defaults.max_code_insight_bytes))
+    pub fn load_file_as(&self, path: &Path, encoding: &str, native_to_ascii: bool) -> IdeResult<ide_vfs::LoadedText> {
+        Self::load_as(path, encoding, native_to_ascii)
+            .map(|loaded| loaded.with_code_insight_limit(self.max_code_insight_bytes()))
     }
 
     /// Loads `path` as the settings say. `true`: decoded in the encoding chosen for this
@@ -752,7 +753,8 @@ impl Documents {
             for k in &keys {
                 reg.by_key.insert(k.clone(), id);
             }
-            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys });
+            let syncable_path = (!loaded.binary && !in_archive).then(|| path.to_path_buf());
+            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys, syncable_path });
             id
         };
         let info = match ipc_text {
@@ -843,7 +845,8 @@ impl Documents {
             for k in &keys {
                 reg.by_key.insert(k.clone(), id);
             }
-            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys });
+            reg.docs
+                .insert(id, RegEntry { slot: slot.clone(), refs: 1, keys, syncable_path: Some(path.to_path_buf()) });
             id
         };
         let info = Self::info(id, &st);
@@ -913,7 +916,7 @@ impl Documents {
             }
             let id = DocId::next();
             reg.by_key.insert(key.clone(), id);
-            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys: vec![key] });
+            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys: vec![key], syncable_path: None });
             id
         };
         let info = Self::info(id, &st);
@@ -979,7 +982,7 @@ impl Documents {
             }
             let id = DocId::next();
             reg.by_key.insert(key.clone(), id);
-            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys: vec![key] });
+            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys: vec![key], syncable_path: None });
             id
         };
         let info = Self::info(id, &st);
@@ -1403,6 +1406,7 @@ impl Documents {
                 }
                 if let Some(entry) = reg.docs.get_mut(&doc) {
                     entry.keys = keys;
+                    entry.syncable_path = (!ide_vfs::is_archive_path(&target)).then(|| target.clone());
                 }
             }
             let old_path = std::mem::replace(&mut st.path, target.clone());
@@ -1620,6 +1624,16 @@ impl Documents {
     /// Current generation without copying the document text.
     pub fn version(&self, doc: DocId) -> IdeResult<u32> {
         self.with_doc(doc, |st| Ok(st.doc.version()))
+    }
+
+    /// Language of an open document, without copying its text.
+    pub fn language(&self, doc: DocId) -> IdeResult<LanguageId> {
+        self.with_doc(doc, |st| Ok(st.language.clone()))
+    }
+
+    /// One line of an open document, without copying its text.
+    pub fn line(&self, doc: DocId, line: u32) -> IdeResult<Option<String>> {
+        self.with_doc(doc, |st| Ok(st.doc.line(line)))
     }
 
     /// Ids of all open documents.
@@ -1882,17 +1896,34 @@ impl Documents {
     /// Re-checks open file buffers, including files outside the watched roots.
     /// Call from a blocking worker; unchanged files only need their metadata.
     pub fn sync_from_disk(&self) {
-        self.sync_open_documents(false);
+        self.sync_open_documents(false, |_| true);
     }
 
     /// Refreshes clean buffers after an IDE operation rewrites files. Such an
     /// operation can preserve both file length and the timestamp's millisecond.
     /// The open document's selected codec is retained.
     pub fn sync_after_disk_change(&self) {
-        self.sync_open_documents(true);
+        self.sync_open_documents(true, |_| true);
     }
 
-    fn sync_open_documents(&self, force_clean: bool) {
+    /// Whether any open disk-backed text document is outside `is_watched`.
+    /// In-memory check only: locks the registry, never individual document slots or disk.
+    pub fn has_unwatched_documents(&self, is_watched: impl Fn(&Path) -> bool) -> bool {
+        self.registry
+            .lock()
+            .docs
+            .values()
+            .filter_map(|entry| entry.syncable_path.as_deref())
+            .any(|path| !is_watched(path))
+    }
+
+    /// Checks only open files not covered by a document watcher, for example
+    /// dependency sources or generated files in excluded build folders.
+    pub fn sync_unwatched_from_disk(&self, is_watched: impl Fn(&Path) -> bool) {
+        self.sync_open_documents(false, |path| !is_watched(path));
+    }
+
+    fn sync_open_documents(&self, force_clean: bool, include: impl Fn(&Path) -> bool) {
         let slots: Vec<Slot> = self.registry.lock().docs.values().map(|e| e.slot.clone()).collect();
         let paths: Vec<PathBuf> = slots
             .iter()
@@ -1901,6 +1932,7 @@ impl Documents {
                 (!st.closed && st.uri.is_none() && !st.binary && !ide_vfs::is_archive_path(&st.path))
                     .then(|| st.path.clone())
             })
+            .filter(|path| include(path))
             .collect();
         self.reload_from_disk(&paths, force_clean, true);
     }

@@ -791,17 +791,35 @@ pub fn goto_response(conv: &Conv, r: lsp::GotoDefinitionResponse) -> Vec<Locatio
     out
 }
 
+/// Canonicalizes ordinary file locations for project membership and collapses aliases. Roslyn's
+/// generated metadata sources keep their spelling so Roslyn recognizes them when opened.
 pub fn dedup_locations(v: &mut Vec<Location>) {
-    let mut canonical = std::collections::HashMap::new();
-    for location in v.iter_mut().filter(|l| l.uri.is_none()) {
-        let path =
-            canonical.entry(location.path.clone()).or_insert_with(|| dunce::canonicalize(&location.path).ok()).clone();
-        if let Some(path) = path {
-            location.path = path.into();
-        }
-    }
+    let mut canonical = HashMap::new();
     let mut seen = std::collections::HashSet::new();
-    v.retain(|l| seen.insert(l.clone()));
+    v.retain_mut(|location| {
+        let mut key = location.clone();
+        if location.uri.is_none() {
+            let real =
+                canonical.entry(location.path.clone()).or_insert_with(|| dunce::canonicalize(&location.path).ok());
+            if let Some(real) = real {
+                key.path = real.clone().into();
+                if !roslyn_metadata_source(&location.path) || !roslyn_metadata_source(real) {
+                    location.path = key.path.clone();
+                }
+            }
+        }
+        seen.insert(key)
+    });
+}
+
+fn roslyn_metadata_source(path: &Path) -> bool {
+    path.ancestors().skip(1).any(|dir| {
+        dir.parent().and_then(Path::file_name).is_some_and(|name| name == "MetadataAsSource")
+            && dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
 }
 
 pub fn highlight(conv: &Conv, path: &Path, h: lsp::DocumentHighlight) -> Highlight {
@@ -920,6 +938,31 @@ pub fn workspace_symbols(conv: &Conv, r: lsp::WorkspaceSymbolResponse) -> Vec<Wo
     }
 }
 
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The first `(` or `[` right after a name (`Take(`, `Echo<T>(`, `Grid[`), else the label's start.
+fn parameter_list_start(label: &str) -> usize {
+    label
+        .match_indices(['(', '['])
+        .find(|(i, _)| label[..*i].chars().next_back().is_some_and(|c| is_word(c) || c == '>'))
+        .map_or(0, |(i, _)| i)
+}
+
+/// Where the string parameter label `name` is in `label`, at or after `from`: as a whole word
+/// (`a` is not the one in `max`), else anywhere.
+fn find_parameter(label: &str, name: &str, from: usize) -> Option<usize> {
+    let whole = |start: usize| {
+        let glued = |a: Option<char>, b: Option<char>| a.is_some_and(is_word) && b.is_some_and(is_word);
+        !glued(label[..start].chars().next_back(), name.chars().next())
+            && !glued(name.chars().next_back(), label[start + name.len()..].chars().next())
+    };
+    let rest = &label[from..];
+    let mut found = rest.match_indices(name).map(|(i, _)| from + i);
+    found.find(|&start| whole(start)).or_else(|| rest.find(name).map(|i| from + i))
+}
+
 pub fn signature_help(conv_enc: Encoding, h: lsp::SignatureHelp) -> Option<SignatureHelp> {
     if h.signatures.is_empty() {
         return None;
@@ -931,7 +974,9 @@ pub fn signature_help(conv_enc: Encoding, h: lsp::SignatureHelp) -> Option<Signa
         .signatures
         .into_iter()
         .map(|s| {
-            let mut search_from = 0usize; // byte offset in label
+            // Byte offset in the label: string labels are looked up from the parameter list on,
+            // so a name in front of it isn't taken for the parameter.
+            let mut search_from = parameter_list_start(&s.label);
             let parameters = s
                 .parameters
                 .unwrap_or_default()
@@ -940,12 +985,10 @@ pub fn signature_help(conv_enc: Encoding, h: lsp::SignatureHelp) -> Option<Signa
                     lsp::ParameterLabel::LabelOffsets([a, b]) => {
                         convert_offsets(&s.label, a as usize, b as usize, conv_enc)
                     }
-                    lsp::ParameterLabel::Simple(name) => match s.label[search_from..].find(&name) {
-                        Some(i) => {
-                            let start = search_from + i;
-                            let end = start + name.len();
-                            search_from = end;
-                            convert_offsets(&s.label, start, end, Encoding::Utf8)
+                    lsp::ParameterLabel::Simple(name) => match find_parameter(&s.label, &name, search_from) {
+                        Some(start) => {
+                            search_from = start + name.len();
+                            convert_offsets(&s.label, start, search_from, Encoding::Utf8)
                         }
                         None => (0, 0),
                     },
@@ -1494,6 +1537,37 @@ mod tests {
     }
 
     #[test]
+    fn string_parameter_labels_are_whole_words_in_the_parameter_list() {
+        let bolded = |label: &str, parameters: &[&str]| {
+            let h: lsp::SignatureHelp = serde_json::from_value(json!({ "signatures": [{
+                "label": label,
+                "parameters": parameters.iter().map(|p| json!({ "label": p })).collect::<Vec<_>>(),
+            }] }))
+            .unwrap();
+            let units: Vec<u16> = label.encode_utf16().collect();
+            signature_help(Encoding::Utf16, h).unwrap().signatures[0]
+                .parameters
+                .iter()
+                .map(|&(a, b)| (a, String::from_utf16(&units[a as usize..b as usize]).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let at = |expected: &[(u32, &str)]| expected.iter().map(|&(a, p)| (a, p.to_owned())).collect::<Vec<_>>();
+        // Roslyn labels parameters by name: not the `a` of `Take`, the `t` of `string` or the method `count`.
+        assert_eq!(bolded("void Demo.Take(int a, int n)", &["a", "n"]), at(&[(19, "a"), (26, "n")]));
+        assert_eq!(bolded("void Demo.Log(string t)", &["t"]), at(&[(21, "t")]));
+        assert_eq!(bolded("int Demo.count(int count)", &["count"]), at(&[(19, "count")]));
+        // Generic methods, indexers, a tuple return type, type arguments without a parameter list.
+        assert_eq!(bolded("int Echo<value>(value value)", &["value"]), at(&[(16, "value")]));
+        assert_eq!(bolded("int Grid[int row, int r]", &["row", "r"]), at(&[(13, "row"), (22, "r")]));
+        assert_eq!(bolded("(int a, int b) Demo.Pair(int a)", &["a"]), at(&[(29, "a")]));
+        assert_eq!(bolded("Demo.Echo<T>", &["T"]), at(&[(10, "T")]));
+        // UTF-16 offsets after multi-byte names.
+        assert_eq!(bolded("void 日本😀.f(int 名前)", &["名前"]), at(&[(16, "名前")]));
+        // Not a whole word anywhere: the first occurrence, as before.
+        assert_eq!(bolded("f(xs)", &["x", "gone"]), at(&[(2, "x"), (0, "")]));
+    }
+
+    #[test]
     fn location_links_use_target_selection_range() {
         let conv = Conv::utf16();
         let r: lsp::GotoDefinitionResponse = serde_json::from_value(json!([{
@@ -1822,6 +1896,21 @@ mod alias_tests {
     use super::*;
 
     #[test]
+    fn a_single_alias_outside_the_workspace_resolves_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let src = workspace.join("Main.cs");
+        let alias = dir.path().join("alias.cs");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&src, "class Main {}").unwrap();
+        std::os::unix::fs::symlink(&src, &alias).unwrap();
+        let mut locations =
+            vec![Location { path: alias.into(), range: Range::new(Pos::new(0, 6), Pos::new(0, 10)), uri: None }];
+        dedup_locations(&mut locations);
+        assert_eq!(locations[0].path.as_ref(), dunce::canonicalize(src).unwrap());
+    }
+
+    #[test]
     fn references_to_a_file_and_its_symlink_are_one_location() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("main.cpp");
@@ -1835,5 +1924,23 @@ mod alias_tests {
         dedup_locations(&mut locations);
         assert_eq!(locations.len(), 1);
         assert_eq!(locations[0].path.as_ref(), dunce::canonicalize(real).unwrap());
+    }
+
+    #[test]
+    fn roslyn_metadata_locations_keep_the_servers_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let file = link.join("MetadataAsSource/0123456789abcdef0123456789abcdef/DecompilationMetadataAsSourceFileProvider/JsonConvert.cs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "class JsonConvert {}").unwrap();
+        let at = |line| Location {
+            path: file.clone().into(),
+            range: Range::new(Pos::new(line, 0), Pos::new(line, 1)),
+            uri: None,
+        };
+        let mut locations = vec![at(0), Location { path: dunce::canonicalize(&file).unwrap().into(), ..at(0) }, at(2)];
+        dedup_locations(&mut locations);
+        assert_eq!(locations, vec![at(0), at(2)]);
     }
 }

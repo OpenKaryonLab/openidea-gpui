@@ -2741,19 +2741,17 @@ fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
     let log = a.rig.dir.path().join("alternate.log");
     backend
         .host
-        .runtime
-        .block_on(ide_host::ops::agent::agent_custom_save(
-            &backend.host,
-            &backend.window,
-            ide_agent::CustomAgentInput {
-                id: "alternate".into(),
-                base: None,
-                name: "Alternate".into(),
-                command: "python3".into(),
-                args: vec![rig::script("fake_acp.py"), log.display().to_string()],
-                env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
-            },
-        ))
+        .project(&backend.window)
+        .unwrap()
+        .agents
+        .save_custom_agent(ide_agent::CustomAgentInput {
+            id: "alternate".into(),
+            base: None,
+            name: "Alternate".into(),
+            command: "python3".into(),
+            args: vec![rig::script("fake_acp.py"), log.display().to_string()],
+            env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
+        })
         .unwrap();
     a.update(|p, _, cx| p.load_providers(cx));
     a.wait("the alternate agent", |p| p.providers.iter().any(|p| p.id == "alternate" && p.installed));

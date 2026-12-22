@@ -2249,7 +2249,7 @@ impl Workspace {
                         let set = cx
                             .update(|_, cx| {
                                 backend.call(cx, move |host, w| async move {
-                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save);
+                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save).await;
                                     Ok(())
                                 })
                             })
@@ -2493,7 +2493,7 @@ impl Workspace {
         cx.subscribe_in(&view, window, |this, view, event: &crate::deploy::ConfigEvent, window, cx| {
             use crate::deploy::ConfigEvent as E;
             let result = match event {
-                E::Add(form) => this.add_deployment_server(form),
+                E::Add(form) => return this.add_deployment_server(form, view, cx),
                 E::Remove(id) => this.change_deployment(|d| {
                     d.servers.retain(|s| &s.id != id);
                     d.groups.iter_mut().for_each(|g| g.servers.retain(|s| s != id));
@@ -2526,15 +2526,7 @@ impl Workspace {
                 }),
                 E::Close => return this.close_deploy_dialog(window, cx),
             };
-            if let Err(e) = result {
-                view.update(cx, |v, cx| {
-                    v.error = Some(e.message);
-                    cx.notify();
-                });
-            }
-            let settings = this.deployment_settings();
-            view.update(cx, |v, cx| v.set_servers(&settings, cx));
-            this.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, cx));
+            this.deployment_changed(view, result, cx);
         })
         .detach();
         self.show_deploy_dialog(view.into(), None, window, cx);
@@ -2578,14 +2570,65 @@ impl Workspace {
         Ok(())
     }
 
-    /// Adds the SSH configuration and the SFTP server of the form; the first server becomes the default.
-    fn add_deployment_server(&mut self, form: &crate::deploy::ServerForm) -> ide_core::IdeResult<()> {
-        let mut configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
+    /// Shows the servers after a change, or why it failed.
+    fn deployment_changed(
+        &mut self,
+        view: &Entity<crate::deploy::ConfigDialog>,
+        result: ide_core::IdeResult<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = result {
+            view.update(cx, |v, cx| {
+                v.error = Some(e.message);
+                cx.notify();
+            });
+        }
+        let settings = self.deployment_settings();
+        view.update(cx, |v, cx| v.set_servers(&settings, cx));
+        self.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, cx));
+    }
+
+    /// Adds the server of the form once its password is stored, so that connecting to it finds the password.
+    fn add_deployment_server(
+        &mut self,
+        form: &crate::deploy::ServerForm,
+        view: &Entity<crate::deploy::ConfigDialog>,
+        cx: &mut Context<Self>,
+    ) {
+        let configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
         let ssh_ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let server_ids: Vec<String> = self.deployment_settings().servers.iter().map(|s| s.id.clone()).collect();
         let (ssh, server) = crate::deploy::server_from(form, &ssh_ids, &server_ids);
-        configs.push(ssh.clone());
+        let (id, password, save) = (ssh.id.clone(), form.password.clone(), form.save_password);
+        let stored = (!password.is_empty()).then(|| {
+            self.backend.call(cx, move |host, w| async move {
+                ops::ssh::ssh_set_secret(&host, &w, id, Some(password), save).await;
+                Ok(())
+            })
+        });
+        let view = view.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(stored) = stored {
+                stored.await.ok();
+            }
+            this.update(cx, |this, cx| {
+                let result = this.store_deployment_server(ssh, server);
+                this.deployment_changed(&view, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Stores the SSH configuration and its SFTP server; the first server becomes the default.
+    fn store_deployment_server(
+        &mut self,
+        ssh: ide_core::remote_settings::SshConfiguration,
+        server: ide_core::remote_settings::DeploymentServer,
+    ) -> ide_core::IdeResult<()> {
         let (host, w) = (self.backend.host.clone(), self.backend.window.clone());
+        let mut configs = ops::project::settings_get_global(&host).ssh.configs;
+        configs.push(ssh);
         ops::project::settings_set(
             &host,
             &w,
@@ -2593,9 +2636,6 @@ impl Workspace {
             "ssh.configs".into(),
             serde_json::to_string(&configs).map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
         )?;
-        if !form.password.is_empty() {
-            ops::ssh::ssh_set_secret(&host, &w, ssh.id.clone(), Some(form.password.clone()), form.save_password);
-        }
         self.change_deployment(move |d| {
             if d.servers.is_empty() && d.default_server.is_empty() {
                 d.default_server = server.id.clone();

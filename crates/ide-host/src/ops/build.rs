@@ -129,6 +129,26 @@ pub fn load(root: &Path, cache: &Path, settings: &Settings) -> BuildModel {
     model
 }
 
+/// Report directories are searched only in the projects of the launched build, not
+/// every nested build under the opened project. Maven's reactor may include siblings.
+pub(super) fn junit_report_modules(scope: &workspace::Scope, cwd: &Path, tool: BuildTool) -> Vec<PathBuf> {
+    let cwd = ide_core::project_roots::resolve(&scope.root, cwd);
+    match tool {
+        BuildTool::Maven => {
+            let profiles = scope.settings.languages.java.maven.profiles(&ide_build::maven_profiles(&scope.cache));
+            ide_build::maven::reactor_member_dirs(&cwd, &profiles)
+        }
+        BuildTool::Gradle => {
+            let model = load(&scope.root, &scope.cache, &scope.settings);
+            model
+                .gradle_for_module(&scope.root, &cwd)
+                .into_iter()
+                .flat_map(|build| build.projects.iter().map(|p| scope.root.join(&p.dir)))
+                .collect()
+        }
+    }
+}
+
 /// POM navigation follows the same profile choices as the last Maven sync and
 /// resolves JDK-activated profiles with the project's selected Maven runtime.
 fn pom_navigation_options(project: &Project, settings: &Settings) -> PomNavigationOptions {
@@ -689,17 +709,18 @@ pub async fn build_sync(
         let scopes = workspace::scopes(&p, &config)?;
         let model = workspace::load_scopes(&p.root, &scopes);
         apply_source_encodings(&p, &model);
-        let updates = workspace::update_files(&p.root, &scopes, &model, tool);
+        let updates = workspace::update_files(&p.root, &scopes, &model, tool, None);
+        let reimports = reimport_files(&p.root, &scopes, &model, tool, build_dir.as_deref(), offline);
         let snapshots = if tool == BuildTool::Maven && !offline {
             cached_maven_sources(&model, scopes, &p.root, build_dir.as_deref())
         } else {
             Vec::new()
         };
-        Ok::<_, IdeError>((model, profiles_changed || offline_changed, updates, snapshots))
+        Ok::<_, IdeError>((model, profiles_changed || offline_changed, updates, reimports, snapshots))
     })
     .await;
     let result = async {
-        let (mut model, reconfigure, updates, snapshots) = result?;
+        let (mut model, reconfigure, updates, reimports, snapshots) = result?;
         if completion_token.is_cancelled() {
             return Err(IdeError::cancelled());
         }
@@ -714,16 +735,18 @@ pub async fn build_sync(
         {
             bridge.configure_maven(offline, bridge_profiles.clone());
         }
+        // groovy-language-server takes the libraries' classpath from its settings.
+        let reconfigure = reconfigure || project.lsp.servers().iter().any(|s| s.name == "groovy-language-server");
         let lsp = project.lsp.clone();
         let documents = project.documents.clone();
         if snapshots.is_empty() {
             tokio::spawn(async move {
-                update_java_projects(&lsp, &updates, reconfigure, None).await;
+                update_java_projects(&lsp, &updates, &reimports, reconfigure, None).await;
                 refresh_library_archives(&lsp, &documents, &updates, Vec::new()).await;
             });
         } else {
             // JDT LS resolves the binary jars while importing Maven projects.
-            update_java_projects(&lsp, &updates, reconfigure, Some(&completion_token)).await;
+            update_java_projects(&lsp, &updates, &reimports, reconfigure, Some(&completion_token)).await;
             let cancel = completion_token.clone();
             let (updated, refreshed) = blocking_value(move || {
                 let mut refreshed = Vec::new();
@@ -760,9 +783,24 @@ pub async fn build_sync(
     result
 }
 
+/// The reloaded build's files for java-analyzer, none when the reload ran offline: java-analyzer
+/// doesn't take the offline setting, and its re-import runs the build tool for what is missing.
+fn reimport_files(
+    root: &Path,
+    scopes: &[workspace::Scope],
+    model: &BuildModel,
+    tool: BuildTool,
+    build_dir: Option<&str>,
+    offline: bool,
+) -> Vec<PathBuf> {
+    if offline { Vec::new() } else { workspace::update_files(root, scopes, model, tool, build_dir) }
+}
+
+/// `reimports` are the build files of the reloaded build alone.
 async fn update_java_projects(
     lsp: &ide_lsp::LspManager,
     updates: &[PathBuf],
+    reimports: &[PathBuf],
     reconfigure: bool,
     wait: Option<&CancellationToken>,
 ) {
@@ -770,6 +808,9 @@ async fn update_java_projects(
         // jdtls takes the profiles and offline mode from its Maven settings.
         lsp.reconfigure().await;
     }
+    // java-analyzer re-imports everything it serves when one of its build files changes, so only
+    // the servers of the reloaded build hear of it.
+    lsp.java_analyzer_reimport(reimports);
     // JDT LS caches its classpath and re-imports on build-file changes. Ask it to
     // re-resolve dependencies even when the build files stayed the same (#436).
     if let Err(e) = lsp.java_update_project_configs(updates, wait).await {
@@ -1221,15 +1262,83 @@ pub(crate) fn structure_inputs(
             ide_sdk::java::pick_jdk(&installed, compile::language_release(level)).cloned()
         })
         .map(|j| compile::StructureJdk { home: j.home, major: j.major });
+    let (sources, tests): (Vec<PathBuf>, Vec<PathBuf>) = (of(RootKind::Source), of(RootKind::Test));
+    let encoding = structure_javac_encoding(root, settings, sources.iter().chain(&tests));
     let roots = compile::StructureRoots {
-        sources: of(RootKind::Source),
-        tests: of(RootKind::Test),
+        sources,
+        tests,
         resources: of(RootKind::Resources),
         test_resources: of(RootKind::TestResources),
         excluded: of(RootKind::Excluded),
         javac_options: ide_run::import::split_args(&settings.build.javac_options),
+        encoding: Some(encoding),
     };
     (ps, roots, jdk)
+}
+
+/// A launch build of a Java project without a build tool: the IDE's Java build compiles its
+/// Project Structure, as Build Project does, and the launch runs from the module's outputs.
+/// `None` when the project has no Java sources or no JDK to compile them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn structure_launch_build(
+    root: &Path,
+    settings: &Settings,
+    detected: &[ide_workspace::roots::SourceFolder],
+    cache: &Path,
+    data_dir: &Path,
+    service: &ide_build::jbuild::JavaBuildService,
+    test: bool,
+    kind: BuildKind,
+    cancel: &CancellationToken,
+    on_event: &(dyn Fn(BuildEvent) + Sync),
+) -> Option<IdeResult<compile::LaunchBuild>> {
+    let (ps, roots, jdk) = structure_inputs(root, settings, detected);
+    let jdk = jdk?;
+    let jar = ide_sdk::java::java_build_jar(data_dir)?;
+    let ctx = compile::StructureBuildContext {
+        root,
+        ps: &ps,
+        roots: &roots,
+        jdk: &jdk,
+        language_level: &settings.languages.java.language_level,
+        cache,
+        jar: &jar,
+        service,
+    };
+    let result = match compile::structure_build(&ctx, kind, cancel, on_event) {
+        Ok(Some(result)) => result,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let (main, tests) = compile::structure_outputs(root, &ps);
+    let class_dirs = if test { vec![tests, main] } else { vec![main] };
+    Some(Ok(compile::LaunchBuild { class_dirs, failure: compile::launch_failure(&result) }))
+}
+
+/// javac's one `-encoding` for the module, as IntelliJ's JPS picks it: the first Settings ›
+/// File Encodings mapping (in path order) of a folder holding or inside a source root, or of
+/// a `.java` file in one; else the project's encoding.
+fn structure_javac_encoding<'a>(
+    root: &Path,
+    settings: &Settings,
+    source_roots: impl Iterator<Item = &'a PathBuf> + Clone,
+) -> String {
+    let defaults = ide_workspace::file_defaults::FileDefaults::from_settings(settings, Some(root));
+    let applies = |path: &Path| {
+        let mut roots = source_roots.clone();
+        if path.extension().is_some_and(|e| e == "java") {
+            roots.any(|r| path.starts_with(r))
+        } else {
+            path.is_dir() && roots.any(|r| path.starts_with(r) || r.starts_with(path))
+        }
+    };
+    let mapped = defaults.mappings.iter().find(|(path, _)| applies(path)).map(|(_, label)| label.as_str());
+    let label = mapped.unwrap_or(defaults.project_encoding_for(root).label);
+    match encoding_rs::Encoding::for_label(label.as_bytes()).map_or("UTF-8", |e| e.name()) {
+        // `UTF-16` reads the byte order mark; the LE/BE charsets reject it.
+        "UTF-16LE" | "UTF-16BE" => "UTF-16".to_owned(),
+        name => name.to_owned(),
+    }
 }
 
 fn cmake_plan(root: &Path, kind: BuildKind, configs: &[ide_run::RunConfig], id: &str) -> IdeResult<compile::BuildPlan> {
@@ -1780,6 +1889,91 @@ async fn run_dotnet_plan(
 }
 
 #[cfg(test)]
+mod reimport_tests {
+    use super::*;
+
+    #[test]
+    fn an_offline_reload_leaves_java_analyzer_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("pom.xml"), "<project><artifactId>app</artifactId></project>").unwrap();
+        let scope = workspace::Scope { root: root.clone(), cache: root.join("cache"), settings: Settings::default() };
+        let model = load(&scope.root, &scope.cache, &scope.settings);
+        let scopes = [scope];
+        let files = |offline| reimport_files(&root, &scopes, &model, BuildTool::Maven, None, offline);
+        assert_eq!(files(false), [root.join("pom.xml")]);
+        assert!(files(true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod junit_report_module_tests {
+    use super::*;
+
+    #[test]
+    fn maven_reports_use_the_declared_reactor_not_every_nested_pom() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let root = base.join("workspace");
+        let scope = workspace::Scope { root: root.clone(), cache: base.join("cache"), settings: Settings::default() };
+        let write = |dir: &Path, contents: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("pom.xml"), format!("<project><artifactId>demo</artifactId>{contents}</project>"))
+                .unwrap();
+        };
+        let module = root.join("module");
+        let nested = module.join("nested");
+        let sibling = base.join("sibling");
+        let profile = root.join("profile");
+        write(
+            &root,
+            "<modules><module>module</module><module>../sibling</module></modules>
+            <profiles><profile><id>extra</id><modules><module>profile</module></modules></profile></profiles>",
+        );
+        write(&module, "<modules><module>nested</module></modules>");
+        for dir in [&nested, &sibling, &profile, &root.join("unrelated")] {
+            write(dir, "");
+        }
+        let modules = |dir: &Path| {
+            let mut modules = junit_report_modules(&scope, dir, BuildTool::Maven);
+            modules.sort();
+            modules
+        };
+        assert_eq!(modules(&root), [sibling.clone(), root.clone(), module.clone(), nested.clone()]);
+        assert_eq!(modules(&module), [module.clone(), nested.clone()]);
+        ide_build::save_maven_profiles(&scope.cache, &["extra".into()]).unwrap();
+        assert_eq!(modules(&root), [sibling, root, module, nested, profile]);
+    }
+
+    #[test]
+    fn gradle_reports_use_the_owning_build_not_independent_linked_builds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let independent = root.join("independent");
+        let child = root.join("child");
+        let nested = child.join("nested");
+        for dir in [&root, &independent, &child, &nested] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("build.gradle"), "").unwrap();
+        }
+        std::fs::write(root.join("settings.gradle"), "include ':child', ':child:nested'").unwrap();
+        std::fs::write(independent.join("settings.gradle"), "rootProject.name = 'other'").unwrap();
+        let mut settings = Settings::default();
+        settings.languages.java.gradle.linked_projects =
+            Some(vec![root.to_string_lossy().into_owned(), independent.to_string_lossy().into_owned()]);
+        let scope = workspace::Scope { root: root.clone(), cache: root.join("cache"), settings };
+        let modules = |dir: &Path| {
+            let mut modules = junit_report_modules(&scope, dir, BuildTool::Gradle);
+            modules.sort();
+            modules
+        };
+        assert_eq!(modules(&root), [root.clone(), child.clone(), nested.clone()]);
+        assert_eq!(modules(&child), [root, child, nested]);
+        assert_eq!(modules(&independent), [independent]);
+    }
+}
+
+#[cfg(test)]
 mod build_tool_settings_tests {
     use super::*;
 
@@ -2217,5 +2411,131 @@ mod cmake_reset_tests {
         // Nothing left to delete: not an error, and no build type.
         assert_eq!(reset_cmake_cache(build).unwrap(), "");
         assert_eq!(reset_cmake_cache(&build.join("never-configured")).unwrap(), "");
+    }
+}
+
+#[cfg(test)]
+mod structure_encoding_tests {
+    use super::*;
+
+    /// Run, debug and HotSwap of a project without Maven or Gradle compile it the way Build
+    /// Project does, then run from its output folder.
+    #[test]
+    fn a_launch_of_a_project_without_a_build_tool_compiles_its_project_structure() {
+        if ide_sdk::java::installed_jdks().is_empty() {
+            eprintln!("skipped: no JDK installed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        let source = root.join("src/com/a/Greeter.java");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "package com.a;\npublic class Greeter { public String hi() { return \"hi\"; } }\n")
+            .unwrap();
+        let detected = ide_workspace::roots::detect(&root);
+        let mut settings = Settings::default();
+        settings.project_structure.source_roots = vec!["src".into()];
+        let (cache, data) = (tmp.path().join("cache"), tmp.path().join("data"));
+        let service = ide_build::jbuild::JavaBuildService::default();
+        let cancel = CancellationToken::new();
+        let build = |kind| {
+            structure_launch_build(&root, &settings, &detected, &cache, &data, &service, false, kind, &cancel, &|_| {})
+                .expect("the project's Java sources are built")
+                .unwrap()
+        };
+        let built = build(BuildKind::Build);
+        assert_eq!(built.failure, None);
+        let out = root.join("out/production/app");
+        assert_eq!(built.class_dirs, std::slice::from_ref(&out));
+        assert!(out.join("com/a/Greeter.class").is_file());
+
+        std::fs::write(&source, "package com.a;\npublic class Greeter { public String hi() { return 1; } }\n").unwrap();
+        let failed = build(BuildKind::Build);
+        assert!(failed.failure.as_deref().is_some_and(|f| f.contains("Greeter.java")), "{:?}", failed.failure);
+    }
+
+    #[test]
+    fn a_project_structure_build_compiles_in_the_project_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("legacy")).unwrap();
+        let encoding = |settings: &Settings| structure_javac_encoding(root, settings, [&src].into_iter());
+        let mut settings = Settings::default();
+        assert_eq!(encoding(&settings), "UTF-8");
+        settings.editor.encodings.project = "GBK".into();
+        assert_eq!(encoding(&settings), "GBK");
+        settings.editor.encodings.project = "windows-1252".into();
+        assert_eq!(encoding(&settings), "windows-1252");
+    }
+
+    /// As IntelliJ's JPS: the module compiles in the first encoding mapped to a folder holding
+    /// or inside its source roots, or to one of its `.java` files; other mappings don't count.
+    #[test]
+    fn a_project_structure_build_compiles_in_the_encoding_mapped_to_its_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("legacy")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let encoding = |settings: &Settings| structure_javac_encoding(root, settings, [&src].into_iter());
+        let mut settings = Settings::default();
+        let mappings = &mut settings.editor.encodings.mappings;
+        mappings.insert("docs".into(), "big5".into());
+        mappings.insert("src/notes.txt".into(), "big5".into());
+        mappings.insert("Outside.java".into(), "big5".into());
+        assert_eq!(encoding(&settings), "UTF-8");
+
+        settings.editor.encodings.mappings.insert("src/legacy/Old.java".into(), "gbk".into());
+        assert_eq!(encoding(&settings), "GBK");
+        settings.editor.encodings.mappings.insert("src/legacy".into(), "gb18030".into());
+        assert_eq!(encoding(&settings), "gb18030");
+        settings.editor.encodings.mappings.insert("src".into(), "windows-1252".into());
+        assert_eq!(encoding(&settings), "windows-1252");
+        let mut above = Settings::default();
+        above.editor.encodings.mappings.insert("docs".into(), "big5".into());
+        assert_eq!(structure_javac_encoding(root, &above, [&root.join("docs/src")].into_iter()), "Big5");
+    }
+
+    /// #11792: a GBK source the user set to GBK in a UTF-8 project builds.
+    #[test]
+    fn a_project_structure_build_reads_a_source_mapped_to_gbk() {
+        if ide_sdk::java::installed_jdks().is_empty() {
+            eprintln!("skipped: no JDK installed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        let source = root.join("src/com/a/Greeter.java");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let text = "package com.a;\n// \u{4e2d}\u{6587}\npublic class Greeter { String hi = \"\u{4f60}\u{597d}\"; }\n";
+        let (gbk, _, _) = encoding_rs::GBK.encode(text);
+        std::fs::write(&source, &gbk).unwrap();
+        let detected = ide_workspace::roots::detect(&root);
+        let mut settings = Settings::default();
+        settings.project_structure.source_roots = vec!["src".into()];
+        let (cache, data) = (tmp.path().join("cache"), tmp.path().join("data"));
+        let service = ide_build::jbuild::JavaBuildService::default();
+        let cancel = CancellationToken::new();
+        let build = |settings: &Settings| {
+            structure_launch_build(
+                &root,
+                settings,
+                &detected,
+                &cache,
+                &data,
+                &service,
+                false,
+                BuildKind::Rebuild,
+                &cancel,
+                &|_| {},
+            )
+            .expect("the project's Java sources are built")
+            .unwrap()
+        };
+        assert!(build(&settings).failure.is_some(), "UTF-8 cannot read the GBK source");
+        settings.editor.encodings.mappings.insert("src/com/a/Greeter.java".into(), "gbk".into());
+        assert_eq!(build(&settings).failure, None);
+        assert!(root.join("out/production/app/com/a/Greeter.class").is_file());
     }
 }
