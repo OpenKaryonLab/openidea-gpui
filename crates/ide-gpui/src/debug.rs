@@ -2643,9 +2643,6 @@ impl Debugger {
                 session.config = config;
                 session.module = module;
                 session.rundir = rundir;
-                if self.ended.contains(&id) {
-                    self.late = None;
-                }
                 self.activate(Some(id));
                 self.finished = None;
                 cx.notify();
