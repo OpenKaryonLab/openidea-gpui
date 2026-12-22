@@ -3,6 +3,25 @@
 //! Only the files Settings Sync owns are read or written; the rest of the tree is kept as is.
 
 use crate::cli::{Output, run, run_cancellable_raw, run_env, run_raw, run_with_saved_credentials_raw};
+
+fn bare_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    std::iter::once("--git-dir=.").chain(args.iter().copied()).collect()
+}
+
+fn bare_run(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> IdeResult<Output> {
+    let full = bare_args(args);
+    run(dir, &full, stdin)
+}
+
+fn bare_run_raw(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> IdeResult<Output> {
+    let full = bare_args(args);
+    run_raw(dir, &full, stdin)
+}
+
+fn bare_run_env(dir: &Path, args: &[&str], stdin: Option<&[u8]>, env: &[(&str, &OsStr)]) -> IdeResult<Output> {
+    let full = bare_args(args);
+    run_env(dir, &full, stdin, env)
+}
 use ide_core::error::ErrorKind;
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use std::collections::BTreeMap;
@@ -53,6 +72,7 @@ fn network(dir: &Path, args: &[&str], prompts: bool) -> IdeResult<Output> {
             }
         }
     });
+    let args = &bare_args(args);
     let out = if prompts {
         run_cancellable_raw(dir, args, &cancel)
     } else {
@@ -70,9 +90,13 @@ impl SettingsRepo {
     /// The clone of `url` in `dir`, created on first use and started over for another URL.
     /// `prompts`: whether fetch and push may ask for credentials.
     pub fn open(dir: &Path, url: &str, prompts: bool) -> IdeResult<Self> {
+        let url = url.trim();
+        if url.is_empty() || url.starts_with('-') {
+            return Err(IdeError::invalid("invalid settings repository URL"));
+        }
         let repo = Self { dir: dir.to_path_buf(), prompts };
         if dir.join("HEAD").is_file() {
-            let current = run_raw(dir, &["config", "--get", "remote.origin.url"], None)?;
+            let current = bare_run_raw(dir, &["config", "--get", "remote.origin.url"], None)?;
             if text(current) == url {
                 return Ok(repo);
             }
@@ -80,7 +104,7 @@ impl SettingsRepo {
         }
         std::fs::create_dir_all(dir)?;
         run(dir, &["init", "--bare", "-q"], None)?;
-        run(dir, &["remote", "add", "origin", url], None)?;
+        bare_run(dir, &["remote", "add", "--", "origin", url], None)?;
         Ok(repo)
     }
 
@@ -92,7 +116,7 @@ impl SettingsRepo {
         if out.code != Some(0) {
             return Err(crate::cli::failure(&args, &out.stderr, &out.stdout, out.code));
         }
-        let refs = text(run(
+        let refs = text(bare_run(
             &self.dir,
             &["for-each-ref", "--format=%(refname:lstrip=3) %(objectname)", "refs/remotes/origin"],
             None,
@@ -110,19 +134,19 @@ impl SettingsRepo {
 
     /// The commit this machine last synced with, if it ever did with this repository.
     pub fn synced(&self) -> Option<String> {
-        let out = run_raw(&self.dir, &["rev-parse", "--verify", "-q", SYNCED], None).ok()?;
+        let out = bare_run_raw(&self.dir, &["rev-parse", "--verify", "-q", SYNCED], None).ok()?;
         (out.code == Some(0)).then(|| text(out))
     }
 
     pub fn mark_synced(&self, commit: &str) -> IdeResult<()> {
-        run(&self.dir, &["update-ref", SYNCED, commit], None).map(drop)
+        bare_run(&self.dir, &["update-ref", SYNCED, commit], None).map(drop)
     }
 
     /// The named top-level files of `commit` that it has.
     pub fn files(&self, commit: &str, names: &[String]) -> IdeResult<BTreeMap<String, String>> {
         let mut files = BTreeMap::new();
         for name in names {
-            let out = run_raw(&self.dir, &["cat-file", "blob", &format!("{commit}:{name}")], None)?;
+            let out = bare_run_raw(&self.dir, &["cat-file", "blob", &format!("{commit}:{name}")], None)?;
             if out.code == Some(0) {
                 files.insert(name.clone(), String::from_utf8_lossy(&out.stdout).into_owned());
             }
@@ -157,15 +181,15 @@ impl SettingsRepo {
         let _ = std::fs::remove_file(&index);
         let tree = (|| {
             match &branch.commit {
-                Some(parent) => run_env(&self.dir, &["read-tree", parent], None, &env)?,
-                None => run_env(&self.dir, &["read-tree", "--empty"], None, &env)?,
+                Some(parent) => bare_run_env(&self.dir, &["read-tree", parent], None, &env)?,
+                None => bare_run_env(&self.dir, &["read-tree", "--empty"], None, &env)?,
             };
             for (name, contents) in files {
-                let blob = text(run(&self.dir, &["hash-object", "-w", "--stdin"], Some(contents.as_bytes()))?);
+                let blob = text(bare_run(&self.dir, &["hash-object", "-w", "--stdin"], Some(contents.as_bytes()))?);
                 let entry = format!("100644,{blob},{name}");
-                run_env(&self.dir, &["update-index", "--add", "--cacheinfo", &entry], None, &env)?;
+                bare_run_env(&self.dir, &["update-index", "--add", "--cacheinfo", &entry], None, &env)?;
             }
-            Ok::<_, IdeError>(text(run_env(&self.dir, &["write-tree"], None, &env)?))
+            Ok::<_, IdeError>(text(bare_run_env(&self.dir, &["write-tree"], None, &env)?))
         })();
         let _ = std::fs::remove_file(&index);
         let tree = tree?;
@@ -174,7 +198,7 @@ impl SettingsRepo {
             args.extend(["-p", parent.as_str()]);
         }
         let identity: Vec<(&str, &OsStr)> = IDENTITY.iter().map(|(k, v)| (*k, OsStr::new(*v))).collect();
-        let commit = text(run_env(&self.dir, &args, None, &identity)?);
+        let commit = text(bare_run_env(&self.dir, &args, None, &identity)?);
         let refspec = format!("{commit}:refs/heads/{}", branch.name);
         let out = network(&self.dir, &["push", "--porcelain", "origin", &refspec], self.prompts)?;
         if out.code != Some(0) {

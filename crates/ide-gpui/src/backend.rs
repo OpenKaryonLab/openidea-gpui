@@ -187,8 +187,7 @@ impl Core {
 fn start_askpass(tx: UnboundedSender<Tagged>) -> Option<ide_ssh::askpass::AskpassServer> {
     let exe = std::env::current_exe().ok()?;
     let on_prompt = Arc::new(move |p: ide_ssh::askpass::AskpassPrompt| {
-        let remember = ide_ssh::askpass::remembers(&p.prompt);
-        let event = IdeEvent::Askpass { id: p.id, prompt: p.prompt, kind: p.kind, remember };
+        let event = IdeEvent::Askpass { id: p.id, prompt: p.prompt, kind: p.kind, remember: p.remember };
         tx.unbounded_send((EVERY_WINDOW.into(), BackendEvent::Ide(event))).ok();
     });
     match ide_ssh::askpass::AskpassServer::start(exe, on_prompt) {
