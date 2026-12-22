@@ -116,7 +116,7 @@ impl TrustStore {
     /// For a `locations` match, returns `canon` itself so workspace tool lookups stay inside
     /// `path` instead of walking into a broad trusted folder like `~/`.
     pub(crate) fn trusted_enclosing_root(&self, path: &Path) -> IdeResult<Option<PathBuf>> {
-        let canon = project_folder(path)?;
+        let canon = dunce::canonicalize(path)?;
         let decisions = self.decisions()?;
         let inherited = self.inherited.lock();
         for ancestor in canon.ancestors() {
