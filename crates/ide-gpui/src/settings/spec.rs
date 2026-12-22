@@ -287,8 +287,9 @@ pub mod groups {
     pub const BUILD: &str = "Build, Execution, Deployment";
     pub const LANGUAGES: &str = "Languages & Frameworks";
     pub const TOOLS: &str = "Tools";
+    pub const PLUGINS: &str = "Plugins";
 
-    pub const ORDER: [&str; 6] = [APPEARANCE, EDITOR, VCS, BUILD, LANGUAGES, TOOLS];
+    pub const ORDER: [&str; 7] = [APPEARANCE, EDITOR, VCS, BUILD, LANGUAGES, TOOLS, PLUGINS];
 }
 
 /// The rank of a sidebar group: the top-level pages (Keymap) sit between Appearance & Behavior and Editor.
