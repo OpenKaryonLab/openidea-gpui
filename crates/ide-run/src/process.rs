@@ -646,6 +646,7 @@ impl ProcessManager {
             // A private hidden console isolates Ctrl+C. CREATE_NEW_PROCESS_GROUP
             // would disable Ctrl+C in the child and its descendants.
             cmd.creation_flags(ide_core::process::CREATE_NO_WINDOW);
+            crate::windows_console::let_children_be_interrupted();
         }
 
         let test_reports = options.junit_report_snapshot.clone();
