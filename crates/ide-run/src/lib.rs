@@ -34,7 +34,7 @@ pub use detect::cmake::toolchain as cmake_toolchain;
 pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_file_api, prepare as prepare_cmake};
 pub use detect::meson::{APPLICATION as MESON_APPLICATION, BUILD_DIR as MESON_BUILD_DIR};
 pub use detect::{uses_pytest, uses_rspec};
-pub use process::{DetachedProcessKills, ProcessManager, StartOptions};
+pub use process::{DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
@@ -287,7 +287,7 @@ pub struct RunAttach {
     pub buffered: Vec<OutputChunk>,
 }
 
-pub use external::{EXTERNAL_PREFIX, ExternalDetection, set_external_detection};
+pub use external::{EXTERNAL_PREFIX, ExternalDetection, is_plugin_owned, set_external_detection};
 
 /// Kinds whose command is a Python interpreter (or a runner of one): they get the project
 /// interpreter, `PYTHONUNBUFFERED` and the interpreter paths on `PYTHONPATH`.

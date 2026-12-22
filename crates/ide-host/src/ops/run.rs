@@ -382,28 +382,23 @@ async fn start_inner(
     if config.extras.target.is_none() {
         config.extras.target = ide_sdk::apply::run_target(&config, &project.settings.effective()).map(str::to_owned);
     }
-    if config.detected
-        && config.id.starts_with(ide_run::EXTERNAL_PREFIX)
-        && let Some(plugins) = host.plugin_host()
-    {
-        let provider = plugins.run_detection();
-        let binary =
-            provider.launch(&config).map_err(|e| IdeError::new(ide_core::error::ErrorKind::PermissionDenied, e))?;
-        config.command = if config.extras.target.as_ref().is_some_and(|t| !t.is_empty()) {
-            provider
-                .detect(&project.root)
-                .into_iter()
-                .find(|c| c.id == config.id)
-                .ok_or_else(|| IdeError::not_found("plugin configuration no longer available"))?
-                .command
-        } else {
-            binary.to_string_lossy().into_owned()
-        };
-        config.detected = false;
-    }
     let mut sink = project.sink.clone();
+    let mut direct_stop = None;
+    let mut plugin_authorized = false;
     if let Some(plugins) = host.plugin_host() {
-        sink = plugins.run_operation_sink(window, &mut config, sink)?;
+        let (next_sink, matched_op, op_stop) = plugins.run_operation_sink(window, &project.root, &mut config, sink)?;
+        sink = next_sink;
+        if matched_op {
+            plugin_authorized = true;
+            direct_stop = op_stop;
+        }
+    }
+    if !plugin_authorized && let Some(owner) = crate::plugins::plugin_run_config_owner(&config)? {
+        let plugins = host.plugin_host().ok_or_else(|| {
+            IdeError::new(ide_core::error::ErrorKind::PermissionDenied, "plugin host is not available")
+        })?;
+        direct_stop = plugins.authorize_run_config(&project.root, &owner, &mut config)?;
+        plugin_authorized = true;
     }
     if let Some(agent) = agent {
         sink = agent.wrap_sink(sink);
@@ -451,6 +446,8 @@ async fn start_inner(
                     plots: None,
                     capture_junit_reports: false,
                     conda_prefix: None,
+                    direct_stop: None,
+                    plugin_authorized: true,
                 },
                 sink,
                 Box::new(move |c| on_output(c)),
@@ -488,6 +485,8 @@ async fn start_inner(
                 plots: None,
                 capture_junit_reports: false,
                 conda_prefix: None,
+                direct_stop: None,
+                plugin_authorized,
             };
             project.require_trust()?;
             return host.processes.start(
@@ -528,7 +527,7 @@ async fn start_inner(
             fallback.as_deref(),
             &settings,
         );
-    } else {
+    } else if !plugin_authorized {
         ide_sdk::apply::resolve_run_command(&mut config, root, &settings);
     }
     if config.kind == "go" {
@@ -663,6 +662,8 @@ async fn start_inner(
         plots: if is_python { super::plots::prepare(host, &project).await } else { None },
         capture_junit_reports: config.is_test && config.extras.test_runner.as_deref() == Some("jvm"),
         conda_prefix,
+        direct_stop,
+        plugin_authorized,
     };
     project.require_trust()?;
     if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work" | "get")) {
