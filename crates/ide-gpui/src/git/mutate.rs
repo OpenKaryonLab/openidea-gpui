@@ -212,6 +212,9 @@ impl Git {
     }
 
     pub fn revert_commits(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if self.shows_svn() {
+            return self.svn_reverse_merge(ids, cx);
+        }
         let Some(commits) = self.ordered(ids, cx) else { return };
         let name = self.list_name(&commits, "Revert");
         self.listing("Reverting\u{2026}", GitOperation::Revert { commits }, "Reverted".into(), name, cx);

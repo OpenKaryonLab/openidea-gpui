@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops::Deref,
     sync::{
         Arc, LazyLock, Mutex,
@@ -177,6 +177,13 @@ pub struct SyntaxColors {
     #[serde(rename = "variable.special")]
     pub variable_special: Option<ThemeStyle>,
     pub variant: Option<ThemeStyle>,
+    /// OpenIDEA: styles that apply in one language only: grammar name, then highlight name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub languages: BTreeMap<String, BTreeMap<String, ThemeStyle>>,
+    /// OpenIDEA: highlight names without a field of their own (`type.parameter`). What such a style
+    /// leaves unset comes from the name without its last part.
+    #[serde(flatten)]
+    pub others: BTreeMap<String, ThemeStyle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
@@ -232,6 +239,21 @@ pub struct ThemeStyle {
     color: Option<Hsla>,
     font_style: Option<FontStyle>,
     font_weight: Option<FontWeightContent>,
+    /// OpenIDEA: a 1 px line under the text, in its colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    underline: Option<bool>,
+}
+
+impl ThemeStyle {
+    /// OpenIDEA: this style, with what it leaves unset taken from `parent`.
+    fn over(self, parent: Self) -> Self {
+        Self {
+            color: self.color.or(parent.color),
+            font_style: self.font_style.or(parent.font_style),
+            font_weight: self.font_weight.or(parent.font_weight),
+            underline: self.underline.or(parent.underline),
+        }
+    }
 }
 
 impl From<ThemeStyle> for HighlightStyle {
@@ -240,6 +262,10 @@ impl From<ThemeStyle> for HighlightStyle {
             color: style.color,
             font_weight: style.font_weight.map(Into::into),
             font_style: style.font_style.map(Into::into),
+            underline: style
+                .underline
+                .filter(|on| *on)
+                .map(|_| gpui::UnderlineStyle { thickness: gpui::px(1.), ..Default::default() }),
             ..Default::default()
         }
     }
@@ -247,11 +273,41 @@ impl From<ThemeStyle> for HighlightStyle {
 
 impl SyntaxColors {
     pub fn style(&self, name: &str) -> Option<HighlightStyle> {
-        if name.is_empty() {
-            return None;
-        }
+        self.resolve(None, name)
+    }
 
-        let style = match name {
+    /// OpenIDEA: the style of `name` in `language`: its own styles go before the common ones.
+    pub fn style_in(&self, language: &str, name: &str) -> Option<HighlightStyle> {
+        self.resolve(self.languages.get(language), name)
+    }
+
+    /// OpenIDEA: looks up `name`, then the name without its last part (`keyword.modifier` is a `keyword`).
+    fn resolve(&self, own: Option<&BTreeMap<String, ThemeStyle>>, mut name: &str) -> Option<HighlightStyle> {
+        let mut found: Option<ThemeStyle> = None;
+        let add = |found: Option<ThemeStyle>, style: ThemeStyle| Some(found.map_or(style, |f| f.over(style)));
+        while !name.is_empty() {
+            for partial in [own.and_then(|o| o.get(name)), self.others.get(name)] {
+                if let Some(style) = partial {
+                    found = add(found, *style);
+                }
+            }
+            if found.is_some_and(|f| f.color.is_some()) {
+                break;
+            }
+            if let Some(style) = self.named(name) {
+                found = add(found, style);
+                break;
+            }
+            let Some((parent, _)) = name.rsplit_once('.') else {
+                break;
+            };
+            name = parent;
+        }
+        found.map(Into::into)
+    }
+
+    fn named(&self, name: &str) -> Option<ThemeStyle> {
+        match name {
             "attribute" => self.attribute,
             "boolean" => self.boolean,
             "comment" => self.comment,
@@ -296,22 +352,6 @@ impl SyntaxColors {
             "variable.special" => self.variable_special,
             "variant" => self.variant,
             _ => None,
-        }
-        .map(|s| s.into());
-
-        if style.is_some() {
-            style
-        } else {
-            // Fallback `keyword.modifier` to `keyword`
-            if name.contains(".") {
-                if let Some(prefix) = name.split(".").next() {
-                    return self.style(prefix);
-                }
-
-                None
-            } else {
-                None
-            }
         }
     }
 
@@ -370,8 +410,7 @@ impl StatusColors {
     #[inline]
     pub fn error_background(&self, cx: &App) -> Hsla {
         let bg = cx.theme().background;
-        self.error_background
-            .unwrap_or(bg.blend(self.error(cx).alpha(0.2)))
+        self.error_background.unwrap_or(bg.blend(self.error(cx).alpha(0.2)))
     }
 
     #[inline]
@@ -387,8 +426,7 @@ impl StatusColors {
     #[inline]
     pub fn warning_background(&self, cx: &App) -> Hsla {
         let bg = cx.theme().background;
-        self.warning_background
-            .unwrap_or(bg.blend(self.warning(cx).alpha(0.2)))
+        self.warning_background.unwrap_or(bg.blend(self.warning(cx).alpha(0.2)))
     }
 
     #[inline]
@@ -404,8 +442,7 @@ impl StatusColors {
     #[inline]
     pub fn info_background(&self, cx: &App) -> Hsla {
         let bg = cx.theme().background;
-        self.info_background
-            .unwrap_or(bg.blend(self.info(cx).alpha(0.2)))
+        self.info_background.unwrap_or(bg.blend(self.info(cx).alpha(0.2)))
     }
 
     #[inline]
@@ -421,8 +458,7 @@ impl StatusColors {
     #[inline]
     pub fn success_background(&self, cx: &App) -> Hsla {
         let bg = cx.theme().background;
-        self.success_background
-            .unwrap_or(bg.blend(self.success(cx).alpha(0.2)))
+        self.success_background.unwrap_or(bg.blend(self.success(cx).alpha(0.2)))
     }
 
     #[inline]
@@ -438,8 +474,7 @@ impl StatusColors {
     #[inline]
     pub fn hint_background(&self, cx: &App) -> Hsla {
         let bg = cx.theme().background;
-        self.hint_background
-            .unwrap_or(bg.blend(self.hint(cx).alpha(0.2)))
+        self.hint_background.unwrap_or(bg.blend(self.hint(cx).alpha(0.2)))
     }
 
     #[inline]
@@ -533,6 +568,10 @@ impl gpui_base::input::HighlightStyleResolver for HighlightTheme {
     fn style(&self, name: &str) -> Option<HighlightStyle> {
         self.style.syntax.style(name)
     }
+
+    fn style_in(&self, language: &str, name: &str) -> Option<HighlightStyle> {
+        self.style.syntax.style_in(language, name)
+    }
 }
 
 /// A factory that produces a fresh Tree-sitter parser and grammar for a language.
@@ -540,8 +579,7 @@ impl gpui_base::input::HighlightStyleResolver for HighlightTheme {
 /// Dynamic grammars (for example WASM-compiled parsers loaded at runtime) register
 /// a factory here; when the highlighter needs to parse a buffer it prefers the
 /// factory over the statically linked grammar.
-pub type LanguageParserFactory =
-    Arc<dyn Fn() -> Result<(tree_sitter::Parser, tree_sitter::Language)> + Send + Sync>;
+pub type LanguageParserFactory = Arc<dyn Fn() -> Result<(tree_sitter::Parser, tree_sitter::Language)> + Send + Sync>;
 
 /// Registry for code highlighter languages.
 pub struct LanguageRegistry {
@@ -556,9 +594,7 @@ impl LanguageRegistry {
     pub fn singleton() -> &'static LazyLock<LanguageRegistry> {
         static INSTANCE: LazyLock<LanguageRegistry> = LazyLock::new(|| LanguageRegistry {
             languages: Mutex::new(
-                languages::Language::all()
-                    .map(|language| (language.name().into(), language.config()))
-                    .collect(),
+                languages::Language::all().map(|language| (language.name().into(), language.config())).collect(),
             ),
             parser_factories: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
@@ -568,10 +604,7 @@ impl LanguageRegistry {
 
     /// Registers a new language configuration to the registry.
     pub fn register(&self, lang: &str, config: &GrammarConfig) {
-        self.languages
-            .lock()
-            .unwrap()
-            .insert(lang.to_string().into(), config.clone());
+        self.languages.lock().unwrap().insert(lang.to_string().into(), config.clone());
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -580,10 +613,7 @@ impl LanguageRegistry {
     /// The factory takes precedence over the language's statically linked grammar
     /// whenever a buffer in that language is parsed.
     pub fn register_parser_factory(&self, lang: &str, factory: LanguageParserFactory) {
-        self.parser_factories
-            .lock()
-            .unwrap()
-            .insert(lang.to_string().into(), factory);
+        self.parser_factories.lock().unwrap().insert(lang.to_string().into(), factory);
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -596,30 +626,18 @@ impl LanguageRegistry {
 
     /// Returns a fresh parser and grammar for `name`, preferring a registered
     /// parser factory over the statically linked grammar.
-    pub(crate) fn parser(
-        &self,
-        name: &str,
-    ) -> Result<(tree_sitter::Parser, tree_sitter::Language)> {
-        let config = self
-            .language(name)
-            .ok_or_else(|| anyhow::anyhow!("language {name:?} is not registered"))?;
+    pub(crate) fn parser(&self, name: &str) -> Result<(tree_sitter::Parser, tree_sitter::Language)> {
+        let config = self.language(name).ok_or_else(|| anyhow::anyhow!("language {name:?} is not registered"))?;
         // Bind the clone in its own statement so the guard is dropped before
         // calling the factory. Otherwise a factory that re-enters the registry
         // self-deadlocks on the non-reentrant mutex, every call is serialized
         // behind the factory, and a panicking factory poisons the singleton.
-        let factory = self
-            .parser_factories
-            .lock()
-            .unwrap()
-            .get(&config.name)
-            .cloned();
+        let factory = self.parser_factories.lock().unwrap().get(&config.name).cloned();
         if let Some(factory) = factory {
             return factory();
         }
 
-        let language = config
-            .language
-            .ok_or_else(|| anyhow::anyhow!("language {name:?} has no grammar"))?;
+        let language = config.language.ok_or_else(|| anyhow::anyhow!("language {name:?} has no grammar"))?;
         Ok((tree_sitter::Parser::new(), language))
     }
 
@@ -630,12 +648,7 @@ impl LanguageRegistry {
             return false;
         };
 
-        config.language.is_some()
-            || self
-                .parser_factories
-                .lock()
-                .unwrap()
-                .contains_key(&config.name)
+        config.language.is_some() || self.parser_factories.lock().unwrap().contains_key(&config.name)
     }
 
     /// Returns the grammar for `name`, preferring a registered parser factory.
@@ -661,8 +674,7 @@ impl LanguageRegistry {
     pub fn language(&self, name: &str) -> Option<GrammarConfig> {
         let languages = self.languages.lock().unwrap();
         languages.get(name).cloned().or_else(|| {
-            languages::Language::from_name(name)
-                .and_then(|language| languages.get(language.name()).cloned())
+            languages::Language::from_name(name).and_then(|language| languages.get(language.name()).cloned())
         })
     }
 }
@@ -725,10 +737,7 @@ mod tests {
     fn test_registry() {
         use super::LanguageRegistry;
         let registry = LanguageRegistry::singleton();
-        registry.register(
-            "foo",
-            &GrammarConfig::new("foo", tree_sitter_json::LANGUAGE.into(), vec![], "", "", ""),
-        );
+        registry.register("foo", &GrammarConfig::new("foo", tree_sitter_json::LANGUAGE.into(), vec![], "", "", ""));
 
         assert!(registry.language("foo").is_some());
         assert!(registry.language("json").is_some());
@@ -771,23 +780,13 @@ mod tests {
         let called = Arc::new(AtomicBool::new(false));
         registry.register(
             "__dynamic_json__",
-            &GrammarConfig::new(
-                "__dynamic_json__",
-                tree_sitter_json::LANGUAGE.into(),
-                vec![],
-                "",
-                "",
-                "",
-            ),
+            &GrammarConfig::new("__dynamic_json__", tree_sitter_json::LANGUAGE.into(), vec![], "", "", ""),
         );
         registry.register_parser_factory("__dynamic_json__", {
             let called = called.clone();
             Arc::new(move || {
                 called.store(true, Ordering::Relaxed);
-                Ok((
-                    tree_sitter::Parser::new(),
-                    tree_sitter_json::LANGUAGE.into(),
-                ))
+                Ok((tree_sitter::Parser::new(), tree_sitter_json::LANGUAGE.into()))
             })
         });
 
@@ -811,24 +810,13 @@ mod tests {
         let called = Arc::new(AtomicBool::new(false));
         // No statically linked grammar: `language` is `None`, so the grammar can
         // only come from the registered factory.
-        registry.register(
-            "__dynamic_factory_only__",
-            &GrammarConfig::plain("__dynamic_factory_only__"),
-        );
-        assert!(
-            !registry
-                .language("__dynamic_factory_only__")
-                .unwrap()
-                .has_grammar()
-        );
+        registry.register("__dynamic_factory_only__", &GrammarConfig::plain("__dynamic_factory_only__"));
+        assert!(!registry.language("__dynamic_factory_only__").unwrap().has_grammar());
         registry.register_parser_factory("__dynamic_factory_only__", {
             let called = called.clone();
             Arc::new(move || {
                 called.store(true, Ordering::Relaxed);
-                Ok((
-                    tree_sitter::Parser::new(),
-                    tree_sitter_json::LANGUAGE.into(),
-                ))
+                Ok((tree_sitter::Parser::new(), tree_sitter_json::LANGUAGE.into()))
             })
         });
 

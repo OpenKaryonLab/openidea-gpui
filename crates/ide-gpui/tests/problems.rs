@@ -506,3 +506,52 @@ fn only_the_producer_that_reported_again_clears_its_stale_rows(cx: &mut TestAppC
     report(&mut rig, "build", &["compiler"]);
     assert!(stale(&rig).is_empty());
 }
+
+#[gpui_kit::test]
+fn group_by_inspection_lists_the_problems_under_what_reported_them(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"l0\nl1\nl2\n")]);
+    let a = rig.project().join("a.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(a.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let problem = |line, code: &str| Diagnostic {
+        range: Range::new(Pos::new(line, 0), Pos::new(line, 2)),
+        severity: Severity::Error,
+        message: format!("bad {line}"),
+        source: Some("eslint".into()),
+        code: Some(code.into()),
+        unnecessary: false,
+        deprecated: false,
+        server: None,
+    };
+    let items = vec![problem(0, "semi"), problem(1, "no-undef"), problem(2, "semi")];
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    let event = IdeEvent::Diagnostics { path: a.into(), source: "eslint".into(), items };
+    rig.cx.update(|_, cx| {
+        events.update(cx, |_, cx| cx.emit(BackendEvent::Ide(event)));
+        rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Problems, cx));
+    });
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.problems());
+    let click = |rig: &mut Rig, name: &'static str| {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, _| window.refresh());
+        let at = rig.cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+        rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+    };
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("problem-inspection-0-0").is_none(), "off by default");
+    click(&mut rig, "problems-options");
+    click(&mut rig, "problems-menu-6");
+    assert!(panel.read_with(&rig.cx, |p, _| p.options().by_inspection));
+    assert!(rig.cx.debug_bounds("problem-inspection-0-1").is_some(), "two inspections");
+    let gap = |rig: &mut Rig| {
+        let top = |rig: &mut Rig, name| rig.cx.debug_bounds(name).expect("an inspection").top();
+        top(rig, "problem-inspection-0-1") - top(rig, "problem-inspection-0-0")
+    };
+    let open = gap(&mut rig);
+    click(&mut rig, "problem-inspection-0-0");
+    assert!(gap(&mut rig) < open, "a click folds the inspection's problems");
+}

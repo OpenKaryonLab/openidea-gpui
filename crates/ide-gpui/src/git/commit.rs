@@ -67,6 +67,19 @@ pub enum Item {
     File { path: PathBuf, rel: String },
 }
 
+/// Changed files dragged out of the list, for an agent's composer.
+#[derive(Clone)]
+pub(crate) struct ChangesDrag {
+    pub paths: Vec<PathBuf>,
+    label: String,
+}
+
+impl Render for ChangesDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::tree::drag_label(&self.label, cx)
+    }
+}
+
 /// One visible row of the changes tree with every file below it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeRow {
@@ -406,7 +419,10 @@ impl CommitPanel {
                         this.message.update(cx, |m, cx| m.set_value(text.clone(), window, cx));
                     }
                 }
-                GitEvent::TextFilterCleared | GitEvent::Pushed(_) | GitEvent::RemotesChanged => {}
+                GitEvent::CommittedClean(_)
+                | GitEvent::TextFilterCleared
+                | GitEvent::Pushed(_)
+                | GitEvent::RemotesChanged => {}
             }),
         ];
         Self {
@@ -1168,7 +1184,7 @@ impl CommitPanel {
         ];
         common(&mut rows);
         rows.push(MenuRow::item(cmd::CREATE_PATCH, "Create Patch\u{2026}").when(!status.is_empty()));
-        let on_disk = !menu.files.is_empty() && menu.files.iter().all(|f| f.exists());
+        let on_disk = !menu.files.is_empty() && menu.files.iter().all(|f| git.backend.exists(f));
         rows.push(MenuRow::item(cmd::DELETE, "Delete\u{2026}").hint("\u{232B}").when(on_disk));
         rows.push(MenuRow::Sep);
         rows.push(MenuRow::item(cmd::COPY_PATH, "Copy Path"));
@@ -1506,6 +1522,9 @@ impl CommitPanel {
                     this.fold(&click_key, !collapsed, cx);
                 }
             }))
+            .when(!row.files.is_empty(), |d| {
+                d.on_drag(self.dragged(row, selected), |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1514,6 +1533,23 @@ impl CommitPanel {
                 }),
             )
             .into_any_element()
+    }
+
+    /// What a drag of `row` carries: every selected file when the row is one of them.
+    fn dragged(&self, row: &TreeRow, selected: bool) -> ChangesDrag {
+        let mut paths = Vec::new();
+        for r in self.rows.iter().filter(|r| if selected { self.selected.contains(&r.key) } else { r.key == row.key }) {
+            for file in &r.files {
+                if !paths.contains(file) {
+                    paths.push(file.clone());
+                }
+            }
+        }
+        let label = match paths.as_slice() {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            many => file_count(many.len()),
+        };
+        ChangesDrag { paths, label }
     }
 
     fn view_menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1742,6 +1778,7 @@ impl CommitPanel {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(div().debug_selector(|| "git-amend".to_owned()).child(
@@ -1848,11 +1885,15 @@ impl CommitPanel {
                         ),
                 )
             })
-            .child(div().flex().flex_row().gap_2().child(button("commit-button", "Commit", false)).child(button(
-                "commit-push-button",
-                "Commit and Push",
-                true,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button("commit-button", "Commit", false))
+                    .child(button("commit-push-button", "Commit and Push", true)),
+            )
             .children(
                 block.map(|reason| {
                     div().text_sm().text_color(theme.muted_foreground).child(crate::locale::text(reason))

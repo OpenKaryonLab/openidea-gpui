@@ -59,7 +59,11 @@ Under each connection:
 | Volume, network | **Dashboard**, **Inspect**, **Delete…**                                                                                                                                                                                       |
 | Connection      | **Refresh**, **Pull Image…**, **View Options**, **Prune**                                                                                                                                                                     |
 
-**Create Terminal** opens a [terminal](/en/guide/terminal) tab inside a running container (`bash` if present, otherwise `sh`).
+**Create Terminal** opens a [terminal](/en/guide/terminal) tab inside a running container (`bash` if present, otherwise `sh`). **Create Terminal as Root** opens it as the container's root user.
+
+**Push Image…** in an image's context menu asks for the name to push it under, tags the image when the name differs, and shows the output as the image's log. Sign in to the registry with `docker login` first.
+
+**Scroll to End** keeps the end of the log in view; scrolling up turns it off.
 
 **Prune** removes, after confirmation, **Stopped Containers**, **Dangling Images**, **Unused Images**, **Unused Volumes**, **Unused Networks** or **Everything Unused (System Prune)**. Each group node also has its own prune entry.
 
@@ -132,7 +136,8 @@ Deployment copies project files to a server, or to a local or mounted folder. It
     paths that are never touched.
   </Step>
   <Step title="Set a default">
-    Select the server and click **Use as Default**. The "to default server" actions and automatic upload use it.
+    Select the server and click **Use as Default**. The "to default server" actions and automatic upload use it. Without a default server
+    **Remote Host** asks which one to browse.
   </Step>
 </Steps>
 
@@ -153,10 +158,13 @@ The actions work on the selection in the Project view, or on the file in the act
 
 - **Upload to Default Server**, **Upload to…**, **Download from Default Server**, **Download from…**
 - **Sync with Deployed to…**: opens a comparison window listing files that are only local, only remote, newer on one side, different or identical. Compare by **Size and Timestamp** or **Binary Content**, pick an operation per file (upload, download, delete, skip; `Space` cycles it), preview and edit the diff, then **Synchronize Selected** or **Synchronize All**.
+- **Compare with Deployed Version** and **Compare with Deployed Version on…**: open the diff of the file and its copy on the default or a chosen server.
 - **Delete from Server**
 - **Automatic Upload**: turns automatic upload on (Always) or off.
 - **Open in Browser (Deployed)**: opens the file's URL on the web server.
 - **Browse Remote Host**: opens the **Remote Host** tool window, a tree of the server's files with **Open** (edit a copy; saving uploads it back), **Download to Project**, **New Folder…**, **Rename…**, **Delete…**, **Refresh** and **Copy Path**.
+
+In **Remote Host**, symbolic links are marked, servers are listed under their groups (made in the Deployment configuration), and the context menu also compares or syncs an item with its local version and starts an SSH session in the folder.
 
 Drag files or folders from **Project** or your desktop file manager into **Remote Host** to upload them without configuring mappings. Drop onto a folder to upload inside it, onto a file to use its parent folder, or onto the root path or empty tree space to use the displayed root. **Upload Files…** in the context menu opens a file picker (multiple files), and **Upload Folder…** opens a folder picker. The selected folder is uploaded under its own name, including its contents. Existing names ask for confirmation before replacing files and merging folders; cancelling leaves them unchanged. The transfer appears in background tasks and can be cancelled. These direct uploads do not apply deployment exclusions; source symbolic links are skipped. Desktop file-manager drops are not available in Remote Development windows; dragging paths from that window's **Project** tree is supported.
 
@@ -165,5 +173,5 @@ Unknown host keys are confirmed before connecting, and OpenIDEA asks for a passw
 ## Not supported
 
 - Kubernetes, and Podman-specific features.
-- Creating volumes or networks, browsing files inside containers, pushing images.
+- Creating volumes or networks, browsing files inside containers.
 - FTP, FTPS and WebDAV deployment servers (only SFTP and local folders).

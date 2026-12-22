@@ -230,6 +230,69 @@ pub fn lookup<'a>(catalogs: &'a [Catalog], line: &str, byte: usize) -> Option<(&
     Some((catalog, entry(catalog, &segments[1..])?))
 }
 
+/// A version as Gradle reads it: a string, `{ ref = "alias" }`, or a rich version (`{ strictly = "[1,2[", prefer = "1.5" }`).
+fn version_text(value: &toml::Value, versions: Option<&toml::Value>) -> Option<String> {
+    match value {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Table(t) => {
+            if let Some(alias) = t.get("ref").and_then(|r| r.as_str()) {
+                // Gradle takes `-`, `_` and `.` in an alias for the same separator.
+                let same = |k: &str| accessor_segments(k) == accessor_segments(alias);
+                let found = versions?.as_table()?.iter().find(|(k, _)| same(k))?.1;
+                return version_text(found, None);
+            }
+            let rich: Vec<String> = ["strictly", "require", "prefer"]
+                .iter()
+                .filter_map(|k| Some(format!("{k} {}", t.get(*k)?.as_str()?)))
+                .collect();
+            (!rich.is_empty()).then(|| rich.join(", "))
+        }
+        _ => None,
+    }
+}
+
+/// What `entry` stands for in the catalog file `text`, one line per dependency: `group:artifact:version` of a library
+/// or of each library of a bundle, `id:version` of a plugin, the version itself.
+pub fn resolved(text: &str, entry: &Entry) -> Option<Vec<String>> {
+    let doc: toml::Table = toml::from_str(text).ok()?;
+    let versions = doc.get("versions");
+    let with_version =
+        |name: String, value: &toml::Value| match value.get("version").and_then(|v| version_text(v, versions)) {
+            Some(version) => format!("{name}:{version}"),
+            None => name,
+        };
+    let library = |value: &toml::Value| {
+        if let Some(s) = value.as_str() {
+            return Some(s.to_owned());
+        }
+        let field = |k: &str| value.get(k).and_then(|v| v.as_str());
+        let module = match field("module") {
+            Some(module) => module.to_owned(),
+            None => format!("{}:{}", field("group")?, field("name")?),
+        };
+        Some(with_version(module, value))
+    };
+    let table = |name: &str| doc.get(name).and_then(|t| t.as_table());
+    match entry.section {
+        Section::Versions => Some(vec![version_text(table("versions")?.get(&entry.alias)?, None)?]),
+        Section::Libraries => Some(vec![library(table("libraries")?.get(&entry.alias)?)?]),
+        Section::Plugins => {
+            let value = table("plugins")?.get(&entry.alias)?;
+            let id = value.as_str().or_else(|| value.get("id")?.as_str())?;
+            Some(vec![with_version(id.to_owned(), value)])
+        }
+        Section::Bundles => {
+            let libraries = table("libraries")?;
+            let names = table("bundles")?.get(&entry.alias)?.as_array()?;
+            let lines = names.iter().filter_map(|n| n.as_str()).map(|name| {
+                let same = |k: &str| accessor_segments(k) == accessor_segments(name);
+                libraries.iter().find(|(k, _)| same(k)).and_then(|(_, v)| library(v)).unwrap_or_else(|| name.to_owned())
+            });
+            Some(lines.collect())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +337,22 @@ mod tests {
         assert_eq!(lookup(std::slice::from_ref(&c), line, 22).unwrap().1.section, Section::Bundles);
         assert_eq!(lookup(std::slice::from_ref(&c), "implementation(other.ktor)", 18), None);
         assert_eq!(chain_at("val x = 1", 4), None);
+    }
+
+    #[test]
+    fn an_entry_resolves_to_its_coordinates() {
+        let toml = "[versions]\nktor = \"2.3.4\"\nguava = { strictly = \"[31,33[\", prefer = \"32.1\" }\n\n[libraries]\nktor-client = { module = \"io.ktor:client\", version.ref = \"ktor\" }\nguava = { group = \"com.google.guava\", name = \"guava\", version.ref = \"guava\" }\nbom-managed = { module = \"a:b\" }\nplain = \"c:d:1.0\"\n\n[bundles]\nall = [\n  \"ktor_client\", # same alias\n  \"plain\",\n]\n\n[plugins]\njvm = { id = \"org.jvm\", version = \"1.9\" }\n";
+        let c = parse("libs", Path::new("/p/gradle/libs.versions.toml"), toml);
+        let of = |chain: &str| {
+            let (_, e) = lookup(std::slice::from_ref(&c), chain, 6).unwrap();
+            resolved(toml, e).unwrap().join(" | ")
+        };
+        assert_eq!(of("libs.ktor.client"), "io.ktor:client:2.3.4");
+        assert_eq!(of("libs.guava"), "com.google.guava:guava:strictly [31,33[, prefer 32.1");
+        assert_eq!(of("libs.bom.managed"), "a:b", "a BOM gives the version");
+        assert_eq!(of("libs.bundles.all"), "io.ktor:client:2.3.4 | c:d:1.0");
+        assert_eq!(of("libs.plugins.jvm"), "org.jvm:1.9");
+        assert_eq!(of("libs.versions.ktor"), "2.3.4");
     }
 
     #[test]

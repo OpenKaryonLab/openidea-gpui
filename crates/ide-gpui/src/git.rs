@@ -6,10 +6,11 @@
 
 mod branchmenu;
 pub(crate) mod checks;
-mod commit;
+pub(crate) mod commit;
 pub mod commitmsg;
 mod graph;
 mod history;
+mod javaimports;
 mod log;
 mod merge;
 mod message;
@@ -24,6 +25,7 @@ mod share;
 mod shelf;
 mod stash;
 mod submodules;
+pub mod svn;
 mod sync;
 mod track;
 mod worktrees;
@@ -80,6 +82,8 @@ pub enum RepoState {
 
 pub enum GitEvent {
     Committed,
+    /// These files of the last commit have no change left.
+    CommittedClean(Vec<PathBuf>),
     /// Git's message for the commit that ends a merge ("Merge branch ...").
     MergeMessage(String),
     TextFilterCleared,
@@ -148,6 +152,8 @@ pub struct Git {
     pub history: Vec<String>,
     pub info: Option<BranchInfo>,
     pub branches: Vec<Branch>,
+    /// What was changed when the last commit ran, until the status after it is read.
+    before_commit: Vec<PathBuf>,
     /// Counts the changes of `branches`, so a view can keep what it derived from them.
     pub branches_version: u64,
     pub diff: Option<DiffView>,
@@ -263,6 +269,7 @@ impl Git {
             history: Vec::new(),
             info: None,
             branches: Vec::new(),
+            before_commit: Vec::new(),
             branches_version: 0,
             diff: None,
             shown: None,
@@ -327,9 +334,10 @@ impl Git {
         self.compare = None;
         self.update_info = None;
         (self.worktrees, self.worktrees_error, self.worktrees_shown) = (Vec::new(), None, false);
-        (self.filter.range, self.filter.branch, self.filter.author, self.filter.path) = (None, None, None, None);
-        self.filter.more_branches.clear();
-        self.filter.more_authors.clear();
+        self.filter.range = None;
+        self.filter.set_authors(Vec::new());
+        self.filter.set_branches(Vec::new());
+        self.filter.set_paths(Vec::new());
         self.info = None;
         self.branches.clear();
         self.roots.clear();
@@ -429,6 +437,13 @@ impl Git {
                         this.load_roots(cx);
                         this.revision += 1;
                         (this.changes, this.info, this.branches) = (changes, Some(info), branches);
+                        if !this.again {
+                            let mut clean = std::mem::take(&mut this.before_commit);
+                            clean.retain(|p| !this.changes.iter().any(|c| c.path.0 == *p));
+                            if !clean.is_empty() {
+                                cx.emit(GitEvent::CommittedClean(clean));
+                            }
+                        }
                         this.stashes = stashes;
                         match shelves {
                             Ok(shelves) => (this.shelves, this.shelf_error) = (shelves, None),
@@ -611,6 +626,33 @@ impl Git {
         self.exec("Reverting\u{2026}", task, cx, |_, (), _| {});
     }
 
+    /// Get from Revision: writes and removes the files of `takes`, then says what went wrong, if anything did.
+    pub fn get_from_revision(
+        &mut self,
+        takes: Vec<crate::branchcompare::Take>,
+        then: impl FnOnce(Option<String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_saving(
+            |this, cx| {
+                let task = this.backend.call_trusted(cx, move |host, w| async move {
+                    for t in takes {
+                        vcs::vcs_get_from_revision(&host, &w, t.revision, t.restored, t.removed).await?;
+                    }
+                    Ok(())
+                });
+                let task = cx.spawn(async move |_, cx| {
+                    let result = task.await;
+                    let error = result.as_ref().err().map(|e| e.message.clone());
+                    cx.update(|cx| then(error, cx));
+                    result
+                });
+                this.exec("Getting files from the revision\u{2026}", task, cx, |_, (), _| {});
+            },
+            cx,
+        );
+    }
+
     pub fn commit(&mut self, message: String, amend: bool, cx: &mut Context<Self>) {
         self.commit_with(CommitRequest { message, amend, ..Default::default() }, cx);
     }
@@ -654,7 +696,7 @@ impl Git {
                     let Ok(Some(text)) = vcs::vcs_staged_text(&host, &w, path.clone()).await else { continue };
                     text.text
                 } else {
-                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let Ok(text) = crate::backend::read_text(&host, &path) else { continue };
                     text
                 };
                 let before = vcs::vcs_file_at(&host, &w, path.clone(), Some(base.into())).await.ok().flatten();
@@ -814,6 +856,7 @@ impl Git {
         self.exec("Committing\u{2026}", task, cx, move |this, committed, cx| {
             this.remember(message);
             this.log_wanted.then(|| this.reload_log(cx));
+            this.before_commit = this.changes.iter().map(|c| c.path.0.clone()).collect();
             cx.emit(GitEvent::Committed);
             if push {
                 this.push_committed(committed, cx);
@@ -880,7 +923,7 @@ impl Git {
         let saved = (|| {
             let (host, window) = (&self.backend.host, &self.backend.window);
             host.require_trust(window)?;
-            if self.key.as_deref() != Some(host.project(window)?.root.as_path()) {
+            if self.key.as_deref() != Some(host.project_root(window)?.as_path()) {
                 return Err(ide_core::IdeError::new(
                     ErrorKind::Unavailable,
                     "The project changed: the changelists were not saved",
@@ -1233,6 +1276,21 @@ impl Git {
         self.backend.call(cx, move |host, w| async move { ops::history::history_list_dir(&host, &w, path).await })
     }
 
+    /// The Local History revisions of `path` in which `lines` of `text`, its text in the editor, were different.
+    pub fn read_selection_history(
+        &self,
+        path: PathBuf,
+        text: String,
+        lines: (usize, usize),
+        cx: &App,
+    ) -> Task<IdeResult<Vec<(ide_workspace::HistoryEntry, String)>>> {
+        self.backend.call(cx, move |host, w| async move {
+            let entries = ops::history::history_list_dir(&host, &w, path).await?.entries;
+            let read = |id: String| ops::doc::history_content(&host, &w, id);
+            crate::difftab::block_revisions(&text, lines, entries, read).await
+        })
+    }
+
     /// A snapshot of `path` against the text on disk (nothing when the file is gone), or against the snapshot `newer`.
     pub fn read_history_sides(
         &self,
@@ -1247,7 +1305,7 @@ impl Git {
             let new = match newer {
                 Some(id) => ops::doc::history_content(&host, &w, id).await?,
                 None if gone => String::new(),
-                None => std::fs::read_to_string(&path).unwrap_or_default(),
+                None => crate::backend::read_text(&host, &path).unwrap_or_default(),
             };
             Ok((old, new))
         })
@@ -1291,7 +1349,15 @@ impl Git {
         self.backend.call(cx, move |host, w| async move {
             let old_path = old.unwrap_or_else(|| path.clone());
             let before = vcs::vcs_file_at(&host, &w, old_path, Some(from)).await.ok().flatten();
-            let after = vcs::vcs_file_at(&host, &w, path, Some(to)).await?;
+            let after = if to == crate::difftab::WORKING_TREE {
+                ops::blocking(move || match path.try_exists() {
+                    Ok(false) => Ok(None),
+                    _ => ide_vfs::load_text(&path).map(|f| Some(f.text)),
+                })
+                .await?
+            } else {
+                vcs::vcs_file_at(&host, &w, path, Some(to)).await?
+            };
             Ok((before.unwrap_or_default(), after.unwrap_or_default()))
         })
     }
@@ -1310,7 +1376,7 @@ impl Git {
         self.backend.call(cx, move |host, w| async move {
             let decode = |url: Option<String>| url.as_deref().and_then(crate::difftab::decode_data_url);
             let (from, to) = match (revs, staging) {
-                (Some((from, to)), _) => (from, Some(to)),
+                (Some((from, to)), _) => (from, Some(to).filter(|to| to != crate::difftab::WORKING_TREE)),
                 (None, Staging::Staged) => ("HEAD".into(), Some(":0".into())),
                 (None, Staging::Unstaged) => (":0".into(), None),
                 (None, Staging::All) => ("HEAD".into(), None),
@@ -1319,8 +1385,10 @@ impl Git {
             let before = vcs::vcs_image_at(&host, &w, old_path, from).await.ok().flatten();
             let after = match to {
                 Some(rev) => vcs::vcs_image_at(&host, &w, path, rev).await?,
-                None if path.is_file() => Some(ops::bytes::fs_read_image(&host, path).await?),
-                None => None,
+                None => match ops::fs::fs_entry_kind(&host, path.clone()).await {
+                    Ok(ide_vfs::EntryKind::File) => Some(ops::bytes::fs_read_image(&host, path).await?),
+                    _ => None,
+                },
             };
             Ok((decode(before), decode(after)))
         })
@@ -1351,6 +1419,10 @@ impl Git {
                 }
             };
             let disk = || match std::fs::read(&path) {
+                _ if host.remote_link().is_some() => match crate::backend::read_text(&host, &path) {
+                    Err(e) if e.kind != ErrorKind::NotFound => Err(e),
+                    text => Ok(text.unwrap_or_default()),
+                },
                 Ok(bytes) => String::from_utf8(bytes)
                     .map_err(|_| ide_core::IdeError::new(ErrorKind::Unavailable, "Binary file: there is no text diff")),
                 Err(_) => Ok(String::new()),
@@ -1409,7 +1481,7 @@ impl Git {
                 Vec::new()
             } else {
                 let old = vcs::vcs_file_at(&host, &w, target.clone(), Some(":0".into())).await?.unwrap_or_default();
-                let new = std::fs::read_to_string(&target).unwrap_or_default();
+                let new = crate::backend::read_text(&host, &target).unwrap_or_default();
                 vcs::vcs_diff_hunks(old, new).await
             };
             Ok((patch, hunks))
@@ -1474,7 +1546,7 @@ impl Git {
     pub fn stage_lines(&mut self, path: PathBuf, start: u32, lines: u32, cx: &mut Context<Self>) {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let index = vcs::vcs_file_at(&host, &w, path.clone(), Some(":0".into())).await?.unwrap_or_default();
-            let disk = std::fs::read_to_string(&path).unwrap_or_default();
+            let disk = crate::backend::read_text(&host, &path).unwrap_or_default();
             let hunks = vcs::vcs_diff_hunks(index, disk).await;
             let end = start + lines.max(1);
             let indices: Vec<u32> = (0..hunks.len() as u32)
@@ -1613,10 +1685,12 @@ impl Git {
             return;
         }
         self.filter = filter;
-        if let (Some(path), Some(root)) = (self.filter.path.as_mut(), &self.key)
-            && Path::new(path.as_str()).is_relative()
-        {
-            *path = root.join(&*path).to_string_lossy().into_owned();
+        if let Some(root) = &self.key {
+            for path in self.filter.path.iter_mut().chain(&mut self.filter.more_paths) {
+                if Path::new(path.as_str()).is_relative() {
+                    *path = root.join(&*path).to_string_lossy().into_owned();
+                }
+            }
         }
         self.load_log(true, cx);
         cx.notify();
@@ -1723,9 +1797,10 @@ pub struct LogFilter {
     pub regex: bool,
     pub match_case: bool,
     pub branch: Option<String>,
-    pub author: Option<String>,
-    /// More branches and authors next to the first, picked in Select… of their filters.
+    /// Branches shown next to `branch`; empty without one.
     pub more_branches: Vec<String>,
+    pub author: Option<String>,
+    /// More authors next to the first, picked in Select… of the filter.
     pub more_authors: Vec<String>,
     pub since_ms: Option<f64>,
     /// Exclusive: the day after the chosen "To" date.
@@ -1733,6 +1808,8 @@ pub struct LogFilter {
     /// What the Date button shows.
     pub date_label: Option<String>,
     pub path: Option<String>,
+    /// Paths shown next to `path`; empty without one.
+    pub more_paths: Vec<String>,
     /// File history: `path` is one file and the log follows its renames.
     pub follow: bool,
     /// A revision range such as `main..topic` (branch comparison).
@@ -1744,6 +1821,21 @@ pub struct LogFilter {
 }
 
 impl LogFilter {
+    /// Replaces the Branch filter; an empty list shows every branch.
+    pub fn set_branches(&mut self, branches: Vec<String>) {
+        let mut branches = branches.into_iter();
+        self.branch = branches.next();
+        self.more_branches = branches.collect();
+    }
+
+    /// Replaces the Paths filter; an empty list clears it.
+    pub fn set_paths(&mut self, paths: Vec<String>) {
+        let mut paths = paths.into_iter();
+        self.path = paths.next();
+        self.more_paths = paths.collect();
+        self.follow = false;
+    }
+
     pub fn query(&self, skip: u32) -> LogQuery {
         let text = self.text.trim();
         LogQuery {
@@ -1753,14 +1845,14 @@ impl LogFilter {
             text_regex: self.regex,
             text_match_case: self.match_case,
             branch: self.branch.clone(),
-            author: self.author.clone(),
             branches: self.more_branches.clone(),
+            author: self.author.clone(),
             authors: self.more_authors.clone(),
             authors_exact: true,
             since_ms: self.since_ms,
             until_ms: self.until_ms,
             range: self.range.clone(),
-            paths: self.path.iter().map(|p| ide_core::IpcPath(PathBuf::from(p))).collect(),
+            paths: self.path.iter().chain(&self.more_paths).map(|p| ide_core::IpcPath(PathBuf::from(p))).collect(),
             follow: self.follow,
             order: self.order,
             first_parent: self.first_parent,
@@ -1776,11 +1868,6 @@ impl LogFilter {
 
     pub fn authors(&self) -> Vec<String> {
         self.author.iter().chain(&self.more_authors).cloned().collect()
-    }
-
-    pub fn set_branches(&mut self, mut names: Vec<String>) {
-        self.more_branches = names.split_off(names.len().min(1));
-        self.branch = names.pop();
     }
 
     pub fn set_authors(&mut self, mut names: Vec<String>) {

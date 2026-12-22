@@ -1801,6 +1801,16 @@
    ]
   },
   {
+   "abbrev": "soutc",
+   "description": "System.out::println",
+   "body": "System.out::println",
+   "id": "java.soutc",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
    "abbrev": "souf",
    "description": "System.out.printf",
    "body": "System.out.printf(\"$END$\");",
@@ -1815,6 +1825,16 @@
    "description": "System.err.println",
    "body": "System.err.println($END$);",
    "id": "java.serr",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
+   "abbrev": "serrc",
+   "description": "System.err::println",
+   "body": "System.err::println",
+   "id": "java.serrc",
    "group": "Java",
    "contexts": [
     "java"
@@ -1886,10 +1906,30 @@
    ]
   },
   {
+   "abbrev": "St",
+   "description": "String",
+   "body": "String $END$",
+   "id": "java.St",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
    "abbrev": "psf",
    "description": "public static final",
    "body": "public static final $END$",
    "id": "java.psf",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
+   "abbrev": "psfi",
+   "description": "public static final int",
+   "body": "public static final int $END$",
+   "id": "java.psfi",
    "group": "Java",
    "contexts": [
     "java"
@@ -1910,6 +1950,16 @@
    "description": "private static final",
    "body": "private static final $END$",
    "id": "java.prsf",
+   "group": "Java",
+   "contexts": [
+    "java"
+   ]
+  },
+  {
+   "abbrev": "else-if",
+   "description": "Add else-if branch",
+   "body": "else if ($CONDITION$) {\n\t$END$\n}",
+   "id": "java.else-if",
    "group": "Java",
    "contexts": [
     "java"
@@ -1982,6 +2032,36 @@
    ]
   },
   {
+   "abbrev": "psvma",
+   "description": "main(args) function",
+   "body": "fun main(args: Array<String>) {\n\t$END$\n}",
+   "id": "kt.psvma",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "maino",
+   "description": "main(args) function",
+   "body": "@JvmStatic\nfun main(args: Array<String>) {\n\t$END$\n}",
+   "id": "kt.maino",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "psvmo",
+   "description": "main(args) function",
+   "body": "@JvmStatic\nfun main(args: Array<String>) {\n\t$END$\n}",
+   "id": "kt.psvmo",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
    "abbrev": "fun",
    "description": "Function",
    "body": "fun $NAME$($PARAMS$) {\n\t$END$\n}",
@@ -1992,10 +2072,169 @@
    ]
   },
   {
+   "abbrev": "void",
+   "description": "Function returning nothing",
+   "body": "fun $NAME$($PARAMS$) {\n\t$END$\n}",
+   "id": "kt.void",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "fun0",
+   "description": "Function with no parameters",
+   "body": "fun $NAME$(): $RETURN$ {\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "NAME"
+    },
+    {
+     "name": "RETURN",
+     "defaultValue": "\"Unit\""
+    }
+   ],
+   "id": "kt.fun0",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
    "abbrev": "fun1",
    "description": "Function with return type",
    "body": "fun $NAME$($PARAMS$): $RET$ {\n\t$END$\n}",
    "id": "kt.fun1",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "fun2",
+   "description": "Function with two parameters",
+   "body": "fun $NAME$($PARAM1$: $PARAM1TYPE$, $PARAM2$: $PARAM2TYPE$): $RETURN$ {\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "NAME"
+    },
+    {
+     "name": "PARAM1",
+     "defaultValue": "\"x\""
+    },
+    {
+     "name": "PARAM1TYPE",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "PARAM2",
+     "defaultValue": "\"y\""
+    },
+    {
+     "name": "PARAM2TYPE",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "RETURN",
+     "defaultValue": "\"Unit\""
+    }
+   ],
+   "id": "kt.fun2",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "closure",
+   "description": "Closure (function without name)",
+   "body": "{ $PARAM$ -> $PARAM_COPY$ }",
+   "variables": [
+    {
+     "name": "PARAM",
+     "defaultValue": "\"x\""
+    },
+    {
+     "name": "PARAM_COPY",
+     "expression": "PARAM"
+    }
+   ],
+   "id": "kt.closure",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "exfun",
+   "description": "Extension function",
+   "body": "fun $RECEIVER$.$NAME$($PARAMS$): $RETURN$ {\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "RECEIVER",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"f\""
+    },
+    {
+     "name": "PARAMS"
+    },
+    {
+     "name": "RETURN",
+     "defaultValue": "\"Unit\""
+    }
+   ],
+   "id": "kt.exfun",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "exval",
+   "description": "Extension read-only property",
+   "body": "val $RECEIVER$.$NAME$: $TYPE$\n\tget() {\n\t\t$END$\n\t}",
+   "variables": [
+    {
+     "name": "RECEIVER",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"v\""
+    },
+    {
+     "name": "TYPE",
+     "defaultValue": "\"Any\""
+    }
+   ],
+   "id": "kt.exval",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "exvar",
+   "description": "Extension read-write property",
+   "body": "var $RECEIVER$.$NAME$: $TYPE$\n\tget() {\n\t\t$END$\n\t}\n\tset(value) {\n\t\t\n\t}",
+   "variables": [
+    {
+     "name": "RECEIVER",
+     "defaultValue": "\"Any\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"v\""
+    },
+    {
+     "name": "TYPE",
+     "defaultValue": "\"Any\""
+    }
+   ],
+   "id": "kt.exvar",
    "group": "Kotlin",
    "contexts": [
     "kotlin"
@@ -2105,6 +2344,26 @@
    "description": "Class",
    "body": "class $NAME$ {\n\t$END$\n}",
    "id": "kt.cls",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "interface",
+   "description": "Interface",
+   "body": "interface $NAME$ {\n\t$END$\n}",
+   "id": "kt.interface",
+   "group": "Kotlin",
+   "contexts": [
+    "kotlin"
+   ]
+  },
+  {
+   "abbrev": "singleton",
+   "description": "Singleton",
+   "body": "object $NAME$ {\n\t$END$\n}",
+   "id": "kt.singleton",
    "group": "Kotlin",
    "contexts": [
     "kotlin"
@@ -2695,6 +2954,450 @@
    "group": "Surround",
    "contexts": [
     "java"
+   ]
+  },
+  {
+   "abbrev": "awake",
+   "description": "void Awake()",
+   "body": "void Awake()\n{\n\t$END$\n}",
+   "id": "unity.awake",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "start",
+   "description": "void Start()",
+   "body": "void Start()\n{\n\t$END$\n}",
+   "id": "unity.start",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "update",
+   "description": "void Update()",
+   "body": "void Update()\n{\n\t$END$\n}",
+   "id": "unity.update",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "fixedupdate",
+   "description": "void FixedUpdate()",
+   "body": "void FixedUpdate()\n{\n\t$END$\n}",
+   "id": "unity.fixedupdate",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "lateupdate",
+   "description": "void LateUpdate()",
+   "body": "void LateUpdate()\n{\n\t$END$\n}",
+   "id": "unity.lateupdate",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onenable",
+   "description": "void OnEnable()",
+   "body": "void OnEnable()\n{\n\t$END$\n}",
+   "id": "unity.onenable",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ondisable",
+   "description": "void OnDisable()",
+   "body": "void OnDisable()\n{\n\t$END$\n}",
+   "id": "unity.ondisable",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ondestroy",
+   "description": "void OnDestroy()",
+   "body": "void OnDestroy()\n{\n\t$END$\n}",
+   "id": "unity.ondestroy",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onvalidate",
+   "description": "void OnValidate()",
+   "body": "void OnValidate()\n{\n\t$END$\n}",
+   "id": "unity.onvalidate",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "reset",
+   "description": "void Reset()",
+   "body": "void Reset()\n{\n\t$END$\n}",
+   "id": "unity.reset",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "oncollisionenter",
+   "description": "void OnCollisionEnter(Collision)",
+   "body": "void OnCollisionEnter(Collision $COLLISION$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "COLLISION",
+     "defaultValue": "\"collision\""
+    }
+   ],
+   "id": "unity.oncollisionenter",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "oncollisionexit",
+   "description": "void OnCollisionExit(Collision)",
+   "body": "void OnCollisionExit(Collision $COLLISION$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "COLLISION",
+     "defaultValue": "\"collision\""
+    }
+   ],
+   "id": "unity.oncollisionexit",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "oncollisionstay",
+   "description": "void OnCollisionStay(Collision)",
+   "body": "void OnCollisionStay(Collision $COLLISION$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "COLLISION",
+     "defaultValue": "\"collision\""
+    }
+   ],
+   "id": "unity.oncollisionstay",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ontriggerenter",
+   "description": "void OnTriggerEnter(Collider)",
+   "body": "void OnTriggerEnter(Collider $OTHER$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "OTHER",
+     "defaultValue": "\"other\""
+    }
+   ],
+   "id": "unity.ontriggerenter",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ontriggerexit",
+   "description": "void OnTriggerExit(Collider)",
+   "body": "void OnTriggerExit(Collider $OTHER$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "OTHER",
+     "defaultValue": "\"other\""
+    }
+   ],
+   "id": "unity.ontriggerexit",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ontriggerstay",
+   "description": "void OnTriggerStay(Collider)",
+   "body": "void OnTriggerStay(Collider $OTHER$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "OTHER",
+     "defaultValue": "\"other\""
+    }
+   ],
+   "id": "unity.ontriggerstay",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmousedown",
+   "description": "void OnMouseDown()",
+   "body": "void OnMouseDown()\n{\n\t$END$\n}",
+   "id": "unity.onmousedown",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmouseup",
+   "description": "void OnMouseUp()",
+   "body": "void OnMouseUp()\n{\n\t$END$\n}",
+   "id": "unity.onmouseup",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmouseupasbutton",
+   "description": "void OnMouseUpAsButton()",
+   "body": "void OnMouseUpAsButton()\n{\n\t$END$\n}",
+   "id": "unity.onmouseupasbutton",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmouseenter",
+   "description": "void OnMouseEnter()",
+   "body": "void OnMouseEnter()\n{\n\t$END$\n}",
+   "id": "unity.onmouseenter",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmouseexit",
+   "description": "void OnMouseExit()",
+   "body": "void OnMouseExit()\n{\n\t$END$\n}",
+   "id": "unity.onmouseexit",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmouseover",
+   "description": "void OnMouseOver()",
+   "body": "void OnMouseOver()\n{\n\t$END$\n}",
+   "id": "unity.onmouseover",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onmousedrag",
+   "description": "void OnMouseDrag()",
+   "body": "void OnMouseDrag()\n{\n\t$END$\n}",
+   "id": "unity.onmousedrag",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onapplicationfocus",
+   "description": "void OnApplicationFocus(bool)",
+   "body": "void OnApplicationFocus(bool $HAS_FOCUS$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "HAS_FOCUS",
+     "defaultValue": "\"hasFocus\""
+    }
+   ],
+   "id": "unity.onapplicationfocus",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onapplicationpause",
+   "description": "void OnApplicationPause(bool)",
+   "body": "void OnApplicationPause(bool $PAUSE_STATUS$)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "PAUSE_STATUS",
+     "defaultValue": "\"pauseStatus\""
+    }
+   ],
+   "id": "unity.onapplicationpause",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onapplicationquit",
+   "description": "void OnApplicationQuit()",
+   "body": "void OnApplicationQuit()\n{\n\t$END$\n}",
+   "id": "unity.onapplicationquit",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onbecamevisible",
+   "description": "void OnBecameVisible()",
+   "body": "void OnBecameVisible()\n{\n\t$END$\n}",
+   "id": "unity.onbecamevisible",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "onbecameinvisible",
+   "description": "void OnBecameInvisible()",
+   "body": "void OnBecameInvisible()\n{\n\t$END$\n}",
+   "id": "unity.onbecameinvisible",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ondrawgizmos",
+   "description": "void OnDrawGizmos()",
+   "body": "void OnDrawGizmos()\n{\n\t$END$\n}",
+   "id": "unity.ondrawgizmos",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ondrawgizmosselected",
+   "description": "void OnDrawGizmosSelected()",
+   "body": "void OnDrawGizmosSelected()\n{\n\t$END$\n}",
+   "id": "unity.ondrawgizmosselected",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ongui",
+   "description": "void OnGUI()",
+   "body": "void OnGUI()\n{\n\t$END$\n}",
+   "id": "unity.ongui",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "serializefield",
+   "description": "[SerializeField] private …",
+   "body": "[SerializeField] private $TYPE$ $NAME$;$END$",
+   "variables": [
+    {
+     "name": "TYPE",
+     "defaultValue": "\"float\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "unity.serializefield",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "debuglog",
+   "description": "Debug.Log(…)",
+   "body": "Debug.Log(\"$MESSAGE$\");$END$",
+   "variables": [
+    {
+     "name": "MESSAGE",
+     "defaultValue": "\"message\""
+    }
+   ],
+   "id": "unity.debuglog",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "ifnull",
+   "description": "if (… == null)",
+   "body": "if ($VALUE$ == null)\n{\n\t$END$\n}",
+   "variables": [
+    {
+     "name": "VALUE",
+     "defaultValue": "\"target\""
+    }
+   ],
+   "id": "unity.ifnull",
+   "group": "Unity C#",
+   "contexts": [
+    "unity-csharp"
+   ]
+  },
+  {
+   "abbrev": "asmdef",
+   "description": ".asmdef",
+   "body": "{\n  \"name\": \"$NAME$\",\n  \"rootNamespace\": \"\",\n  \"references\": [$END$],\n  \"includePlatforms\": [],\n  \"excludePlatforms\": [],\n  \"allowUnsafeCode\": false,\n  \"overrideReferences\": false,\n  \"precompiledReferences\": [],\n  \"autoReferenced\": true,\n  \"defineConstraints\": [],\n  \"versionDefines\": [],\n  \"noEngineReferences\": false\n}",
+   "variables": [
+    {
+     "name": "NAME",
+     "expression": "fileNameWithoutExtension()",
+     "defaultValue": "\"Assembly\""
+    }
+   ],
+   "id": "unity.json.asmdef",
+   "group": "Unity JSON",
+   "contexts": [
+    "unity-asmdef"
+   ]
+  },
+  {
+   "abbrev": "asmref",
+   "description": ".asmref",
+   "body": "{\n  \"reference\": \"$NAME$\"$END$\n}",
+   "variables": [
+    {
+     "name": "NAME",
+     "expression": "fileNameWithoutExtension()",
+     "defaultValue": "\"Assembly\""
+    }
+   ],
+   "id": "unity.json.asmref",
+   "group": "Unity JSON",
+   "contexts": [
+    "unity-asmref"
    ]
   }
  ],

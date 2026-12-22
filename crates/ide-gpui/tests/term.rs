@@ -895,13 +895,14 @@ fn detached_terminal_keeps_running_shell_scrollback_and_focus(cx: &mut TestAppCo
             rig.cx.update(|_, cx| child.update(cx, |_, window, _| window.remove_window()).unwrap());
         }
         settle(&mut rig);
+        // The Windows console paints its screen again after the resize.
+        wait_text(&mut rig, &view, "before-transfer");
         assert!(rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().is_none()));
         assert!(rig.cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
-        panel.read_with(&rig.cx, |p, cx| {
+        panel.read_with(&rig.cx, |p, _| {
             assert_eq!(p.tab_count(), 1);
             assert_eq!(p.terminal_id(0), original);
             assert_eq!(p.active_view(), Some(&view));
-            assert!(view.read(cx).text().contains("before-transfer"));
         });
     }
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
@@ -1011,4 +1012,85 @@ fn kitty_queries_are_answered_on_the_pty(cx: &mut TestAppContext) {
     s.feed("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
     assert_eq!(*s.sent.borrow(), ["\x1b_Gi=31;OK\x1b\\"]);
     assert!(s.view.read_with(&s.cx, |v, _| v.picture_positions().is_empty()));
+}
+
+#[gpui_kit::test]
+fn the_tab_menu_copies_the_directory_the_shell_is_in(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("sub/a.txt", b"x\n")]);
+    let panel = shown_panel(&mut rig);
+    let shell = view(&rig, &panel);
+    // The report shell integration adds to the prompt.
+    type_line(&mut rig, &shell, r#"cd sub && printf '\033]7;file://h%s\007' "$PWD" && echo in-$((40+2))"#);
+    wait_text(&mut rig, &shell, "in-42");
+    let sub = rig.project().join("sub").canonicalize().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        settle(&mut rig);
+        let at = rig.cx.debug_bounds("term-tab-0").expect("the tab").center();
+        rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+        rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+        rig.cx.run_until_parked();
+        let row = rig.cx.debug_bounds("term-tab-menu-8").expect("Copy Working Directory").center();
+        rig.cx.simulate_click(row, gpui_kit::Modifiers::none());
+        rig.settle(std::time::Duration::from_millis(100));
+        let copied = clipboard(&rig.cx).and_then(|c| std::path::PathBuf::from(c).canonicalize().ok());
+        if copied.as_ref() == Some(&sub) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "copied {copied:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_url_wrapped_onto_the_next_rows_is_one_link(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let sink = opened.clone();
+    s.cx.update(|_, cx| {
+        s.view.update(cx, |v, _| {
+            v.on_link(Rc::new(move |link, _| {
+                if let ide_gpui::links::Link::Url { url, .. } = link {
+                    sink.borrow_mut().push(url);
+                }
+            }))
+        })
+    });
+    let (cols, rows) = s.view.read_with(&s.cx, |v, _| v.size());
+    let url = format!("https://example.com/{}/end", "x".repeat(cols.into()));
+    s.feed(&format!("{url}\r\nhttps://a.b/\r\n"));
+    let row = s.cx.update(|window, _| window.viewport_size().height) / f32::from(rows);
+    for n in 0..3 {
+        let at = gpui_kit::point(gpui_kit::px(12.), row * (n as f32 + 0.5));
+        s.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    }
+    assert_eq!(*opened.borrow(), [url.as_str(), &url, "https://a.b/"]);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_shift_c_copies_and_asks_a_program_with_its_own_selection(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    s.feed("hello world\r\n");
+    s.cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("old".into())));
+    s.cx.simulate_keystrokes("ctrl-shift-c");
+    assert!(s.sent.borrow().is_empty(), "nothing is selected: the shell is not interrupted");
+    let at = gpui_kit::point(gpui_kit::px(12.), gpui_kit::px(4.));
+    for click_count in [1, 2] {
+        s.cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: at,
+            button: gpui_kit::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count,
+            first_mouse: false,
+        });
+    }
+    s.cx.simulate_keystrokes("ctrl-shift-c");
+    let copied = s.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied.as_deref(), Some("hello"));
+    s.cx.simulate_keystrokes("ctrl-shift-v");
+    assert_eq!(*s.sent.borrow(), ["hello"]);
+    s.sent.borrow_mut().clear();
+    s.feed("\x1b[2J\x1b[?1000h\x1b[?1006h");
+    s.cx.simulate_keystrokes("ctrl-shift-c");
+    assert_eq!(s.sent.borrow().last().map(String::as_str), Some("\x03"));
 }

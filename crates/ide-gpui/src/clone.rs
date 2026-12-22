@@ -145,6 +145,8 @@ pub struct CloneDialog {
     derived: String,
     shallow: bool,
     submodules: bool,
+    /// Repository URL names a Subversion repository, checked out instead of cloned.
+    subversion: bool,
     request: Option<RequestId>,
     progress: String,
     error: Option<String>,
@@ -233,6 +235,7 @@ impl CloneDialog {
             derived: String::new(),
             shallow: false,
             submodules,
+            subversion: false,
             request: None,
             progress: String::new(),
             error: None,
@@ -325,11 +328,24 @@ impl CloneDialog {
         cx.notify();
     }
 
+    /// Whether the URL is checked out with Subversion; the forges are Git's.
+    pub fn is_subversion(&self) -> bool {
+        self.subversion && self.tab == 0
+    }
+
+    pub fn set_subversion(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.subversion = on;
+        let hint = crate::locale::text(if on { "Latest revision" } else { "Default branch" });
+        self.branch.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        let url = self.url(cx);
+        self.follow_url(&url, window, cx);
+    }
+
     /// The directory follows the URL until it is edited by hand.
     fn follow_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.dir.read(cx).value().to_string();
         if current.is_empty() || current == self.derived {
-            let name = dir_name(url);
+            let name = if self.is_subversion() { line_dir_name(url) } else { dir_name(url) };
             let next = if name.is_empty() { self.parent.clone() } else { self.parent.join(name) };
             self.derived = next.to_string_lossy().into_owned();
             let value = self.derived.clone();
@@ -416,7 +432,7 @@ impl CloneDialog {
     }
 
     fn problem(&self, cx: &App) -> Option<&'static str> {
-        let depth = self.shallow.then(|| self.depth.read(cx).value().to_string());
+        let depth = (self.shallow && !self.is_subversion()).then(|| self.depth.read(cx).value().to_string());
         clone_problem(&self.url(cx), &self.dir(cx), depth.as_deref())
     }
 
@@ -449,13 +465,20 @@ impl CloneDialog {
         }
         let account = self.clone_account(cx);
         let id = RequestId::next();
-        (self.request, self.error, self.progress) = (Some(id), None, "Cloning\u{2026}".into());
+        let subversion = self.is_subversion();
+        let revision = options.branch.clone();
+        let progress = if subversion { "Checking out\u{2026}" } else { "Cloning\u{2026}" };
+        (self.request, self.error, self.progress) = (Some(id), None, progress.into());
         let (tx, mut lines) = futures::channel::mpsc::unbounded::<String>();
         let target = dest.clone();
-        let task = self.backend.call(cx, move |host, _| async move {
+        let task = self.backend.call(cx, move |host, w| async move {
             let out = Channel::new(move |line: String| {
                 tx.unbounded_send(line).ok();
             });
+            if subversion {
+                return ide_host::ops::svn::svn_checkout(&host, &w, id, url, target, out, revision, None, None, None)
+                    .await;
+            }
             let env = match account {
                 Some((forge, account)) => ide_host::ops::blocking(move || Ok(forge.git_env(&account))).await?,
                 None => Vec::new(),
@@ -644,6 +667,16 @@ impl CloneDialog {
     }
 }
 
+/// The folder for a checkout of `url`: the project's name, not that of its trunk or of the folder of its branches.
+fn line_dir_name(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let project = ["/trunk", "/branches/", "/tags/"].iter().find_map(|line| match line.ends_with('/') {
+        true => url.rfind(line).map(|i| &url[..i]),
+        false => url.strip_suffix(line),
+    });
+    dir_name(project.unwrap_or(url))
+}
+
 /// Every character of `query` in order in `text`.
 fn fuzzy(text: &str, query: &str) -> bool {
     let mut chars = text.chars();
@@ -674,9 +707,20 @@ impl Render for CloneDialog {
                     .when(!busy, |d| d.on_click(cx.listener(move |this, _, window, cx| this.select_tab(i, window, cx))))
             }));
         let label = |text: &'static str| {
-            div().w(px(90.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(text))
+            div().w(px(110.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(text))
         };
         let row = || div().flex().flex_row().items_center().gap_2();
+        let subversion = self.is_subversion();
+        let system = (self.tab == 0).then(|| {
+            row().child(label("Version control:")).child(
+                RadioGroup::horizontal("clone-system")
+                    .child(Radio::new("clone-git").label("Git"))
+                    .child(Radio::new("clone-svn").label("Subversion"))
+                    .selected_index(Some(usize::from(subversion)))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, i: &usize, window, cx| this.set_subversion(*i == 1, window, cx))),
+            )
+        });
         let source = match self.tab.checked_sub(1) {
             Some(i) if i < self.sources.len() => self.render_source(i, cx),
             _ => row()
@@ -690,6 +734,7 @@ impl Render for CloneDialog {
             .flex()
             .flex_col()
             .gap_2()
+            .children(system)
             .child(source)
             .child(
                 row()
@@ -705,10 +750,10 @@ impl Render for CloneDialog {
             )
             .child(
                 row()
-                    .child(label("Branch:"))
+                    .child(label(if subversion { "Revision:" } else { "Branch:" }))
                     .child(div().flex_1().child(Input::new(&self.branch).small().disabled(busy))),
             )
-            .child(
+            .children((!subversion).then(|| {
                 row()
                     .child(
                         Checkbox::new("clone-shallow")
@@ -721,15 +766,15 @@ impl Render for CloneDialog {
                             })),
                     )
                     .child(div().w(px(64.)).child(Input::new(&self.depth).small().disabled(busy || !self.shallow)))
-                    .child(crate::locale::text("commits")),
-            )
-            .child(
+                    .child(crate::locale::text("commits"))
+            }))
+            .children((!subversion).then(|| {
                 Checkbox::new("clone-submodules")
                     .label(crate::locale::text("Clone submodules"))
                     .checked(self.submodules)
                     .disabled(busy)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| this.set_submodules(*on, cx))),
-            )
+                    .on_click(cx.listener(|this, on: &bool, _, cx| this.set_submodules(*on, cx)))
+            }))
             .child(
                 div()
                     .min_h(px(20.))
@@ -776,7 +821,7 @@ impl Render for CloneDialog {
                         Button::new("clone-run")
                             .small()
                             .primary()
-                            .label(crate::locale::text("Clone"))
+                            .label(crate::locale::text(if subversion { "Check Out" } else { "Clone" }))
                             .disabled(busy || problem.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                     ),
@@ -787,7 +832,7 @@ impl Render for CloneDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{clone_problem, dir_name, fuzzy, https_url, is_ssh_access_error};
+    use super::{clone_problem, dir_name, fuzzy, https_url, is_ssh_access_error, line_dir_name};
 
     #[test]
     fn https_addresses_of_ssh_urls_on_hosting_services() {
@@ -812,6 +857,13 @@ mod tests {
         assert_eq!(dir_name("https://h/o/my repo?x=1"), "my-repo");
         assert_eq!(dir_name("/srv/git/.hidden.git"), "hidden");
         assert_eq!(dir_name(""), "");
+    }
+
+    #[test]
+    fn folder_names_of_subversion_urls_are_the_projects() {
+        assert_eq!(line_dir_name("https://svn.example.com/tool/trunk/"), "tool");
+        assert_eq!(line_dir_name("https://svn.example.com/tool/branches/1.x"), "tool");
+        assert_eq!(line_dir_name("svn://example.com/repo/plain"), "plain");
     }
 
     #[test]

@@ -120,18 +120,19 @@ impl DiffTab {
             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                 let t = this.three.as_ref().unwrap();
                 let p = *theme::palette(cx);
-                let (font, size) = theme::code_font();
+                let (font, _) = theme::code_font();
+                let (size, height) = (crate::viewopts::code_size(), crate::viewopts::code_line_height());
                 range
                     .filter_map(|i| Some((i, t.rows.get(i)?)))
                     .map(|(i, row)| {
                         let selected = t.current.map(|k| t.changes[k]) == Some(i);
                         div()
                             .w_full()
-                            .h(px(size + 9.))
+                            .h(height)
                             .flex()
                             .flex_row()
                             .font_family(font.clone())
-                            .text_size(px(size))
+                            .text_size(size)
                             .when(selected, |d| d.bg(p.selected))
                             .children(row.iter().enumerate().map(|(k, line)| {
                                 let color = if k == 1 { p.diff_deleted_stripe } else { p.diff_inserted_stripe };

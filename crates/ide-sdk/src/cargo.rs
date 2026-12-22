@@ -608,7 +608,10 @@ mod tests {
         assert_eq!(names(&plan), ["a"]);
         let unknown = texts(&plan.steps[0], FindingLevel::Unknown);
         assert_eq!(unknown.len(), 1);
-        assert!(unknown[0].contains(&Path::new("/elsewhere/x/Cargo.toml").display().to_string()), "{unknown:?}");
+        assert!(
+            unknown[0].contains(&Path::new("/elsewhere/x").join("Cargo.toml").display().to_string()),
+            "{unknown:?}"
+        );
     }
 
     #[test]

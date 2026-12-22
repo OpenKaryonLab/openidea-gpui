@@ -3,7 +3,7 @@ use super::translate::{
     self, EventTranslator, UsageSnapshot, context_usage_from_attribution, context_usage_from_context_info,
     context_usage_from_snapshot,
 };
-use super::{acp_args, acp_fallback_spec, attach, headless_args};
+use super::{acp_args, acp_fallback_spec, attach, build_prompt_payload, headless_args};
 use crate::config;
 use crate::model::{AgentContextCategory, AgentContextUsage};
 use crate::provider::Driver;
@@ -124,7 +124,17 @@ fn resolves_copilot_home_from_agent_env_or_user_home() {
     );
     if std::env::var_os("COPILOT_HOME").is_none() {
         assert_eq!(super::config_dir(&[], Some(home)), Some(home.join(".copilot")));
+        assert_eq!(
+            super::config_dir(&[("COPILOT_HOME".into(), String::new())], Some(home)),
+            Some(home.join(".copilot"))
+        );
     }
+    assert!(super::config_dir(&[("COPILOT_HOME".into(), String::new())], Some(home)).is_some_and(|d| d.is_absolute()));
+    let user_home = crate::home_dir().unwrap();
+    assert_eq!(
+        super::config_dir(&[("COPILOT_HOME".into(), "~/.copilot-work".into())], Some(home)),
+        Some(user_home.join(".copilot-work"))
+    );
 }
 
 #[test]
@@ -1272,5 +1282,40 @@ fn available_commands_preserves_input_choices() {
     assert_eq!(
         parsed[1].choices,
         vec![crate::AgentCommandChoice { name: "run".into(), description: "Consolidate now".into() }]
+    );
+}
+
+#[test]
+fn native_copilot_passes_the_editor_context_block_as_text() {
+    let (text, attachments, _) = build_prompt_payload(
+        "s",
+        &[
+            json!({"type": "text", "text": "fix it"}),
+            json!({"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>",
+                   "_meta": {"openidea": {"editorContext": true}}}),
+        ],
+    );
+    assert_eq!(text, "fix it\n\n<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>");
+    assert!(attachments.is_empty());
+}
+
+#[test]
+fn native_copilot_forwards_resource_blobs_as_blob_attachments() {
+    let (text, attachments, _) = build_prompt_payload(
+        "s",
+        &[
+            json!({"type": "text", "text": "summarize"}),
+            json!({"type": "resource", "resource": {"uri": "file:///p/my%20spec.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}}),
+        ],
+    );
+    assert_eq!(text, "summarize");
+    assert_eq!(
+        attachments,
+        vec![json!({
+            "type": "blob",
+            "data": "JVBERi0=",
+            "mimeType": "application/pdf",
+            "displayName": "my spec.pdf",
+        })]
     );
 }

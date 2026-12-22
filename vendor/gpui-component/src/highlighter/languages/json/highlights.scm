@@ -2,6 +2,7 @@
 
 (string) @string
 (escape_sequence) @string.escape
+(string (ERROR) @string.escape.invalid)
 
 (number) @number
 
@@ -14,11 +15,8 @@
 
 (null) @constant.builtin
 
-[
-  ","
-  ":"
-  "{"
-  "}"
-  "["
-  "]"
-] @punctuation
+; OpenIDEA: a name each, so the Color Scheme can colour them apart.
+["{" "}"] @punctuation.brace
+["[" "]"] @punctuation.square
+":" @punctuation.colon
+"," @punctuation.comma

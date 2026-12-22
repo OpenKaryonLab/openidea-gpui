@@ -53,9 +53,12 @@ fn program_name(command: &str) -> String {
 }
 
 /// Whether a coverage runner is known for `config` (cheap; the host decides for real): cargo test / run / nextest,
-/// go test, Maven / Gradle tests, package.json test scripts, Node.js programs, Python and Ruby.
+/// go test, dotnet test, Maven / Gradle tests, package.json test scripts, Node.js programs, Python and Ruby.
 pub fn supports(config: &RunConfig) -> bool {
     if config.kind == "xcode-test" {
+        return true;
+    }
+    if ide_coverage::is_php_test(config) {
         return true;
     }
     let args = &config.args;
@@ -67,11 +70,15 @@ pub fn supports(config: &RunConfig) -> bool {
                 || a == "--tests"
         })
     };
+    if ide_coverage::is_php_test(config) {
+        return true;
+    }
     match program_name(&config.command).as_str() {
         "cargo" => {
             args.iter().find(|a| !a.starts_with('+')).is_some_and(|s| matches!(s.as_str(), "test" | "run" | "nextest"))
         }
         "go" => args.first().is_some_and(|a| a == "test"),
+        "dotnet" => config.kind == "dotnet-test" || args.first().is_some_and(|a| a == "test"),
         "mvn" | "mvnw" | "gradle" | "gradlew" => jvm_tests(),
         "npm" | "pnpm" | "yarn" | "bun" | "bundle" | "rake" | "rails" => config.is_test,
         "node" | "npx" | "tsx" | "ts-node" | "ruby" | "rspec" | "jest" | "vitest" | "bunx" => true,
@@ -152,9 +159,16 @@ impl CovNode {
     }
 }
 
+/// The files with local changes that still exist; `None` in a project without version control.
+pub fn changed_files(git: &crate::git::Git) -> Option<HashSet<PathBuf>> {
+    let deleted = |c: &&ide_vcs::FileStatus| c.unstaged.or(c.staged) == Some(ide_vcs::ChangeKind::Deleted);
+    (git.repo == crate::git::RepoState::Repo)
+        .then(|| git.changes.iter().filter(|c| !deleted(c)).map(|c| c.path.0.clone()).collect())
+}
+
 /// The files of a suite as a directory tree relative to `root` (files elsewhere under their absolute folders);
 /// single-child folder chains are compacted and every folder sums its files.
-pub fn tree(files: &[FileCoverage], root: &Path) -> Vec<CovNode> {
+pub fn tree(files: &[FileCoverage], root: &Path, filter: Filter) -> Vec<CovNode> {
     let mut top = CovNode::dir(root.to_path_buf(), String::new());
     for f in files {
         let path = &f.path.0;
@@ -187,7 +201,37 @@ pub fn tree(files: &[FileCoverage], root: &Path) -> Vec<CovNode> {
         });
     }
     top.sum();
-    top.children.into_iter().map(CovNode::compact).collect()
+    let mut nodes = top.children;
+    if filter.hide_covered || filter.modified.is_some() {
+        filter.apply(&mut nodes);
+    }
+    nodes.into_iter().map(CovNode::compact).collect()
+}
+
+/// What the tool window leaves out of a suite. Folders keep the sums of all their files.
+#[derive(Clone, Copy, Default)]
+pub struct Filter<'a> {
+    pub hide_covered: bool,
+    /// The files with local changes, when only they are shown.
+    pub modified: Option<&'a HashSet<PathBuf>>,
+}
+
+impl Filter<'_> {
+    fn keeps(&self, file: &CovNode) -> bool {
+        (!self.hide_covered || file.lines.0 < file.lines.1 || file.branches.0 < file.branches.1)
+            && self.modified.is_none_or(|m| m.contains(&file.path))
+    }
+
+    /// Drops the files left out, and the folders left empty.
+    fn apply(&self, nodes: &mut Vec<CovNode>) {
+        nodes.retain_mut(|n| {
+            if !n.dir {
+                return self.keeps(n);
+            }
+            self.apply(&mut n.children);
+            !n.children.is_empty()
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +324,10 @@ pub struct CoveragePanel {
     selected: Option<PathBuf>,
     error: Option<String>,
     covering: Option<(u64, PathBuf, u32)>,
+    hide_covered: bool,
+    only_modified: bool,
+    /// The files with local changes; `None` in a project without version control.
+    changes: Option<HashSet<PathBuf>>,
     _editors: Subscription,
 }
 
@@ -300,6 +348,9 @@ impl CoveragePanel {
             selected: None,
             error: None,
             covering: None,
+            hide_covered: false,
+            only_modified: false,
+            changes: None,
             _editors: sub,
         }
     }
@@ -329,13 +380,14 @@ impl CoveragePanel {
     }
 
     fn root(&self) -> PathBuf {
-        self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default()
+        self.backend.host.project_root(&self.backend.window).unwrap_or_default()
     }
 
     /// The shown suite's tree, sorted.
     pub fn nodes(&self) -> Vec<CovNode> {
         let Some(suite) = self.active() else { return Vec::new() };
-        let mut nodes = tree(&suite.data.files, &self.root());
+        let modified = self.changes.as_ref().filter(|_| self.only_modified);
+        let mut nodes = tree(&suite.data.files, &self.root(), Filter { hide_covered: self.hide_covered, modified });
         sort(&mut nodes, self.sort.0, self.sort.1);
         nodes
     }
@@ -351,6 +403,37 @@ impl CoveragePanel {
             }
         };
         rows(&nodes, expanded)
+    }
+
+    pub fn toggle_hide_covered(&mut self, cx: &mut Context<Self>) {
+        self.hide_covered = !self.hide_covered;
+        cx.notify();
+    }
+
+    pub fn toggle_only_modified(&mut self, cx: &mut Context<Self>) {
+        self.only_modified = !self.only_modified;
+        cx.notify();
+    }
+
+    /// Show Only Modified Files follows these ([`changed_files`]).
+    pub fn set_changes(&mut self, changes: Option<HashSet<PathBuf>>, cx: &mut Context<Self>) {
+        if changes != self.changes {
+            self.changes = changes;
+            cx.notify();
+        }
+    }
+
+    /// Why no file of the suite is shown.
+    fn empty_text(&self) -> &'static str {
+        let files = self.active().map_or(&[][..], |s| &s.data.files);
+        match self.changes.as_ref().filter(|_| self.only_modified) {
+            _ if files.is_empty() => "The report covers no files",
+            Some(m) if self.hide_covered && files.iter().any(|f| m.contains(&f.path.0)) => {
+                "All modified files are fully covered"
+            }
+            Some(_) => "No modified files in the report",
+            None => "All files are fully covered",
+        }
     }
 
     /// A new suite, shown at once; its files' stripes go to the open editors.
@@ -810,7 +893,7 @@ impl Render for CoveragePanel {
                     .into_any_element()
             })
             .collect();
-        let has_suite = self.active.is_some();
+        let (has_suite, has_vcs) = (self.active.is_some(), self.changes.is_some());
         let (eye, eye_tip) = if self.visible { ("hide", "Hide Coverage") } else { ("eye", "Show Coverage") };
         let toolbar = div()
             .flex()
@@ -842,6 +925,22 @@ impl Render for CoveragePanel {
                             let visible = this.visible;
                             this.set_visible(!visible, cx)
                         }))
+                    }),
+            )
+            .child(
+                tool_button("coverage-hide-covered", "filter", "Hide Fully Covered Files", &p, cx)
+                    .debug_selector(|| "coverage-hide-covered".into())
+                    .when(self.hide_covered, |d| d.bg(p.tab_selected))
+                    .when(!has_suite, |d| d.opacity(0.4).cursor_default())
+                    .when(has_suite, |d| d.on_click(cx.listener(|this, _, _, cx| this.toggle_hide_covered(cx)))),
+            )
+            .child(
+                tool_button("coverage-only-modified", "changelist", "Show Only Modified Files", &p, cx)
+                    .debug_selector(|| "coverage-only-modified".into())
+                    .when(self.only_modified && has_vcs, |d| d.bg(p.tab_selected))
+                    .when(!has_suite || !has_vcs, |d| d.opacity(0.4).cursor_default())
+                    .when(has_suite && has_vcs, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| this.toggle_only_modified(cx)))
                     }),
             );
         let body = match self.active() {
@@ -879,7 +978,7 @@ impl Render for CoveragePanel {
                     .child(measure)
                     .child(self.header(branches, &p, cx))
                     .when(rows.is_empty(), |d| {
-                        d.child(div().p_2().text_color(p.fg_muted).child("The report covers no files"))
+                        d.child(div().p_2().text_color(p.fg_muted).child(crate::locale::text(self.empty_text())))
                     })
                     .child(div().id("coverage-rows").flex_1().min_h_0().overflow_y_scroll().children(drawn))
                     .into_any_element()
@@ -1020,6 +1119,10 @@ mod tests {
     #[test]
     fn coverage_runs_tests_of_known_runners() {
         assert!(supports(&config("/p/gradlew", &["test"])));
+        let php = |kind: &str, command: &str, args: &[&str]| RunConfig { kind: kind.into(), ..config(command, args) };
+        assert!(supports(&php("phpunit", "/p/vendor/bin/phpunit", &["tests"])));
+        assert!(supports(&php("phpunit", "php", &["/p/vendor/bin/pest"])));
+        assert!(!supports(&php("php", "php", &["index.php"])));
         assert!(supports(&config("gradle", &[":app:test", "--tests", "x"])));
         assert!(!supports(&config("gradle", &["build"])));
         assert!(supports(&config("cargo", &["+nightly", "test"])));
@@ -1028,6 +1131,12 @@ mod tests {
         assert!(supports(&config("python3.12", &["main.py"])));
         assert!(supports(&config("mvnw.cmd", &["verify"])));
         assert!(!supports(&config("make", &["all"])));
+        assert!(supports(&config("dotnet", &["test", "a.csproj"])));
+        assert!(!supports(&config("dotnet", &["run"])));
+        let phpunit = |command: &str, args: &[&str]| RunConfig { kind: "phpunit".into(), ..config(command, args) };
+        assert!(supports(&phpunit("vendor/bin/pest", &[])));
+        assert!(supports(&phpunit("php", &["vendor/bin/phpunit", "tests/ATest.php"])));
+        assert!(!supports(&phpunit("composer", &["test"])));
     }
 
     #[test]
@@ -1057,7 +1166,7 @@ mod tests {
             file("/p/src/main/java/shop/b/B.java", 1, 4),
             file("/elsewhere/C.java", 0, 2),
         ];
-        let nodes = tree(&files, Path::new("/p"));
+        let nodes = tree(&files, Path::new("/p"), Filter::default());
         assert_eq!(nodes.len(), 2);
         let shop = &nodes[0];
         assert_eq!((shop.name.as_str(), shop.lines), ("src/main/java/shop", (4, 8)));
@@ -1076,6 +1185,19 @@ mod tests {
             shown.iter().map(|r| (r.depth, r.name.as_str())).collect::<Vec<_>>(),
             [(0, "src/main/java/shop"), (1, "A.java"), (1, "b"), (0, "elsewhere")]
         );
+    }
+
+    #[test]
+    fn filters_drop_files_and_empty_folders_but_keep_the_sums() {
+        let files = [file("/p/src/a/x.rs", 1, 2), file("/p/src/b.rs", 3, 3), file("/p/done/d.rs", 4, 4)];
+        let names = |nodes: &[CovNode]| nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        let hidden = tree(&files, Path::new("/p"), Filter { hide_covered: true, modified: None });
+        assert_eq!(names(&hidden), ["src/a"]);
+        let modified = HashSet::from([PathBuf::from("/p/src/b.rs"), PathBuf::from("/p/gone.rs")]);
+        let only = tree(&files, Path::new("/p"), Filter { hide_covered: false, modified: Some(&modified) });
+        assert_eq!(names(&only), ["src"]);
+        assert_eq!((names(&only[0].children), only[0].lines), (vec!["b.rs".to_owned()], (4, 5)));
+        assert!(tree(&files, Path::new("/p"), Filter { hide_covered: true, modified: Some(&modified) }).is_empty());
     }
 
     #[test]

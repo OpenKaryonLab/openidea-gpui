@@ -6,9 +6,10 @@
 
 use crate::recovery::Store;
 use futures::StreamExt as _;
-use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::{App, AppContext as _, Entity, EventEmitter, Global, Task, WeakEntity};
 use ide_core::{DocId, IdeError, IdeEvent, IdeResult};
+use ide_host::remote_link::{LinkEvent, RemoteLink};
 use ide_host::{Host, HostConfig};
 use ide_workspace::DocumentInfo;
 use ide_workspace::recent::RecentProjects;
@@ -247,31 +248,31 @@ fn stamp(path: Option<&std::path::Path>) -> FileStamp {
 
 /// A hand edit of a `settings.toml` (the app's or the project's) reaches the window as `SettingsChanged`;
 /// polled, as no file watch covers the config folder or a gitignored `.openidea/`.
-async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Tagged>) {
+async fn watch_settings(core: Arc<Core>, host: Arc<Host>, label: Arc<str>, tx: UnboundedSender<Tagged>) {
     let stamps = |project: Option<&Arc<ide_host::Project>>| {
         (
-            stamp(core.host.global_settings.file(ide_workspace::SettingsScope::Global)),
+            stamp(host.global_settings.file(ide_workspace::SettingsScope::Global)),
             stamp(project.and_then(|p| p.settings.file(ide_workspace::SettingsScope::Project))),
         )
     };
     let effective = |project: Option<&Arc<ide_host::Project>>| {
-        project.map_or_else(|| core.host.global_settings.effective(), |p| p.settings.effective())
+        project.map_or_else(|| host.global_settings.effective(), |p| p.settings.effective())
     };
-    let mut seen = stamps(core.host.project(&label).ok().as_ref());
-    let mut last = effective(core.host.project(&label).ok().as_ref());
+    let mut seen = stamps(host.project(&label).ok().as_ref());
+    let mut last = effective(host.project(&label).ok().as_ref());
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if !core.labels.lock().is_ok_and(|l| l.contains(&label)) {
             return;
         }
-        let project = core.host.project(&label).ok();
+        let project = host.project(&label).ok();
         let now = stamps(project.as_ref());
         if now == seen {
             continue;
         }
         seen = now;
         let files = [
-            core.host.global_settings.file(ide_workspace::SettingsScope::Global),
+            host.global_settings.file(ide_workspace::SettingsScope::Global),
             project.as_ref().and_then(|p| p.settings.file(ide_workspace::SettingsScope::Project)),
         ];
         // A half-saved or mistyped file keeps the settings in force until the next save.
@@ -279,29 +280,26 @@ async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Ta
             tracing::warn!("{} is empty or invalid, keeping the previous settings", bad.display());
             continue;
         }
-        core.host.global_settings.reload();
+        host.global_settings.reload();
         let after = match &project {
             Some(p) => {
                 let effective = p.settings.reload();
                 p.documents.set_file_defaults(ide_workspace::FileDefaults::from_settings(&effective, Some(&p.root)));
                 effective
             }
-            None => core.host.global_settings.effective(),
+            None => host.global_settings.effective(),
         };
         if after == last {
             continue;
         }
-        let servers = servers_follow(&last, &after);
-        last = after;
+        let before = std::mem::replace(&mut last, after);
+        ide_host::ops::project::apply_file_edit(&core.host, &label, &before, &last);
         if let Some(p) = project {
-            if servers {
-                p.lsp.reconfigure_soon();
-            }
             let documents = p.clone();
             tokio::task::spawn_blocking(move || documents.documents.reload_properties());
         }
         for key in ["mcpServer", "agents", "terminal", "languages.typescript.watchProblems"] {
-            ide_host::ops::project::apply_setting(&core.host, &label, key);
+            ide_host::ops::project::apply_setting(&host, &label, key);
         }
         tx.unbounded_send((
             label.clone(),
@@ -309,17 +307,6 @@ async fn watch_settings(core: Arc<Core>, label: Arc<str>, tx: UnboundedSender<Ta
         ))
         .ok();
     }
-}
-
-/// Whether a hand edit changed what the language servers are sent as settings: JSON Schema mappings,
-/// Compose file overrides, per-server settings and gopls' Go settings (`ide_host::ops::project::settings_set`
-/// does the same).
-pub fn servers_follow(before: &ide_core::settings::Settings, after: &ide_core::settings::Settings) -> bool {
-    before.json_schemas != after.json_schemas
-        || before.files.schema_overrides != after.files.schema_overrides
-        || before.files.compose_file_overrides != after.files.compose_file_overrides
-        || before.language_servers != after.language_servers
-        || before.languages.go != after.languages.go
 }
 
 /// A settings file that is missing is fine (defaults); an empty or unparsable one is not.
@@ -349,6 +336,7 @@ impl Backend {
         for dir in [&dirs.config, &dirs.data] {
             std::fs::create_dir_all(dir)?;
         }
+        ide_host::set_language_server_log_dir(dirs.data.join("logs").join("lsp"));
         ide_sdk::java::add_jdk_root(&ide_tools::jdk::jdks_dir(&dirs.data));
         let languages = Arc::new(ide_language::LanguageRegistry::load(Some(&dirs.config.join("languages")))?);
         let (tx, mut rx) = unbounded::<Tagged>();
@@ -370,7 +358,8 @@ impl Backend {
                 runtime: runtime.handle().clone(),
                 project_environment: false,
             })
-            .with_home_dir(dirs.home.clone()),
+            .with_home_dir(dirs.home.clone())
+            .with_subversion(true),
         );
         // Agent automations and session schedules fire while the app runs. The app has no headless
         // `--scheduler` worker, so the login-service file stays in its data folder instead of the OS's.
@@ -396,7 +385,7 @@ impl Backend {
         });
         let routes: Rc<RefCell<HashMap<Arc<str>, WeakEntity<Events>>>> = Rc::default();
         let router = routes.clone();
-        cx.spawn(async move |cx| {
+        let mut routing = Some(cx.spawn(async move |cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
                 while let Ok(next) = rx.try_recv() {
@@ -421,10 +410,11 @@ impl Backend {
                     }
                 }
             }
-        })
-        .detach();
+        }));
         let on_quit = core.clone();
         cx.on_app_quit(move |_| {
+            // The host's threads still send while they stop; the app those events were for may be gone by then.
+            routing.take();
             let core = on_quit.clone();
             async move {
                 if !core.quitting() {
@@ -450,9 +440,96 @@ impl Backend {
     pub fn for_window(cx: &mut App) -> Backend {
         let shared = cx.global::<Shared>();
         let label: Arc<str> = format!("w{}", shared.next.replace(shared.next.get() + 1)).into();
-        let (recent, dirs, core, tx, routes, store) = (
+        let (host, dirs) = (shared.core.host.clone(), shared.dirs.clone());
+        Self::register(label, host, dirs, cx)
+    }
+
+    /// A handle for a new window whose project is the remote one at `location` (a key of
+    /// `TrustStore::remote_decision`). Its host sends the commands to the project's server once the
+    /// link is attached; what the connection itself does arrives through the receiver.
+    pub fn for_remote_window(location: &str, cx: &mut App) -> IdeResult<(Backend, UnboundedReceiver<LinkEvent>)> {
+        let shared = cx.global::<Shared>();
+        let label: Arc<str> = format!("w{}", shared.next.replace(shared.next.get() + 1)).into();
+        let (local, runtime) = (shared.core.host.clone(), shared.core.runtime.handle().clone());
+        let sink_for = {
+            let tx = shared.tx.clone();
+            move |label: &str| -> ide_core::SharedSink {
+                let (tx, label): (_, Arc<str>) = (tx.clone(), label.into());
+                Arc::new(move |event| {
+                    tx.unbounded_send((label.clone(), BackendEvent::Ide(event))).ok();
+                })
+            }
+        };
+        let (notices, events) = unbounded();
+        let authorize = {
+            let (trust, location) = (local.trust.clone(), location.to_owned());
+            Box::new(move || crate::remote::check_trust(&trust, &location))
+        };
+        let link = RemoteLink::new(runtime.clone(), authorize, sink_for(&label), move |event| {
+            notices.unbounded_send(event).ok();
+        });
+        let mut dirs = shared.dirs.clone();
+        let _guard = runtime.enter();
+        let mut host = Host::new(HostConfig {
+            config_dir: dirs.config.clone(),
+            data_dir: dirs.data.clone(),
+            local_data_dir: dirs.data.clone(),
+            languages: local.languages.clone(),
+            syntax: local.syntax.clone(),
+            sink_for: Box::new(sink_for),
+            owner: |w| w,
+            runtime: runtime.clone(),
+            project_environment: false,
+        })
+        .with_home_dir(dirs.home.clone())
+        .with_remote_link(link);
+        // One decision and one set of SSH connections per machine.
+        host.trust = local.trust.clone();
+        host.ssh = local.ssh.clone();
+        // A folder here may have the same path: what a window remembers of its project stays apart.
+        dirs.data = dirs.data.join("remote-projects").join(&blake3::hash(location.as_bytes()).to_hex()[..16]);
+        std::fs::create_dir_all(&dirs.data)?;
+        Ok((Self::register(label, Arc::new(host), dirs, cx), events))
+    }
+
+    /// Whether the window's project is on another machine: its paths mean nothing to this one.
+    pub fn is_remote(&self) -> bool {
+        self.host.remote_link().is_some()
+    }
+
+    /// What `path` is on the project's machine, `None` when nothing is there. Answers at once for a
+    /// local project; a remote one takes a round trip, so ask for a user's action, not in a render.
+    pub fn entry_kind(&self, path: &Path) -> Option<ide_vfs::EntryKind> {
+        if let Some(link) = self.host.remote_link() {
+            let mut call = link.call("fs_entry_kind");
+            call.arg("path", path);
+            return call.wait().ok();
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        Some(if meta.is_dir() { ide_vfs::EntryKind::Dir } else { ide_vfs::EntryKind::File })
+    }
+
+    pub fn exists(&self, path: &Path) -> bool {
+        self.entry_kind(path).is_some()
+    }
+
+    pub fn is_file(&self, path: &Path) -> bool {
+        self.entry_kind(path) == Some(ide_vfs::EntryKind::File)
+    }
+
+    pub fn is_dir(&self, path: &Path) -> bool {
+        self.entry_kind(path) == Some(ide_vfs::EntryKind::Dir)
+    }
+
+    /// The folder of what is kept by project path (breakpoints): apart for a remote project.
+    pub fn project_store(&self) -> &Path {
+        if self.is_remote() { &self.dirs.data } else { &self.dirs.config }
+    }
+
+    fn register(label: Arc<str>, host: Arc<Host>, dirs: Dirs, cx: &mut App) -> Backend {
+        let shared = cx.global::<Shared>();
+        let (recent, core, tx, routes, store) = (
             shared.recent.clone(),
-            shared.dirs.clone(),
             shared.core.clone(),
             shared.tx.clone(),
             shared.routes.clone(),
@@ -463,8 +540,12 @@ impl Backend {
         if let Ok(mut labels) = core.labels.lock() {
             labels.insert(label.clone());
         }
-        core.runtime.spawn(watch_settings(core.clone(), label.clone(), tx.clone()));
-        Backend { host: core.host.clone(), recent, dirs, window: label, events, core, store, tx }
+        core.runtime.spawn(watch_settings(core.clone(), host.clone(), label.clone(), tx.clone()));
+        let backend = Backend { host, recent, dirs, window: label, events, core, store, tx };
+        if !backend.is_remote() {
+            backend.apply_recent_limit();
+        }
+        backend
     }
 
     /// The plugin host every window shares; `None` when it could not start.
@@ -478,6 +559,21 @@ impl Backend {
 
     pub fn core(cx: &App) -> Arc<Core> {
         cx.global::<Shared>().core.clone()
+    }
+
+    pub fn recent_projects(cx: &App) -> Arc<RecentProjects> {
+        cx.global::<Shared>().recent.clone()
+    }
+
+    /// Applies Settings › System Settings › Keep recent projects to the list every window shares.
+    pub fn apply_recent_limit(&self) {
+        let limit = ide_host::ops::project::settings_get_global(&self.host).general.recent_projects_limit as usize;
+        let max = if limit == 0 { ide_workspace::recent::MAX_RECENT_PROJECTS } else { limit };
+        if self.recent.max() != max
+            && let Err(e) = self.recent.set_max(max)
+        {
+            tracing::warn!("recent projects: {e}");
+        }
     }
 
     /// The global appearance settings, or `None` before [`Backend::init`].
@@ -530,6 +626,9 @@ impl Backend {
         cx.global::<Shared>().routes.borrow_mut().remove(&self.window);
         if let Ok(mut labels) = self.core.labels.lock() {
             labels.remove(&self.window);
+        }
+        if let Some(link) = self.host.remote_link() {
+            return link.disconnect();
         }
         self.host.close_project_detached(&self.window);
         // The window's servers are gone, so the daemons they started idle: stop ours unless another window still builds.
@@ -603,6 +702,15 @@ pub fn is_gradle(root: &Path) -> bool {
     ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
         .iter()
         .any(|f| root.join(f).is_file())
+}
+
+/// The text of the file `path` on the project's machine. Blocks: for a background thread.
+pub fn read_text(host: &Host, path: &Path) -> IdeResult<String> {
+    let Some(link) = host.remote_link() else { return Ok(std::fs::read_to_string(path)?) };
+    let mut call = link.call("fs_read_text");
+    call.arg("window", ide_host::remote_link::SERVER_WINDOW);
+    call.arg("path", path);
+    call.wait()
 }
 
 /// [`Backend::effective`] for a host call: the settings of `window`'s project, without the proxy password.

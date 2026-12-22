@@ -2,24 +2,12 @@
 
 mod common;
 
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 use ide_gpui::git::{CommitPanel, Git, RepoState};
 use ide_gpui::workspace::ToolId;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-pub fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 pub fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();
@@ -460,6 +448,12 @@ fn the_update_dialog_rebases_and_says_what_it_did(cx: &mut TestAppContext) {
     focus_workspace(&mut rig);
 
     rig.cx.simulate_keystrokes("cmd-t");
+    // The dialog opens once the host has said whether it is wanted.
+    rig.until("the update dialog", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("update-dialog-rebase").is_some()
+    });
     let at = bounds(&mut rig, "update-dialog-rebase").center();
     rig.cx.simulate_click(at, Modifiers::none());
     let at = bounds(&mut rig, "update-dialog-run").center();
@@ -1530,4 +1524,17 @@ fn the_menu_opens_the_selected_files_in_their_application(cx: &mut TestAppContex
     rig.cx.simulate_click(at, Modifiers::default());
     rig.until("the opener", |_| std::fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')));
     assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), dir.join("a.txt").display().to_string());
+}
+
+#[gpui_kit::test]
+fn a_missing_folder_dialog_is_reported_and_a_chosen_folder_is_returned(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let folder = rig.project();
+    let mut answer = |a: Result<Option<Vec<PathBuf>>, &str>| {
+        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.chosen_folder(a, cx)))
+    };
+    assert_eq!(answer(Ok(Some(vec![folder.clone()]))), Some(folder));
+    assert_eq!(answer(Ok(None)), None);
+    assert_eq!(answer(Err("no desktop portal")), None);
+    assert_eq!(notice(&rig).as_deref(), Some("Cannot open the folder dialog: no desktop portal"));
 }

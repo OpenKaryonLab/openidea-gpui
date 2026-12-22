@@ -1,14 +1,12 @@
 use super::*;
 use ide_workspace::dependencies::VersionCache;
-use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn source(dir: &Path, script: &str) -> GoModules {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let go = bin.join("go");
-    std::fs::write(&go, format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&go, format!("#!/bin/sh\n{script}\n"));
     GoModules {
         root: dir.to_owned(),
         env: BTreeMap::from([

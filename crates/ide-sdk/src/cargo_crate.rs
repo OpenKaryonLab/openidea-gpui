@@ -504,6 +504,21 @@ mod tests {
         path
     }
 
+    /// A `cargo` that makes the folder it is given and leaves `manifest` as the workspace's Cargo.toml.
+    fn rewriting_cargo(dir: &Path, manifest: &str) -> PathBuf {
+        fs::write(dir.join("rewritten.toml"), manifest).unwrap();
+        #[cfg(unix)]
+        return fake_cargo(dir, "cp rewritten.toml Cargo.toml");
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-cargo.cmd");
+            let script = "@echo off\r\n:next\r\nif not \"%~2\"==\"\" (\r\nshift\r\ngoto next\r\n)\r\n\
+                mkdir \"%~1\\src\"\r\ncopy /y rewritten.toml Cargo.toml >nul\r\n";
+            fs::write(&path, script).unwrap();
+            path
+        }
+    }
+
     #[test]
     fn names_follow_what_cargo_new_refuses() {
         for bad in ["1x", "-x", "a b", "a.b", "fn", "self", "test", "crate"] {
@@ -601,16 +616,15 @@ mod tests {
             .output()
             .unwrap();
         assert!(!meta.status.success(), "the layout the refusal is for really breaks cargo");
-        assert!(String::from_utf8_lossy(&meta.stderr).contains("crates/foo/src"));
+        assert!(String::from_utf8_lossy(&meta.stderr).replace('\\', "/").contains("crates/foo/src"));
     }
 
     #[test]
     fn a_covering_glob_with_other_changes_is_left_alone() {
         let text = "[workspace]\nmembers = [\"./crates/*\"]\n";
         let dir = workspace(text, &[("crates/a", "a")]);
-        let rewrite =
-            "printf '[workspace]\\nmembers = [\"./crates/*\", \"crates/b\"]\\nresolver = \"2\"\\n' > Cargo.toml";
-        let fake = fake_cargo(dir.path(), rewrite);
+        let rewritten = "[workspace]\nmembers = [\"./crates/*\", \"crates/b\"]\nresolver = \"2\"\n";
+        let fake = rewriting_cargo(dir.path(), rewritten);
         create_of(&fake, dir.path(), &dir.path().join("crates/b"), "b", LIB).unwrap();
         assert!(manifest(dir.path()).contains("resolver"), "{}", manifest(dir.path()));
     }

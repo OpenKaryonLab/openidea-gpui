@@ -72,15 +72,13 @@ mod tests {
     #[cfg(unix)]
     mod process {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
 
         const STARTED: &str = r#"echo '{"event":"server.started","params":{"port":4242}}'"#;
 
         fn server(dir: &Path, script: &str, timeout: Duration) -> ToolServer {
             let path = dir.join("dart");
-            std::fs::write(&path, format!("#!/bin/sh\necho run >> runs\n{script}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&path, format!("#!/bin/sh\necho run >> runs\n{script}"));
             ToolServer::with_executable(dir.to_owned(), &DEVTOOLS, Box::new(move || Some(path.clone())), timeout)
         }
 

@@ -4,6 +4,7 @@ use crate::backend::{Backend, BackendEvent};
 use crate::ctxpop::{self, Row as MenuRow};
 use crate::editor::{AreaEvent, EditorArea};
 use crate::icons;
+use crate::plugins::ui::MenuEntry;
 use crate::prompt::{Choice, Level, Overlay, Prompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -15,7 +16,7 @@ use ide_host::ops;
 use ide_vcs::{ChangeKind, FileStatus};
 use ide_vfs::{EntryKind, FileEntry};
 use ide_workspace::LibraryRoots;
-use ide_workspace::roots::SourceFolder;
+use ide_workspace::roots::{RootKind, SourceFolder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,8 +56,13 @@ pub enum Sort {
 }
 
 mod nesting;
+pub mod panes;
 
 pub mod cmd {
+    /// The first of the plugins' entries.
+    pub const PLUGIN: usize = 1_000_000;
+    /// The built-in pane; the plugins' ones follow.
+    pub const PANE: usize = 900_000;
     pub const NEW_FILE: usize = 0;
     pub const NEW_DIR: usize = 1;
     pub const CUT: usize = 2;
@@ -96,6 +102,16 @@ pub mod cmd {
     pub const SAFE_DELETE: usize = 35;
     pub const ASSOCIATED_APP: usize = 36;
     pub const GIT_HISTORY: usize = 37;
+    pub const GIT_COMPARE: usize = 64;
+    pub const SVN_UPDATE: usize = 65;
+    pub const SVN_IGNORE: usize = 66;
+    pub const SVN_LOCK: usize = 67;
+    pub const SVN_UNLOCK: usize = 68;
+    pub const SVN_PROPERTIES: usize = 69;
+    pub const SVN_LINE: usize = 70;
+    pub const SVN_RELOCATE: usize = 71;
+    pub const SVN_CLEANUP: usize = 72;
+    pub const SVN_MERGE: usize = 73;
     pub const BOOKMARK: usize = 40;
     pub const COMPACT: usize = 41;
     pub const PREVIEW_TAB: usize = 42;
@@ -116,6 +132,15 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
+    pub const INSTALL_DEPENDENCIES: usize = 80;
+    pub const ADD_MAVEN: usize = 81;
+    /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
+    pub const DOTNET: usize = 110;
+    pub const UNMARK: usize = 82;
+    pub const STICKY: usize = 83;
+    pub const OPEN_PROJECT: usize = 84;
+    /// `MARK + i`: the `i`-th entry of [`super::ROLES`].
+    pub const MARK: usize = 90;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -124,7 +149,18 @@ pub mod cmd {
     /// `NEW_TEMPLATE + template * KINDS + kind`: an entry of `newfile::TEMPLATES`.
     pub const NEW_TEMPLATE: usize = 1000;
     pub const KINDS: usize = 16;
+    /// `EXTERNAL_TOOL + i`: the `i`-th tool of `exttools::grouped`.
+    pub const EXTERNAL_TOOL: usize = 100_000;
 }
+
+/// The roles of Mark Directory as, with the label that takes each away.
+const ROLES: [(RootKind, &str, &str); 5] = [
+    (RootKind::Source, "Sources Root", "Unmark as Sources Root"),
+    (RootKind::Test, "Test Sources Root", "Unmark as Test Sources Root"),
+    (RootKind::Resources, "Resources Root", "Unmark as Resources Root"),
+    (RootKind::TestResources, "Test Resources Root", "Unmark as Test Resources Root"),
+    (RootKind::Excluded, "Excluded", "Cancel Exclusion"),
+];
 
 /// The toggles of the options menu, kept in the UI state file under `tree`.
 #[derive(Serialize, Deserialize)]
@@ -143,6 +179,8 @@ struct Options {
     compact: bool,
     nesting: bool,
     nesting_rules: nesting::Rules,
+    /// The plugin and the id of the pane shown instead of the built-in one.
+    pane: Option<(String, String)>,
 }
 
 impl Default for Options {
@@ -161,6 +199,7 @@ impl Default for Options {
             compact: true,
             nesting: false,
             nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
+            pane: None,
         }
     }
 }
@@ -209,26 +248,31 @@ enum Pop {
 }
 
 /// What a drag in the tree carries: the rows being moved.
-struct TreeDrag {
-    paths: Vec<PathBuf>,
+pub(crate) struct TreeDrag {
+    pub paths: Vec<PathBuf>,
     label: String,
 }
 
 impl Render for TreeDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = *theme::palette(cx);
-        div()
-            .px_2()
-            .h(metrics::row())
-            .flex()
-            .items_center()
-            .rounded(metrics::control_radius())
-            .bg(p.popup)
-            .border_1()
-            .border_color(p.border_popup)
-            .text_color(p.fg)
-            .child(self.label.clone())
+        drag_label(&self.label, cx)
     }
+}
+
+/// The label under the pointer while files are dragged.
+pub(crate) fn drag_label(label: &str, cx: &App) -> Div {
+    let p = *theme::palette(cx);
+    div()
+        .px_2()
+        .h(metrics::row())
+        .flex()
+        .items_center()
+        .rounded(metrics::control_radius())
+        .bg(p.popup)
+        .border_1()
+        .border_color(p.border_popup)
+        .text_color(p.fg)
+        .child(label.to_owned())
 }
 
 struct Inline {
@@ -259,14 +303,22 @@ pub enum TreeEvent {
     CompareDirectories(PathBuf, PathBuf),
     CompareFiles(Vec<PathBuf>),
     Terminal(PathBuf),
+    /// Open In › OpenIDEA: the folder opens as a project of its own.
+    OpenProject(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
+    /// An external tool of the settings, by name, on this file or folder.
+    ExternalTool(String, PathBuf),
     /// A `go mod` / `go work` command on this `go.mod` or `go.work`.
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    /// A .NET command on this solution, project or T4 template.
+    Dotnet(crate::dotnetcmds::Command, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
+    /// Install the dependencies of this package manifest.
+    InstallDependencies(PathBuf),
     XcodeContainer {
         path: PathBuf,
         delete_derived_data: bool,
@@ -291,12 +343,78 @@ fn rearrangeable(path: &Path) -> bool {
     matches!(ext, Some("py" | "pyi" | "pyw" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx"))
 }
 
+fn sticky_setting(cx: &App) -> Option<usize> {
+    let appearance = Backend::appearance(cx)?;
+    appearance.tree_sticky_scroll.then(|| usize::from(appearance.tree_sticky_scroll_max_rows.clamp(1, 20)))
+}
+
+/// Whether the folder `name` is a native project of the Flutter, React Native or Capacitor app whose root holds the
+/// files `siblings`.
+fn is_native_folder(name: &str, siblings: &[&str]) -> bool {
+    let has = |file: &str| siblings.contains(&file);
+    let config = |stem: &str, exts: &[&str]| {
+        siblings.iter().any(|s| s.strip_prefix(stem).is_some_and(|ext| exts.contains(&ext)))
+    };
+    let mobile = matches!(name, "android" | "ios");
+    // `.metadata` tells a Flutter app from a plain Dart package.
+    ((mobile || matches!(name, "macos" | "linux" | "windows" | "web")) && has("pubspec.yaml") && has(".metadata"))
+        || (mobile
+            && has("package.json")
+            && (config("metro.config.", &["js", "cjs", "mjs"])
+                || config("capacitor.config.", &["ts", "json", "js", "cjs", "mjs"])))
+}
+
+/// The folders pinned over the top of the list, as row index and top edge: those holding the row under each slot.
+/// `rows` are depth and whether the row is a folder. The last one is pushed up while its contents scroll out.
+fn sticky_rows(rows: &[(usize, bool)], scroll: f32, height: f32, max: usize) -> Vec<(usize, f32)> {
+    let mut pinned: Vec<(usize, f32)> = Vec::new();
+    while pinned.len() < max {
+        let slot = pinned.len();
+        let top = scroll + slot as f32 * height;
+        let probe = (top / height).max(0.) as usize;
+        let Some(&(mut depth, dir)) = rows.get(probe) else { break };
+        let mut chain = Vec::new();
+        // The row itself, partly under the slot already.
+        if dir && probe as f32 * height < top && rows.get(probe + 1).is_some_and(|next| next.0 > depth) {
+            chain.push(probe);
+        }
+        for i in (0..probe).rev() {
+            if depth == 0 {
+                break;
+            }
+            if rows[i].0 < depth {
+                depth = rows[i].0;
+                if rows[i].1 {
+                    chain.push(i);
+                }
+            }
+        }
+        chain.reverse();
+        let Some(&row) = chain.get(slot) else { break };
+        if slot > 0 && chain[slot - 1] != pinned[slot - 1].0 {
+            break;
+        }
+        let end = (row + 1..rows.len()).find(|&i| rows[i].0 <= rows[row].0).unwrap_or(rows.len());
+        let rest = slot as f32 * height;
+        let y = rest.min((end as f32 - 1.) * height - scroll);
+        pinned.push((row, y));
+        if y < rest {
+            break;
+        }
+    }
+    pinned
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitCommand {
     Add,
     Unstage,
     Rollback,
     History,
+    /// Compare with Branch or Revision.
+    Compare,
+    /// An entry of the Subversion submenu, by its `cmd` id.
+    Svn(usize),
     LocalHistory,
     PutLabel,
 }
@@ -384,7 +502,6 @@ fn generated_kind(rel: &str, roots: &[SourceFolder]) -> Option<icons::FolderKind
 /// The icon kind of a project folder from the effective roots: a marked root, a folder inside an
 /// excluded one, a folder holding a build file (module, Maven root), else plain.
 pub fn folder_kind(rel: &str, roots: &[SourceFolder], excluded: bool) -> icons::FolderKind {
-    use ide_workspace::roots::RootKind;
     let inside =
         |root: &str| root.is_empty() || rel == root || rel.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
     if let Some(exact) = roots.iter().find(|r| r.path == rel && !r.path.is_empty()) {
@@ -424,7 +541,6 @@ fn within(rel: &str, dir: &str) -> bool {
 /// `Jvm` inside a Java or Kotlin source or test root, `Python` inside a Python module: which package kind New offers
 /// for the folder `rel` (project-tree/packages.ts `packageKindAt`).
 pub fn package_kind(rel: &str, roots: &[SourceFolder]) -> Option<PackageKind> {
-    use ide_workspace::roots::RootKind;
     let root = roots.iter().filter(|r| within(rel, &r.path)).max_by_key(|r| r.path.len());
     if root.is_some_and(|r| r.kind == RootKind::Excluded) {
         return None;
@@ -583,6 +699,7 @@ pub struct Tree {
     nested_parents: HashSet<PathBuf>,
     folded_files: HashSet<PathBuf>,
     nesting_rules: nesting::Rules,
+    panes: panes::Panes,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -598,6 +715,8 @@ pub struct Tree {
     /// The branch shown beside each repository root.
     pub root_branches: HashMap<PathBuf, crate::git::RootBranch>,
     dirs: HashMap<PathBuf, ChangeKind>,
+    /// The Subversion working copies of the project; the Subversion menu shows in them.
+    svn_roots: Vec<PathBuf>,
     roots: Vec<SourceFolder>,
     extras: Vec<Extra>,
     /// The library roots of the External Libraries node, read when the project opens.
@@ -613,9 +732,12 @@ pub struct Tree {
     focus: FocusHandle,
     overlay: Entity<Overlay>,
     bookmarks: Option<Entity<crate::bookmarks::Bookmarks>>,
+    maven: Option<Entity<crate::maven::MavenPanel>>,
     editors: Entity<EditorArea>,
     backend: Backend,
     scroll: UniformListScrollHandle,
+    /// The most folders kept pinned over the list while it scrolls; `None` with Sticky Folders off.
+    sticky: Option<usize>,
     /// The last rename (`refactor_move_files`), which Undo takes back with the references it updated.
     renamed: Option<Renamed>,
     _subscription: Subscription,
@@ -648,6 +770,18 @@ impl Tree {
             if matches!(event, BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. })) {
                 this.load_roots(cx);
                 this.load_extras(cx);
+                // Which entries are excluded comes with the listings.
+                let shown: Vec<PathBuf> = this
+                    .children
+                    .keys()
+                    .filter(|d| this.root.as_ref().is_some_and(|r| d.starts_with(r)))
+                    .cloned()
+                    .collect();
+                this.load_all(shown, window, cx);
+            }
+            if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
+                this.sticky = sticky_setting(cx);
+                cx.notify();
             }
             if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                 // `go work use` and `go mod tidy`: the module folders and libraries are read again.
@@ -709,6 +843,7 @@ impl Tree {
             compact: o.compact,
             nesting: o.nesting,
             nesting_rules: o.nesting_rules,
+            panes: panes::Panes::new(o.pane),
             nested_parents: HashSet::new(),
             folded_files: HashSet::new(),
             sort: o.sort,
@@ -725,6 +860,7 @@ impl Tree {
             status: HashMap::new(),
             root_branches: HashMap::new(),
             dirs: HashMap::new(),
+            svn_roots: Vec::new(),
             roots: Vec::new(),
             extras: Vec::new(),
             libs: None,
@@ -736,9 +872,11 @@ impl Tree {
             focus: cx.focus_handle(),
             overlay,
             bookmarks: None,
+            maven: None,
             editors,
             backend,
             scroll: UniformListScrollHandle::new(),
+            sticky: sticky_setting(cx),
             renamed: None,
             _subscription: subscription,
             _area: area,
@@ -749,6 +887,7 @@ impl Tree {
         self.children.clear();
         self.folded_files.clear();
         self.expanded.clear();
+        self.panes.forget();
         self.selected = None;
         self.multi.clear();
         self.inline = None;
@@ -772,6 +911,28 @@ impl Tree {
         cx.notify();
     }
 
+    /// The selected folder when the tree has the keyboard and the folder is excluded: a search of the whole
+    /// project would leave it out.
+    pub fn excluded_folder(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        let [path] = self.selection().try_into().ok()?;
+        if !self.focus.contains_focused(window, cx) || !self.rows.iter().any(|r| r.path == path && r.dir) {
+            return None;
+        }
+        let rel = path.strip_prefix(self.root.as_ref()?).ok().map(|_| self.relative(&path))?;
+        let holders = self.roots.iter().filter(|r| within(&rel, &r.path));
+        holders.max_by_key(|r| r.path.len()).is_some_and(|r| r.kind == RootKind::Excluded).then_some(path)
+    }
+
+    /// The archives under External Libraries, as the folders their entries are listed in.
+    pub fn library_archives(&self) -> Vec<PathBuf> {
+        let archives = self.libs.iter().flatten().filter(|(_, dir)| !dir);
+        archives
+            .map(|(path, _)| path)
+            .filter(|p| ide_vfs::is_archive_file(p))
+            .map(|p| ide_vfs::archive_root(p))
+            .collect()
+    }
+
     /// The name and the path (home as `~`) the root row shows.
     pub fn root_label(&self) -> Option<(String, String)> {
         let root = self.root.as_deref()?;
@@ -792,7 +953,7 @@ impl Tree {
     }
 
     pub fn selected(&self) -> Option<&Path> {
-        self.selected.as_deref()
+        self.selected.as_deref().filter(|p| !self.panes.virtuals.contains_key(*p))
     }
 
     pub fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -810,8 +971,14 @@ impl Tree {
         cx.notify();
     }
 
-    /// The selected paths in the order of the rows.
+    /// The selected paths in the order of the rows; a virtual folder has none.
     pub fn selection(&self) -> Vec<PathBuf> {
+        let mut paths = self.selected_rows();
+        paths.retain(|p| !self.panes.virtuals.contains_key(p));
+        paths
+    }
+
+    fn selected_rows(&self) -> Vec<PathBuf> {
         if self.multi.is_empty() {
             return self.selected.iter().cloned().collect();
         }
@@ -847,7 +1014,7 @@ impl Tree {
             self.multi = self.rows[lo..=hi].iter().filter(|r| !r.new).map(|r| r.path.clone()).collect();
             self.selected = Some(path);
         } else if mods.platform || mods.control {
-            let mut all = self.selection();
+            let mut all = self.selected_rows();
             if let Some(at) = all.iter().position(|p| *p == path) {
                 all.remove(at);
             } else {
@@ -861,6 +1028,12 @@ impl Tree {
             self.anchor = Some(path.clone());
             self.selected = Some(path);
         }
+    }
+
+    /// The open folders whose contents are on screen.
+    pub fn open_folders(&self) -> std::collections::BTreeSet<PathBuf> {
+        let open = self.rows.iter().filter(|r| r.dir && self.expanded.contains(&r.path));
+        open.filter(|r| !self.panes.virtuals.contains_key(&r.path)).map(|r| r.path.clone()).collect()
     }
 
     pub fn is_loaded(&self, dir: &Path) -> bool {
@@ -877,6 +1050,12 @@ impl Tree {
 
     fn load(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.load_all(vec![dir], window, cx);
+    }
+
+    /// Reads every folder shown again: the changes made while the connection was down were not reported.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_all(self.children.keys().cloned().collect(), window, cx);
+        self.load_extras(cx);
     }
 
     /// Reads the folders together and rebuilds the rows once.
@@ -962,6 +1141,10 @@ impl Tree {
         Some(label)
     }
 
+    pub fn set_svn_roots(&mut self, roots: Vec<PathBuf>) {
+        self.svn_roots = roots;
+    }
+
     /// Colours the names of the files git reports as changed.
     pub fn set_status(&mut self, changes: &[FileStatus], cx: &mut Context<Self>) {
         let status: HashMap<PathBuf, ChangeKind> =
@@ -998,10 +1181,12 @@ impl Tree {
             let attached = ops::project::project_workspace_members(&host, &w)
                 .map(|members| members.into_iter().map(|m| m.root.into_path_buf()).collect())
                 .unwrap_or_default();
-            let modules =
-                tokio::task::spawn_blocking(move || crate::modules::module_dirs(&root, build.as_ref(), attached))
-                    .await
-                    .unwrap_or_default();
+            let modules = {
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || crate::modules::module_dirs(&host, &root, build.as_ref(), attached))
+            }
+            .await
+            .unwrap_or_default();
             let scratches = ops::fs::fs_scratches_dir(&host).ok().map(|d| d.into_path_buf());
             Ok((modules, scratches))
         });
@@ -1123,6 +1308,11 @@ impl Tree {
     }
 
     fn rebuild(&mut self) {
+        if self.panes.is_active()
+            && let Some(path) = self.reveal.clone()
+        {
+            self.open_groups_above(&path);
+        }
         let mut rows = Vec::new();
         if let Some(root) = self.root.as_ref().filter(|r| self.expanded.contains(*r)) {
             self.walk(root, 1, &mut rows);
@@ -1151,7 +1341,7 @@ impl Tree {
             self.push_libraries(&mut rows);
         }
         self.nested_parents.clear();
-        if self.nesting {
+        if self.nesting && !self.panes.is_active() {
             // Hide folded rows only after walking the actual directory. Reveal can reopen
             // every visual parent even when the directory finished loading asynchronously.
             self.nested_parents.extend(rows.windows(2).filter_map(|pair| {
@@ -1181,6 +1371,8 @@ impl Tree {
             });
         }
         self.rows = rows;
+        self.note_virtuals();
+        self.find_ungrouped();
         if let Some(path) = self.reveal.clone()
             && let Some(i) = self.index_of(&path)
         {
@@ -1205,6 +1397,14 @@ impl Tree {
                 detail: None,
             });
         }
+        if !self.walk_grouped(dir, depth, rows) {
+            self.entry_rows(dir, depth).into_iter().for_each(|row| self.push_entry(row, rows));
+        }
+    }
+
+    /// A row for each entry of `dir` that is shown, in order, without what is below them.
+    fn entry_rows(&self, dir: &Path, depth: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
         let mut entries: Vec<&FileEntry> = self.shown(dir).collect();
         let is_dir = |e: &FileEntry| e.kind == EntryKind::Dir || e.target_kind == Some(EntryKind::Dir);
         let extension = |e: &FileEntry| e.name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
@@ -1216,7 +1416,7 @@ impl Tree {
                 Sort::Modified => b.mtime_ms.total_cmp(&a.mtime_ms),
             })
         });
-        let order = if self.nesting {
+        let order = if self.nesting && !self.panes.is_active() {
             let names = entries.iter().map(|e| (!is_dir(e)).then_some(e.name.as_str())).collect::<Vec<_>>();
             nesting::order(&names, &self.nesting_rules)
         } else {
@@ -1253,9 +1453,15 @@ impl Tree {
                 new: false,
                 detail: None,
             });
-            if is_dir && self.expanded.contains(&path) {
-                self.walk(&path, depth + 1, rows);
-            }
+        }
+        rows
+    }
+
+    fn push_entry(&self, row: Row, rows: &mut Vec<Row>) {
+        let open = (row.dir && self.expanded.contains(&row.path)).then(|| (row.path.clone(), row.depth + 1));
+        rows.push(row);
+        if let Some((path, depth)) = open {
+            self.walk(&path, depth, rows);
         }
     }
 
@@ -1362,7 +1568,9 @@ impl Tree {
     fn toggle(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !self.expanded.remove(&path) {
             self.open_chain(&path);
-            if path == libraries_node() {
+            if self.panes.virtuals.contains_key(&path) {
+                // Its rows are the folder's own.
+            } else if path == libraries_node() {
                 if self.libs.is_none() {
                     self.load_libs(cx);
                 }
@@ -1429,8 +1637,154 @@ impl Tree {
             self.select(path, cx);
             self.peek(cx);
         }
-        self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+        self.show_row(to);
         cx.notify();
+    }
+
+    /// Scrolls to the row when it is out of sight or under the pinned folders.
+    fn show_row(&self, i: usize) {
+        let holders = self.holders(i);
+        let slots = self.sticky.map_or(0, |max| holders.min(max));
+        let (scroll, height) = self.scrolled();
+        if slots > 0 && (i as f32) * height < scroll + slots as f32 * height {
+            self.scroll.scroll_to_item_strict_with_offset(i, ScrollStrategy::Top, slots);
+        } else {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// How many folders above row `i` hold it.
+    fn holders(&self, i: usize) -> usize {
+        let Some(mut depth) = self.rows.get(i).map(|r| r.depth) else { return 0 };
+        let mut found = 0;
+        for row in self.rows[..i].iter().rev() {
+            if depth == 0 {
+                break;
+            }
+            if row.depth < depth {
+                depth = row.depth;
+                found += usize::from(row.dir);
+            }
+        }
+        found
+    }
+
+    /// How far the list is scrolled, and the height of a row.
+    fn scrolled(&self) -> (f32, f32) {
+        (-f32::from(self.scroll.0.borrow().base_handle.offset().y), f32::from(metrics::row()))
+    }
+
+    /// The pinned folders over the list: a click selects the folder and scrolls back to it, the chevron folds it.
+    fn sticky_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let max = self.sticky?;
+        let p = *theme::palette(cx);
+        let (scroll, height) = self.scrolled();
+        let shape: Vec<(usize, bool)> = self.rows.iter().map(|r| (r.depth, r.dir)).collect();
+        let pinned = sticky_rows(&shape, scroll, height, max);
+        let bottom = pinned.last()?.1 + height;
+        // The first ones last: a pushed folder slides under the one that holds it.
+        let rows = pinned.into_iter().enumerate().rev().filter_map(|(slot, (i, y))| {
+            let row = self.rows.get(i)?;
+            let selected = self.is_selected(&row.path);
+            Some(
+                div()
+                    .id(("sticky", i))
+                    .debug_selector(move || format!("tree-sticky-{slot}"))
+                    .absolute()
+                    .top(px(y))
+                    .left_0()
+                    .right_0()
+                    .h(metrics::row())
+                    .px(px(6.))
+                    .bg(p.island)
+                    .child(
+                        div()
+                            .size_full()
+                            .pl(px(4.) + metrics::TREE_INDENT * row.depth as f32)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .rounded(metrics::control_radius())
+                            .when(selected, |d| d.bg(p.selected))
+                            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                            .text_color(if row.dimmed { p.fg_subtle } else { p.fg })
+                            .child(
+                                div()
+                                    .id(("sticky-toggle", i))
+                                    .debug_selector(move || format!("tree-sticky-toggle-{slot}"))
+                                    .size(metrics::ICON)
+                                    .flex_none()
+                                    .child(icons::icon("chevron-down", metrics::ICON, cx))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus, cx);
+                                        this.scroll_to_slot(i, slot);
+                                        this.activate(i, window, cx);
+                                    })),
+                            )
+                            .child(icons::folder_icon(row.kind, metrics::ICON, cx))
+                            .child(div().min_w_0().truncate().child(row.name.clone())),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if this.rows.get(i).is_some_and(|r| !this.is_selected(&r.path)) {
+                                this.click_select(i, Modifiers::none());
+                            }
+                            this.open_menu(Pop::Item(event.position), cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.click_select(i, event.modifiers());
+                        this.scroll_to_slot(i, slot);
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(bottom))
+                .overflow_hidden()
+                .block_mouse_except_scroll()
+                .border_b_1()
+                .border_color(p.border)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// Scrolls the row to the pinned slot at once, so the folders pinned in the next frame are the right ones.
+    fn scroll_to_slot(&self, row: usize, slot: usize) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let y = metrics::row() * row.saturating_sub(slot) as f32;
+        handle.set_offset(point(handle.offset().x, -y.min(handle.max_offset().y)));
+    }
+
+    fn toggle_sticky(&mut self, cx: &mut Context<Self>) {
+        let on = self.sticky.is_none();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let scope = ide_workspace::SettingsScope::Global;
+            ops::project::settings_set(&host, &w, scope, "appearance.treeStickyScroll".into(), on.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Err(e) = result {
+                    this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+                }
+                this.sticky = sticky_setting(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn peek(&self, cx: &mut Context<Self>) {
@@ -1498,6 +1852,8 @@ impl Tree {
 
     /// Opens the selected folder and every folder below it that is already loaded.
     pub fn expand_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.selected_rows().into_iter().filter(|p| self.panes.virtuals.contains_key(p));
+        self.expanded.extend(folders.collect::<Vec<_>>());
         for path in self.selection() {
             let all: Vec<PathBuf> = self.children.keys().filter(|d| d.starts_with(&path)).cloned().collect();
             if self.rows.iter().any(|r| r.path == path && r.dir) {
@@ -1588,6 +1944,9 @@ impl Tree {
         let selected = self.selected.as_ref()?;
         if self.root.as_ref() == Some(selected) {
             return self.root.clone();
+        }
+        if let Some(v) = self.panes.virtuals.get(selected) {
+            return Some(v.dir.clone());
         }
         let row = self.rows.iter().find(|r| &r.path == selected);
         match row {
@@ -1733,7 +2092,7 @@ impl Tree {
         let task = self.backend.call(cx, {
             let (path, dir) = (path.clone(), dir.clone());
             move |host, w| async move {
-                if path.exists() {
+                if ops::fs::fs_entry_kind(&host, path.clone()).await.is_ok() {
                     return Err(ide_core::IdeError::new(
                         ide_core::error::ErrorKind::AlreadyExists,
                         format!("{} already exists", path.display()),
@@ -1743,7 +2102,7 @@ impl Tree {
                     ops::fs::fs_create_file(&host, &w, path.clone())?;
                     return Ok(vec![path]);
                 }
-                ops::fs::fs_create_dir(path.clone())?;
+                ops::fs::fs_create_dir(&host, path.clone())?;
                 let mut made = Vec::new();
                 if package == Some(PackageKind::Python) {
                     for level in path.ancestors().take_while(|p| *p != dir) {
@@ -1813,7 +2172,13 @@ impl Tree {
         let task = self.backend.call(cx, {
             let target_dir = target_dir.clone();
             move |host, w| async move {
-                if let Some((taken, _)) = files.iter().find(|(f, _)| target_dir.join(f).exists()) {
+                let mut taken = None;
+                for (f, _) in &files {
+                    if taken.is_none() && ops::fs::fs_entry_kind(&host, target_dir.join(f)).await.is_ok() {
+                        taken = Some(f);
+                    }
+                }
+                if let Some(taken) = taken {
                     return Err(ide_core::IdeError::new(
                         ide_core::error::ErrorKind::AlreadyExists,
                         format!("{} already exists", target_dir.join(taken).display()),
@@ -1871,6 +2236,7 @@ impl Tree {
     /// The project root and the extra top-level folders cannot be renamed, moved or deleted from the tree.
     fn is_fixed(&self, path: &Path) -> bool {
         self.root.as_deref() == Some(path)
+            || self.panes.virtuals.contains_key(path)
             || self.extras.iter().any(|e| e.path == path)
             || path == libraries_node()
             || self.libs.iter().flatten().any(|(l, _)| path == l)
@@ -1903,6 +2269,10 @@ impl Tree {
         blocked
     }
 
+    pub fn set_maven(&mut self, maven: Entity<crate::maven::MavenPanel>) {
+        self.maven = Some(maven);
+    }
+
     pub fn set_bookmarks(&mut self, bookmarks: Entity<crate::bookmarks::Bookmarks>) {
         self.bookmarks = Some(bookmarks);
     }
@@ -1913,7 +2283,7 @@ impl Tree {
             .selection()
             .into_iter()
             .filter(|p| !self.is_fixed(p))
-            .map(|path| crate::bookmarks::PathBookmark { dir: path.is_dir(), path })
+            .map(|path| crate::bookmarks::PathBookmark { dir: self.backend.is_dir(&path), path })
             .collect();
         store.update(cx, |s, cx| s.toggle_paths(&targets, cx));
     }
@@ -2030,7 +2400,7 @@ impl Tree {
             let open = |cx: &mut Context<Self>| editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
             // A tab typed in since the check stays as it is; a clean one comes back under the new name.
             editors.update(cx, |a, cx| a.forget_under(&from, window, cx));
-            let reopen = was_open && !open(cx) && to.is_file();
+            let reopen = was_open && !open(cx) && this.backend.is_file(&to);
             if reopen {
                 editors.update(cx, |a, cx| a.open(to.clone(), None, window, cx));
             }
@@ -2061,7 +2431,7 @@ impl Tree {
                     Ok(outcome) => {
                         let open = editors.read(cx).tabs().iter().any(|v| v.read(cx).path == to);
                         editors.update(cx, |a, cx| a.forget_under(&to, window, cx));
-                        if open && from.is_file() {
+                        if open && this.backend.is_file(&from) {
                             editors.update(cx, |a, cx| a.open(from.clone(), None, window, cx));
                         }
                         if !outcome.conflicts.is_empty() {
@@ -2092,7 +2462,7 @@ impl Tree {
         }
         let row = self.rows.iter().find(|r| r.path.as_path() == path)?;
         if row.dir {
-            return path.join("__init__.py").is_file().then_some(false);
+            return self.backend.is_file(&path.join("__init__.py")).then_some(false);
         }
         let stem = path.file_name()?.to_str()?.strip_suffix(".py")?;
         let name = !stem.is_empty() && !stem.starts_with(|c: char| c.is_ascii_digit());
@@ -2174,7 +2544,7 @@ impl Tree {
         self.after_with(task, reload.clone(), window, cx, move |this, id, window, cx| {
             let open = |cx: &mut Context<Self>| editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
             editors.update(cx, |a, cx| a.forget_under(&from, window, cx));
-            let reopen = was_open && !open(cx) && to.is_file();
+            let reopen = was_open && !open(cx) && this.backend.is_file(&to);
             if reopen {
                 editors.update(cx, |a, cx| a.open(to.clone(), None, window, cx));
             }
@@ -2249,13 +2619,110 @@ impl Tree {
 }
 
 impl Tree {
+    fn is_native_project(&self, dir: &Path) -> bool {
+        let Some(entries) = dir.parent().and_then(|parent| self.children.get(parent)) else { return false };
+        let is_file = |e: &&FileEntry| e.target_kind.unwrap_or(e.kind) == EntryKind::File;
+        let files: Vec<&str> = entries.iter().filter(is_file).map(|e| e.name.as_str()).collect();
+        dir.file_name().is_some_and(|n| is_native_folder(&n.to_string_lossy(), &files))
+    }
+
+    /// "Mark Directory as" for folders of the project, "Mark File as" for files, which can only be
+    /// excluded; `None` for a mixed selection, the project folder and files of an excluded folder.
+    fn mark_menu(&self, sel: &[PathBuf]) -> Option<MenuRow> {
+        let root = self.root.as_ref()?;
+        let rels: Vec<String> = sel
+            .iter()
+            .map(|p| p.strip_prefix(root).ok().map(|_| self.relative(p)).filter(|rel| !rel.is_empty()))
+            .collect::<Option<_>>()?;
+        let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
+        if rels.is_empty() || (dirs != 0 && dirs != sel.len()) {
+            return None;
+        }
+        let marked = |rel: &str| self.roots.iter().find(|r| r.path == rel);
+        let current: Vec<Option<RootKind>> = rels.iter().map(|rel| marked(rel).map(|r| r.kind)).collect();
+        if dirs == 0 {
+            let inside_excluded = |rel: &String| {
+                let parents = self.roots.iter().filter(|r| r.path != *rel && within(rel, &r.path));
+                parents.max_by_key(|r| r.path.len()).is_some_and(|r| r.kind == RootKind::Excluded)
+            };
+            if rels.iter().any(inside_excluded) {
+                return None;
+            }
+            let row = if current.iter().all(|c| *c == Some(RootKind::Excluded)) {
+                MenuRow::item(cmd::UNMARK, "Cancel Exclusion")
+            } else {
+                MenuRow::item(cmd::MARK + ROLES.len() - 1, "Excluded")
+            };
+            return Some(MenuRow::Sub { label: "Mark File as".into(), rows: vec![row] });
+        }
+        let mut rows: Vec<MenuRow> = ROLES
+            .iter()
+            .enumerate()
+            .filter(|(_, (kind, ..))| !current.contains(&Some(*kind)))
+            .map(|(i, (_, label, _))| MenuRow::item(cmd::MARK + i, *label))
+            .collect();
+        let shared = current[0].filter(|kind| current.iter().all(|c| *c == Some(*kind)));
+        if let Some((kind, _, unmark)) = ROLES.iter().find(|(kind, ..)| Some(*kind) == shared) {
+            // Which build file excluded the folder: what Cancel Exclusion overrides.
+            let from = marked(&rels[0]).and_then(|r| r.detected_from.as_deref());
+            let same = rels.iter().all(|rel| marked(rel).and_then(|r| r.detected_from.as_deref()) == from);
+            if let Some(from) = from.filter(|_| same && *kind == RootKind::Excluded) {
+                rows.push(MenuRow::Sep);
+                rows.push(MenuRow::data(0, crate::locale::message("Excluded by {file}", "file", from)).when(false));
+            }
+            rows.push(MenuRow::item(cmd::UNMARK, *unmark));
+        }
+        Some(MenuRow::Sub { label: "Mark Directory as".into(), rows })
+    }
+
+    /// Stores the role of the folders or files in the project's Project Structure settings.
+    fn mark_as(&mut self, role: Option<RootKind>, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let rels: Vec<String> = paths.iter().map(|p| self.relative(p)).filter(|rel| !rel.is_empty()).collect();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let project = host.project(&w)?;
+            let detected = project.roots().detected;
+            let before = project.settings.effective().project_structure.clone();
+            let after =
+                rels.iter().fold(before.clone(), |ps, rel| ide_workspace::roots::mark(&ps, rel, role, &detected));
+            for (key, old, new) in [
+                ("sourceRoots", before.source_roots, after.source_roots),
+                ("testRoots", before.test_roots, after.test_roots),
+                ("resourceRoots", before.resource_roots, after.resource_roots),
+                ("testResourceRoots", before.test_resource_roots, after.test_resource_roots),
+                ("excluded", before.excluded, after.excluded),
+                ("unmarked", before.unmarked, after.unmarked),
+            ] {
+                if old != new {
+                    let value = serde_json::json!(new).to_string();
+                    let scope = ide_workspace::SettingsScope::Project;
+                    ops::project::settings_set(&host, &w, scope, format!("projectStructure.{key}"), value)?;
+                }
+            }
+            Ok(())
+        });
+        let overlay = self.overlay.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = task.await {
+                overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+            }
+        })
+        .detach();
+    }
+
     fn item_rows(&self, cx: &App) -> Vec<MenuRow> {
         use cmd::*;
         let sel = self.selection();
+        if sel.is_empty() && self.selected.is_some() {
+            let (list, _) = self.plugin_entries(cx);
+            return crate::plugins::ui::rows(&list, PLUGIN);
+        }
         let single = sel.len() == 1;
         let file = single && self.rows.iter().any(|r| Some(&r.path) == sel.first() && !r.dir);
         let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
+        // An archive is compared as the folder it holds.
+        let folders = dirs + sel.iter().filter(|p| ide_vfs::is_archive_file(p) && p.is_file()).count();
         let inside = self.root.is_some();
+        let native = single && dirs == 1 && self.is_native_project(&sel[0]);
         let convert = match sel.as_slice() {
             [one] => self.python_conversion(one),
             _ => None,
@@ -2336,10 +2803,13 @@ impl Tree {
             MenuRow::Sub {
                 label: "Open In".into(),
                 rows: vec![
-                    MenuRow::item(FINDER, "Finder").when(single),
-                    MenuRow::item(ASSOCIATED_APP, "Associated Application").when(file),
+                    MenuRow::item(FINDER, "Finder").when(single && !self.backend.is_remote()),
+                    MenuRow::item(ASSOCIATED_APP, "Associated Application").when(file && !self.backend.is_remote()),
                     MenuRow::item(TERMINAL, "Terminal").when(single),
-                ],
+                ]
+                .into_iter()
+                .chain(native.then(|| MenuRow::data(OPEN_PROJECT, "OpenIDEA")))
+                .collect(),
             },
             MenuRow::Sub {
                 label: "Git".into(),
@@ -2348,18 +2818,39 @@ impl Tree {
                     MenuRow::item(GIT_UNSTAGE, "Unstage"),
                     MenuRow::item(GIT_ROLLBACK, "Rollback\u{2026}"),
                     MenuRow::item(GIT_HISTORY, "Show History").when(single),
+                    MenuRow::item(GIT_COMPARE, "Compare with Branch or Revision\u{2026}"),
                 ],
             }
             .when(inside),
-            MenuRow::item(COMPARE_DIRS, "Compare Directories").when(dirs == 2 && sel.len() == 2),
-            MenuRow::item(COMPARE_FILES, "Compare Files").when(dirs == 0 && matches!(sel.len(), 2 | 3)),
-            MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(dirs == 1 && single),
+            MenuRow::Sub {
+                label: "Subversion".into(),
+                rows: vec![
+                    MenuRow::item(SVN_UPDATE, "Update"),
+                    MenuRow::item(SVN_IGNORE, "Add to svn:ignore\u{2026}"),
+                    MenuRow::item(SVN_LOCK, "Lock\u{2026}").when(dirs == 0),
+                    MenuRow::item(SVN_UNLOCK, "Unlock\u{2026}").when(dirs == 0),
+                    MenuRow::item(SVN_PROPERTIES, "Properties").when(single),
+                    MenuRow::Sep,
+                    MenuRow::item(SVN_LINE, "Create Branch or Tag\u{2026}"),
+                    MenuRow::item(SVN_MERGE, "Merge From\u{2026}"),
+                    MenuRow::item(SVN_RELOCATE, "Relocate\u{2026}"),
+                    MenuRow::item(SVN_CLEANUP, "Cleanup"),
+                ],
+            }
+            .when(!sel.is_empty() && sel.iter().all(|p| self.svn_roots.iter().any(|r| p.starts_with(r)))),
+            MenuRow::item(COMPARE_DIRS, "Compare Directories").when(folders == 2 && sel.len() == 2),
+            MenuRow::item(COMPARE_FILES, "Compare Files")
+                .when(folders < sel.len() && dirs == 0 && matches!(sel.len(), 2 | 3)),
+            MenuRow::item(COMPARE_WITH, "Compare With\u{2026}").when(folders == 1 && single),
             MenuRow::Sub {
                 label: "Local History".into(),
                 rows: vec![MenuRow::item(LOCAL_HISTORY, "Show History"), MenuRow::item(PUT_LABEL, "Put Label\u{2026}")],
             }
             .when(single),
         ];
+        if let Some(mark) = self.mark_menu(&sel) {
+            rows.extend([MenuRow::Sep, mark]);
+        }
         let go_ops = sel.first().filter(|_| file).map_or(&[][..], |p| crate::golang::ModOp::for_file(p));
         let go_work_add = single && !file && self.go_work_candidate(sel.first());
         if !go_ops.is_empty() || go_work_add {
@@ -2372,6 +2863,12 @@ impl Tree {
             }
             go.push(MenuRow::Sep);
             rows.splice(at..at, go);
+        }
+        let addable = |p: &PathBuf| self.maven.as_ref().is_some_and(|m| m.read(cx).addable(p).is_some());
+        if single && sel.first().is_some_and(addable) {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            rows.splice(at..at, [MenuRow::item(ADD_MAVEN, "Add as Maven Project"), MenuRow::Sep]);
         }
         let go_file = file && sel.first().is_some_and(|p| p.extension().is_some_and(|e| e == "go"));
         if go_file {
@@ -2412,6 +2909,21 @@ impl Tree {
                 ],
             );
         }
+        let manifest =
+            sel.first().filter(|_| file).and_then(|p| crate::installdeps::Manifest::of(p, self.root.as_deref()));
+        if let Some(manifest) = manifest {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            rows.splice(at..at, [MenuRow::item(INSTALL_DEPENDENCIES, manifest.title()), MenuRow::Sep]);
+        }
+        let mut dotnet =
+            sel.first().filter(|_| file).map_or_else(Vec::new, |p| crate::dotnetcmds::menu_rows(p, DOTNET));
+        if !dotnet.is_empty() {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            dotnet.push(MenuRow::Sep);
+            rows.splice(at..at, dotnet);
+        }
         let name = sel.first().and_then(|p| p.file_name()?.to_str());
         if file && name.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             let at =
@@ -2438,13 +2950,39 @@ impl Tree {
                 rows.remove(at + 1);
             }
         }
+        rows.extend(self.tool_rows());
+        let (list, open_in) = self.plugin_entries(cx);
+        crate::plugins::ui::extend_file_menu(&mut rows, &list, &open_in, PLUGIN);
         rows
     }
 
-    fn option_rows(&self) -> Vec<MenuRow> {
+    fn external_tools(&self) -> Vec<(String, Vec<String>)> {
+        crate::exttools::grouped(&self.backend.effective().external_tools)
+    }
+
+    /// A submenu for each group of external tools, run on the clicked file or folder.
+    fn tool_rows(&self) -> Vec<MenuRow> {
+        let mut id = cmd::EXTERNAL_TOOL..;
+        let groups = self.external_tools().into_iter().map(|(label, names)| {
+            let rows = names.into_iter().zip(id.by_ref()).map(|(name, id)| MenuRow::data(id, name)).collect();
+            MenuRow::Sub { label, rows }
+        });
+        let groups: Vec<_> = groups.collect();
+        if groups.is_empty() { groups } else { [vec![MenuRow::Sep], groups].concat() }
+    }
+
+    /// What plugins add to the menu of the selection.
+    fn plugin_entries(&self, cx: &App) -> (Vec<MenuEntry>, Vec<MenuEntry>) {
+        let sel = self.selection();
+        let dir = self.rows.iter().any(|r| Some(&r.path) == sel.first() && r.dir);
+        crate::plugins::ui::project_menu(&sel, dir, &self.pane_context(), &self.backend, cx)
+    }
+
+    fn option_rows(&self, cx: &App) -> Vec<MenuRow> {
         use cmd::*;
         let mark = |on: bool| if on { "\u{2713}" } else { "" };
-        vec![
+        let mut rows = self.pane_rows(cx);
+        rows.extend([
             MenuRow::item(AUTOSCROLL, "Always Select Opened File").hint(mark(self.autoscroll)),
             MenuRow::item(FOLDERS_FIRST, "Sort Folders First").hint(mark(self.folders_first)),
             MenuRow::item(SHOW_HIDDEN, "Show Hidden Files").hint(mark(self.show_hidden)),
@@ -2457,19 +2995,21 @@ impl Tree {
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
             MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
             MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
+            MenuRow::item(STICKY, "Sticky Folders").hint(mark(self.sticky.is_some())),
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
             MenuRow::item(SORT_MODIFIED, "Sort by Modification Time").hint(mark(self.sort == Sort::Modified)),
-        ]
+        ]);
+        rows
     }
 
     /// A folder with a `go.mod` inside the project's `go.work` folder that the workspace does not use yet.
     fn go_work_candidate(&self, dir: Option<&PathBuf>) -> bool {
         let (Some(root), Some(dir)) = (self.root.as_ref(), dir) else { return false };
-        let Ok(work) = std::fs::read_to_string(root.join("go.work")) else { return false };
+        let Ok(work) = crate::backend::read_text(&self.backend.host, &root.join("go.work")) else { return false };
         dir.starts_with(root)
-            && dir.join("go.mod").is_file()
+            && self.backend.is_file(&dir.join("go.mod"))
             && !crate::modules::go_work_uses(&work).iter().any(|u| crate::modules::join_clean(root, u) == *dir)
     }
 
@@ -2478,8 +3018,13 @@ impl Tree {
         self.runnable = match (&menu, self.selection().as_slice(), &self.root) {
             (Pop::Item(_), [path], Some(root)) if self.rows.iter().any(|r| &r.path == path && !r.dir) => {
                 let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
-                let big = std::fs::metadata(path).map_or(true, |m| m.len() as usize > crate::targets::MAX_SCAN);
-                let text = if big { String::new() } else { std::fs::read_to_string(path).unwrap_or_default() };
+                let big = !self.backend.is_remote()
+                    && std::fs::metadata(path).map_or(true, |m| m.len() as usize > crate::targets::MAX_SCAN);
+                let text = if big {
+                    String::new()
+                } else {
+                    crate::backend::read_text(&self.backend.host, path).unwrap_or_default()
+                };
                 let found = crate::targets::find_at(path, &rel, &text);
                 let whole = crate::targets::loose_whole(&found, path, crate::targets::is_loose(path));
                 let pick = found
@@ -2507,6 +3052,11 @@ impl Tree {
                         self.native = kotlin.and_then(|mut k| (k.native.len() == 1).then(|| k.native.remove(0)));
                         self.native.as_ref().map(|_| t.clone())
                     }
+                    Some(t) if crate::targets::is_gleam(path) => {
+                        let run = self.runs.as_ref().and_then(|r| r.upgrade());
+                        self.native = run.and_then(|r| crate::targets::gleam_config(&rel, r.read(cx).configs()));
+                        self.native.as_ref().map(|_| t.clone())
+                    }
                     Some(t) if crate::targets::is_native(path) => {
                         let run = self.runs.as_ref().and_then(|r| r.upgrade());
                         let configs = run.as_ref().map(|r| r.read(cx).configs()).unwrap_or_default();
@@ -2529,7 +3079,7 @@ impl Tree {
     fn menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, rows, prefix) = match self.menu.as_ref()? {
             Pop::Item(at) => (*at, self.item_rows(cx), "tree-menu"),
-            Pop::Options(at) => (*at, self.option_rows(), "tree-options"),
+            Pop::Options(at) => (*at, self.option_rows(cx), "tree-options"),
             Pop::New(at) => (*at, self.new_rows_here(), "tree-new"),
         };
         let (pick, close) = (cx.entity(), cx.entity());
@@ -2559,12 +3109,20 @@ impl Tree {
         use cmd::*;
         self.menu = None;
         let paths = self.selection();
+        if command >= PLUGIN {
+            let entries = self.plugin_entries(cx);
+            let about = self.pane_context();
+            return crate::plugins::ui::run_project_entry(&entries, command - PLUGIN, &paths, &about, window, cx);
+        }
+        if command >= PANE {
+            return self.pick_pane(command - PANE, cx);
+        }
         let relative =
             |p: &PathBuf| self.root.as_deref().and_then(|r| p.strip_prefix(r).ok()).map(|r| r.display().to_string());
         let joined = |list: Vec<String>| ClipboardItem::new_string(list.join("\n"));
         match command {
             NEW_FILE | NEW_DIR => self.new_item(command == NEW_DIR, window, cx),
-            NEW_TEMPLATE.. => {
+            NEW_TEMPLATE..EXTERNAL_TOOL => {
                 let n = command - NEW_TEMPLATE;
                 self.new_from_template(n / KINDS, n % KINDS, window, cx)
             }
@@ -2629,9 +3187,10 @@ impl Tree {
             COMPARE_FILES => cx.emit(TreeEvent::CompareFiles(paths)),
             COMPARE_WITH => {
                 let Some(left) = paths.into_iter().next() else { return };
+                let archive = left.is_file();
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
+                    files: archive,
+                    directories: !archive,
                     multiple: false,
                     prompt: Some("Compare".into()),
                 });
@@ -2653,11 +3212,13 @@ impl Tree {
                 let kind = if command == PUT_LABEL { GitCommand::PutLabel } else { GitCommand::LocalHistory };
                 cx.emit(TreeEvent::Git(kind, paths));
             }
-            GIT_ADD | GIT_UNSTAGE | GIT_ROLLBACK | GIT_HISTORY => {
+            SVN_UPDATE..=SVN_MERGE => cx.emit(TreeEvent::Git(GitCommand::Svn(command), paths)),
+            GIT_ADD | GIT_UNSTAGE | GIT_ROLLBACK | GIT_HISTORY | GIT_COMPARE => {
                 let kind = match command {
                     GIT_ADD => GitCommand::Add,
                     GIT_UNSTAGE => GitCommand::Unstage,
                     GIT_HISTORY => GitCommand::History,
+                    GIT_COMPARE => GitCommand::Compare,
                     _ => GitCommand::Rollback,
                 };
                 cx.emit(TreeEvent::Git(kind, paths));
@@ -2695,6 +3256,12 @@ impl Tree {
                     Some(config) if command == RUN => cx.emit(TreeEvent::Run(Box::new(config))),
                     Some(config) => cx.emit(TreeEvent::Debug(Box::new(config))),
                     None => self.overlay.update(cx, |o, cx| o.notify(Level::Info, "Nothing to run in this file", cx)),
+                }
+            }
+            id if id >= EXTERNAL_TOOL => {
+                let tools = self.external_tools().into_iter().flat_map(|(_, names)| names).nth(id - EXTERNAL_TOOL);
+                if let (Some(tool), Some(path)) = (tools, paths.first()) {
+                    cx.emit(TreeEvent::ExternalTool(tool, path.clone()));
                 }
             }
             id if (GO_MODULE..GO_MODULE + 5).contains(&id) => {
@@ -2741,12 +3308,38 @@ impl Tree {
                     cx.emit(TreeEvent::SwiftPackage(operation, path.clone()));
                 }
             }
+            INSTALL_DEPENDENCIES => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::InstallDependencies(path.clone()));
+                }
+            }
+            id if (DOTNET..DOTNET + crate::dotnetcmds::COMMANDS.len()).contains(&id) => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::Dotnet(crate::dotnetcmds::COMMANDS[id - DOTNET], path.clone()));
+                }
+            }
             SYNC_REQUIREMENTS => {
                 if let Some(path) = paths.first() {
                     cx.emit(TreeEvent::SyncRequirements(path.clone()));
                 }
             }
             BOOKMARK => self.toggle_bookmark(cx),
+            ADD_MAVEN => {
+                let Some((maven, path)) = self.maven.clone().zip(paths.first()) else { return };
+                maven.update(cx, |m, cx| {
+                    if let Some(pom) = m.addable(path) {
+                        m.set_linked(&pom, true, cx);
+                    }
+                });
+            }
+            OPEN_PROJECT => {
+                if let Some(dir) = paths.into_iter().next() {
+                    cx.emit(TreeEvent::OpenProject(dir));
+                }
+            }
+            STICKY => self.toggle_sticky(cx),
+            UNMARK => self.mark_as(None, &paths, cx),
+            id if (MARK..MARK + ROLES.len()).contains(&id) => self.mark_as(Some(ROLES[id - MARK].0), &paths, cx),
             MOVE | COPY_TO => self.ask_destination(command == MOVE, window, cx),
             AUTOSCROLL => {
                 let on = !self.autoscroll;
@@ -2831,6 +3424,7 @@ impl Tree {
             compact: self.compact,
             nesting: self.nesting,
             nesting_rules: self.nesting_rules.clone(),
+            pane: self.panes.chosen.clone(),
         };
         crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
@@ -2917,7 +3511,7 @@ impl Tree {
 
     fn row_dir(&self, i: usize) -> Option<PathBuf> {
         let row = self.rows.get(i).filter(|r| !r.new)?;
-        drop_dir(&row.path, row.dir)
+        self.panes.virtuals.get(&row.path).map(|v| v.dir.clone()).or_else(|| drop_dir(&row.path, row.dir))
     }
 
     /// A drop of tree rows on a folder: the Move dialog (Copy with alt) opens for them, as for Cut and Paste.
@@ -2958,7 +3552,7 @@ impl Tree {
         for from in paths {
             let Some(name) = from.file_name().map(|n| n.to_owned()) else { continue };
             let to = dir.join(name);
-            if to.exists() || to.starts_with(&from) {
+            if self.backend.exists(&to) || to.starts_with(&from) {
                 let message = format!("{} already exists", to.display());
                 self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
                 continue;
@@ -3068,6 +3662,7 @@ impl Render for Tree {
         if !self.focus.contains_focused(window, cx) {
             self.query.clear();
         }
+        self.ask_pane(cx);
         let p = *theme::palette(cx);
         let show_root_paths = self.show_root_paths;
         let root = self.root_label().zip(self.root.clone()).map(|((name, path), root)| {
@@ -3232,7 +3827,9 @@ impl Render for Tree {
                                         )
                                     }),
                             )
-                            .child(if row.dir {
+                            .child(if let Some(icon) = this.virtual_icon(&row.path) {
+                                icons::icon(icon, metrics::ICON, cx)
+                            } else if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {
                                 icons::file_icon(&row.name, metrics::ICON, cx)
@@ -3316,6 +3913,11 @@ impl Render for Tree {
         .track_scroll(&self.scroll)
         .px(px(6.))
         .flex_1();
+        let sticky = self.sticky_view(cx);
+        // The list scrolls to a row while it is laid out: the folders pinned over it follow in the next frame.
+        if self.sticky.is_some() && self.scroll.0.borrow().deferred_scroll_to_item.is_some() {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let menu = self.menu_view(cx);
         div()
             .key_context("Tree")
@@ -3372,7 +3974,7 @@ impl Render for Tree {
             .flex_col()
             .children(root)
             .children(query)
-            .child(list)
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(list).children(sticky))
             .children(menu)
     }
 }
@@ -3383,6 +3985,35 @@ mod folder_tests {
     use core::prelude::v1::test;
     use icons::FolderKind;
     use ide_workspace::roots::RootKind;
+
+    #[test]
+    fn sticky_folders_hold_the_top_row_and_slide_out_with_their_contents() {
+        // a/ (b/ (1 2) 3) c/ (4)
+        let rows = [(0, true), (1, true), (2, false), (2, false), (1, false), (0, true), (1, false)];
+        let at = |scroll| sticky_rows(&rows, scroll, 10., 5);
+        assert_eq!(at(0.), [], "nothing is hidden yet");
+        assert_eq!(at(5.), [(0, 0.), (1, 10.)]);
+        assert_eq!(at(10.), [(0, 0.), (1, 10.)]);
+        // The last file of b/ leaves: b/ moves up under a/.
+        assert_eq!(at(25.), [(0, 0.), (1, 5.)]);
+        assert_eq!(at(30.), [(0, 0.)]);
+        // a/ goes the same way, and c/ is not pinned before its own row is.
+        assert_eq!(at(45.), [(0, -5.)]);
+        assert_eq!(at(55.), [(5, 0.)]);
+        assert_eq!(sticky_rows(&rows, 10., 10., 1), [(0, 0.)], "no more than the limit");
+    }
+
+    #[test]
+    fn native_folders_need_the_markers_of_their_app() {
+        let flutter = ["pubspec.yaml", ".metadata"];
+        assert!(is_native_folder("macos", &flutter) && is_native_folder("android", &flutter));
+        assert!(!is_native_folder("lib", &flutter));
+        assert!(!is_native_folder("android", &["pubspec.yaml"]), "a plain Dart package");
+        assert!(is_native_folder("ios", &["package.json", "metro.config.cjs"]));
+        assert!(is_native_folder("ios", &["package.json", "capacitor.config.ts"]));
+        assert!(!is_native_folder("web", &["package.json", "metro.config.js"]));
+        assert!(!is_native_folder("ios", &["package.json"]));
+    }
 
     fn root(path: &str, kind: RootKind, from: Option<&str>) -> SourceFolder {
         SourceFolder { path: path.into(), kind, detected_from: from.map(str::to_owned) }
