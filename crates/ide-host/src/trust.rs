@@ -91,12 +91,13 @@ impl TrustStore {
     /// OpenIDEA process (e.g. desktop revoking trust while `--scheduler` or `--daemon` runs)
     /// take effect immediately before scheduled execution.
     pub fn reload(&self) -> IdeResult<()> {
+        // Held while reading: a decision recorded between the read and the store would be lost to the older file.
+        let mut state = self.state.lock();
         let loaded = match std::fs::read(&self.file) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| IdeError::invalid(e.to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrustDecisions::default()),
             Err(e) => Err(e.into()),
         };
-        let mut state = self.state.lock();
         let res = loaded.as_ref().map(|_| ()).map_err(Clone::clone);
         *state = loaded;
         res
@@ -433,6 +434,34 @@ impl TrustStore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reload_never_brings_back_the_decision_before_the_last_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = super::TrustStore::load(&tmp.path().join("config"), &tmp.path().join("data"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        store.reload().unwrap();
+                    }
+                });
+            }
+            let lost = (0..300)
+                .filter(|i| {
+                    let trusted = i % 2 == 0;
+                    store.decide(&project, trusted, false).unwrap();
+                    (0..20).any(|_| store.trusted(&project).unwrap() != trusted)
+                })
+                .count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "decisions undone by a reload");
+    }
 
     #[test]
     fn remote_project_decisions_are_kept_on_this_machine() {
