@@ -122,7 +122,7 @@ fn interpreter<'a>(program: &str, target: &'a RunTarget) -> Option<&'a str> {
     let pick = |configured: &'a str, default: &'a str| {
         Some(if configured.trim().is_empty() { default } else { configured.trim() })
     };
-    if is_python(&name) {
+    if is_python(name) {
         pick(&target.python, "python3")
     } else if name == "node" {
         pick(&target.node, "node")
