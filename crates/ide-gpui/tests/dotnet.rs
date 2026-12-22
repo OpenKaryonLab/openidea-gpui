@@ -363,3 +363,25 @@ fn the_unit_tests_window_lists_and_runs_tests(cx: &mut TestAppContext) {
         })
     });
 }
+
+/// Run with Profiler builds the project, runs its program under dotnet-trace and opens the profile.
+#[gpui_kit::test]
+#[ignore = "needs dotnet-trace on PATH"]
+fn a_project_is_built_and_profiled(cx: &mut TestAppContext) {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dotnet-profile");
+    let texts = ["Primes.csproj", "Program.cs"].map(|n| (n, std::fs::read(fixture.join(n)).unwrap()));
+    let files: Vec<(&str, &[u8])> = texts.iter().map(|(n, t)| (*n, t.as_slice())).collect();
+    let mut rig = rig_with(cx, &files);
+    rig.trust();
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.run_bar().clone());
+    let run = bar.read_with(&rig.cx, |b, _| b.run().clone());
+    let r = run.clone();
+    rig.until("the configuration", |cx| r.read_with(cx, |r, _| r.configs().iter().any(|c| c.kind == "dotnet")));
+    let config = run.read_with(&rig.cx, |r, _| r.configs().iter().find(|c| c.kind == "dotnet").unwrap().clone());
+    let ws = rig.ws.clone();
+    rig.cx
+        .update(|_, cx| ws.update(cx, |w, cx| ide_gpui::profiler::run(w, config, ide_profiler::ProfileMode::Cpu, cx)));
+    rig.until("the profile", |cx| {
+        ws.read_with(cx, |w, cx| w.editors().read(cx).view_tabs().iter().any(|t| t.title.contains("Primes")))
+    });
+}

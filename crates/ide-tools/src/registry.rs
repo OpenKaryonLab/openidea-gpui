@@ -1487,6 +1487,18 @@ pub static TOOLS: &[ToolSpec] = &[
         homepage: "https://github.com/icsharpcode/ILSpy",
         needs: &[],
     },
+    // Run with Profiler for .NET projects: CPU samples as a speedscope file.
+    ToolSpec {
+        name: "dotnet-trace",
+        display: "dotnet-trace",
+        kind: Cli,
+        commands: &["dotnet-trace"],
+        method: Method::DotnetTool { package: "dotnet-trace", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: Some(("dotnet-trace", &["--version"])),
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
     ToolSpec {
         name: "fsautocomplete",
         display: "FsAutoComplete (F#)",
@@ -1504,9 +1516,15 @@ pub static TOOLS: &[ToolSpec] = &[
 pub const PLUGIN_HOSTS: &[(&str, &str)] =
     &[("lombok", "jdtls"), ("css-modules-kit", "vtsls"), ("typescript-styled-plugin", "vtsls")];
 
-/// Command-line tools the IDE runs on one language's files, listed with that language.
-pub const LANGUAGE_CLIS: &[(&str, &str)] =
-    &[("swiftlint", "Swift"), ("csharpier", "C#"), ("ilspycmd", "C#"), ("t4", "T4 Template")];
+/// Command-line tools the IDE runs on one language's files or programs (dotnet-trace profiles a
+/// .NET program), listed with that language.
+pub const LANGUAGE_CLIS: &[(&str, &str)] = &[
+    ("swiftlint", "Swift"),
+    ("csharpier", "C#"),
+    ("ilspycmd", "C#"),
+    ("dotnet-trace", "C#"),
+    ("t4", "T4 Template"),
+];
 
 pub fn find(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == name)

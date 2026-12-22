@@ -1518,6 +1518,7 @@
   "Run Unit Tests with Coverage": "Запустить модульные тесты с покрытием",
   "Run with Coverage": "Запустить с покрытием",
   "Run with dotnet watch": "Запускать через dotnet watch",
+  "Profiling needs the .NET tool dotnet-trace.": "Для профилирования нужен инструмент .NET dotnet-trace.",
   "Run with Valgrind Memcheck": "Запустить с Valgrind Memcheck",
   "Run/Debug": "Запуск и отладка",
   "Run/Debug Configurations": "Конфигурации запуска и отладки",

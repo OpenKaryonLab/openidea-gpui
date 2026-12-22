@@ -188,6 +188,8 @@ enum OutputWatch {
     Dotnet(futures::channel::mpsc::UnboundedSender<u32>, crate::dotnettests::HostWatch),
 }
 
+type AfterSteps = Box<dyn FnOnce(&mut Run, RunConfig, &mut Context<Run>)>;
+
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
 #[derive(Default)]
 struct Job {
@@ -205,6 +207,8 @@ struct Job {
     android_serial: Option<Rc<Cell<Option<usize>>>>,
     /// The steps end in a debug session of the configuration, not a run.
     debug: bool,
+    /// What the steps end in, instead of a run.
+    then: Option<AfterSteps>,
     started: Option<Started>,
     /// Started by the IDE itself (a CMake project's first configure): its tab does not take over the tool window.
     quiet: bool,
@@ -1742,7 +1746,21 @@ impl Run {
         self.start_job(config, Job { debug: true, done: Some(done), ..Job::default() }, cx);
     }
 
+    /// Runs the before launch steps of `config`, then `then` instead of the configuration itself.
+    pub fn after_steps(
+        &mut self,
+        config: RunConfig,
+        then: impl FnOnce(&mut Run, RunConfig, &mut Context<Run>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_job(config, Job { then: Some(Box::new(then)), ..Job::default() }, cx);
+    }
+
     fn proceed(&mut self, config: RunConfig, mut job: Job, cx: &mut Context<Self>) {
+        if let Some(then) = job.then.take() {
+            then(self, config, cx);
+            return job.finish(self, true, cx);
+        }
         if job.debug {
             // The steps have run: the session starts without running them again.
             let rundir = job.rundir.take();
