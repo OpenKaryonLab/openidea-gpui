@@ -622,6 +622,17 @@ pub struct AgentFormOption {
     pub description: String,
 }
 
+/// What an [`AgentEntry::Tool`] call that compacted the conversation reported.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentCompaction {
+    /// Tokens in the context before and after, when the agent reported them.
+    pub pre_tokens: Option<u32>,
+    pub post_tokens: Option<u32>,
+    /// It was cancelled or cut off (the call's status is `Failed`), rather than failing itself.
+    pub stopped: bool,
+}
+
 /// One item of a task's conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -687,8 +698,10 @@ pub enum AgentEntry {
         /// The command an `execute` call runs, from its structured input; `None` when the agent gave none.
         #[serde(default)]
         command: Option<String>,
+        /// Set on the call that stands for a compaction of the conversation.
         #[serde(default)]
         #[specta(optional)]
+        compaction: Option<Box<AgentCompaction>>,
     },
     Plan {
         items: Vec<AgentPlanItem>,

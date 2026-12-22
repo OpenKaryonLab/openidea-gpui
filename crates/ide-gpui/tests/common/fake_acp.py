@@ -433,9 +433,17 @@ def prompt(message):
         reply_to(session, text)
     elif word == "form":
         form(session)
+    elif word == "compact":
+        meta = {"openidea": {"compaction": {"preTokens": 120000, "postTokens": 32000}}}
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "k1", "title": "Compact conversation",
+                         "kind": "other", "status": "in_progress", "_meta": {"openidea": {"compaction": {}}}})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "k1", "status": "completed", "_meta": meta})
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "k2", "title": "Compact conversation",
+                         "kind": "other", "status": "in_progress", "_meta": {"openidea": {"compaction": {}}}})
         update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "k2", "status": "failed",
                          "content": [{"type": "content", "content": {"type": "text", "text": "No quota"}}],
+                         "_meta": {"openidea": {"compaction": {}}}})
+        say(session, "Compacted.")
     elif word == "background":
         background["bg1"] = {"task_id": "bg1", "task_type": "local_bash", "description": "npm run watch"}
         if rest == "two":

@@ -1262,8 +1262,12 @@ impl CodexShim {
             }
             t.completed = Some(id.to_owned());
             let error = t.error.take();
+            // A failed compaction's item never completes: the turn says how it ended.
             let status = turn.get("status").and_then(Value::as_str);
             let why = turn.get("error").filter(|e| !e.is_null()).or(error.as_ref());
+            let compactions = t.items.values().filter(|i| i["type"] == "contextCompaction");
+            for id in compactions.filter_map(|i| i["id"].as_str()) {
+                self.emit(thread, translate::compaction_end(id, status, why));
             }
             t.items.clear();
             t.last_chunk = None;

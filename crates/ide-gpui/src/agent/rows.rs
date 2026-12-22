@@ -1,10 +1,12 @@
 //! Rows of the conversation with a shape of their own (`toolEntries.tsx`): an agent's plan, folded to its headline, a
+//! compaction of the conversation, and the context menu of a file a row names.
 
 use super::{AgentPanel, AgentPanelEvent, timeline};
 use crate::theme::{self, metrics};
 use crate::{ctxpop, locale};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use ide_agent::{AgentCompaction, AgentPlanItem, AgentToolStatus};
 use std::path::PathBuf;
 
 /// `Plan 1/3`, and what the plan works toward, or else the step it is at.
@@ -19,6 +21,28 @@ pub fn plan_headline(items: &[AgentPlanItem], explanation: Option<&str>) -> (Str
         .map(|i| i.content.as_str());
     (label, explanation.or(current).map(str::to_owned))
 }
+
+/// How a compaction reads: its title, and the tokens before and after once it completed.
+pub fn compaction_text(status: AgentToolStatus, compaction: &AgentCompaction) -> (&'static str, Option<String>) {
+    let title = match status {
+        AgentToolStatus::Pending | AgentToolStatus::Running => "Compacting conversation\u{2026}",
+        AgentToolStatus::Completed => "Conversation compacted",
+        AgentToolStatus::Failed if compaction.stopped => "Compaction stopped",
+        AgentToolStatus::Failed => "Compaction failed",
+    };
+    let tokens = match (compaction.pre_tokens, compaction.post_tokens) {
+        (Some(before), Some(after)) if status == AgentToolStatus::Completed => Some(locale::messages(
+            "{before} \u{2192} {after} tokens",
+            &[("before", &super::status::tokens(before)), ("after", &super::status::tokens(after))],
+        )),
+        _ => None,
+    };
+    (title, tokens)
+}
+
+const OPEN: usize = 0;
+const REVEAL: usize = 1;
+const COPY_PATH: usize = 2;
 
 impl AgentPanel {
     /// A plan: one line with its progress, opened to show the goal and every step.
@@ -76,6 +100,63 @@ impl AgentPanel {
                     div().pl_4().text_color(color).child(format!("{mark} {}", i.content))
                 }))
             })
+            .into_any_element()
+    }
+
+    /// A compaction of the conversation: how it stands, what it freed and how long it took; why it failed when opened.
+    pub(super) fn compaction_row(
+        &self,
+        index: usize,
+        status: AgentToolStatus,
+        compaction: &AgentCompaction,
+        took: Option<f64>,
+        output: Option<&str>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *theme::palette(cx);
+        let (title, tokens) = compaction_text(status, compaction);
+        let icon = match status {
+            AgentToolStatus::Pending | AgentToolStatus::Running => "layers",
+            AgentToolStatus::Completed => "check",
+            AgentToolStatus::Failed if compaction.stopped => "minus",
+            AgentToolStatus::Failed => "error",
+        };
+        let selector = format!("agent-compaction-{index}");
+        let details = output.filter(|o| !o.trim().is_empty()).map(str::to_owned);
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .text_size(metrics::fs_small())
+            .child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .text_color(p.fg_secondary)
+                    .child(crate::icons::icon(icon, px(12.), cx))
+                    .child(div().min_w_0().truncate().child(locale::text(title)))
+                    .children(tokens.map(|t| div().flex_none().text_color(p.fg_muted).child(t)))
+                    .children(
+                        took.filter(|ms| *ms >= 1000.)
+                            .map(|ms| div().flex_none().text_color(p.fg_muted).child(timeline::elapsed(ms))),
+                    )
+                    .when(details.is_some(), |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(p.hover))
+                            .child(crate::icons::icon(
+                                if expanded { "chevron-down" } else { "chevron-right" },
+                                px(12.),
+                                cx,
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(index, cx)))
+                    }),
+            )
+            .children(details.filter(|_| expanded).map(|text| div().pl_4().text_color(p.fg_muted).child(text)))
             .into_any_element()
     }
 
@@ -141,6 +222,18 @@ mod tests {
         assert_eq!(plan_headline(&items, None), ("Plan 1/3".into(), Some("Write".into())));
         assert_eq!(plan_headline(&items, Some("Ship it")), ("Plan 1/3".into(), Some("Ship it".into())));
         assert_eq!(plan_headline(&items[..1], None), ("Plan 1/1".into(), None));
+    }
+
+    #[test]
+    fn a_compaction_says_how_it_ended() {
+        let c = |pre, post, stopped| AgentCompaction { pre_tokens: pre, post_tokens: post, stopped };
+        let full = c(Some(120_000), Some(32_000), false);
+        assert_eq!(compaction_text(AgentToolStatus::Running, &full), ("Compacting conversation\u{2026}", None));
+        let (title, tokens) = compaction_text(AgentToolStatus::Completed, &full);
+        assert_eq!((title, tokens.as_deref()), ("Conversation compacted", Some("120k \u{2192} 32k tokens")));
+        assert_eq!(compaction_text(AgentToolStatus::Completed, &c(Some(9), None, false)).1, None);
+        assert_eq!(compaction_text(AgentToolStatus::Failed, &c(None, None, true)).0, "Compaction stopped");
+        assert_eq!(compaction_text(AgentToolStatus::Failed, &c(None, None, false)).0, "Compaction failed");
     }
 
     #[test]

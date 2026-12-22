@@ -1007,6 +1007,36 @@ fn the_working_row_meters_limits_and_background_tasks_show_what_the_agent_does(c
     assert!(!rig::shown(a.cx(), "agent-background"));
 }
 
+/// A plan and a compaction are one line each: the plan opens to its goal and steps, a failed compaction to its reason.
+#[gpui_kit::test]
+fn plans_and_compactions_are_rows_that_open(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.turn("plan Ship the goal view");
+    let plan = index_of(&a, |e| matches!(e, AgentEntry::Plan { .. }));
+    assert!(
+        matches!(&a.entries()[plan], AgentEntry::Plan { explanation: Some(g), .. } if g == "Ship the goal view"),
+        "{:?}",
+        a.entries()
+    );
+    let goal = format!("agent-plan-goal-{plan}");
+    assert!(!rig::shown(a.cx(), &goal), "folded at first");
+    click(a.cx(), &format!("agent-plan-{plan}"));
+    assert!(rig::shown(a.cx(), &goal));
+
+    a.turn("compact");
+    let row = index_of(&a, |e| matches!(e, AgentEntry::Tool { compaction: Some(_), .. }));
+    let entries = a.entries();
+    assert!(
+        matches!(&entries[row], AgentEntry::Tool { status: AgentToolStatus::Completed, compaction: Some(c), .. }
+            if c.pre_tokens == Some(120_000) && c.post_tokens == Some(32_000)),
+        "{entries:?}"
+    );
+    assert!(rig::shown(a.cx(), &format!("agent-compaction-{row}")));
+    let failed = format!("agent-compaction-{}", row + 1);
+    click(a.cx(), &failed);
+    assert!(a.read(|p, _| p.expanded.iter().any(|(_, i)| *i == row + 1)), "the reason shows");
+}
+
 /// Several background tasks share one row with their count until it is opened; one alone is listed as it is.
 #[gpui_kit::test]
 fn several_background_tasks_fold_into_one_row(cx: &mut TestAppContext) {
