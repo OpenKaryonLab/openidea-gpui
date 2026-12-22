@@ -113,10 +113,10 @@ fn validate_diff_parts(
         }
     }
     for value in labels.into_iter().flatten() {
-        label(value, 128)?;
+        label(value, ide_plugin::MAX_DIFF_LABEL)?;
     }
     if let Some(title) = title {
-        label(title, 256)?;
+        label(title, ide_plugin::MAX_DIFF_TITLE)?;
     }
     Ok(())
 }
