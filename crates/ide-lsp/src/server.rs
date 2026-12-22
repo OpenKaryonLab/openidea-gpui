@@ -32,6 +32,8 @@ pub struct Running {
     /// The registrations by document selector of a `dynamic-documents` server.
     pub documents: Arc<RwLock<crate::doc_selectors::DocumentSelectors>>,
     pub trace: Arc<crate::trace::Trace>,
+    /// Roslyn projects opened after startup or started with missing references.
+    pub opened_projects: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
 }
 
 impl Running {
