@@ -6,7 +6,7 @@ mod common;
 
 use common::Rig;
 use gpui_kit::{
-    AnyWindowHandle, Entity, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px,
+    AnyWindowHandle, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
 use ide_gpui::backend::{Backend, Dirs};
 use ide_gpui::editor::DocView;
@@ -285,7 +285,7 @@ fn walk(rig: &mut Rig, project: &Path, here: &Path, mut drop: impl FnMut(), shel
         };
         let below = button.bottom() - rows.bottom();
         if below > px(0.) {
-            cx.simulate_event(ScrollWheelEvent {
+            cx.simulate_event(ScrollEvent {
                 position: rows.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), -below)),
                 ..Default::default()

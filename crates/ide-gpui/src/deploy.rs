@@ -1731,7 +1731,8 @@ mod tests {
 
     #[test]
     fn remote_host_lists_the_ssh_configurations_that_name_a_host() {
-        let deployment = DeploymentSettings { servers: vec![server("a")], ..Default::default() };
+        let server = DeploymentServer { id: "a".into(), ..Default::default() };
+        let deployment = DeploymentSettings { servers: vec![server], ..Default::default() };
         let config = |id: &str, name: &str, host: &str| SshConfiguration {
             id: id.into(),
             name: name.into(),

@@ -258,7 +258,7 @@ fn remote_host_browses_an_ssh_configuration(cx: &mut TestAppContext) {
         configs.to_string(),
     )
     .unwrap();
-    ide_host::ops::ssh::ssh_set_secret(&host, "main", "box".into(), Some("secret".into()), false);
+    runtime.block_on(ide_host::ops::ssh::ssh_set_secret(&host, "main", "box".into(), Some("secret".into()), false));
 
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::RemoteHost, window, cx)));
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
