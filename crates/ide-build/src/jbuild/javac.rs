@@ -509,11 +509,6 @@ mod tests {
         assert!(!invocations[0].contains("UseSerialGC"), "{}", invocations[0]);
         assert!(!invocations[0].contains("TieredStopAtLevel=1"), "{}", invocations[0]);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()

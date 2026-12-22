@@ -140,7 +140,7 @@ fn unity_yaml_highlights_and_outline_work_through_cache() {
     let id = DocId::next();
     let cache = SyntaxCache::new(Arc::new(Syntax::new()));
     cache.open(id, &language, 0);
-    assert_eq!(cache.outline(id, &language, 0, src), syntax().outline(&language, src));
+    assert_eq!(*cache.outline(id, &language, 0, src), syntax().outline(&language, src));
     let expected = syntax().highlights(&language, src).unwrap();
     assert!(!expected.data.is_empty());
     assert_eq!(cache.highlights(id, &language, 0, src), expected);
