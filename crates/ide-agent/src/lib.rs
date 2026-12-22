@@ -999,6 +999,9 @@ impl Drop for DiscoveringModel<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpCallerSession {
     pub is_automation_session: bool,
+    /// Automation id owning this task when it was created for an [`AgentAutomation`], regardless
+    /// of whether a scheduled turn is currently active (used for session-start `tools/list` gating).
+    pub task_automation_id: Option<String>,
     /// `true` while the task is actively executing an unattended scheduled turn
     /// (`AgentAutomation`, `Send Later`, or `/loop`).
     pub in_scheduled_turn: bool,
@@ -3310,10 +3313,11 @@ impl AgentManager {
             .is_some_and(|l| !l.peer.is_closed() && l.mcp_nonce.as_ref().is_some_and(|guard| guard.nonce == nonce));
         let s = task.state.lock();
         let is_automation_session = s.task.automation.is_some();
+        let task_automation_id = s.task.automation.as_ref().map(|a| a.automation_id.clone());
         let in_scheduled_turn = s.active_scheduled_turn.is_some();
         let active_automation_id =
             if ready { s.active_scheduled_turn.as_ref().and_then(|m| m.automation_id.clone()) } else { None };
-        Some(McpCallerSession { is_automation_session, in_scheduled_turn, active_automation_id })
+        Some(McpCallerSession { is_automation_session, task_automation_id, in_scheduled_turn, active_automation_id })
     }
 
     /// Returns `true` if task `id` has an active in-memory turn, live session peer, or pending
@@ -7836,11 +7840,7 @@ fn automatic_title(s: &TaskState) -> Option<String> {
 }
 
 fn title_of_text(text: &str) -> String {
-    title_of(&AgentPrompt {
-        text: text.to_owned(),
-        files: Vec::new(),
-        images: Vec::new(),
-    })
+    title_of(&AgentPrompt { text: text.to_owned(), files: Vec::new(), images: Vec::new() })
 }
 
 /// The title of a task: the first line of the prompt that says something. Text inside a code
