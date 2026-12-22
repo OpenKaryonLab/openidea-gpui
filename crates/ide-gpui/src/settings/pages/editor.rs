@@ -4,6 +4,7 @@
 use crate::settings::rows::{Codec, Column, rows_with};
 use crate::settings::{Opt, PageSpec, Section, groups};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{App, IntoElement as _, ParentElement as _, Styled as _, div};
 use serde_json::{Map, Value as Json};
 
@@ -66,6 +67,30 @@ fn write_overrides(rows: Vec<Vec<String>>, _: &[Column], current: &Json) -> Json
     Json::Object(out)
 }
 
+/// A checkbox for one group of `editor.gutterIconsDisabled`, the list of the groups turned off.
+fn gutter_icon(group: &'static str, label: &'static str) -> Opt {
+    const KEY: &str = "editor.gutterIconsDisabled";
+    let off = |value: Json| -> Vec<Json> { value.as_array().cloned().unwrap_or_default() };
+    Opt::custom("Show gutter icons", &[label, "HTTP", "API"], move |draft, page, _, cx| {
+        let shown = !off(draft.read(cx).get(KEY, page)).iter().any(|g| g == group);
+        let draft = draft.clone();
+        Checkbox::new(group)
+            .label(crate::locale::text(label))
+            .checked(shown)
+            .on_click(move |on: &bool, _, cx| {
+                draft.update(cx, |d, cx| {
+                    let mut groups = off(d.get(KEY, page));
+                    groups.retain(|g| g != group);
+                    if !on {
+                        groups.push(group.into());
+                    }
+                    d.set(KEY, Json::Array(groups), page, cx);
+                })
+            })
+            .into_any_element()
+    })
+}
+
 fn schemes() -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
     let mut out = vec![(crate::theme::THEME_SCHEME.into(), "Same as the IDE theme".into())];
     out.extend(crate::theme::BUILTIN_THEMES.iter().map(|(id, label, _)| ((*id).into(), (*label).into())));
@@ -89,6 +114,10 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 ],
             ))
             .section(Section::new("Appearance", vec![Opt::toggle("editor.showWhitespace", "Show whitespaces")]))
+            .section(Section::new(
+                "Gutter Icons",
+                vec![gutter_icon(crate::decor::SPRING_REQUESTS, "Spring request mappings")],
+            ))
             .section(Section::new(
                 "Smart Keys",
                 vec![

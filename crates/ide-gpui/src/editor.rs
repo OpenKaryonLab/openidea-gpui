@@ -71,6 +71,8 @@ pub enum DocEvent {
     Profile(Box<ide_run::RunConfig>),
     /// The play icon of the request on this line of an `.http` file.
     HttpRequest(u32),
+    /// The gutter icon of a request mapping was clicked.
+    Endpoint(Box<ide_host::ops::routes::Endpoint>),
     Saved,
     SaveFailed(String),
     /// An automatic save left the file alone: it changed on disk after this text was edited.
@@ -4390,6 +4392,7 @@ pub enum AreaEvent {
     Debug(Box<ide_run::RunConfig>),
     Coverage(Box<ide_run::RunConfig>),
     Profile(Box<ide_run::RunConfig>),
+    Endpoint(Box<ide_host::ops::routes::Endpoint>),
     /// Send request `index` of `text`, the buffer of the `.http` file `path`.
     Http {
         path: PathBuf,
@@ -5341,6 +5344,12 @@ impl EditorArea {
         self.open_in(path, None, group, OpenMode::KeepTreeFocus, window, cx);
     }
 
+    /// Shows `path` at `at` and leaves the keyboard where it is (Autoscroll to Source).
+    pub(crate) fn scroll_to_source(&mut self, path: PathBuf, at: Pos, window: &mut Window, cx: &mut Context<Self>) {
+        let group = self.focus;
+        self.open_in(path, Some(at), group, OpenMode::KeepTreeFocus, window, cx);
+    }
+
     pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.want_preview.take_if(|p| *p == path);
         self.open_in(path, None, self.focus, OpenMode::KeepTreeFocus, window, cx);
@@ -5659,6 +5668,7 @@ impl EditorArea {
             }
             DocEvent::StageHunk(path, start, lines) => cx.emit(AreaEvent::StageHunk(path.clone(), *start, *lines)),
             DocEvent::Run(config) => cx.emit(AreaEvent::Run(config.clone())),
+            DocEvent::Endpoint(endpoint) => cx.emit(AreaEvent::Endpoint(endpoint.clone())),
             DocEvent::HttpRequest(row) => {
                 let text = view.read(cx).text(cx);
                 let found = ide_http::parse::requests(&text).unwrap_or_default().into_iter().find(|r| r.line == *row);

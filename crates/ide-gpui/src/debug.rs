@@ -3205,6 +3205,7 @@ impl LineDecorationProvider for Gutter {
                     (crate::icons::GUTTER_IMPLEMENTED, theme::palette(cx).fg_icon)
                 }
                 crate::decor::MarkKind::Overrides(_) => (crate::icons::GUTTER_OVERRIDING, theme::palette(cx).fg_icon),
+                crate::decor::MarkKind::Endpoint(_) => (crate::icons::GUTTER_ENDPOINT, theme::palette(cx).accent),
                 crate::decor::MarkKind::Stub { .. } => (crate::icons::GUTTER_STUB, theme::palette(cx).fg_icon),
             };
             put(&mut out, m.row as usize, icon, color);

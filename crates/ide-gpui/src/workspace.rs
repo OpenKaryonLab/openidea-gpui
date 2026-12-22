@@ -143,11 +143,12 @@ pub enum ToolId {
     Logcat,
     LspConsole,
     FlutterProperties,
+    Endpoints,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 33] = [
+    pub const ALL: [ToolId; 34] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -178,6 +179,7 @@ impl ToolId {
         ToolId::Agent,
         ToolId::Cargo,
         ToolId::NpmScripts,
+        ToolId::Endpoints,
         ToolId::Plots,
         ToolId::Actions,
         ToolId::PullRequests,
@@ -215,6 +217,7 @@ impl ToolId {
             ToolId::Agent => "Agent",
             ToolId::Cargo => "Cargo",
             ToolId::NpmScripts => "npm Scripts",
+            ToolId::Endpoints => "Endpoints",
             ToolId::Logcat => "Logcat",
             ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
@@ -241,6 +244,7 @@ impl ToolId {
                 | ToolId::Agent
                 | ToolId::Cargo
                 | ToolId::NpmScripts
+                | ToolId::Endpoints
                 | ToolId::FlutterProperties
                 | ToolId::Plots
         )
@@ -279,6 +283,7 @@ impl ToolId {
             ToolId::Agent => "toolwindow-agents",
             ToolId::Cargo => "file-cargo",
             ToolId::NpmScripts => "file-npm",
+            ToolId::Endpoints => "toolwindow-endpoints",
             ToolId::Logcat => "toolwindow-logcat",
             ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
@@ -314,6 +319,7 @@ impl ToolId {
             | ToolId::PullRequests
             | ToolId::Cargo
             | ToolId::NpmScripts
+            | ToolId::Endpoints
             | ToolId::Database
             | ToolId::RemoteHost
             | ToolId::JupyterVariables
@@ -378,6 +384,8 @@ pub struct Workspace {
     everywhere: Entity<crate::everywhere::Everywhere>,
     find_popup: Entity<FindPopup>,
     pub(crate) http: crate::httpclient::State,
+    /// The callers Find Clients found; they are listed in the next frame, which has a window.
+    pub(crate) clients_pending: Option<crate::endpoints::Clients>,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
     /// Ids of the script configurations whose start waits for their Node.js version.
@@ -562,11 +570,13 @@ impl Workspace {
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
+        let endpoints = cx.new(|cx| crate::endpoints::EndpointsPanel::new(backend.clone(), weak.clone(), window, cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
             (ToolId::NpmScripts, npm_scripts.clone().into()),
+            (ToolId::Endpoints, endpoints.clone().into()),
             (ToolId::Project, tree.clone().into()),
             (ToolId::Structure, cx.new(|cx| crate::structure::StructurePanel::new(editors.clone(), window, cx)).into()),
             (
@@ -809,6 +819,9 @@ impl Workspace {
                     this.show_publish_order(package.clone(), (**plan).clone(), window, cx)
                 }
             }),
+            cx.subscribe_in(&endpoints, window, |this, _, event: &crate::endpoints::EndpointsEvent, window, cx| {
+                this.endpoints_event(event, window, cx)
+            }),
             cx.subscribe(&npm_scripts, |this, _, event: &crate::npmscripts::NpmEvent, cx| match event {
                 crate::npmscripts::NpmEvent::Run(config) => {
                     let run = this.run_bar.read(cx).run().clone();
@@ -1024,6 +1037,7 @@ impl Workspace {
                             crate::httpclient::Source { path: path.clone(), text: text.clone(), index: *index };
                         this.http.pending = Some(source);
                     }
+                    AreaEvent::Endpoint(endpoint) => this.url_actions((**endpoint).clone(), window, cx),
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
                         let config = this.listed(config, cx);
@@ -1103,6 +1117,7 @@ impl Workspace {
             find_popup: find_popup.clone(),
             chooser,
             http: Default::default(),
+            clients_pending: None,
             notebook_pending: None,
             scripts_waiting: HashSet::new(),
             search_panel: search_panel.clone(),
@@ -3507,6 +3522,7 @@ impl Workspace {
                 panel.read(cx).focus_handle(cx)
             }
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
+            ToolId::Endpoints => self.endpoints().read(cx).focus_handle(cx),
             _ => self.focus.clone(),
         };
         window.focus(&focus, cx);
@@ -5234,7 +5250,7 @@ impl Workspace {
         self.panel(ToolId::Problems).downcast().expect("the problems panel")
     }
 
-    fn panel(&self, tool: ToolId) -> AnyView {
+    pub(crate) fn panel(&self, tool: ToolId) -> AnyView {
         self.panels.iter().find(|(id, _)| *id == tool).map(|(_, v)| v.clone()).expect("every tool has a panel")
     }
 }

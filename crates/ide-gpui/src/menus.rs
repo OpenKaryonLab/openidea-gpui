@@ -228,6 +228,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::pypackages::ShowPythonPackages, |this, window, cx| {
         this.open_tool(ToolId::PythonPackages, window, cx)
     });
+    on!(project.is_some(), crate::endpoints::ViewEndpoints, |this, window, cx| {
+        this.open_tool(ToolId::Endpoints, window, cx)
+    });
+    on!(project.is_some(), crate::endpoints::UrlActions, |this, window, cx| this.url_actions_at_caret(window, cx));
     on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
         this.open_tool(ToolId::NpmScripts, window, cx)
     });
@@ -702,6 +706,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Jupyter Variables", crate::notebook::ShowJupyterVariables),
         MenuItem::action("Agent", crate::agent::ShowAgent),
         MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
+        MenuItem::action("Endpoints", crate::endpoints::ViewEndpoints),
         MenuItem::action("Python Packages", crate::pypackages::ShowPythonPackages),
         MenuItem::action("Python Console", crate::pyconsole::ShowPythonConsole),
         MenuItem::action("Plots", crate::plots::ShowPlots),
@@ -970,6 +975,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Go to Definition", GoToDefinition),
                 MenuItem::action("Go to Source Definition", crate::lsp::GotoSourceDefinition),
+                MenuItem::action("Actions for URL\u{2026}", crate::endpoints::UrlActions),
                 MenuItem::action("Find References", FindReferences),
                 MenuItem::action("Test", crate::gototest::GotoTest),
                 MenuItem::action("Create Test\u{2026}", crate::gototest::CreateTest),
