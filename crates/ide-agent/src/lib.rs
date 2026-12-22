@@ -24,6 +24,7 @@ pub mod mcp;
 pub mod memory;
 mod model;
 mod native;
+mod node_runtime;
 pub mod plugins;
 mod provider;
 pub mod registry;
@@ -73,7 +74,6 @@ pub fn login_launch_without_project(
         .find(|p| p.id == id)
         .ok_or_else(|| IdeError::not_found(format!("unknown agent '{id}'")))?;
     spec.login_launch(cwd, None)
-        .ok_or_else(|| IdeError::unavailable(format!("{} cannot be signed in directly from OpenIDEA", spec.name)))
 }
 
 /// The built-in agent `id` is an instance of, or `id` itself, outside a project.
@@ -1387,9 +1387,7 @@ impl AgentManager {
             .find(|p| p.id == id)
             .ok_or_else(|| IdeError::not_found(format!("unknown agent '{id}'")))?;
         let terminal_args = self.shared.terminal_auth_args.read().get(id).cloned();
-        let launch = spec.login_launch(&self.shared.paths.project_root, terminal_args.as_deref()).ok_or_else(|| {
-            IdeError::unavailable(format!("{} cannot be signed in directly from OpenIDEA", spec.name))
-        })?;
+        let launch = spec.login_launch(&self.shared.paths.project_root, terminal_args.as_deref())?;
         self.shared.paths.catalogs.clear_failed_cooldown(&self.shared, id);
         Ok(launch)
     }
@@ -2687,11 +2685,19 @@ impl AgentManager {
     }
 
     async fn probe_once(&self, spec: &provider::ProviderSpec) -> Result<Value, (String, bool)> {
+        let spec = {
+            let spec = spec.clone();
+            let cwd = self.shared.paths.project_root.clone();
+            tokio::task::spawn_blocking(move || spec.resolve_for_launch(&cwd).prepare_node(&cwd))
+                .await
+                .map_err(|e| (e.to_string(), false))?
+                .map_err(|e| (e.message, false))?
+        };
         let stderr: Arc<Mutex<Vec<String>>> = Arc::default();
         let lines = stderr.clone();
         let on_stderr: Box<dyn Fn(String) + Send + Sync> = Box::new(move |l| lines.lock().push(l));
         let started = (self.shared.connector)(
-            spec,
+            &spec,
             &self.shared.paths.project_root,
             Arc::new(ide_jsonrpc::NoopHandler),
             on_stderr,
@@ -5983,8 +5989,10 @@ impl Task {
         let cwd = verified_cwd.as_path();
         let launch_cwd = cwd.to_path_buf();
         let base_id = spec.base_id().to_owned();
-        let mut spec = tokio::task::spawn_blocking(move || {
-            spec.resolve_for_launch_with_copilot_env(&launch_cwd, provider::prefer_stored_copilot_auth())
+        let (mut spec, login_spec) = tokio::task::spawn_blocking(move || {
+            let spec = spec.resolve_for_launch_with_copilot_env(&launch_cwd, provider::prefer_stored_copilot_auth())?;
+            let launch = spec.clone().prepare_node(&launch_cwd).map_err(|error| error.message)?;
+            Ok::<_, String>((launch, spec))
         })
         .await
         .map_err(|e| SessionOpenError { message: e.to_string(), allow_acp_fallback: false })?
@@ -6052,7 +6060,7 @@ impl Task {
         }) {
             self.shared.terminal_auth_args.write().insert(provider_id.to_owned(), args);
         }
-        let sign_in_message = spec.sign_in_message(&init.auth_methods);
+        let sign_in_message = login_spec.sign_in_message(&init.auth_methods);
         let can_load = init.load_session();
         if !can_load && saved.is_some() && self.adopts_replay() {
             return Err(SessionOpenError {
