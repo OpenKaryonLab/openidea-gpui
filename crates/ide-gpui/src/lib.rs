@@ -50,6 +50,7 @@ pub mod everywhere;
 pub mod exprfield;
 pub mod exttools;
 pub mod filecolor;
+pub mod filetypes;
 pub mod find;
 pub mod find_popup;
 pub mod findbar;

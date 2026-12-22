@@ -127,6 +127,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             }
         };
     }
+    on!(ws.active_editor(cx).is_some(), crate::filetypes::OverrideFileType, |this, window, cx| this
+        .override_file_type(window, cx));
     if ws.active_editor(cx).is_some() {
         macro_rules! forward {
             ($($action:ty),*) => {
@@ -930,6 +932,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Trusted Locations\u{2026}", crate::trust::ManageTrustedLocations),
                 MenuItem::action("Edit File Templates\u{2026}", crate::newproject::EditFileTemplates),
                 MenuItem::separator(),
+                MenuItem::action("Override File Type\u{2026}", crate::filetypes::OverrideFileType),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Save All", SaveAll),
                 MenuItem::Submenu(Menu {
