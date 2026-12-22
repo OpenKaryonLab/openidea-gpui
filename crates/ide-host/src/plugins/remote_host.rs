@@ -342,7 +342,6 @@ impl RemotePlugins {
         ide_language::set_external_syntax(Some(host.syntax_provider()));
         ide_run::set_external_detection(Some(host.run_detection()));
         host.load_all();
-        host.startup_finished();
         spawn_supervision(Arc::downgrade(&host))?;
         Ok(Arc::new(Self { host, incoming: data_dir.join(INCOMING_DIR), sync: Mutex::new(()) }))
     }
@@ -486,8 +485,14 @@ impl RemotePlugins {
 
 fn spawn_supervision(host: Weak<PluginHost>) -> IdeResult<()> {
     std::thread::Builder::new().name("remote-plugins".into()).spawn(move || {
+        if let Some(host) = host.upgrade() {
+            host.startup_finished();
+        }
         for n in 1u32.. {
             std::thread::sleep(EVENT_FLUSH);
+/// Starts the plugins that activate at startup, then delivers events and supervises. On its own
+/// thread: a plugin's host calls block on the runtime, which a runtime thread must not do, and a
+/// slow one must not keep the server from getting ready.
             let Some(host) = host.upgrade() else { return };
             host.flush_events();
             if n % TICKS_PER_SUPERVISION == 0 {
