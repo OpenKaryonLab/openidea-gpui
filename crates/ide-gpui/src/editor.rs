@@ -2016,6 +2016,13 @@ impl DocView {
         self.state.read(cx).cursor_position()
     }
 
+    /// The start and the end of the selection; the caret twice without one.
+    pub fn selection_ends(&self, cx: &App) -> [Pos; 2] {
+        let state = self.state.read(cx);
+        let range = state.selected_range();
+        [range.start, range.end].map(|at| lsp::pos_at(state.text(), at))
+    }
+
     /// Caret and first visible row, for the saved session.
     pub fn view_state(&self, cx: &App) -> crate::session::View {
         let state = self.state.read(cx);

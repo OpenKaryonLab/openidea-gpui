@@ -774,6 +774,7 @@ impl Workspace {
                     let config = this.listed(config, cx);
                     this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                 }
+                TreeEvent::ExternalTool(tool, path) => this.run_external_tool_on(tool, Some(path.clone()), cx),
                 TreeEvent::GoModule(op, path) => this.go_module(*op, path.clone(), window, cx),
                 TreeEvent::Debug(config) => {
                     let config = this.listed(config, cx);
@@ -5670,6 +5671,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(cx.listener(|this, _: &crate::whatsnew::WhatsNew, window, cx| this.open_whats_new(window, cx)))
             .on_action(cx.listener(|this, _: &crate::exttools::ExternalTools, _, cx| this.choose_external_tool(cx)))
+            .on_action(cx.listener(|this, tool: &crate::exttools::RunExternalTool, _, cx| {
+                let file = this.active_editor(cx).map(|e| e.read(cx).path.clone());
+                this.run_external_tool_on(&tool.0, file, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::npmversionsview::ExplainNpmVersions, _, cx| {
                 crate::npmversionsview::open(this, cx)
             }))

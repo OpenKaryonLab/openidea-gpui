@@ -124,6 +124,8 @@ pub mod cmd {
     /// `NEW_TEMPLATE + template * KINDS + kind`: an entry of `newfile::TEMPLATES`.
     pub const NEW_TEMPLATE: usize = 1000;
     pub const KINDS: usize = 16;
+    /// `EXTERNAL_TOOL + i`: the `i`-th tool of `exttools::grouped`.
+    pub const EXTERNAL_TOOL: usize = 100_000;
 }
 
 /// The toggles of the options menu, kept in the UI state file under `tree`.
@@ -261,6 +263,8 @@ pub enum TreeEvent {
     Terminal(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
+    /// An external tool of the settings, by name, on this file or folder.
+    ExternalTool(String, PathBuf),
     /// A `go mod` / `go work` command on this `go.mod` or `go.work`.
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
@@ -2386,7 +2390,23 @@ impl Tree {
                 rows.remove(at + 1);
             }
         }
+        rows.extend(self.tool_rows());
         rows
+    }
+
+    fn external_tools(&self) -> Vec<(String, Vec<String>)> {
+        crate::exttools::grouped(&self.backend.effective().external_tools)
+    }
+
+    /// A submenu for each group of external tools, run on the clicked file or folder.
+    fn tool_rows(&self) -> Vec<MenuRow> {
+        let mut id = cmd::EXTERNAL_TOOL..;
+        let groups = self.external_tools().into_iter().map(|(label, names)| {
+            let rows = names.into_iter().zip(id.by_ref()).map(|(name, id)| MenuRow::data(id, name)).collect();
+            MenuRow::Sub { label, rows }
+        });
+        let groups: Vec<_> = groups.collect();
+        if groups.is_empty() { groups } else { [vec![MenuRow::Sep], groups].concat() }
     }
 
     fn option_rows(&self) -> Vec<MenuRow> {
@@ -2512,7 +2532,7 @@ impl Tree {
         let joined = |list: Vec<String>| ClipboardItem::new_string(list.join("\n"));
         match command {
             NEW_FILE | NEW_DIR => self.new_item(command == NEW_DIR, window, cx),
-            NEW_TEMPLATE.. => {
+            NEW_TEMPLATE..EXTERNAL_TOOL => {
                 let n = command - NEW_TEMPLATE;
                 self.new_from_template(n / KINDS, n % KINDS, window, cx)
             }
@@ -2643,6 +2663,12 @@ impl Tree {
                     Some(config) if command == RUN => cx.emit(TreeEvent::Run(Box::new(config))),
                     Some(config) => cx.emit(TreeEvent::Debug(Box::new(config))),
                     None => self.overlay.update(cx, |o, cx| o.notify(Level::Info, "Nothing to run in this file", cx)),
+                }
+            }
+            id if id >= EXTERNAL_TOOL => {
+                let tools = self.external_tools().into_iter().flat_map(|(_, names)| names).nth(id - EXTERNAL_TOOL);
+                if let (Some(tool), Some(path)) = (tools, paths.first()) {
+                    cx.emit(TreeEvent::ExternalTool(tool, path.clone()));
                 }
             }
             id if (GO_MODULE..GO_MODULE + 5).contains(&id) => {
