@@ -3,7 +3,7 @@
 
 mod common;
 use common::*;
-use gpui::TestAppContext;
+use gpui_kit::TestAppContext;
 
 #[gpui_kit::test]
 fn a_file_the_trash_refuses_is_deleted_only_after_asking_again(cx: &mut TestAppContext) {
