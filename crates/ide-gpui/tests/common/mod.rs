@@ -217,7 +217,7 @@ fn stand_in_for_adb() {
 
 /// The other tests can use up the machine's inotify instances. The balloon that says so covers part of the window,
 /// and with the clock standing still it would stay: it goes as soon as it shows and keeps its log entry.
-fn dismiss_slow_sync(ws: &Entity<Workspace>, cx: &mut TestAppContext) {
+pub fn dismiss_slow_sync(ws: &Entity<Workspace>, cx: &mut TestAppContext) {
     let overlay = ws.read_with(cx, |w, _| w.overlay().clone());
     cx.update(|cx| {
         cx.observe(&overlay, |overlay, cx| {
