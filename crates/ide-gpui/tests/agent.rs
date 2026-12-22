@@ -1155,6 +1155,24 @@ fn requests_are_pinned_answered_by_keys_and_follow_command_rules(cx: &mut TestAp
     assert_eq!(last_permission(&a).as_deref(), Some("Blocked by policy (echo *)"));
     assert!(said(&a, "denied"), "{:?}", a.replies());
 
+    // The project's own block list is kept in its settings file and leaves the user's alone.
+    a.update(|p, _, cx| p.select(None, cx));
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-rules-project-blocked-input");
+    a.cx().simulate_input("curl *");
+    click(a.cx(), "agent-rules-project-blocked-add");
+    let own = a.rig.project().join(".openidea/settings.toml");
+    until(a.cx(), "the project's rule", |_| std::fs::read_to_string(&own).is_ok_and(|t| t.contains("curl *")));
+    assert!(!security(&backend).blocked_commands.iter().any(|b| b == "curl *"));
+    a.wait("the shown rule", |p| {
+        p.rules.as_ref().is_some_and(|r| matches!(&r.project, Some(Ok(own)) if *own == ["curl *"]))
+    });
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-rules-project-blocked-remove-0");
+    a.wait("no project rule", |p| {
+        p.rules.as_ref().is_some_and(|r| matches!(&r.project, Some(Ok(own)) if own.is_empty()))
+    });
+
     // Removing the rules leaves the defaults.
     a.update(|p, _, cx| p.select(None, cx));
     rig::refresh(a.cx());
@@ -1413,6 +1431,19 @@ fn sessions_from_other_apps_are_imported_and_forked(cx: &mut TestAppContext) {
     assert!(a.read(|p, _| p.import.as_ref().is_some_and(|i| i.progress.is_none())), "Import is off for it");
     click(a.cx(), "agent-import-close");
     assert!(a.read(|p, _| p.import.is_none()));
+
+    // Copy Session ID gives the CLI's own id. Deleting the task keeps the transcript unless its option is ticked.
+    let task = a.read(|p, _| p.tasks.iter().find(|t| t.title == "Fix the parser").unwrap().id.clone());
+    a.update(|p, window, cx| p.task_command(&task, 10, window, cx));
+    until(a.cx(), "the copied id", |cx| {
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).as_deref() == Some(older)
+    });
+    a.update(|p, window, cx| p.delete(&task, window, cx));
+    rig::refresh(a.cx());
+    click(a.cx(), "prompt-option");
+    a.answer(None, "Delete");
+    a.wait("the deletion", |p| p.tasks.iter().all(|t| t.id != task));
+    until(a.cx(), "the transcript in the Trash", |_| !old_file.exists());
 }
 
 /// #256: Open in Editor (task menu) shows the task in an editor tab. A message sent from the tab streams there and in
