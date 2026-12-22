@@ -112,7 +112,7 @@ impl ContentView {
     }
 
     fn mark(&self, cx: &mut Context<Self>) {
-        let mark = self.is_dirty(cx).then(|| (TabMark::Warning, crate::locale::text("Modified").into()));
+        let mark = self.is_dirty(cx).then(|| (TabMark::Warning, crate::locale::text("Modified")));
         let (workspace, key) = (self.workspace.clone(), tab_key(&self.plugin, &self.key));
         cx.defer(move |cx| {
             workspace.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.set_extra_mark(&key, mark, cx))).ok();

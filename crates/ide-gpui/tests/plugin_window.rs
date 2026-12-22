@@ -9,6 +9,7 @@ use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, px};
 use ide_gpui::plugins::ui::RunCommand;
 use ide_gpui::prompt::Level;
 use ide_gpui::workspace::ToolId;
+use std::ops::Range;
 use std::path::PathBuf;
 
 const PLUGIN: &str = "test.window-ui";
@@ -447,7 +448,7 @@ fn the_database_tree_has_a_menu_with_the_plugins_entries(cx: &mut TestAppContext
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
     let key = ide_gpui::db::console_key(&source);
     let tab = editors.read_with(&rig.cx, |e, _| e.extra(&key)).expect("the console");
-    let console = tab.downcast::<ide_gpui::db::Console>().ok().expect("a console");
+    let console = tab.downcast::<ide_gpui::db::Console>().unwrap_or_else(|_| panic!("a console"));
     rig.cx.update(|window, cx| {
         console.update(cx, |c, cx| {
             c.set_text("create table people(id integer primary key, name text)", window, cx);
@@ -748,7 +749,7 @@ fn a_plugin_marks_text_and_its_card_has_buttons(cx: &mut TestAppContext) {
     };
     command(&mut rig, "thread");
     rig.until("the message", |cx| messages(cx) == [(14, "1 comment".to_owned(), true)]);
-    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [4..9]);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [Range { start: 4, end: 9 }]);
 
     // The mark follows the text; what is typed at the end of the line goes before the message, a new line under it.
     let caret = |rig: &mut Rig, column| {
@@ -764,7 +765,7 @@ fn a_plugin_marks_text_and_its_card_has_buttons(cx: &mut TestAppContext) {
     caret(&mut rig, 16);
     rig.cx.simulate_input("x\n");
     rig.cx.run_until_parked();
-    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [6..11]);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [Range { start: 6, end: 11 }]);
     assert_eq!(messages(&rig.cx), [(17, "1 comment".to_owned(), true)]);
 
     let card = |cx: &gpui_kit::VisualTestContext| {
@@ -832,12 +833,12 @@ fn a_plugin_colours_text_from_the_syntax_tree(cx: &mut TestAppContext) {
     rig.cx.simulate_input("  ");
     rig.until("the colour", |cx| {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        coloured(cx) == [2..7]
+        coloured(cx) == [Range { start: 2, end: 7 }]
     });
     rig.cx.simulate_input("/**/ ");
     rig.until("the colour of the new tree", |cx| {
         cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        coloured(cx) == [2..6]
+        coloured(cx) == [Range { start: 2, end: 6 }]
     });
 
     let other = open(&mut rig, "a.py");

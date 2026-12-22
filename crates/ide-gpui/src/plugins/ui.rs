@@ -231,6 +231,7 @@ pub fn run_toolbar(
 
 /// The rows of `entries`, numbered from `first`: those of one plugin that name the same submenu are collected under it,
 /// a submenu of one row is that row.
+#[allow(clippy::type_complexity)]
 pub fn rows(entries: &[MenuEntry], first: usize) -> Vec<Row> {
     let mut out: Vec<(Option<(&str, &str)>, Vec<Row>)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
