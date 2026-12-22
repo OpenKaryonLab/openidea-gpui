@@ -12,6 +12,7 @@ mod graph;
 mod history;
 mod log;
 mod merge;
+mod message;
 mod mutate;
 mod panel;
 mod patch;
@@ -29,7 +30,10 @@ mod worktrees;
 
 pub use branchmenu::rows as branch_menu_rows;
 pub use checks::{Check, Sender as ChecksSender};
-pub use commit::{CommitAndPush, CommitPanel, CommitTab, ShowHistory, ToggleAmend, TreeRow, build as build_tree};
+pub use commit::{
+    CommitAndPush, CommitPanel, CommitTab, CompleteMessage, ReformatMessage, ShowHistory, ToggleAmend, TreeRow,
+    build as build_tree,
+};
 pub use graph::{GraphRow, RefKind, lane_color};
 pub use history::{HistoryRow, HistoryTab};
 pub use log::{CopyFiles, LogPanel};
@@ -1969,6 +1973,16 @@ pub fn add_list(state: &mut ChangelistState, name: &str) -> String {
         applied_commit: None,
     });
     id
+}
+
+/// Moves `rels` to the list named `name` (in any case), adding it when there is none.
+pub fn move_to_named(state: &mut ChangelistState, rels: &[String], name: &str) {
+    if rels.is_empty() {
+        return;
+    }
+    let known = state.lists.iter().find(|l| l.name.to_lowercase() == name.trim().to_lowercase()).map(|l| l.id.clone());
+    let id = known.unwrap_or_else(|| add_list(state, name));
+    move_files(state, rels, &id);
 }
 
 /// Removes a list that is not the active one; its files go back to the active list.

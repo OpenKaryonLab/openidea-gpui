@@ -197,7 +197,7 @@ fn file_details_in(size: u64, mtime_ms: f64, zone: &jiff::tz::TimeZone) -> Strin
     format!("{}, {size}", stamp.to_zoned(zone.clone()).strftime("%Y/%m/%d %H:%M"))
 }
 
-fn open_with_system(path: &Path) -> std::io::Result<()> {
+pub(crate) fn open_with_system(path: &Path) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(opener).arg(path).spawn().map(drop)
 }

@@ -5153,6 +5153,23 @@ impl EditorArea {
         self.groups.get(self.at(self.focus)?).and_then(|g| Some((g.diff.clone()?, g.diff_front)))
     }
 
+    /// The files whose uncommitted changes a diff tab shows, in any group.
+    pub fn local_diffs(&self, cx: &App) -> Vec<PathBuf> {
+        self.groups
+            .iter()
+            .filter_map(|g| g.diff.as_ref()?.read(cx).local_change().map(std::path::Path::to_path_buf))
+            .collect()
+    }
+
+    /// Closes the diff tabs that show the uncommitted changes of `path`.
+    pub fn close_local_diffs(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let shows = |g: &&Group| g.diff.as_ref().is_some_and(|d| d.read(cx).local_change() == Some(path));
+        let groups: Vec<usize> = self.groups.iter().filter(shows).map(|g| g.id).collect();
+        for id in groups {
+            self.close_diff(id, cx);
+        }
+    }
+
     pub fn close_diff(&mut self, gid: usize, cx: &mut Context<Self>) {
         if let Some(gi) = self.at(gid) {
             (self.groups[gi].diff, self.groups[gi].diff_front, self.groups[gi].diff_doc) = (None, false, None);
