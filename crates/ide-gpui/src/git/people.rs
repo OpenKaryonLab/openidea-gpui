@@ -29,11 +29,14 @@ fn keys((name, email): (&str, &str)) -> Vec<String> {
     keys
 }
 
+/// The identities of a person, each with its place in the history, and the keys that tie them.
+type Person<'a> = (Vec<(usize, &'a str)>, HashSet<String>);
+
 /// `identities` (newest first) grouped by person; each group and the groups' members are newest first too.
 fn group<'a>(identities: impl IntoIterator<Item = &'a str>) -> Vec<Vec<&'a str>> {
     let mut seen = HashSet::new();
     // Groups by index; one joined into another is left empty.
-    let mut groups: Vec<(Vec<(usize, &str)>, HashSet<String>)> = Vec::new();
+    let mut groups: Vec<Person> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for identity in identities.into_iter().map(str::trim).filter(|i| !i.is_empty()) {
         if !seen.insert(identity) {
