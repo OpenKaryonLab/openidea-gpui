@@ -15,9 +15,11 @@ mod maven;
 pub use detect::{PYTHON_FILES, affects_roots, detect};
 pub use java::unmanaged_java_source_paths;
 
+use ide_core::FileMove;
 use ide_core::settings::ProjectStructureSettings;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -187,9 +189,59 @@ pub fn is_test_file_name(name: &str) -> bool {
         && matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
 }
 
+/// `ps` with the marks of what `moves` renamed or moved within `root`, and of what is below it, at the
+/// new paths. A mark moved out of `root` stays where it was, and so do the unmarked detected roots: their
+/// paths are the build file's.
+pub fn move_marks(ps: &ProjectStructureSettings, root: &Path, moves: &[FileMove]) -> ProjectStructureSettings {
+    let mut next = ps.clone();
+    for list in [
+        &mut next.source_roots,
+        &mut next.test_roots,
+        &mut next.resource_roots,
+        &mut next.test_resource_roots,
+        &mut next.excluded,
+    ] {
+        let mut moved: Vec<String> = Vec::with_capacity(list.len());
+        for rel in list.iter() {
+            let from = root.join(rel);
+            let to = crate::file_moves::moved_path(&from, moves);
+            let to = match to.strip_prefix(root) {
+                Ok(to) if from != root.join(to) => to.to_string_lossy().replace('\\', "/"),
+                _ => rel.clone(),
+            };
+            if !moved.contains(&to) {
+                moved.push(to);
+            }
+        }
+        *list = moved;
+    }
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_follow_what_is_moved_within_the_project() {
+        let strings = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let ps = ProjectStructureSettings {
+            source_roots: strings(&["app/src", "application"]),
+            excluded: strings(&["app/gen/", "app"]),
+            unmarked: strings(&["app/target"]),
+            ..Default::default()
+        };
+        let moved = |from: &str, to: &str| {
+            let list = [FileMove { from: Path::new(from).into(), to: Path::new(to).into() }];
+            move_marks(&ps, Path::new("/p"), &list)
+        };
+        let next = moved("/p/app", "/p/core/web");
+        assert_eq!(next.source_roots, ["core/web/src", "application"]);
+        assert_eq!(next.excluded, ["core/web/gen", "core/web"]);
+        assert_eq!(next.unmarked, ["app/target"]);
+        assert_eq!(moved("/p/app", "/elsewhere/app"), ps);
+        assert_eq!(moved("/p/other", "/p/app2"), ps);
+    }
 
     #[test]
     fn a_mark_replaces_the_previous_one_and_a_detected_root_stays_unmarked() {

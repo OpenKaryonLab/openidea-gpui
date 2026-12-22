@@ -193,3 +193,33 @@ async fn an_excluded_file_is_left_out_of_find_in_files_and_the_index() {
     assert_eq!(indexed(&host, "package-lock.json"), expect(&["lib/package-lock.json"]));
     host.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_folder_keeps_its_mark_and_undo_brings_it_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(temp.path()).unwrap();
+    let root = base.join("project");
+    std::fs::create_dir_all(root.join("gen/deep")).unwrap();
+    std::fs::write(root.join("gen/deep/a.txt"), "a\n").unwrap();
+    let host = Arc::new(Host::new(common::host_config(&base)));
+    host.trust.decide(&root, true, false).unwrap();
+    host.open_project("main", &root).unwrap();
+    let project = host.project("main").unwrap();
+    let scope = SettingsScope::Project;
+    ops::project::settings_set(
+        &host,
+        "main",
+        scope,
+        "projectStructure.excluded".into(),
+        r#"["gen/deep","gen"]"#.into(),
+    )
+    .unwrap();
+    let excluded = || project.settings.effective().project_structure.excluded.clone();
+    let moves = vec![ide_core::FileMove { from: root.join("gen").into(), to: root.join("out").into() }];
+    let id =
+        ops::refactor::refactor_move_files(&host, "main", moves, Default::default(), "Rename".into()).await.unwrap();
+    assert_eq!(excluded(), ["out/deep", "out"]);
+    ops::refactor::refactor_undo_file_move(&host, "main", id).await.unwrap();
+    assert_eq!(excluded(), ["gen/deep", "gen"]);
+    host.close_project("main");
+}

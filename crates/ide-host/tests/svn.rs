@@ -932,6 +932,7 @@ async fn a_project_tree_move_and_its_undo_reach_the_working_copy() {
     fx.svn(&root, &["add", "-q", "a.txt"]);
     fx.svn(&root, &["commit", "-q", "-m", "a"]);
     let (host, _project) = open(&fx.base, &root).await;
+    let host = Arc::new(host);
     let moves = vec![ide_core::FileMove { from: root.join("a.txt").into(), to: root.join("b.txt").into() }];
     let id = ide_host::ops::refactor::refactor_move_files(&host, "main", moves, Default::default(), "Rename".into())
         .await
