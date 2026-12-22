@@ -885,6 +885,35 @@ fn rename_and_save(rig: &mut Rig, form: &Entity<ide_gpui::run::ConfigForm>, name
 }
 
 #[gpui_kit::test]
+fn a_configuration_saved_while_the_list_reloads_stays_selected(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    // A detected configuration, which an answer without the saved one selects instead.
+    std::fs::write(rig.project().join("package.json"), r#"{"scripts": {"dev": "true"}}"#).unwrap();
+    let run = run(&rig);
+    let r = run.clone();
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.reload(cx)));
+    rig.until("the detected configuration", |cx| r.read_with(cx, |r, _| r.configs().iter().any(|c| c.detected)));
+    for n in 0..20 {
+        let mut config = sh(&format!("Script {n}"), "true");
+        config.id = format!("script-{n}");
+        let id = config.id.clone();
+        rig.cx.update(|_, cx| {
+            run.update(cx, |r, cx| {
+                r.reload(cx);
+                r.save(config, cx);
+            })
+        });
+        let r = run.clone();
+        rig.until("the saved configuration in the list", |cx| {
+            r.read_with(cx, |r, _| r.configs().iter().any(|c| c.id == id))
+        });
+        let selected = run.read_with(&rig.cx, |r, _| r.selected_config().map(|c| c.id.clone()));
+        assert_eq!(selected.as_deref(), Some(id.as_str()));
+    }
+}
+
+#[gpui_kit::test]
 fn saving_a_renamed_configuration_keeps_its_newlines_and_tabs(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();

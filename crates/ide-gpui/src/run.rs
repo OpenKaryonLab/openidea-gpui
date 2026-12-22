@@ -290,6 +290,8 @@ pub struct Run {
     more_at: Option<Point<Pixels>>,
     /// Bumped by each `schedule_reload`; only the last one of a burst reloads.
     reload_serial: u64,
+    /// The last reload asked of the host; an older answer is dropped.
+    reload_request: u64,
     cmake_serial: u64,
     /// When a CMake configure last ended: the files it wrote do not configure again.
     configure_ended: Option<std::time::Instant>,
@@ -429,6 +431,7 @@ impl Run {
             find_open: false,
             more_at: None,
             reload_serial: 0,
+            reload_request: 0,
             cmake_serial: 0,
             configure_ended: None,
             configured: Default::default(),
@@ -935,6 +938,8 @@ impl Run {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_request += 1;
+        let request = self.reload_request;
         if !self.trusted(cx) {
             self.configs.clear();
             self.kotlin.clear();
@@ -964,7 +969,7 @@ impl Run {
             let result = task.await;
             let android = android.await;
             this.update(cx, |this, cx| {
-                if this.key != asked {
+                if this.key != asked || this.reload_request != request {
                     return;
                 }
                 match result {
@@ -1246,14 +1251,22 @@ impl Run {
             Some(slot) => *slot = config.clone(),
             None => user.push(config.clone()),
         }
-        self.selected = Some(config.id);
+        let id = config.id;
+        self.selected = Some(id.clone());
+        let asked = self.key.clone();
         let task = self
             .backend
             .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok(()) => this.reload(cx),
+                Ok(()) => {
+                    // A reload asked before the save answers without this configuration and selects another one.
+                    if this.key == asked {
+                        this.selected = Some(id);
+                    }
+                    this.reload(cx)
+                }
                 Err(e) => this.tell(format!("Cannot save the configuration: {}", e.message), cx),
             })
             .ok();
