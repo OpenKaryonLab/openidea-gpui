@@ -755,7 +755,10 @@ fn a_package_without_node_modules_offers_npm_install_and_install_runs_it(cx: &mu
         let entry = w.overlay().read(cx).log().iter().find(|e| e.text == text).unwrap();
         entry.actions.iter().map(|(label, f)| (*label, f.clone())).collect::<Vec<_>>()
     });
-    assert_eq!(actions.iter().map(|(l, _)| *l).collect::<Vec<_>>(), ["Install", "Ignore"]);
+    assert_eq!(
+        actions.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+        ["Install", "Ignore", "Don't Show Again", "Don't Show Again for This Project"]
+    );
     let install = actions[0].1.clone();
     rig.cx.update(|window, cx| install(window, cx));
     let modules = rig.project().join("node_modules/local");
