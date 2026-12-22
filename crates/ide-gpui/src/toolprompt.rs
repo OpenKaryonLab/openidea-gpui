@@ -4,6 +4,7 @@
 
 use crate::backend::Backend;
 use crate::lsp::{Intel, IntelEvent};
+use crate::mutes::{self, Topic};
 use crate::prompt::{Level, Overlay};
 use futures::StreamExt as _;
 use gpui_kit::*;
@@ -119,7 +120,9 @@ impl ToolPrompts {
                     let (key, display) = (key.clone(), display.clone());
                     this_entity.update(cx, |this, cx| this.install(key, display, cx)).ok();
                 });
-                this.overlay.update(cx, |o, cx| o.offer(Level::Warning, text, vec![("Install", install)], cx));
+                let topic = Topic { key: format!("install:{name}"), name: format!("Install {}", tool.display_name) };
+                let actions = vec![("Install", install)];
+                mutes::offer(&this.overlay, &this.backend, topic, Level::Warning, text, actions, cx);
             })
             .ok();
         })
@@ -229,7 +232,9 @@ impl ToolPrompts {
         let download: Handler = Rc::new(move |_, cx| {
             this_entity.update(cx, |this, cx| this.download_jdk(version, language_server, cx)).ok();
         });
-        self.overlay.update(cx, |o, cx| o.offer(Level::Warning, text, vec![("Download JDK", download)], cx));
+        let topic = Topic { key: format!("jdk:{name}:{version}"), name: format!("JDK {version} for {name}") };
+        let actions = vec![("Download JDK", download)];
+        mutes::offer(&self.overlay, &self.backend, topic, Level::Warning, text, actions, cx);
     }
 
     /// Progress of a long job in the status bar's background tasks.

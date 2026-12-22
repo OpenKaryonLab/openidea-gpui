@@ -4,10 +4,47 @@
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
-use gpui_kit::{App, IntoElement as _, ParentElement as _, div};
+use gpui_kit::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    Window, div,
+};
 use serde_json::Value as Json;
 
 const THEMES: &[(&str, &str)] = &[("light", "Islands Light"), ("dark", "Islands Dark")];
+
+/// The notifications "Don't Show Again" was chosen for, each with a button that shows it again.
+fn muted(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) -> AnyElement {
+    let data = draft.read(cx).backend().dirs.data.clone();
+    let muted = crate::theme::palette(cx).fg_muted;
+    let list = crate::mutes::list(&data);
+    if list.is_empty() {
+        return div().text_color(muted).child(crate::locale::text("No hidden notifications")).into_any_element();
+    }
+    let rows = list.into_iter().enumerate().map(|(i, entry)| {
+        let scope: SharedString = match &entry.project {
+            Some(root) => root.display().to_string().into(),
+            None => crate::locale::text("All projects"),
+        };
+        let data = data.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_none().child(entry.topic.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().text_color(muted).child(scope))
+            .child(
+                Button::new(("muted-restore", i))
+                    .debug_selector(move || format!("muted-restore-{i}"))
+                    .label(crate::locale::text("Show Again"))
+                    .small()
+                    .on_click(move |_, window, _| {
+                        crate::mutes::restore(&data, &entry);
+                        window.refresh();
+                    }),
+            )
+    });
+    div().flex().flex_col().gap_1().w_full().children(rows).into_any_element()
+}
 
 pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
     let font = crate::backend::Backend::appearance(cx).map(|a| a.ui_font_family).unwrap_or_default();
@@ -79,6 +116,13 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     }),
                     Opt::toggle("appearance.showStatusBar", "Show status bar"),
                 ],
+            )),
+        PageSpec::new("notifications", groups::APPEARANCE, "Notifications")
+            .order(15)
+            .keywords(&["don't show again", "muted", "balloon"])
+            .section(Section::new(
+                "Notifications that are not shown again",
+                vec![Opt::custom("Hidden notifications", &["restore"], muted)],
             )),
         PageSpec::new("general", groups::APPEARANCE, "System Settings")
             .order(10)

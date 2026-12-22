@@ -4441,9 +4441,9 @@ impl Workspace {
                     let text = crate::npminstall::message(&pending, &root);
                     let ignore: Action =
                         std::rc::Rc::new(move |_: &mut Window, _: &mut App| crate::npminstall::ignore(&pending));
-                    this.overlay.update(cx, |o, cx| {
-                        o.offer(Level::Warning, text, vec![("Install", install), ("Ignore", ignore)], cx)
-                    });
+                    let topic = crate::mutes::Topic { key: "npm-install".into(), name: "Install npm packages".into() };
+                    let actions = vec![("Install", install), ("Ignore", ignore)];
+                    crate::mutes::offer(&this.overlay, &this.backend, topic, Level::Warning, text, actions, cx);
                 }
             })
             .ok();

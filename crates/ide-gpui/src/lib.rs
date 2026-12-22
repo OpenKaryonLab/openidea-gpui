@@ -121,6 +121,7 @@ pub mod memview;
 pub mod menus;
 pub mod modes;
 pub mod modules;
+pub mod mutes;
 pub mod nav;
 pub mod newcrate;
 pub mod newfile;
