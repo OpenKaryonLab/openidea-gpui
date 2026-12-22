@@ -70,6 +70,7 @@ impl Lsp {
         &self,
         text: &Rope,
         visible_range: &Range<usize>,
+        language: &str,
         theme: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         if self.semantic_tokens.is_empty() {
@@ -99,7 +100,7 @@ impl Lsp {
                     return None;
                 }
 
-                let style = theme.style(name.as_ref())?;
+                let style = theme.style_in(language, name.as_ref())?;
                 Some((start..end, style))
             })
             .collect()
@@ -379,7 +380,7 @@ mod tests {
         ];
 
         // Visible range covering only line 0 (bytes 0..19).
-        let styles = lsp.semantic_tokens_for_range(&text, &(0..19), &theme);
+        let styles = lsp.semantic_tokens_for_range(&text, &(0..19), "", &theme);
         assert_eq!(
             styles.len(),
             1,
@@ -416,13 +417,13 @@ mod tests {
         // window must return exactly that one token out of 100.
         let line_bytes = "foo bar\n".len();
         let start = 50 * line_bytes;
-        let styles = lsp.semantic_tokens_for_range(&text, &(start..start + 3), &theme);
+        let styles = lsp.semantic_tokens_for_range(&text, &(start..start + 3), "", &theme);
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].0, start..start + 3);
 
         // Empty viewport before all tokens windows nothing in.
         assert!(
-            lsp.semantic_tokens_for_range(&text, &(0..0), &theme)
+            lsp.semantic_tokens_for_range(&text, &(0..0), "", &theme)
                 .is_empty()
         );
     }

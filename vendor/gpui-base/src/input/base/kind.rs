@@ -153,6 +153,7 @@ pub trait InputExtras: Default + 'static {
         &self,
         _text: &Rope,
         _range: &std::ops::Range<usize>,
+        _language: &str,
         _resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
         Vec::new()

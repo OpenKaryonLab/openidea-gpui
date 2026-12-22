@@ -445,9 +445,10 @@ impl crate::input::InputExtras for super::EditorExtras {
         &self,
         text: &ropey::Rope,
         range: &std::ops::Range<usize>,
+        language: &str,
         resolver: &dyn crate::input::HighlightStyleResolver,
     ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
-        self.lsp.semantic_tokens_for_range(text, range, resolver)
+        self.lsp.semantic_tokens_for_range(text, range, language, resolver)
     }
 
     fn document_color_swatches(

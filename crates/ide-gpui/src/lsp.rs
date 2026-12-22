@@ -358,6 +358,11 @@ impl Provider {
         &self.backend
     }
 
+    /// The language the document is edited as, while its tab is open.
+    pub fn language(&self, cx: &App) -> Option<ide_core::LanguageId> {
+        self.view.upgrade().map(|v| ide_core::LanguageId::new(&v.read(cx).language))
+    }
+
     /// Whether the document is C, C++ or Objective-C.
     pub fn is_c_family(&self, cx: &App) -> bool {
         self.view.upgrade().is_some_and(|v| is_c_family(&v.read(cx).path))

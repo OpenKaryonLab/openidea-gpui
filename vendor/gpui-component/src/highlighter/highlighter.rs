@@ -1449,7 +1449,7 @@ impl SyntaxHighlighter {
                 continue;
             }
 
-            styles.push((node_range, theme.style(name.as_ref()).unwrap_or_default()));
+            styles.push((node_range, theme.style_in(&self.language, name.as_ref()).unwrap_or_default()));
         }
 
         // If the matched styles is empty, return a default range.

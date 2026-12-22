@@ -162,6 +162,19 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .join(", ");
                         div().text_color(cx.theme().muted_foreground).child(names).into_any_element()
                     }),
+                    Opt::custom(
+                        "Attribute ids of one language",
+                        &["JSON", "C#", "Rust", "Java", "Kotlin", "JavaScript", "type parameter", "macro"],
+                        |_, _, _, cx| {
+                            let names = crate::theme::LANGUAGE_ATTRIBUTES
+                                .iter()
+                                .map(|(id, name, ..)| format!("{id} ({})", crate::locale::text(name)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            div().text_color(cx.theme().muted_foreground).child(names).into_any_element()
+                        },
+                    )
+                    .hint("Any other attribute applies to one language with its id in front, e.g. python.keyword."),
                 ],
             ))
             .section(Section::new(

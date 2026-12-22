@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ops::Deref,
     sync::{
         Arc, LazyLock, Mutex,
@@ -177,6 +177,13 @@ pub struct SyntaxColors {
     #[serde(rename = "variable.special")]
     pub variable_special: Option<ThemeStyle>,
     pub variant: Option<ThemeStyle>,
+    /// OpenIDEA: styles that apply in one language only: grammar name, then highlight name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub languages: BTreeMap<String, BTreeMap<String, ThemeStyle>>,
+    /// OpenIDEA: highlight names without a field of their own (`type.parameter`). What such a style
+    /// leaves unset comes from the name without its last part.
+    #[serde(flatten)]
+    pub others: BTreeMap<String, ThemeStyle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
@@ -232,6 +239,21 @@ pub struct ThemeStyle {
     color: Option<Hsla>,
     font_style: Option<FontStyle>,
     font_weight: Option<FontWeightContent>,
+    /// OpenIDEA: a 1 px line under the text, in its colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    underline: Option<bool>,
+}
+
+impl ThemeStyle {
+    /// OpenIDEA: this style, with what it leaves unset taken from `parent`.
+    fn over(self, parent: Self) -> Self {
+        Self {
+            color: self.color.or(parent.color),
+            font_style: self.font_style.or(parent.font_style),
+            font_weight: self.font_weight.or(parent.font_weight),
+            underline: self.underline.or(parent.underline),
+        }
+    }
 }
 
 impl From<ThemeStyle> for HighlightStyle {
@@ -240,6 +262,10 @@ impl From<ThemeStyle> for HighlightStyle {
             color: style.color,
             font_weight: style.font_weight.map(Into::into),
             font_style: style.font_style.map(Into::into),
+            underline: style.underline.filter(|on| *on).map(|_| gpui::UnderlineStyle {
+                thickness: gpui::px(1.),
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -247,11 +273,47 @@ impl From<ThemeStyle> for HighlightStyle {
 
 impl SyntaxColors {
     pub fn style(&self, name: &str) -> Option<HighlightStyle> {
-        if name.is_empty() {
-            return None;
-        }
+        self.resolve(None, name)
+    }
 
-        let style = match name {
+    /// OpenIDEA: the style of `name` in `language`: its own styles go before the common ones.
+    pub fn style_in(&self, language: &str, name: &str) -> Option<HighlightStyle> {
+        self.resolve(self.languages.get(language), name)
+    }
+
+    /// OpenIDEA: looks up `name`, then the name without its last part (`keyword.modifier` is a `keyword`).
+    fn resolve(
+        &self,
+        own: Option<&BTreeMap<String, ThemeStyle>>,
+        mut name: &str,
+    ) -> Option<HighlightStyle> {
+        let mut found: Option<ThemeStyle> = None;
+        let add = |found: Option<ThemeStyle>, style: ThemeStyle| {
+            Some(found.map_or(style, |f| f.over(style)))
+        };
+        while !name.is_empty() {
+            for partial in [own.and_then(|o| o.get(name)), self.others.get(name)] {
+                if let Some(style) = partial {
+                    found = add(found, *style);
+                }
+            }
+            if found.is_some_and(|f| f.color.is_some()) {
+                break;
+            }
+            if let Some(style) = self.named(name) {
+                found = add(found, style);
+                break;
+            }
+            let Some((parent, _)) = name.rsplit_once('.') else {
+                break;
+            };
+            name = parent;
+        }
+        found.map(Into::into)
+    }
+
+    fn named(&self, name: &str) -> Option<ThemeStyle> {
+        match name {
             "attribute" => self.attribute,
             "boolean" => self.boolean,
             "comment" => self.comment,
@@ -296,22 +358,6 @@ impl SyntaxColors {
             "variable.special" => self.variable_special,
             "variant" => self.variant,
             _ => None,
-        }
-        .map(|s| s.into());
-
-        if style.is_some() {
-            style
-        } else {
-            // Fallback `keyword.modifier` to `keyword`
-            if name.contains(".") {
-                if let Some(prefix) = name.split(".").next() {
-                    return self.style(prefix);
-                }
-
-                None
-            } else {
-                None
-            }
         }
     }
 
@@ -532,6 +578,10 @@ impl HighlightTheme {
 impl gpui_base::input::HighlightStyleResolver for HighlightTheme {
     fn style(&self, name: &str) -> Option<HighlightStyle> {
         self.style.syntax.style(name)
+    }
+
+    fn style_in(&self, language: &str, name: &str) -> Option<HighlightStyle> {
+        self.style.syntax.style_in(language, name)
     }
 }
 

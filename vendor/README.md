@@ -54,6 +54,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `gpui-component/src/input/popovers/completion_menu.rs`, `src/list/list.rs` | the docs panel goes beside the list or below it by the list's painted width (`List::painted_width`), at 480 px, with the whole markdown in a scrolling box capped at the list's height and reset to the top per item; the popup flips above the caret by the list's height alone (`CaretAnchoredPopup::fit_height`) | docs panel empty or cut off in a normal window (N18) |
 | `src/input/base/state.rs`, `src/input/editor/indent.rs`, `src/input/base/element.rs` | `set_indent_guide_colors` / `indent_guide_colors`: level k of the indent guides is painted in colour k mod n (none: the border colour as before) | rainbow indent guides (#120) |
 | `src/input/editor/decorations.rs`, `src/input/base/element.rs` | `RangeDecorationStyle::Rule`: a 1 px line across the text area at the top of the decoration's first row; `TextDecorationCollection::get` | method separators (#120); tests read the rainbow bracket colours |
+| `gpui-component/src/highlighter/{registry,highlighter}.rs`, `gpui-base/src/input/editor/{highlighting,mod}.rs`, `lsp/semantic_tokens.rs` | `HighlightStyleResolver::style_in(language, name)`, `SyntaxColors::{languages, others}`, `ThemeStyle::underline`: styles for one language, names beyond the fixed list, underlined names; unset parts come from the parent name | C#, Rust, Java, Kotlin and JSON attributes of the Color Scheme |
 
 ## gpui-pre 0.3.15 (the `gpui` of gpui-kit's default feature)
 

@@ -31,6 +31,7 @@ mod rst;
 mod script_tests;
 mod selection;
 mod sfc;
+mod variable_roles;
 mod vue;
 mod web;
 mod yaml;
@@ -79,6 +80,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use tree_sitter::{Language, Parser, Tree};
+pub use variable_roles::{VariableRole, VariableRoles};
 pub use vue::{VueComponentImport, VueRefAccess, VueRefElement};
 pub use web::{CSS_CLASS, CSS_ID, CSS_VARIABLE, FileReference, WebReference, WebReferenceKind};
 pub use yaml::{YamlAnchor, YamlKeyStep, shape_yaml_outline};
@@ -377,6 +379,13 @@ impl Syntax {
     /// reuses a cached incremental HTML tree instead of parsing again.
     pub fn script_regions_of(tree: &Tree, text: &str) -> Vec<ScriptRegion> {
         sfc::script_regions(tree, text)
+    }
+
+    /// The reassigned locals and parameters of a Java file, the imported and exported names of a JavaScript or
+    /// TypeScript module: what a language server's tokens do not tell; empty for other languages.
+    pub fn variable_roles(&self, lang: &LanguageId, text: &str) -> VariableRoles {
+        self.analyze(lang, text, |g, tree, text| Some(variable_roles::variable_roles(g.spec.name, tree, text)))
+            .unwrap_or_default()
     }
 
     /// Highlighting from the grammar's own query; `None` without one.

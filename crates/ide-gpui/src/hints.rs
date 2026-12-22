@@ -69,7 +69,7 @@ const HOVER_DELAY: Duration = Duration::from_millis(500);
 const BULB_DELAY: Duration = Duration::from_millis(500);
 const SIGNATURE_DELAY: Duration = Duration::from_millis(120);
 
-pub(crate) const TOKEN_TYPES: [&str; 12] = [
+pub(crate) const TOKEN_TYPES: [&str; 36] = [
     "keyword",
     "comment",
     "string",
@@ -83,10 +83,128 @@ pub(crate) const TOKEN_TYPES: [&str; 12] = [
     "function.call",
     // clangd's inactive preprocessor branches (`comment` tokens in C-family files), greyed out as CLion does.
     "comment.inactive",
+    "comment.doc",
+    // Finer kinds of the languages `refined` knows; a theme without a colour of their own shows the kind before the dot.
+    "keyword.control",
+    "keyword.type",
+    "type.abstract",
+    "type.enum",
+    "type.interface",
+    "type.namespace",
+    "type.parameter",
+    "type.struct",
+    "type.trait",
+    "type.builtin",
+    "property.final",
+    "property.static",
+    "property.static.final",
+    "variable.exported",
+    "variable.reassigned",
+    "variable.parameter.reassigned",
+    "variable.self",
+    "constant.static",
+    "constant.variant",
+    "function.call.macro",
+    "function.call.trait",
+    "attribute",
+    "attribute.lifetime",
 ];
 
-pub(crate) fn token_name(lsp_type: &str, declaration: bool, c_family: bool) -> Option<usize> {
-    let name = match lsp_type {
+/// What the highlighting knows of a file besides the server's tokens.
+#[derive(Clone, Default)]
+pub struct FileKind {
+    /// The editor's grammar (`crate::syntax::grammar_of`).
+    pub grammar: String,
+    /// `comment` tokens are inactive code.
+    pub c_family: bool,
+    pub roles: std::sync::Arc<ide_language::VariableRoles>,
+}
+
+/// One token of the server, by the names of its legend.
+pub(crate) struct Token<'a> {
+    pub kind: &'a str,
+    pub modifiers: &'a dyn Fn(&str) -> bool,
+    /// The text the token starts with, longer than any name `refined` looks for.
+    pub word: &'a str,
+    /// Line and UTF-16 column.
+    pub at: (u32, u32),
+}
+
+const CSHARP_TYPES: &[&str] = &[
+    "bool", "byte", "char", "decimal", "double", "dynamic", "float", "int", "long", "nint", "nuint", "object", "sbyte",
+    "short", "string", "uint", "ulong", "ushort",
+];
+const CSHARP_CONTROL: &[&str] = &[
+    "if", "else", "for", "foreach", "while", "switch", "case", "return", "break", "continue", "throw", "try", "catch",
+    "finally", "yield", "goto",
+];
+
+/// The kinds JetBrains' IDE for a language tells apart: Rider's C#, IDEA's Java and Kotlin, RustRover's Rust and
+/// WebStorm's exported variables. `None` leaves the token to the common kinds.
+fn refined(t: &Token<'_>, file: &FileKind) -> Option<&'static str> {
+    use ide_language::VariableRole::{Exported, ReassignedLocal, ReassignedParameter};
+    let is = t.modifiers;
+    let role = || file.roles.get(&t.at).copied();
+    Some(match (file.grammar.as_str(), t.kind) {
+        // csharp-ls and Roslyn send these words as keywords or as the type they name.
+        ("csharp", "keyword" | "type" | "class" | "struct" | "interface" | "enum" | "builtinType")
+            if CSHARP_TYPES.contains(&t.word) =>
+        {
+            "keyword.type"
+        }
+        ("csharp", "keyword") if CSHARP_CONTROL.contains(&t.word) => "keyword.control",
+        ("csharp" | "java", "interface") => "type.interface",
+        ("csharp" | "java" | "rust", "enum") => "type.enum",
+        ("csharp", "struct") => "type.struct",
+        ("csharp" | "java" | "kotlin" | "rust", "typeParameter") => "type.parameter",
+        ("java", "class") if is("abstract") => "type.abstract",
+        // IDEA colours an enum constant as the `static final` field it is.
+        ("java", "enumMember") => "property.static.final",
+        ("java", "property") => match (is("static"), is("readonly")) {
+            (true, true) => "property.static.final",
+            (true, false) => "property.static",
+            (false, true) => "property.final",
+            (false, false) => "property",
+        },
+        ("java", "variable" | "parameter") => match role()? {
+            ReassignedLocal => "variable.reassigned",
+            ReassignedParameter => "variable.parameter.reassigned",
+            Exported => return None,
+        },
+        // The server marks what is declared inside a function `local`: the rest belongs to the module.
+        ("javascript" | "typescript" | "tsx", "variable")
+            if !is("local") && !is("defaultLibrary") && role() == Some(Exported) =>
+        {
+            "variable.exported"
+        }
+        ("rust", "macro") => "function.call.macro",
+        ("rust", "derive") if is("defaultLibrary") => "type.trait",
+        ("rust", "derive") => "function.call.macro",
+        ("rust", "selfKeyword" | "selfParameter") => "variable.self",
+        ("rust", "enumMember") => "constant.variant",
+        ("rust", "interface") => "type.trait",
+        ("rust", "namespace") => "type.namespace",
+        ("rust", "builtinType") => "type.builtin",
+        ("rust", "const" | "constParameter") => "constant",
+        ("rust", "static") => "constant.static",
+        ("rust", "lifetime") => "attribute.lifetime",
+        ("rust", "attribute" | "attributeBracket" | "builtinAttribute" | "deriveHelper") => "attribute",
+        ("rust", "comment") if is("documentation") => "comment.doc",
+        ("rust", "function" | "method") if is("trait") && !is("declaration") => "function.call.trait",
+        _ => return None,
+    })
+}
+
+/// The highlight of a token, an index into [`TOKEN_TYPES`]; `None` leaves the text to the syntax highlighting.
+pub(crate) fn token_name(t: &Token<'_>, file: &FileKind) -> Option<usize> {
+    let declaration = (t.modifiers)("declaration") || (t.modifiers)("definition");
+    let c_family = file.c_family;
+    let name = refined(t, file).or_else(|| common(t.kind, declaration, c_family))?;
+    TOKEN_TYPES.iter().position(|known| *known == name)
+}
+
+fn common(lsp_type: &str, declaration: bool, c_family: bool) -> Option<&'static str> {
+    Some(match lsp_type {
         "keyword" | "modifier" => "keyword",
         "comment" if c_family => "comment.inactive",
         "comment" => "comment",
@@ -101,41 +219,42 @@ pub(crate) fn token_name(lsp_type: &str, declaration: bool, c_family: bool) -> O
         "variable" | "parameter" | "selfKeyword" => "variable",
         "enumMember" => "constant",
         _ => return None,
-    };
-    TOKEN_TYPES.iter().position(|t| *t == name)
+    })
 }
 
-/// The modifier bits of the legend that mark a declaration.
-pub(crate) fn declaration_mask(modifiers: &[String]) -> u32 {
-    modifiers
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| matches!(m.as_str(), "declaration" | "definition"))
-        .fold(0, |mask, (i, _)| mask | 1 << i)
+/// The highlight of the host token `t` (`[line, utf16 col, utf16 len, type, modifiers]`) whose text is `word`.
+pub(crate) fn host_token_name(
+    t: &[u32; 5],
+    types: &[String],
+    modifiers: &[String],
+    word: &str,
+    file: &FileKind,
+) -> Option<usize> {
+    let has = |name: &str| modifiers.iter().take(32).enumerate().any(|(i, m)| m == name && t[4] >> i & 1 == 1);
+    token_name(&Token { kind: types.get(t[3] as usize)?, modifiers: &has, word, at: (t[0], t[1]) }, file)
 }
 
 /// Host tokens (absolute `[line, utf16 col, utf16 len, type, modifiers]`) as the kit's delta encoding in
-/// character columns. `line` yields the text of a line; in a C-family file `comment` tokens are inactive code.
+/// character columns. `line` yields the text of a line.
 pub fn delta_tokens(
     data: &[u32],
     types: &[String],
     modifiers: &[String],
-    c_family: bool,
+    file: &FileKind,
     line: impl Fn(u32) -> String,
 ) -> Vec<lsp_types::SemanticToken> {
-    let declares = declaration_mask(modifiers);
     let (mut out, mut prev) = (Vec::with_capacity(data.len() / 5), (0u32, 0u32));
     let mut cached: Option<(u32, String)> = None;
     for t in data.as_chunks::<5>().0 {
-        let Some(kind) = types.get(t[3] as usize).and_then(|n| token_name(n, t[4] & declares != 0, c_family)) else {
-            continue;
-        };
         if cached.as_ref().is_none_or(|(l, _)| *l != t[0]) {
             cached = Some((t[0], line(t[0])));
         }
         let text = &cached.as_ref().expect("set above").1;
-        let chars = |units: u32| text[..utf16_to_byte(text, units)].chars().count() as u32;
-        let (start, end) = (chars(t[1]), chars(t[1] + t[2]));
+        let (from, to) = (utf16_to_byte(text, t[1]), utf16_to_byte(text, t[1] + t[2]));
+        let word = text.get(from..to).unwrap_or_default();
+        let Some(kind) = host_token_name(t, types, modifiers, word, file) else { continue };
+        let chars = |byte: usize| text[..byte].chars().count() as u32;
+        let (start, end) = (chars(from), chars(to));
         if end <= start {
             continue;
         }
@@ -175,7 +294,8 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
     ) -> Task<Result<lsp_types::SemanticTokens>> {
         let (provider, slot, text) = (self.provider.clone(), self.slot.clone(), text.clone());
         let answer = self.answer.clone();
-        let c_family = provider.is_c_family(cx);
+        let (host, language, c_family) =
+            (provider.backend().host.clone(), provider.language(cx), provider.is_c_family(cx));
         cx.spawn(async move |cx| {
             cx.background_executor().timer(SEMANTIC_DELAY).await;
             let len = text.len();
@@ -196,26 +316,39 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                         // A request cancelled for the same text was not superseded by an edit: nothing newer will answer.
                         let current = view.as_ref().is_some_and(|v| *v.read(cx).state.read(cx).text() == text);
                         if failure.kind != ide_core::error::ErrorKind::Cancelled || current {
-                            let last = crate::tokeninfo::Last { text, answer: Err(failure), servers: Vec::new() };
+                            let last = crate::tokeninfo::Last {
+                                text,
+                                answer: Err(failure),
+                                servers: Vec::new(),
+                                file: FileKind::default(),
+                            };
                             crate::tokeninfo::publish(&answer, view, last, cx);
                         }
                     });
                     return Err(e);
                 }
             };
-            let (data, tokens, text) = cx
+            let (data, tokens, text, file) = cx
                 .background_spawn(async move {
+                    let file = match (&tokens, &language) {
+                        (Some(_), Some(language)) => FileKind {
+                            grammar: crate::syntax::grammar_of(&host, language.as_str()),
+                            c_family,
+                            roles: std::sync::Arc::new(host.syntax().variable_roles(language, &text.to_string())),
+                        },
+                        _ => FileKind { c_family, ..FileKind::default() },
+                    };
                     let line = |l: u32| {
                         let row = (l as usize).min(text.lines_len().saturating_sub(1));
                         text.slice(text.line_start_offset(row)..text.line_end_offset(row)).to_string()
                     };
                     let data = tokens.as_ref().map_or_else(Vec::new, |t| {
-                        delta_tokens(&t.data, &t.token_types, &t.token_modifiers, c_family, line)
+                        delta_tokens(&t.data, &t.token_types, &t.token_modifiers, &file, line)
                     });
-                    (data, tokens, text)
+                    (data, tokens, text, file)
                 })
                 .await;
-            let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new() };
+            let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new(), file };
             cx.update(|cx| crate::tokeninfo::publish(&answer, provider.view().upgrade(), last, cx));
             Ok(lsp_types::SemanticTokens { result_id: None, data })
         })
@@ -1031,7 +1164,7 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
-    fn lines(t: &'static str) -> impl Fn(u32) -> String {
+    fn lines(t: &str) -> impl Fn(u32) -> String {
         move |l| t.lines().nth(l as usize).unwrap_or("").to_owned()
     }
 
@@ -1061,7 +1194,7 @@ mod tests {
         let types = vec!["keyword".to_owned(), "function".to_owned(), "weird".to_owned()];
         // line 1 starts with an emoji: utf16 column 4 is character column 3
         let data = [0, 0, 2, 0, 0, 1, 4, 3, 1, 0, 1, 7, 1, 2, 0, 1, 8, 3, 0, 0];
-        let got = delta_tokens(&data, &types, &[], false, lines("fn a\n\u{1F600}x foo bar"));
+        let got = delta_tokens(&data, &types, &[], &FileKind::default(), lines("fn a\n\u{1F600}x foo bar"));
         let flat: Vec<_> = got.iter().map(|t| (t.delta_line, t.delta_start, t.length, t.token_type)).collect();
         assert_eq!(flat, [(0, 0, 2, 0), (1, 3, 3, 10), (0, 4, 3, 0)]);
     }
@@ -1072,7 +1205,7 @@ mod tests {
         let mods = vec!["documentation".to_owned(), "declaration".to_owned()];
         // a declaration, a plain call, a macro marked declaration-free
         let data = [0, 0, 1, 0, 2, 0, 2, 1, 0, 0, 0, 4, 1, 1, 0];
-        let got = delta_tokens(&data, &types, &mods, false, lines("a b c"));
+        let got = delta_tokens(&data, &types, &mods, &FileKind::default(), lines("a b c"));
         let kinds: Vec<_> = got.iter().map(|t| TOKEN_TYPES[t.token_type as usize]).collect();
         assert_eq!(kinds, ["function", "function.call", "function.call"]);
     }
@@ -1081,9 +1214,74 @@ mod tests {
     fn comments_of_clangd_are_inactive_code_in_c_family_files() {
         let types = vec!["comment".to_owned()];
         let kind = |c_family| {
-            TOKEN_TYPES[delta_tokens(&[0, 0, 1, 0, 0], &types, &[], c_family, lines("x"))[0].token_type as usize]
+            let file = FileKind { c_family, ..FileKind::default() };
+            TOKEN_TYPES[delta_tokens(&[0, 0, 1, 0, 0], &types, &[], &file, lines("x"))[0].token_type as usize]
         };
         assert_eq!((kind(true), kind(false)), ("comment.inactive", "comment"));
+    }
+
+    /// The highlight of a token of `kind` with `modifiers` over all of `word`, in a file of `grammar`.
+    fn kind_in(grammar: &str, word: &str, kind: &str, modifiers: &[&str]) -> &'static str {
+        let mods: Vec<String> = modifiers.iter().map(|m| (*m).to_owned()).collect();
+        let bits = (1u32 << mods.len()) - 1;
+        let host = ide_language::Syntax::new();
+        let language = ide_core::LanguageId::new(grammar);
+        let file = FileKind {
+            grammar: grammar.into(),
+            c_family: false,
+            roles: std::sync::Arc::new(host.variable_roles(&language, "import { word } from 'm';\n")),
+        };
+        let data = [0, 0, word.len() as u32, 0, bits];
+        delta_tokens(&data, &[kind.to_owned()], &mods, &file, lines(word))
+            .first()
+            .map_or("none", |t| TOKEN_TYPES[t.token_type as usize])
+    }
+
+    #[test]
+    fn languages_have_their_own_kinds_of_token() {
+        for (grammar, word, kind, modifiers, want) in [
+            ("csharp", "return", "keyword", &[][..], "keyword.control"),
+            ("csharp", "public", "keyword", &[], "keyword"),
+            ("csharp", "string", "class", &["defaultLibrary"], "keyword.type"),
+            ("csharp", "strings", "class", &[], "type"),
+            ("csharp", "Point", "struct", &[], "type.struct"),
+            ("java", "T", "typeParameter", &[], "type.parameter"),
+            ("kotlin", "T", "typeParameter", &[], "type.parameter"),
+            ("go", "T", "typeParameter", &[], "type"),
+            ("java", "MAX", "property", &["static", "readonly"], "property.static.final"),
+            ("java", "RED", "enumMember", &["static", "readonly"], "property.static.final"),
+            ("java", "size", "property", &["readonly"], "property.final"),
+            ("java", "size", "property", &[], "property"),
+            ("rust", "println", "macro", &[], "function.call.macro"),
+            ("rust", "Some", "enumMember", &[], "constant.variant"),
+            ("rust", "Debug", "derive", &["defaultLibrary"], "type.trait"),
+            ("rust", "into", "method", &["trait"], "function.call.trait"),
+            ("rust", "into", "method", &["trait", "declaration"], "function"),
+            ("rust", "/// a", "comment", &["documentation"], "comment.doc"),
+            ("rust", "// a", "comment", &[], "comment"),
+        ] {
+            assert_eq!(kind_in(grammar, word, kind, modifiers), want, "{grammar} {kind} {word}");
+        }
+    }
+
+    #[test]
+    fn reassigned_and_exported_variables_have_their_own_highlight() {
+        let token = |grammar: &str, language: &str, text: &str, kind: &str, line: u32, col: u32, mods: &[&str]| {
+            let roles = ide_language::Syntax::new().variable_roles(&ide_core::LanguageId::new(language), text);
+            let file = FileKind { grammar: grammar.into(), c_family: false, roles: std::sync::Arc::new(roles) };
+            let mods: Vec<String> = mods.iter().map(|m| (*m).to_owned()).collect();
+            let bits = (1u32 << mods.len()) - 1;
+            let got = delta_tokens(&[line, col, 1, 0, bits], &[kind.to_owned()], &mods, &file, lines(text));
+            TOKEN_TYPES[got[0].token_type as usize]
+        };
+        let java = "class A { void m(int p) {\nint a = 1;\na = 2;\np = a;\nint b = p; } }\n";
+        assert_eq!(token("java", "java", java, "variable", 2, 0, &[]), "variable.reassigned");
+        assert_eq!(token("java", "java", java, "parameter", 3, 0, &[]), "variable.parameter.reassigned");
+        assert_eq!(token("java", "java", java, "variable", 4, 4, &[]), "variable");
+        let ts = "export const a = 1;\nconst b = a;\n";
+        assert_eq!(token("tsx", "typescriptreact", ts, "variable", 1, 10, &[]), "variable.exported");
+        assert_eq!(token("tsx", "typescriptreact", ts, "variable", 1, 10, &["local"]), "variable");
+        assert_eq!(token("tsx", "typescriptreact", ts, "variable", 1, 6, &[]), "variable");
     }
 
     #[test]

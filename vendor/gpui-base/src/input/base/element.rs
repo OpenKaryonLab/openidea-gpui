@@ -3608,9 +3608,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         // result through the active highlight theme so it shares the same
         // colour vocabulary as the tree-sitter path. Empty Vec when no
         // provider is set, so composition leaves the syntax styles unchanged.
+        let language = match &state.mode {
+            LayoutMode::CodeEditor { language, .. } => language.name(),
+            _ => SharedString::default(),
+        };
         let custom_styles = state.extras.semantic_token_styles(
             text,
             &visible_byte_range,
+            &language,
             state.editor_style.highlight_styles.as_ref(),
         );
 

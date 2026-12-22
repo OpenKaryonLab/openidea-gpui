@@ -12,6 +12,12 @@ use crate::SemanticThemeTokens;
 /// applications can provide any resolver, independently of their parser.
 pub trait HighlightStyleResolver: Send + Sync {
     fn style(&self, name: &str) -> Option<HighlightStyle>;
+
+    /// OpenIDEA: the style of `name` in a text of `language`, which a theme may colour in its own way.
+    fn style_in(&self, language: &str, name: &str) -> Option<HighlightStyle> {
+        let _ = language;
+        self.style(name)
+    }
 }
 
 #[derive(Default)]
