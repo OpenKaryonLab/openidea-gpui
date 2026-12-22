@@ -593,6 +593,26 @@ impl TermView {
         }
     }
 
+    /// The selected text, when there is any.
+    pub fn selection(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|t| !t.is_empty())
+    }
+
+    /// Selects everything the terminal holds, scrollback included.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let top = GridPoint::new(self.term.topmost_line(), Column(0));
+        let bottom = GridPoint::new(self.term.bottommost_line(), self.term.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, top, Side::Left);
+        selection.update(bottom, Side::Right);
+        self.term.selection = Some(selection);
+        cx.notify();
+    }
+
+    /// Whether the program gets the clicks.
+    pub fn takes_mouse(&self) -> bool {
+        self.prefs.mouse_reporting && self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.term.selection_to_string().filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
