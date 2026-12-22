@@ -16,6 +16,18 @@ fn docker(args: &[&str]) -> bool {
     Command::new("docker").args(args).output().is_ok_and(|o| o.status.success())
 }
 
+/// Whether a daemon answers that can run busybox, which is a Linux image; says why when not.
+fn linux_containers() -> bool {
+    let os = Command::new("docker").args(["info", "--format", "{{.OSType}}"]).output();
+    let os = os.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    match os.as_deref() {
+        Some("linux") => return true,
+        Some(_) => common::skipped("the Docker daemon runs Windows containers, and busybox is a Linux image"),
+        None => eprintln!("no Docker daemon: skipped"),
+    }
+    false
+}
+
 /// Removes what the test started, also when it fails.
 struct Cleanup(std::path::PathBuf);
 
@@ -42,13 +54,8 @@ fn state(panel: &Entity<ServicesPanel>, cx: &mut gpui_kit::VisualTestContext, na
 
 #[gpui_kit::test]
 fn containers_and_compose_services_list_logs_stream_and_stop_and_start_work(cx: &mut TestAppContext) {
-    if !docker(&["info"]) {
-        eprintln!("no Docker daemon: skipped");
+    if !linux_containers() {
         return;
-    }
-    let os = Command::new("docker").args(["info", "--format", "{{.OSType}}"]).output().unwrap();
-    if String::from_utf8_lossy(&os.stdout).trim() != "linux" {
-        return common::skipped("the Docker daemon runs Windows containers, and busybox is a Linux image");
     }
     let loop_cmd = "i=0; while true; do echo tick $i; i=$((i+1)); sleep 0.2; done";
     let mut rig = rig_with(
@@ -163,8 +170,7 @@ fn usage_follows_only_visible_selection(cx: &mut TestAppContext) {
 fn the_limits_of_a_dev_container_change_and_come_back_with_it(cx: &mut TestAppContext) {
     use ide_gpui::services::limits::LimitsDialog;
     const DEV: &str = "openidea-services-test-dev";
-    if !docker(&["info"]) {
-        eprintln!("no Docker daemon: skipped");
+    if !linux_containers() {
         return;
     }
     struct Remove;

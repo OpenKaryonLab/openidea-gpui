@@ -1477,7 +1477,16 @@ fn the_message_completes_the_committed_files_and_the_authors_of_trailers(cx: &mu
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     wait(&mut rig, &git, "the new file", |g| g.changes.iter().any(|c| c.rel_path == "parser_core.rs"));
     rig.cx.run_until_parked();
-    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.focus_message(window, cx)));
+    // Seen between its creation and `git add` it was unversioned, and those start unticked.
+    let files = [git.read_with(&rig.cx, |g, _| {
+        g.changes.iter().find(|c| c.rel_path == "parser_core.rs").unwrap().path.to_path_buf()
+    })];
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.set_checked(&files, true, cx);
+            p.focus_message(window, cx)
+        })
+    });
     let shown = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.completions());
     let text = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string());
     rig.cx.simulate_input("Fix pars");
@@ -1543,6 +1552,11 @@ fn the_menu_opens_the_selected_files_in_their_application(cx: &mut TestAppContex
     assert!(panel.read_with(&rig.cx, |p, _| p.menu_open()));
     let at = bounds(&mut rig, "commit-menu-14").center();
     rig.cx.simulate_click(at, Modifiers::default());
+    if cfg!(windows) {
+        // The shell opens it there, which no stand-in can take the place of.
+        rig.cx.run_until_parked();
+        return assert_eq!(notice(&rig), None);
+    }
     rig.until("the opener", |_| std::fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')));
     assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), dir.join("a.txt").display().to_string());
 }

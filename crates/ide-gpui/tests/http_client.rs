@@ -54,6 +54,8 @@ fn a_run_directive_sends_the_named_request_of_another_file_and_scripts_share_glo
         "import ./auth.http\n\n### everything\nrun #login\n\n### me\nGET http://127.0.0.1:{port}/me\nX-Token: {{{{token}}}}\n"
     );
     let path = rig.project().join("main.http");
+    // `run` works on a saved file, whose real path is compared with the project's.
+    std::fs::write(&path, &text).unwrap();
     let view = send(&mut rig, path.clone(), text.clone(), 0);
     let (error, urls, lines) = view.read_with(&rig.cx, |v, _| {
         let urls: Vec<String> = v.steps.iter().chain(&v.exchange).map(|e| e.request.url.clone()).collect();

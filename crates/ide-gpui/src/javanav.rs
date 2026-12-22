@@ -249,8 +249,8 @@ mod tests {
     #[test]
     fn packages_start_at_the_files_own_root_then_the_other_source_set() {
         let roots = package_roots(Path::new("/p/src/test/java/com/acme/CartTest.java"), "package com.acme;\n");
-        let shown: Vec<_> = roots.iter().map(|r| r.display().to_string()).collect();
-        assert_eq!(shown, ["/p/src/test/java", "/p/src/test/kotlin", "/p/src/main/java", "/p/src/main/kotlin"]);
+        let want = ["/p/src/test/java", "/p/src/test/kotlin", "/p/src/main/java", "/p/src/main/kotlin"];
+        assert_eq!(roots, want.map(PathBuf::from));
         assert!(package_roots(Path::new("/p/odd/A.java"), "package com.acme;\n").is_empty());
     }
 

@@ -285,13 +285,14 @@ mod tests {
     fn data_sources_come_with_their_user_and_resolved_paths() {
         let local = r#"<project><component name="dataSourceStorageLocal">
             <data-source name="shop" uuid="ab-1"><user-name>ann</user-name></data-source></component></project>"#;
-        let found = parse(XML, local, Path::new("/work/p"));
+        let root = Path::new(if cfg!(windows) { r"C:\work\p" } else { "/work/p" });
+        let found = parse(XML, local, root);
         assert_eq!(found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["jetbrains-ab-1", "jetbrains-2"]);
         let pg = &found[0];
         assert_eq!((pg.name.as_str(), pg.host.as_str(), pg.port), ("shop & co", "db.local", Some(5433)));
         assert_eq!((pg.database.as_str(), pg.user.as_str(), pg.ssl), ("shop", "ann", DbSslMode::Require));
         assert_eq!(pg.comment, "Orders");
-        assert_eq!(found[1].file.as_ref().unwrap().0, PathBuf::from("/work/p/data/app.db"));
+        assert_eq!(found[1].file.as_ref().unwrap().0, root.join("data/app.db"));
         assert!(parse("<project><data-source", "", Path::new("/")).is_empty());
     }
 
