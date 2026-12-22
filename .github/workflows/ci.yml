@@ -72,9 +72,13 @@ jobs:
           key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   linux-gpui:
-    name: Linux (ide-gpui tests)
+    name: Linux (ide-gpui tests ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space
@@ -84,7 +88,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci-linux-gpui
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          save-cache: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - uses: ./.github/actions/maven-mirror
       - name: rust-analyzer
         run: rustup component add rust-analyzer rust-src
@@ -99,7 +103,7 @@ jobs:
       - name: Test ide-gpui
         run: |
           unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
-          xvfb-run --auto-servernum .github/scripts/cargo-test-each.sh --skips .github/linux-test-skips.txt ide-gpui
+          xvfb-run --auto-servernum .github/scripts/cargo-test-each.sh --shard ${{ matrix.shard }}/2 --skips .github/linux-test-skips.txt ide-gpui
 
   macos:
     name: macOS arm64 (build and Linux exclusions)
