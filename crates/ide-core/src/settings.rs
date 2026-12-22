@@ -465,7 +465,7 @@ impl Default for AgentAutomationSettings {
 
 /// A hand-edited value these settings don't know reads as the default, rather than
 /// failing the whole settings file.
-fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(crate) fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned + Default,
@@ -2673,6 +2673,29 @@ mod tests {
         assert!(!off.appearance.smooth_scrolling);
         let json = serde_json::to_value(&off).unwrap();
         assert_eq!(json["appearance"]["smoothScrolling"], false);
+    }
+
+    #[test]
+    fn data_grid_colours_are_off_in_older_settings_and_round_trip() {
+        let old: Settings = serde_json::from_str(r#"{"database":{"inEditorResults":true}}"#).unwrap();
+        let old = serde_json::to_value(&old).unwrap();
+        assert_eq!(old["database"]["alternateRowColors"], false);
+        assert_eq!(old["database"]["tableColorMapping"], "off");
+        assert_eq!(old["database"]["tableColorMappingScope"], "table");
+        assert_eq!(old["database"]["colorBooleanColumns"], true);
+
+        let json = r#"{"database":{"alternateRowColors":true,"tableColorMapping":"diverging","tableColorMappingScope":"column","colorBooleanColumns":false}}"#;
+        let set = serde_json::to_value(serde_json::from_str::<Settings>(json).unwrap()).unwrap();
+        assert_eq!(set["database"]["alternateRowColors"], true);
+        assert_eq!(set["database"]["tableColorMapping"], "diverging");
+        assert_eq!(set["database"]["tableColorMappingScope"], "column");
+        assert_eq!(set["database"]["colorBooleanColumns"], false);
+
+        // A value this version does not know reads as the default and leaves the rest readable.
+        let json = r#"{"database":{"tableColorMapping":"rainbow","alternateRowColors":true}}"#;
+        let unknown = serde_json::to_value(serde_json::from_str::<Settings>(json).unwrap()).unwrap();
+        assert_eq!(unknown["database"]["tableColorMapping"], "off");
+        assert_eq!(unknown["database"]["alternateRowColors"], true);
     }
 
     #[test]
