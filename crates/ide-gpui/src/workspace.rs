@@ -5779,6 +5779,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.editors.update(cx, |a, cx| a.save_active(cx))))
             .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
+                let away = this.remote.as_ref().is_some_and(|s| !s.read(cx).is_connected());
+                if away && this.editors.read(cx).unsaved(cx) > 0 {
+                    let text = crate::locale::text("Not saved: not connected, the text is kept here");
+                    return this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx));
+                }
                 this.editors.update(cx, |a, cx| a.save_everything_then(|_, _| {}, window, cx))
             }))
             .on_action(

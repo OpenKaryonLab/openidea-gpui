@@ -251,6 +251,12 @@ fn walk(rig: &mut Rig, project: &Path, here: &Path, mut drop: impl FnMut(), shel
         assert_eq!(info.root, project);
         assert!(info.trusted, "the trust given to the location holds in the window");
     });
+    let backend = ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let tint = |rig: &mut Rig, name: &str| {
+        let colors = rig.cx.update(|_, cx| ide_gpui::filecolor::resolver(&backend, cx));
+        colors.color_name(&project.join(name), ide_gpui::filecolor::Place::ProjectView).map(str::to_owned)
+    };
+    assert_eq!(tint(rig, "note.txt"), None, "a file of the project is not coloured as one from elsewhere");
     let file = project.join("note.txt");
     let view = open(rig, &file);
     let file = here.join("note.txt");
@@ -315,6 +321,10 @@ fn walk(rig: &mut Rig, project: &Path, here: &Path, mut drop: impl FnMut(), shel
     rig.until("the notice", |cx| session.read_with(cx, |s, _| matches!(s.state(), State::Waiting(_))));
     type_at_start(rig, &view, "two ");
     view.read_with(&rig.cx, |v, cx| assert_eq!(v.text(cx), "two one text\n"));
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::workspace::SaveAll), cx));
+    let log =
+        ws.read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
+    assert!(log.iter().any(|t| t.starts_with("Not saved: not connected")), "{log:?}");
     assert!(rig.cx.debug_bounds("remote-lost").is_some(), "the window says that the connection is lost");
     click(&mut rig.cx, "remote-reconnect");
     rig.until("the reconnect", |cx| session.read_with(cx, |s, _| s.is_connected()));

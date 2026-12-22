@@ -505,10 +505,14 @@ async fn write_document(
     let changes = ide_core::ChangeSet {
         changes: vec![ide_core::TextChange { from: 0, to: info.text.encode_utf16().count() as u32, insert }],
     };
-    // The user resolves this file on purpose: a library lock (not a file permission) gives way.
-    let documents = host.project(window)?.documents.clone();
     let (doc, base, edited) = (info.id, info.version, changes.clone());
-    let version = host.blocking(move || documents.edit_library(doc, base, edited)).await?;
+    let version = if host.remote_link().is_some() {
+        doc::doc_edit(host, window, doc, base, edited).await?
+    } else {
+        // The user resolves this file on purpose: a library lock (not a file permission) gives way.
+        let documents = host.project(window)?.documents.clone();
+        host.blocking(move || documents.edit_library(doc, base, edited)).await?
+    };
     // A plain edit raises no event: tell the tabs that show the file, before a save that may fail.
     events.emit(ide_core::IdeEvent::DocPatched {
         doc: info.id,
