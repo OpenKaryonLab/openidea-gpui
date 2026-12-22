@@ -3000,3 +3000,37 @@ fn new_task_settings_are_remembered(cx: &mut TestAppContext) {
         (ide_agent::Isolation::Worktree, provider)
     );
 }
+
+/// The font size actions change the conversation's text while the Agent window has the focus, and the chat font
+/// settings decide what it starts from.
+#[gpui_kit::test]
+fn the_conversation_text_has_its_own_size(cx: &mut TestAppContext) {
+    use ide_gpui::viewopts::{IncreaseFontSize, ResetFontSize};
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    a.new_task("echo some words");
+    let height = |a: &mut AgentRig| {
+        rig::refresh(a.cx());
+        a.cx().debug_bounds("agent-entry-1").unwrap().size.height
+    };
+    let normal = height(&mut a);
+    a.type_keys("");
+    for _ in 0..6 {
+        a.cx().dispatch_action(IncreaseFontSize);
+    }
+    a.cx().run_until_parked();
+    assert!(height(&mut a) > normal);
+    a.cx().dispatch_action(ResetFontSize);
+    a.cx().run_until_parked();
+    assert_eq!(height(&mut a), normal);
+
+    let ws = a.rig.ws.clone();
+    let backend = ws.read_with(a.cx(), |w, _| w.backend().clone());
+    for (key, value) in [("agents.chatUseUiFont", "false"), ("agents.chatFontSize", "24")] {
+        use ide_workspace::SettingsScope::Global;
+        ide_host::ops::project::settings_set(&backend.host, &backend.window, Global, key.into(), value.into()).unwrap();
+    }
+    a.update(|p, _, cx| p.load_display(cx));
+    a.wait("the size", |p| p.chat_size() == gpui_kit::px(24.));
+    assert!(height(&mut a) > normal);
+}
+

@@ -12,11 +12,13 @@ mod compose;
 pub mod composer;
 mod dropin;
 mod external;
+mod font;
 pub mod mcp;
 pub mod mcp_catalog;
 pub mod memory;
 mod openfile;
 pub mod organize;
+pub mod outline;
 mod pictures;
 pub mod plugins;
 pub mod preview;
@@ -346,6 +348,8 @@ pub struct AgentPanel {
     removed_file: Option<openfile::Removed>,
     /// Pictures still being made small enough to send.
     preparing: usize,
+    /// Points added to the conversation's text size.
+    zoom: i32,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -549,6 +553,7 @@ impl AgentPanel {
             shown_file: None,
             removed_file: None,
             preparing: 0,
+            zoom: 0,
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -1727,7 +1732,7 @@ impl AgentPanel {
                         .rounded(metrics::control_radius())
                         .bg(p.selected)
                         .text_color(p.fg_strong)
-                        .child(text.clone())
+                        .child(self.chat_text(div()).child(text.clone()))
                         .children(attachments.iter().map(|a| {
                             let name = Path::new(a).file_name().map_or(a.clone(), |n| n.to_string_lossy().into_owned());
                             div()
@@ -1761,11 +1766,14 @@ impl AgentPanel {
                 let links = self.links.clone();
                 base.text_color(p.fg)
                     .child(
-                        TextView::markdown(SharedString::from(format!("agent-md-{task}-{index}")), markdown)
-                            .selectable(true)
-                            .on_link_click(move |url, _, _, _| {
-                                links.unbounded_send(url.to_string()).ok();
-                            }),
+                        self.chat_text(div()).child(
+                            TextView::markdown(SharedString::from(format!("agent-md-{task}-{index}")), markdown)
+                                .style(self.reply_style())
+                                .selectable(true)
+                                .on_link_click(move |url, _, _, _| {
+                                    links.unbounded_send(url.to_string()).ok();
+                                }),
+                        ),
                     )
                     .into_any_element()
             }
@@ -2479,9 +2487,9 @@ impl Render for AgentPanel {
                             .disabled(!can_send)
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
-            );
-        div()
-            .id("agent-panel")
+            )
+            .children(statusline);
+        Self::zoomable(div().id("agent-panel"), cx)
             .key_context("AgentPanel")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FindInConversation, window, cx| this.open_find(window, cx)))

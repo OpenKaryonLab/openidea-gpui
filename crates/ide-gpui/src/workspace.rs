@@ -3060,6 +3060,19 @@ impl Workspace {
             E::Counts => cx.notify(),
             E::OpenDiff { path, sides, names } => self.open_texts_diff(path.clone(), sides.clone(), names.clone(), cx),
             E::Recovered { interrupted, resumed } => self.agent_recovered(interrupted.clone(), resumed.clone(), cx),
+                let (panel, task) = (panel.clone(), task.clone());
+                self.chooser.update(cx, |c, cx| {
+                    c.show(
+                        "Message",
+                        items,
+                        false,
+                        move |picked, _, cx| {
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
             E::OpenInEditor { task } => self.open_agent_tab(task.clone(), window, cx),
             E::Removed { task } => {
                 let key = crate::agent::tab::tab_key(task);
