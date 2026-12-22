@@ -54,7 +54,12 @@ pub fn launch(p: &AttachableProcess, cwd: Option<&Path>) -> LaunchConfig {
         (AttachKind::Java, port) => {
             json!({ "hostName": p.host.clone().unwrap_or_else(|| "localhost".into()), "port": port })
         }
-        (AttachKind::Native | AttachKind::Unity, _) => json!({ "pid": p.pid }),
+        (AttachKind::Native, _) => json!({ "pid": p.pid }),
+        // A Unity 7 Editor runs on CoreCLR; `unity-debug` finds an older one by the name.
+        (AttachKind::Unity, _) if p.adapter == "netcoredbg" => json!({ "processId": p.pid, "justMyCode": true }),
+        (AttachKind::Unity, _) => {
+            json!({ "name": format!("Unity Editor ({})", p.pid), "__exceptionOptions": [] })
+        }
     };
     LaunchConfig {
         name: format!("{} ({})", p.name, p.pid),
@@ -123,6 +128,16 @@ fn reselect(old: &[AttachableProcess], selected: Option<usize>, new: &[Attachabl
     new.iter().position(|n| n.pid == p.pid)
 }
 
+/// The Unity Editors the project can attach to, listed by Unity's debugger; none outside a Unity project.
+async fn unity_editors(host: &ide_host::Host, w: &str) -> ide_core::IdeResult<Vec<AttachableProcess>> {
+    let Some(project) = host.project(w).ok().filter(|_| host.require_trust(w).is_ok()) else { return Ok(Vec::new()) };
+    let root = project.root.clone();
+    if !host.blocking(move || Ok(ide_workspace::unity::is_project(&root))).await? {
+        return Ok(Vec::new());
+    }
+    ops::debug::debug_unity_processes(host, w).await
+}
+
 pub struct AttachDialog {
     debugger: Entity<Debugger>,
     filter: Entity<InputState>,
@@ -151,7 +166,19 @@ impl AttachDialog {
                 _ => {}
             })];
         let poll = cx.spawn(async move |this, cx| {
+            // Listing Unity Editors starts Unity's debugger, so not on every round.
+            let (mut unity, mut unity_error, mut round) = (Vec::new(), None, 0_u32);
             loop {
+                if round.is_multiple_of(5) {
+                    let editors = this
+                        .update(cx, |_, cx| backend.call(cx, |host, w| async move { unity_editors(&host, &w).await }));
+                    let Ok(editors) = editors else { return };
+                    (unity, unity_error) = match editors.await {
+                        Ok(found) => (found, None),
+                        Err(e) => (Vec::new(), Some(e.message)),
+                    };
+                }
+                round += 1;
                 let list = this.update(cx, |_, cx| {
                     backend.call(cx, |_, _| async move { ops::debug::debug_attachable_processes().await })
                 });
@@ -161,7 +188,11 @@ impl AttachDialog {
                     .update(cx, |this, cx| {
                         let before = this.rows(cx);
                         match result {
-                            Ok(all) => (this.all, this.error) = (all, None),
+                            Ok(mut all) => {
+                                all.retain(|p| unity.iter().all(|u: &AttachableProcess| u.pid != p.pid));
+                                all.splice(0..0, unity.iter().cloned());
+                                (this.all, this.error) = (all, unity_error.clone());
+                            }
                             Err(e) => this.error = Some(e.message),
                         }
                         this.selected = reselect(&before, this.selected, &this.rows(cx));
@@ -353,6 +384,12 @@ mod tests {
             ("attach", "lldb-dap", "app (41)")
         );
         assert_eq!(extra(&process(41, "app", AttachKind::Native, None)), json!({ "pid": 41 }));
+        let unity = |adapter: &str| AttachableProcess {
+            adapter: adapter.into(),
+            ..process(45, "Unity Editor (Game)", AttachKind::Unity, None)
+        };
+        assert_eq!(extra(&unity("netcoredbg")), json!({ "processId": 45, "justMyCode": true }), "Unity 7");
+        assert_eq!(extra(&unity("unity"))["name"], "Unity Editor (45)");
         assert_eq!(extra(&process(42, "srv", AttachKind::Go, None)), json!({ "mode": "local", "processId": 42 }));
         assert_eq!(extra(&process(43, "py", AttachKind::Python, Some(5678)))["debugServer"], 5678);
         assert_eq!(extra(&process(44, "node", AttachKind::Node, Some(9229)))["port"], 9229);
