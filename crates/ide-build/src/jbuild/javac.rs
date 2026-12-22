@@ -86,14 +86,6 @@ pub struct ServerKey {
     pub jvm_args: Vec<String>,
 }
 
-fn sets_heap_limit(arg: &str) -> bool {
-    if arg.starts_with("-Xmx") {
-        return true;
-    }
-    let name = arg.strip_prefix("-XX:").and_then(|a| a.split('=').next()).unwrap_or_default();
-    matches!(name, "MaxHeapSize" | "MaxRAM" | "MaxRAMPercentage" | "MaxRAMFraction")
-}
-
 /// `args` with the IDE's own heap limit in place of the project's; no limit or 0 keeps the project's. Applied before
 /// the arguments become part of the server's key.
 pub(crate) fn with_heap_limit(mut args: Vec<String>, heap_mb: Option<u32>) -> Vec<String> {

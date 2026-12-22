@@ -1346,6 +1346,7 @@ pub(crate) fn structure_launch_build(
         roots: &roots,
         jdk: &jdk,
         language_level: &settings.languages.java.language_level,
+        javac_heap_mb: settings.build.javac_heap_mb,
         cache,
         jar: &jar,
         javac_heap_mb: settings.build.javac_heap_mb,
