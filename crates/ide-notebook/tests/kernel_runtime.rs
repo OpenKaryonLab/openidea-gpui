@@ -334,6 +334,14 @@ async fn truncation_keeps_the_kernel(code: &str, reason: &str) {
         })
         .count();
     assert!(forwarded <= 10_000, "forwarded {forwarded} output messages");
+    assert!(
+        outputs.iter().any(|output| output.kind == "execution_timing" && output.content["key"] == "iopub.status.idle")
+    );
+    assert!(
+        outputs
+            .iter()
+            .any(|output| output.kind == "execution_timing" && output.content["key"] == "shell.execute_reply")
+    );
     assert!(!statuses.lock().unwrap().contains(&KernelState::Dead));
     let (next, kept) = run(
         &manager,
