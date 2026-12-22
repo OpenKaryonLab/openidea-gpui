@@ -239,6 +239,7 @@ async fn cancelling_kills_the_running_go_keeps_finished_modules_and_starts_no_fu
     }
 }
 
+#[cfg(unix)]
 fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {

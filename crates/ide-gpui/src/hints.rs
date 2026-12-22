@@ -695,8 +695,25 @@ impl CodeActionProvider for Fixes {
             });
         }
         let wanted = self.cache.borrow().iter().find(|a| a.title == action.title).cloned();
-        let Some(wanted) = wanted else { return Task::ready(Ok(())) };
-        let (provider, slot) = (self.provider.clone(), self.slot.clone());
+        let view = self.provider.view();
+        let failed = {
+            let (view, title) = (view.clone(), action.title.clone());
+            move |error: Option<String>, cx: &mut App| {
+                let error = error.unwrap_or_else(|| crate::locale::text("the text has changed").to_string());
+                let text = crate::locale::messages(
+                    "Cannot apply \u{201c}{action}\u{201d}: {error}",
+                    &[("action", &title), ("error", &error)],
+                );
+                view.update(cx, |v, cx| v.say(crate::prompt::Level::Warning, text, cx)).ok();
+            }
+        };
+        let Some(wanted) = wanted else {
+            // The kit calls this inside `state.update`: the notice waits until that is over.
+            window.defer(cx, move |_, cx| failed(None, cx));
+            return Task::ready(Ok(()));
+        };
+        // A slot of its own: the list, asked again as the caret moves, must not cancel what was chosen from it.
+        let (provider, slot) = (self.provider.clone(), Slot::default());
         if let Some(command) = crate::tsmove::needs_target(wanted.command.as_ref()) {
             // The kit calls this inside `state.update`: the chooser opens once that is over.
             window.defer(cx, move |window, cx| {
@@ -707,7 +724,6 @@ impl CodeActionProvider for Fixes {
         }
         // An extraction's new name is renamed in place once the server's edit is in, as IDEA does.
         let naming = [Only::Variable, Only::Constant, Only::Method].into_iter().any(|o| o.keeps(&wanted));
-        let view = self.provider.view();
         let suppressed = crate::golint::suppressing(&wanted);
         let handle = window.window_handle();
         // The kit calls this inside `state.update`, so the state is read only once the task runs.
@@ -733,7 +749,15 @@ impl CodeActionProvider for Fixes {
                 });
                 (ask, before)
             });
-            ask.await?;
+            if let Err(e) = ask.await {
+                let told = match e.downcast_ref::<ide_core::IdeError>() {
+                    Some(e) if e.kind == ide_core::error::ErrorKind::Cancelled => None,
+                    Some(e) => Some(e.message.clone()),
+                    None => Some(e.to_string()),
+                };
+                cx.update(|cx| failed(told, cx));
+                return Err(e);
+            }
             // The `//nolint` comment silences the issue: it leaves Problems and the editor until the next run.
             if let Some((path, items)) = suppressed.map(|(path, d)| crate::golint::forget(&path, &d)) {
                 cx.update(|cx| provider.publish(path, crate::golint::SOURCE, items, cx));

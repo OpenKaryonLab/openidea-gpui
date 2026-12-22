@@ -86,7 +86,8 @@ fn actions_that_cannot_run_are_not_available(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(config, cx)));
     let r = run.clone();
     rig.until("the configuration", |cx| r.read_with(cx, |r, _| r.selected_config().is_some()));
-    assert!(available(&mut rig, &RunSelected));
+    // The menu state follows the configuration once the window has been painted again.
+    rig.until("Run", |cx| cx.update(|window, cx| window.is_action_available(&RunSelected, cx)));
     assert!(!available(&mut rig, &StopSelected));
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.run_selected(cx)));
     assert!(available(&mut rig, &StopSelected));

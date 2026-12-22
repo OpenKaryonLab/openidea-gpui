@@ -185,6 +185,8 @@ fn python_goes_to_its_test_and_back_and_create_test_extends_the_test_file(cx: &m
     );
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    wait_indexed(&mut rig, "models.py");
+    wait_indexed(&mut rig, "test_models.py");
     open(&mut rig, "src/tasks/models.py");
 
     rig.cx.simulate_keystrokes("cmd-shift-t");
@@ -239,6 +241,8 @@ fn ruby_goes_between_classes_and_tests_and_create_test_writes_a_minitest_test(cx
     );
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    wait_indexed(&mut rig, "library.rb");
+    wait_indexed(&mut rig, "library_test.rb");
     open(&mut rig, "lib/shelf/library.rb");
     rig.cx.simulate_keystrokes("cmd-shift-t");
     let test = rig.project().join("test/shelf/library_test.rb");

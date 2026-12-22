@@ -2843,5 +2843,7 @@
   "This is not a global npm install OpenIDEA can update. Use its original installer.": "Это не глобальная установка npm, которую может обновить OpenIDEA. Используйте исходный установщик.",
   "Update to {version}": "Обновить до {version}",
   "Variables this copy starts with, such as its own configuration directory.": "Переменные, с которыми запускается эта копия, например отдельный каталог настроек.",
-  "Without the file, text search, shell and Git tools that agents bring themselves.": "Без инструментов для файлов, поиска по тексту, оболочки и Git, которые есть у самих агентов."
+  "Without the file, text search, shell and Git tools that agents bring themselves.": "Без инструментов для файлов, поиска по тексту, оболочки и Git, которые есть у самих агентов.",
+  "Cannot apply “{action}”: {error}": "Не удалось применить «{action}»: {error}",
+  "the text has changed": "текст изменился"
 }

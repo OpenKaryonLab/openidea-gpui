@@ -67,6 +67,11 @@ fn proxy(dir: &Path) {
     }
 }
 
+/// The `file://` URL of a folder: `file:///C:/…` on Windows.
+fn file_url(folder: &Path) -> String {
+    url::Url::from_directory_path(folder).unwrap().as_str().trim_end_matches('/').to_owned()
+}
+
 /// The process environment every test relies on, set once: the search server, a `file://` proxy and a private `go`
 /// configuration of its own.
 fn environment() {
@@ -83,7 +88,7 @@ fn environment() {
             std::env::set_var("OPENIDEA_SKIP_SHELL_ENV", "1");
             std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
             std::env::set_var("no_proxy", "127.0.0.1,localhost");
-            std::env::set_var("GOPROXY", format!("file://{}", root.join("proxy").display()));
+            std::env::set_var("GOPROXY", file_url(&root.join("proxy")));
             std::env::set_var("GOSUMDB", "off");
             std::env::set_var("GOFLAGS", "");
             std::env::set_var("GOENV", "off");

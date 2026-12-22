@@ -448,8 +448,12 @@ fn the_update_dialog_rebases_and_says_what_it_did(cx: &mut TestAppContext) {
     focus_workspace(&mut rig);
 
     rig.cx.simulate_keystrokes("cmd-t");
-    // The host says first whether the options are shown.
-    rig.until("the dialog", |cx| cx.debug_bounds("update-dialog-rebase").is_some());
+    // The dialog opens once the host has said whether it is wanted.
+    rig.until("the update dialog", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("update-dialog-rebase").is_some()
+    });
     let at = bounds(&mut rig, "update-dialog-rebase").center();
     rig.cx.simulate_click(at, Modifiers::none());
     let at = bounds(&mut rig, "update-dialog-run").center();

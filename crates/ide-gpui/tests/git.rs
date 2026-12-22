@@ -761,7 +761,7 @@ fn a_ticked_file_is_committed_with_its_staged_and_its_unstaged_part(cx: &mut Tes
 fn resolved_blocks_survive_reselecting_and_closing_the_resolver(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (_git, dir) = conflicted_repo(&mut rig);
-    let path = dir.join("a.txt").canonicalize().unwrap();
+    let path = dunce::canonicalize(dir.join("a.txt")).unwrap();
     let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.show(window, cx)));
     rig.until("the three panes", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
@@ -2229,7 +2229,7 @@ fn the_project_view_stages_what_it_deletes_and_adds_what_it_creates(cx: &mut Tes
     confirmation(&rig, "onDelete", "silently");
     confirmation(&rig, "onCreate", "silently");
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
-    let root = dir.canonicalize().unwrap();
+    let root = dunce::canonicalize(&dir).unwrap();
     listed(&mut rig, &tree, &["a.txt", "b.txt"]);
     rig.cx.update(|window, cx| {
         tree.update(cx, |t, cx| {
@@ -2259,7 +2259,7 @@ fn a_new_file_adds_only_itself_and_not_the_untracked_files_around_it(cx: &mut Te
     std::fs::create_dir(dir.join("folder")).unwrap();
     std::fs::write(dir.join("folder/other.txt"), "o\n").unwrap();
     let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
-    let root = dir.canonicalize().unwrap();
+    let root = dunce::canonicalize(&dir).unwrap();
     listed(&mut rig, &tree, &["folder"]);
     rig.cx.update(|window, cx| {
         tree.update(cx, |t, cx| {

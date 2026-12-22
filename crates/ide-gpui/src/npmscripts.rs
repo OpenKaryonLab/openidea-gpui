@@ -602,14 +602,15 @@ mod tests {
 
     #[test]
     fn an_attached_project_is_named_after_the_project_with_its_path_shown_once() {
+        let folder = if cfg!(windows) { "C:/elsewhere/other" } else { "/elsewhere/other" };
         let mut attached = script(None, "npm", "x");
         attached.name = "other / npm run x".into();
-        attached.cwd = Some(PathBuf::from("/elsewhere/other").into());
+        attached.cwd = Some(PathBuf::from(folder).into());
         let found = packages(&[attached], Path::new(ROOT), "repo");
-        assert_eq!((found[0].title.as_str(), found[0].key.as_str()), ("other", "/elsewhere/other"));
+        assert_eq!((found[0].title.as_str(), found[0].key.as_str()), ("other", folder));
         let shown = lines(&found, &HashSet::new());
         assert_eq!(shown[0].label, "other");
-        assert_eq!(shown[0].note.as_deref(), Some("/elsewhere/other \u{b7} npm"));
+        assert_eq!(shown[0].note.as_deref(), Some(format!("{folder} \u{b7} npm").as_str()));
     }
 
     #[test]

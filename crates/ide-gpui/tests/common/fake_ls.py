@@ -239,6 +239,9 @@ def handle(req):
             reply(req, [{"title": "Import `lib::%s`" % name, "kind": "quickfix", "diagnostics": bad[:1],
                          "edit": {"changes": {uri: [{"range": at0, "newText": "use lib::%s;\n" % name}]}}}])
             return
+        if uri.endswith("/refused.fk"):
+            reply(req, [{"title": "Refused fix", "kind": "quickfix", "command": {"title": "Refused", "command": "fake.none"}}])
+            return
         at = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
         if "source.organizeImports" in params.get("context", {}).get("only", []):
             reply(req, [{"title": "Organize imports", "kind": "source.organizeImports",

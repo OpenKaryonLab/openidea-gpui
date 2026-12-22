@@ -895,13 +895,14 @@ fn detached_terminal_keeps_running_shell_scrollback_and_focus(cx: &mut TestAppCo
             rig.cx.update(|_, cx| child.update(cx, |_, window, _| window.remove_window()).unwrap());
         }
         settle(&mut rig);
+        // The Windows console paints its screen again after the resize.
+        wait_text(&mut rig, &view, "before-transfer");
         assert!(rig.ws.read_with(&rig.cx, |w, _| w.detached_terminal().is_none()));
         assert!(rig.cx.update(|window, cx| view.focus_handle(cx).is_focused(window)));
-        panel.read_with(&rig.cx, |p, cx| {
+        panel.read_with(&rig.cx, |p, _| {
             assert_eq!(p.tab_count(), 1);
             assert_eq!(p.terminal_id(0), original);
             assert_eq!(p.active_view(), Some(&view));
-            assert!(view.read(cx).text().contains("before-transfer"));
         });
     }
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.detach_terminal(window, cx)));
