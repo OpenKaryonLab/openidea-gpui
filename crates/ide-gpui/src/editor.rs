@@ -4852,7 +4852,7 @@ impl EditorArea {
     }
 
     /// The tab a second view belongs to; a tab is its own.
-    fn tab_of(&self, view: &Entity<DocView>, cx: &App) -> Entity<DocView> {
+    pub fn tab_of(&self, view: &Entity<DocView>, cx: &App) -> Entity<DocView> {
         view.read(cx).owner.as_ref().and_then(|o| o.upgrade()).unwrap_or_else(|| view.clone())
     }
 

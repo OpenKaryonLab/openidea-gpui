@@ -47,6 +47,7 @@ async fn window_editor_reports_use_document_language_dirty_state_and_focus() {
             path: path.clone().into(),
             selection: Range::default(),
             selected_text: String::new(),
+            agent_fallback: false,
         }),
         true,
     );
