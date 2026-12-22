@@ -2222,6 +2222,9 @@ impl tasks::HostTask for StoreData {
 /// of immediately tripping the Wasm epoch trap on re-entry.
 const HOST_IO_UNWIND_GRACE: Duration = Duration::from_millis(250);
 
+/// How long a window may take to compare two revisions.
+const COMPARISON_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl StoreData {
     /// Lets the running call reach `from` plus the background budget (the
     /// longer of it and what was left), so a task that keeps saying it is alive
@@ -2708,14 +2711,16 @@ impl process::HostChild for StoreData {
 }
 
 impl StoreData {
-    fn request_revision_comparison(&self, comparison: views::RevisionComparison) -> Fallible<()> {
+    fn request_revision_comparison(&mut self, comparison: views::RevisionComparison) -> Fallible<()> {
         if let Err(e) = self.require_window().and_then(|()| self.require(Capability::VcsRead)) {
             return Ok(Err(e));
         }
         if let Err(e) = self.host.require_api("views.open-revision-comparison", 21) {
             return Ok(Err(to_wit(e)));
         }
-        Ok(self
+        // Git's time, which the plugin can't make shorter, doesn't count against the call's budget.
+        let started = Instant::now();
+        let opened = self
             .host
             .open_revision_comparison(
                 &self.invocation,
@@ -2727,9 +2732,13 @@ impl StoreData {
                     right_label: comparison.right_label,
                 },
                 &self.cancel.token(),
-                self.remaining(),
+                COMPARISON_TIMEOUT,
             )
-            .map_err(to_wit))
+            .map_err(to_wit);
+        let waited = started.elapsed();
+        self.deadline += waited;
+        self.call_started += waited;
+        Ok(opened)
     }
 
     fn open_keyed_terminal(
