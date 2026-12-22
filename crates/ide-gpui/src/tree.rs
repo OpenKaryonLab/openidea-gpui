@@ -197,7 +197,7 @@ fn file_details_in(size: u64, mtime_ms: f64, zone: &jiff::tz::TimeZone) -> Strin
     format!("{}, {size}", stamp.to_zoned(zone.clone()).strftime("%Y/%m/%d %H:%M"))
 }
 
-fn open_with_system(path: &Path) -> std::io::Result<()> {
+pub(crate) fn open_with_system(path: &Path) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(opener).arg(path).spawn().map(drop)
 }
@@ -595,6 +595,8 @@ pub struct Tree {
     rows: Vec<Row>,
     ignored: IgnoredNames,
     status: HashMap<PathBuf, ChangeKind>,
+    /// The branch shown beside each repository root.
+    pub root_branches: HashMap<PathBuf, crate::git::RootBranch>,
     dirs: HashMap<PathBuf, ChangeKind>,
     roots: Vec<SourceFolder>,
     extras: Vec<Extra>,
@@ -721,6 +723,7 @@ impl Tree {
             rows: Vec::new(),
             ignored: IgnoredNames::new(&DEFAULT_IGNORED_NAMES.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()),
             status: HashMap::new(),
+            root_branches: HashMap::new(),
             dirs: HashMap::new(),
             roots: Vec::new(),
             extras: Vec::new(),
@@ -908,6 +911,53 @@ impl Tree {
             .ok();
         })
         .detach();
+    }
+
+    pub fn set_root_branches(&mut self, branches: HashMap<PathBuf, crate::git::RootBranch>, cx: &mut Context<Self>) {
+        self.root_branches = branches;
+        cx.notify();
+    }
+
+    /// The branch after the name of a repository root, with its commits to push and pull and a mark for local changes.
+    fn root_branch(&self, i: usize, path: &Path, cx: &App) -> Option<Div> {
+        let b = self.root_branches.get(path)?;
+        let p = *theme::palette(cx);
+        let count = |icon: &str, n: u32| {
+            (n > 0).then(|| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .child(icons::icon_tinted(icon, px(12.), Some(p.accent), cx))
+                    .child(n.to_string())
+            })
+        };
+        Some(
+            div()
+                .debug_selector(move || format!("tree-branch-{i}"))
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .text_size(metrics::fs_small())
+                .text_color(p.fg_muted)
+                .child(div().min_w_0().truncate().child(b.branch.clone()))
+                .children(count("vcs-outgoing", b.outgoing))
+                .children(count("vcs-incoming", b.incoming))
+                .children((b.changed > 0).then(|| {
+                    div()
+                        .id(("tree-branch-changed", i))
+                        .flex_none()
+                        .text_color(p.vcs_modified)
+                        .tooltip(theme::tooltip_raw(crate::locale::message(
+                            "{n} changed files",
+                            "n",
+                            &b.changed.to_string(),
+                        )))
+                        .child("*")
+                })),
+        )
     }
 
     /// Colours the names of the files git reports as changed.
@@ -3195,6 +3245,7 @@ impl Render for Tree {
                                         .child(text),
                                 )
                             })
+                            .children(this.root_branch(i, &row.path, cx))
                             .on_drag(
                                 TreeDrag {
                                     paths: if selected { this.selection() } else { vec![row.path.clone()] },

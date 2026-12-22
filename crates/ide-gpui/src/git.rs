@@ -12,6 +12,7 @@ mod graph;
 mod history;
 mod log;
 mod merge;
+mod message;
 mod mutate;
 mod panel;
 mod patch;
@@ -29,10 +30,13 @@ mod worktrees;
 
 pub use branchmenu::rows as branch_menu_rows;
 pub use checks::{Check, Sender as ChecksSender};
-pub use commit::{CommitAndPush, CommitPanel, CommitTab, ShowHistory, ToggleAmend, TreeRow, build as build_tree};
+pub use commit::{
+    CommitAndPush, CommitPanel, CommitTab, CompleteMessage, ReformatMessage, ShowHistory, ToggleAmend, TreeRow,
+    build as build_tree,
+};
 pub use graph::{GraphRow, RefKind, lane_color};
 pub use history::{HistoryRow, HistoryTab};
-pub use log::LogPanel;
+pub use log::{CopyFiles, LogPanel};
 pub use merge::{ConflictsDialog, How};
 pub use panel::{ExtraAction, GitBar};
 pub use patch::{ApplyPatchDialog, open_apply_patch};
@@ -42,6 +46,7 @@ pub use revtree::RevisionBrowser;
 pub use share::{ShareDialog, ShareEvent, ShareForm, open_share};
 pub use shelf::ShelfPanel;
 pub use stash::StashPanel;
+pub use submodules::RootBranch;
 pub use sync::{Mode as SyncMode, SyncDialog};
 pub use worktrees::{
     NewWorktreeDialog, WorktreesView, default_location as worktree_location, open_new_worktree, worktree_problem,
@@ -180,6 +185,8 @@ pub struct Git {
     pub selected: Option<String>,
     /// The files the selected commit changed.
     pub commit_files: Vec<ide_vcs::ChangedFile>,
+    /// The branches that contain the selected commit; `None` until they are read.
+    pub containing: Option<Vec<String>>,
     pub users: Vec<String>,
     log_wanted: bool,
     log_gate: LogGate,
@@ -204,6 +211,9 @@ pub struct Git {
     pub remotes: Vec<ide_vcs::Remote>,
     /// The repositories of the project, the primary first (submodules and nested repositories after it).
     pub roots: Vec<vcs::VcsRoot>,
+    /// The branch beside each repository root of the Project view.
+    pub root_branches: std::collections::HashMap<PathBuf, RootBranch>,
+    root_branches_run: u64,
     _events: Subscription,
     /// Created or deleted files waiting for their question or staging.
     pending: Vec<track::Request>,
@@ -223,6 +233,7 @@ impl Git {
             BackendEvent::Ide(IdeEvent::VcsChanged { .. }) | BackendEvent::Saved { result: Ok(()), .. } => {
                 this.refresh(cx)
             }
+            BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => this.load_root_branches(cx),
             // A status run rewrites `.git/index`, so a batch with nothing outside `.git` is left alone.
             BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, ignore_rules })
                 if !ignore_rules.is_empty()
@@ -278,6 +289,7 @@ impl Git {
             graph_busy: false,
             selected: None,
             commit_files: Vec::new(),
+            containing: None,
             users: Vec::new(),
             log_wanted: false,
             log_gate: LogGate::default(),
@@ -291,6 +303,8 @@ impl Git {
             last_deleted_tag: None,
             remotes: Vec::new(),
             roots: Vec::new(),
+            root_branches: Default::default(),
+            root_branches_run: 0,
             _events: events,
             pending: Vec::new(),
             wakers: Vec::new(),
@@ -314,9 +328,14 @@ impl Git {
         self.update_info = None;
         (self.worktrees, self.worktrees_error, self.worktrees_shown) = (Vec::new(), None, false);
         (self.filter.range, self.filter.branch, self.filter.author, self.filter.path) = (None, None, None, None);
+        self.filter.more_branches.clear();
+        self.filter.more_authors.clear();
         self.info = None;
         self.branches.clear();
         self.roots.clear();
+        self.users.clear();
+        self.root_branches.clear();
+        self.root_branches_run += 1;
         self.branches_version += 1;
         self.diff = None;
         self.shown = None;
@@ -1553,15 +1572,23 @@ impl Git {
         self.graph_busy = true;
         let epoch = self.graph_epoch;
         let state = self.graph_state.clone();
-        let tail: Vec<(String, Vec<String>, Vec<bool>)> = self.log[self.graph.len()..]
+        let remotes: Vec<String> = self.remotes.iter().map(|r| r.name.clone()).collect();
+        let tail: Vec<(String, Vec<String>, Vec<bool>, Option<String>)> = self.log[self.graph.len()..]
             .iter()
             .map(|c| {
-                (c.id.clone(), c.graph_parents.clone().unwrap_or_else(|| c.parents.clone()), c.graph_dashed.clone())
+                (
+                    c.id.clone(),
+                    c.graph_parents.clone().unwrap_or_else(|| c.parents.clone()),
+                    c.graph_dashed.clone(),
+                    graph::colour_branch(&c.containing_branches, &remotes).map(str::to_owned),
+                )
             })
             .collect();
         let work = cx.background_spawn(async move {
-            let nodes: Vec<graph::Node> =
-                tail.iter().map(|(id, parents, dashed)| graph::Node { id, parents, dashed }).collect();
+            let nodes: Vec<graph::Node> = tail
+                .iter()
+                .map(|(id, parents, dashed, branch)| graph::Node { id, parents, dashed, branch: branch.as_deref() })
+                .collect();
             graph::compute(&nodes, state)
         });
         cx.spawn(async move |this, cx| {
@@ -1596,6 +1623,13 @@ impl Git {
     }
 
     /// The authors of the repository, for the User filter.
+    /// Loads the authors when none are known yet, as before the first commit.
+    pub fn want_users(&mut self, cx: &mut Context<Self>) {
+        if self.users.is_empty() {
+            self.load_users(cx);
+        }
+    }
+
     pub fn load_users(&mut self, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log_users(&host, &w, None).await });
         cx.spawn(async move |this, cx| {
@@ -1609,9 +1643,60 @@ impl Git {
         .detach();
     }
 
+    /// Copy Commit Message: the whole messages of `ids`, the newest first, with an empty line between them.
+    pub fn copy_messages(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let known: Vec<(String, Option<String>)> = self
+            .log
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| (c.id.clone(), (!c.message_truncated).then(|| c.message.clone())))
+            .collect();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let mut texts = Vec::new();
+            for (id, message) in known {
+                let message = match message {
+                    Some(message) => message,
+                    None => vcs::vcs_log_details(&host, &w, None, id).await?.message,
+                };
+                texts.push(message.trim().to_owned());
+            }
+            Ok(texts.join("\n\n"))
+        });
+        cx.spawn(async move |this, cx| {
+            let text = task.await;
+            this.update(cx, |this, cx| match text {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+                Err(e) => this.fail(e.message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_containing(&mut self, id: String, cx: &mut Context<Self>) {
+        self.containing = None;
+        let ask = vec![id.clone()];
+        let task = self.backend.call(cx, move |host, w| async move {
+            vcs::vcs_log_details_batch(&host, &w, None, ask, RequestId::next()).await
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await.ok().and_then(|mut d| d.pop()).map(|d| d.containing_branches);
+            this.update(cx, |this, cx| {
+                if this.selected.as_ref() == Some(&id) {
+                    this.containing = found;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn show_commit(&mut self, id: String, cx: &mut Context<Self>) {
         self.selected = Some(id.clone());
         self.commit_files.clear();
+        self.load_containing(id.clone(), cx);
         let files = self.backend.call(cx, {
             let id = id.clone();
             move |host, w| async move { vcs::vcs_commit_files(&host, &w, None, id).await }
@@ -1639,6 +1724,9 @@ pub struct LogFilter {
     pub match_case: bool,
     pub branch: Option<String>,
     pub author: Option<String>,
+    /// More branches and authors next to the first, picked in Select… of their filters.
+    pub more_branches: Vec<String>,
+    pub more_authors: Vec<String>,
     pub since_ms: Option<f64>,
     /// Exclusive: the day after the chosen "To" date.
     pub until_ms: Option<f64>,
@@ -1666,6 +1754,9 @@ impl LogFilter {
             text_match_case: self.match_case,
             branch: self.branch.clone(),
             author: self.author.clone(),
+            branches: self.more_branches.clone(),
+            authors: self.more_authors.clone(),
+            authors_exact: true,
             since_ms: self.since_ms,
             until_ms: self.until_ms,
             range: self.range.clone(),
@@ -1676,6 +1767,25 @@ impl LogFilter {
             no_merges: self.no_merges,
             ..Default::default()
         }
+    }
+
+    /// Every branch the filter names, the first one first.
+    pub fn branches(&self) -> Vec<String> {
+        self.branch.iter().chain(&self.more_branches).cloned().collect()
+    }
+
+    pub fn authors(&self) -> Vec<String> {
+        self.author.iter().chain(&self.more_authors).cloned().collect()
+    }
+
+    pub fn set_branches(&mut self, mut names: Vec<String>) {
+        self.more_branches = names.split_off(names.len().min(1));
+        self.branch = names.pop();
+    }
+
+    pub fn set_authors(&mut self, mut names: Vec<String>) {
+        self.more_authors = names.split_off(names.len().min(1));
+        self.author = names.pop();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1873,6 +1983,16 @@ pub fn add_list(state: &mut ChangelistState, name: &str) -> String {
         applied_commit: None,
     });
     id
+}
+
+/// Moves `rels` to the list named `name` (in any case), adding it when there is none.
+pub fn move_to_named(state: &mut ChangelistState, rels: &[String], name: &str) {
+    if rels.is_empty() {
+        return;
+    }
+    let known = state.lists.iter().find(|l| l.name.to_lowercase() == name.trim().to_lowercase()).map(|l| l.id.clone());
+    let id = known.unwrap_or_else(|| add_list(state, name));
+    move_files(state, rels, &id);
 }
 
 /// Removes a list that is not the active one; its files go back to the active list.

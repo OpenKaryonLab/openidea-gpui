@@ -342,6 +342,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-up", crate::difftab::PreviousChange, Some("DiffTab")),
         KeyBinding::new("ctrl-alt-m", crate::git::ToggleAmend, Some("CommitPanel")),
         KeyBinding::new("ctrl-m", crate::git::ShowHistory, Some("CommitPanel")),
+        KeyBinding::new("cmd-alt-l", crate::git::ReformatMessage, Some("CommitPanel")),
+        KeyBinding::new("ctrl-space", crate::git::CompleteMessage, Some("CommitMessage")),
         // project view: project.rename, project.open, project.delete
         KeyBinding::new("enter", tree::Open, Some("Tree")),
         KeyBinding::new("f4", tree::Open, Some("Tree")),
@@ -390,6 +392,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-c", crate::logcat::CopyLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", crate::logcat::CopyLines, Some("Logcat")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", crate::git::CopyFiles, Some("GitLogFiles")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", crate::git::CopyFiles, Some("GitLogFiles")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-a", crate::logcat::SelectAllLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
@@ -702,6 +708,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "agents.generateCommitMessage",
             "Generate Commit Message with Agent",
         ),
+        a::<crate::git::ReformatMessage>("Version Control", "vcs.reformatCommitMessage", "Reformat Commit Message"),
         a::<GitPull>("Version Control", "vcs.update", "Update Project\u{2026}"),
         a::<GitPush>("Version Control", "vcs.push", "Push\u{2026}"),
         a::<RecentChanges>("Version Control", "localHistory.recentChanges", "Recent Changes"),

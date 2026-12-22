@@ -185,7 +185,10 @@ pub struct GitSettings {
     /// A click (or Enter / Space) on the inline blame label opens its commit; off, the
     /// label is plain text and a click on it places the caret as past the line end.
     pub inline_blame_clickable: bool,
+    /// Projects with several Git repositories: the branch beside each repository root in the Project view.
     pub show_branch_in_project_view: bool,
+    /// Also the outgoing and incoming commit counts and the working-tree marker beside that branch.
+    pub show_sync_details_in_project_view: bool,
     /// Branch operations from the branches popup act on every repository of the project.
     pub sync_branch_operations: bool,
     /// Path to the git executable; empty = auto-detect.
@@ -241,7 +244,8 @@ impl Default for GitSettings {
             annotate: GitAnnotateSettings::default(),
             inline_blame: false,
             inline_blame_clickable: true,
-            show_branch_in_project_view: false,
+            show_branch_in_project_view: true,
+            show_sync_details_in_project_view: false,
             sync_branch_operations: true,
             executable: String::new(),
             clone_submodules: true,

@@ -63,6 +63,9 @@ pub fn get() -> Option<GitCredentials> {
 /// `Password for 'https://user@host'`); `None` for anything else (SSH prompts,
 /// passphrases, host-key questions — none of git's business here).
 pub fn prompt_key(prompt: &str) -> Option<String> {
+    if let Some(key) = key_file(prompt.trim_end_matches(' ')) {
+        return Some(format!("{SSH_KEY}{key}"));
+    }
     let quoted = prompt.split('\'').nth(1)?;
     let (scheme, rest) = quoted.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
@@ -75,6 +78,27 @@ pub fn prompt_key(prompt: &str) -> Option<String> {
         return None;
     }
     Some(format!("{scheme}://{host}"))
+}
+
+/// Key of a saved SSH private key passphrase: this prefix and the key file's path.
+pub const SSH_KEY: &str = "ssh-key:";
+
+/// The key file of `ssh`'s passphrase prompt (`Enter passphrase for key '<path>':`, also asked
+/// again after a wrong one as `Bad passphrase, try again for <path>:`).
+fn key_file(prompt: &str) -> Option<&str> {
+    let path = match prompt.strip_prefix("Bad passphrase, try again for ") {
+        Some(rest) => rest.strip_suffix(':')?,
+        None => prompt
+            .strip_prefix("Enter passphrase for key '")
+            .or_else(|| prompt.strip_prefix("Enter passphrase for '"))?
+            .strip_suffix("':")?,
+    };
+    (!path.is_empty() && !path.contains('\'') && !path.chars().any(char::is_control)).then_some(path)
+}
+
+/// `ssh` asking again: the passphrase it was just given (possibly the saved one) was wrong.
+fn is_retry(prompt: &str) -> bool {
+    prompt.starts_with("Bad passphrase")
 }
 
 /// The user name embedded in a password prompt (`https://user@host`), if any.
@@ -99,6 +123,8 @@ fn is_auth_failure(stderr: &str) -> bool {
         || s.contains("could not read password")
         || s.contains("the requested url returned error: 403")
         || s.contains("the requested url returned error: 401")
+        // ssh, after every key and passphrase it was given.
+        || s.contains("permission denied (publickey")
 }
 
 impl GitCredentials {
@@ -134,6 +160,9 @@ impl GitCredentials {
     /// Only a consumed *password* marks `key` as used — a stored user name
     /// alone proves nothing about the credential's validity.
     pub fn answer_saved(&self, command_id: u64, prompt: &str) -> Option<String> {
+        if is_retry(prompt) {
+            return None;
+        }
         let key = prompt_key(prompt)?;
         let mut sessions = self.sessions.lock();
         let credential = self.credential(&key)?;
@@ -231,7 +260,39 @@ mod tests {
             Some("https://example.com:8443")
         );
         assert_eq!(prompt_key("git@github.com's password: "), None);
-        assert_eq!(prompt_key("Enter passphrase for key '/u/.ssh/id_ed25519': "), None);
+        assert_eq!(
+            prompt_key("Enter passphrase for key '/u/.ssh/id_ed25519': ").as_deref(),
+            Some("ssh-key:/u/.ssh/id_ed25519")
+        );
+        assert_eq!(
+            prompt_key("Bad passphrase, try again for /u/.ssh/id_ed25519: ").as_deref(),
+            Some("ssh-key:/u/.ssh/id_ed25519")
+        );
+        assert!(crate::askpass::remembers("Enter passphrase for key '/u/.ssh/id_ed25519': "));
+    }
+
+    #[test]
+    fn remembers_an_ssh_key_passphrase_until_ssh_rejects_it() {
+        let (_t, c) = store();
+        let ask = "Enter passphrase for key '/u/.ssh/id_ed25519': ";
+        let retry = "Bad passphrase, try again for /u/.ssh/id_ed25519: ";
+        assert_eq!(c.answer_saved(1, ask), None);
+        c.answered(1, ask, "open sesame", true);
+        c.command_finished(1, true, "");
+        // The next git command over ssh gets it without asking; `ssh` asking again never does.
+        assert_eq!(c.answer_saved(2, ask).as_deref(), Some("open sesame"));
+        assert_eq!(c.answer_saved(2, retry), None);
+        // The user cancelled the retry and the server turned every key down: forgotten.
+        c.command_finished(
+            2,
+            false,
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+        );
+        assert_eq!(c.answer_saved(3, ask), None);
+        // Not checking "Save passphrase" saves nothing.
+        c.answered(3, ask, "open sesame", false);
+        c.command_finished(3, true, "");
+        assert_eq!(c.answer_saved(4, ask), None);
     }
 
     #[test]
