@@ -146,7 +146,12 @@ fn configure_clangd_database(
 }
 
 /// Selects the same managed Vue executable for Volar and the vtsls companion plugin.
-fn configure_vue_release(settings: &mut ide_core::settings::Settings, project_root: &Path, app_data: &Path) {
+fn configure_vue_release(
+    cfg: &mut ide_language::LanguageServerConfig,
+    settings: &mut ide_core::settings::Settings,
+    project_root: &Path,
+    app_data: &Path,
+) {
     let name = ide_tools::vue::SERVER;
     if settings.tool_path(name).is_some()
         || settings.language_servers.get(name).is_some_and(|entry| !entry.command.trim().is_empty())
@@ -155,6 +160,9 @@ fn configure_vue_release(settings: &mut ide_core::settings::Settings, project_ro
     }
     let release = ide_tools::vue::release(Some(project_root), &settings.tool_downloads.vue_language_server_version);
     if release != "latest" {
+        if cfg.name == name {
+            cfg.install_hint = Some(ide_tools::vue::install_hint(release));
+        }
         let path = ide_tools::vue::managed_command(app_data, release);
         settings
             .tools
@@ -302,7 +310,7 @@ impl Host {
                 let window_root = &root;
                 let root = member.as_ref().unwrap_or(window_root);
                 if matches!(cfg.name.as_str(), "vue-language-server" | "vtsls" | "typescript-language-server") {
-                    configure_vue_release(&mut effective, root, &data_dir);
+                    configure_vue_release(cfg, &mut effective, root, &data_dir);
                 }
                 ide_sdk::apply::server_launch_overrides(cfg, &effective);
                 ide_sdk::apply::configure_server(cfg, root, server_root, &effective);
@@ -3030,8 +3038,11 @@ mod vue_release_tests {
         std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^2.7.16"}}"#).unwrap();
         let app_data = root.join("data");
         let mut settings = ide_core::settings::Settings::default();
-        configure_vue_release(&mut settings, root, &app_data);
         let name = ide_tools::vue::SERVER;
+        let mut cfg: ide_language::LanguageServerConfig =
+            serde_json::from_value(serde_json::json!({ "name": name, "command": name })).unwrap();
+        configure_vue_release(&mut cfg, &mut settings, root, &app_data);
+        assert_eq!(cfg.install_hint, Some(ide_tools::vue::install_hint("3.0.x")));
         assert_eq!(
             ide_sdk::apply::tool_command(root, &settings, name),
             Some(ide_tools::vue::managed_command(&app_data, "3.0.x")),
@@ -3039,15 +3050,27 @@ mod vue_release_tests {
 
         let mut settings = ide_core::settings::Settings::default();
         settings.tool_downloads.vue_language_server_version = "3.1.2".into();
-        configure_vue_release(&mut settings, root, &app_data);
+        configure_vue_release(&mut cfg, &mut settings, root, &app_data);
+        assert_eq!(cfg.install_hint, Some(ide_tools::vue::install_hint("3.1.2")));
         assert_eq!(
             ide_sdk::apply::tool_command(root, &settings, name),
             Some(ide_tools::vue::managed_command(&app_data, "3.1.2")),
         );
 
         settings.tools.get_mut(name).unwrap().path = "custom-vue".into();
-        configure_vue_release(&mut settings, root, &app_data);
+        cfg.install_hint = None;
+        configure_vue_release(&mut cfg, &mut settings, root, &app_data);
+        assert_eq!(cfg.install_hint, None);
         assert_eq!(ide_sdk::apply::tool_command(root, &settings, name), Some(root.join("custom-vue")));
+
+        let mut settings = ide_core::settings::Settings::default();
+        cfg.name = "vtsls".into();
+        configure_vue_release(&mut cfg, &mut settings, root, &app_data);
+        assert_eq!(cfg.install_hint, None);
+        assert_eq!(
+            ide_sdk::apply::tool_command(root, &settings, name),
+            Some(ide_tools::vue::managed_command(&app_data, "3.0.x"))
+        );
     }
 }
 
