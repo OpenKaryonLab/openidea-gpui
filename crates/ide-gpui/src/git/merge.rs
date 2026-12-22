@@ -334,7 +334,7 @@ impl ConflictsDialog {
                             cx.notify();
                         });
                         let panes = [&yours, &result, &theirs];
-                        let braces = panes.map(|s| s.update(cx, |s, cx| BraceMarks::new(s, cx)));
+                        let braces = panes.map(|s| s.update(cx, BraceMarks::new));
                         let carets = [0, 1, 2].map(|i| {
                             cx.observe(panes[i], move |this, state, cx| {
                                 if let Some(l) = &mut this.loaded {

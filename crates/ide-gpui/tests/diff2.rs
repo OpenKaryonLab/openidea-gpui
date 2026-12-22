@@ -839,6 +839,7 @@ fn a_side_by_side_diff_paints_its_text_on_the_first_frames_after_the_load(cx: &m
 }
 
 #[gpui_kit::test]
+#[allow(clippy::single_range_in_vec_init)]
 fn the_side_by_side_editors_mark_changed_words_and_braces_and_follow_the_font_size(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir) = repo(&mut rig);
@@ -852,9 +853,9 @@ fn the_side_by_side_editors_mark_changed_words_and_braces_and_follow_the_font_si
     let tab = diff_tab(&rig);
     rig.until("the editors", |cx| tab.read_with(cx, |t, _| t.doc().is_some() && !t.is_loading()));
     let fills = |rig: &Rig| tab.read_with(&rig.cx, |t, cx| t.fills(cx).unwrap());
-    assert_eq!(fills(&rig), (vec![10..25, 14..19], vec![10..23, 14..17]), "the line, then the word in it");
+    assert_eq!(fills(&rig), [vec![10..25, 14..19], vec![10..23, 14..17]], "the line, then the word in it");
     rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.set_words(false, cx)));
-    assert_eq!(fills(&rig), (vec![10..25], vec![10..23]), "Highlight words off");
+    assert_eq!(fills(&rig), [vec![10..25], vec![10..23]], "Highlight words off");
 
     let left = tab.read_with(&rig.cx, |t, _| t.left().unwrap().clone());
     left.update_in(&mut rig.cx, |s, _, cx| s.set_selected_range(8..8, cx));

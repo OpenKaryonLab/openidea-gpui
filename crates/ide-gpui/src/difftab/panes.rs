@@ -79,8 +79,8 @@ impl DiffTab {
     }
 
     /// The ranges coloured in the left and in the right editor: the changed lines, then their changed words.
-    pub fn fills(&self, cx: &App) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
-        self.shown().map(|p| (p.left_fill.get_ranges(cx), p.right_fill.get_ranges(cx)))
+    pub fn fills(&self, cx: &App) -> Option<[Vec<Range<usize>>; 2]> {
+        self.shown().map(|p| [p.left_fill.get_ranges(cx), p.right_fill.get_ranges(cx)])
     }
 
     /// The braces marked in the left editor.
@@ -171,7 +171,7 @@ impl DiffTab {
         left.update(cx, |s, cx| s.set_readonly(true, cx));
         let left_fill = left.update(cx, |s, cx| s.create_range_decorations_collection(Vec::new(), cx));
         let left_gutter = left.update(cx, |s, cx| s.create_gutter_decorations_collection(Vec::new(), cx));
-        let left_braces = left.update(cx, |s, cx| crate::decor::BraceMarks::new(s, cx));
+        let left_braces = left.update(cx, crate::decor::BraceMarks::new);
         let right_fill =
             right.read(cx).state.clone().update(cx, |s, cx| s.create_range_decorations_collection(Vec::new(), cx));
         self.seen_edits = right.read(cx).edit_count();

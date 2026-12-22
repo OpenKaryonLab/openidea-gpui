@@ -541,7 +541,7 @@ fn the_hunk_popup_marks_the_changed_words_until_it_closes(cx: &mut TestAppContex
     let words = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.decor.popup_word_ranges(cx));
     assert!(words(&rig).is_empty());
     rig.cx.update(|window, cx| view.update(cx, |v, cx| decor::goto_hunk(v, 0, window, cx)));
-    assert_eq!(words(&rig), [4..12]);
+    assert_eq!(words(&rig), std::slice::from_ref(&(4..12)));
     edit(&mut rig, &view, Position::new(1, 0), "x");
     assert!(words(&rig).is_empty(), "an edit closes the popup and takes the marks away");
 }
