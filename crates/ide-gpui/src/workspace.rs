@@ -1895,11 +1895,13 @@ impl Workspace {
         cx.notify();
     }
 
+    fn ssh_configurations(&self) -> Vec<ide_core::remote_settings::SshConfiguration> {
+        ops::project::settings_get_global(&self.backend.host).ssh.configs
+    }
+
     /// How the SSH configuration (or FTP server) `key` signs in, and the `user@host` it names.
     fn ssh_login(&self, key: &str) -> (ide_core::remote_settings::SshAuth, String) {
-        ops::project::settings_get_global(&self.backend.host)
-            .ssh
-            .configs
+        self.ssh_configurations()
             .into_iter()
             .find(|c| c.id == key)
             .map(|c| (c.auth, c.label()))
@@ -2205,7 +2207,8 @@ impl Workspace {
             }
             let settings = this.deployment_settings();
             view.update(cx, |v, cx| v.set_servers(&settings, cx));
-            this.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, cx));
+            let ssh = this.ssh_configurations();
+            this.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
         })
         .detach();
         self.show_deploy_dialog(view.into(), None, window, cx);
@@ -2274,18 +2277,25 @@ impl Workspace {
         let panel = self.remote_host_panel();
         let generation = panel.read(cx).generation();
         if server.is_empty() {
-            panel.update(cx, |p, cx| p.set_settings(&settings, cx));
+            let ssh = self.ssh_configurations();
+            panel.update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
             return;
         }
-        let Some(found) = settings.servers.iter().find(|s| s.id == server).cloned() else { return };
-        let connection = crate::deploy::connection(&found);
-        let id = found.id.clone();
+        let Some(target) = panel.read(cx).targets.iter().find(|t| t.id() == server).cloned() else { return };
+        let folder = panel.read(cx).folder.clone().unwrap_or_else(|| "~".to_owned());
         let task = self.with_ssh(
-            crate::deploy::secret_key(&found),
+            target.secret_key(),
             move |backend, cx| {
-                let (id, connection) = (id.clone(), connection.clone());
+                let (target, connection, folder) = (target.clone(), target.connection(), folder.clone());
                 backend.call_trusted(cx, move |host, w| async move {
-                    let root = ops::deploy::deploy_server_root(&w, &host, id).await?.root;
+                    let root = match target {
+                        crate::deploy::HostTarget::Deployment(server) => {
+                            ops::deploy::deploy_server_root(&w, &host, server.id).await?.root
+                        }
+                        crate::deploy::HostTarget::Ssh(_) => {
+                            ops::deploy::remote_resolve_root(&host, connection.clone(), folder).await?
+                        }
+                    };
                     let entries = ops::deploy::remote_list(&host, connection, root.clone()).await?;
                     Ok((root, entries))
                 })
@@ -2308,11 +2318,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let settings = self.deployment_settings();
-        let Some(found) = settings.servers.iter().find(|s| s.id == server).cloned() else { return };
-        let connection = crate::deploy::connection(&found);
+        let panel = self.remote_host_panel();
+        let Some(target) = panel.read(cx).targets.iter().find(|t| t.id() == server).cloned() else { return };
+        let connection = target.connection();
         let task = self.with_ssh(
-            crate::deploy::secret_key(&found),
+            target.secret_key(),
             move |backend, cx| {
                 let (connection, path) = (connection.clone(), entry.path.clone());
                 backend.call_trusted(cx, move |host, _| async move {
@@ -4597,10 +4607,10 @@ impl Workspace {
                         this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
-                        let servers = this.deployment_settings();
+                        let (servers, ssh) = (this.deployment_settings(), this.ssh_configurations());
                         this.remote_host_panel().update(cx, |p, cx| {
                             p.choose(None, cx);
-                            p.set_settings(&servers, cx);
+                            p.set_settings(&servers, &ssh, cx);
                         });
                         this.gitlab.update(cx, |g, cx| g.reload(cx));
                         this.restore_session(&root, window, cx);
