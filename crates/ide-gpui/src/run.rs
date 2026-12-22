@@ -312,6 +312,14 @@ pub struct Run {
 
 impl EventEmitter<()> for Run {}
 
+/// A run of .NET tests ended and its results are in `feed` (none, when it wrote no report).
+pub struct TestsEnded {
+    pub config: RunConfig,
+    pub feed: testtree::Feed,
+}
+
+impl EventEmitter<TestsEnded> for Run {}
+
 #[derive(Clone)]
 struct DraggedTab(usize, String);
 
@@ -1358,6 +1366,17 @@ impl Run {
         self.start_job(config, Job { done: Some(done), ..Job::default() }, cx);
     }
 
+    /// Starts `configs` one after the other, until one is stopped.
+    pub fn start_each(&mut self, mut configs: std::collections::VecDeque<RunConfig>, cx: &mut Context<Self>) {
+        let Some(config) = configs.pop_front() else { return };
+        let next = move |run: &mut Self, exit: Option<Exit>, cx: &mut Context<Self>| {
+            if exit.is_none_or(|e| !e.stopped) {
+                run.start_each(configs, cx);
+            }
+        };
+        self.start_then(config, next, cx);
+    }
+
     /// Starts `runs` one after the other, each in a tab of its own (`n` numbers the first), until one is stopped.
     fn start_in_turn(
         &mut self,
@@ -2363,6 +2382,9 @@ impl Run {
                 .detach();
             } else {
                 feed.lock().unwrap().finish(code);
+            }
+            if crate::dotnettests::is_test_run(&tab.config) {
+                cx.emit(TestsEnded { config: tab.config.clone(), feed: feed.clone() });
             }
             let cwd = tab.config.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let modules = testtree::gradle_test_modules(&tab.config, &cwd);

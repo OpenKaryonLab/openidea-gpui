@@ -55,9 +55,9 @@ pub struct Node {
 
 #[derive(Default)]
 pub struct Results {
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     snapshot_failures: std::collections::BTreeMap<String, Vec<Vec<String>>>,
-    roots: Vec<usize>,
+    pub(crate) roots: Vec<usize>,
     index: HashMap<Vec<String>, usize>,
     summary: Option<(u32, u32, u32, Option<f64>)>,
     /// The classes the reports show to be Kotest specs: their tests rerun by name, not as methods.
@@ -75,7 +75,8 @@ pub struct Counts {
 }
 
 impl Results {
-    fn node(&mut self, path: &[String]) -> usize {
+    /// The node at `path`, added with its parents if it is new.
+    pub(crate) fn node(&mut self, path: &[String]) -> usize {
         if let Some(&i) = self.index.get(path) {
             return i;
         }
@@ -93,6 +94,10 @@ impl Results {
             self.nodes[parent].children.push(i);
         }
         i
+    }
+
+    pub(crate) fn find(&self, path: &[String]) -> Option<usize> {
+        self.index.get(path).copied()
     }
 
     pub fn get(&self, i: usize) -> Option<&Node> {
@@ -2673,7 +2678,7 @@ impl TestPanel {
         }
     }
 
-    fn status_icon(status: Option<Status>) -> &'static str {
+    pub(crate) fn status_icon(status: Option<Status>) -> &'static str {
         match status {
             Some(Status::Passed) => "test-passed",
             Some(Status::Failed) => "test-failed",

@@ -231,6 +231,31 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project.is_some(), crate::npmscripts::ShowNpmScripts, |this, window, cx| {
         this.open_tool(ToolId::NpmScripts, window, cx)
     });
+    on!(project.is_some(), crate::unittests::ShowUnitTests, |this, window, cx| {
+        this.open_tool(ToolId::UnitTests, window, cx)
+    });
+    {
+        use crate::unittests::{self as unit, Mode};
+        let listed = {
+            let panel = ws.unit_tests();
+            let panel = panel.read(cx);
+            (!panel.projects().is_empty(), panel.discovering())
+        };
+        macro_rules! unit_tests {
+            ($action:ty, $mode:ident) => {
+                on!(project == Some(true) && listed.0, $action, |this, _, cx| {
+                    this.unit_tests().update(cx, |p, cx| p.start(Mode::$mode, cx))
+                });
+            };
+        }
+        unit_tests!(unit::RunUnitTests, Run);
+        unit_tests!(unit::DebugUnitTests, Debug);
+        unit_tests!(unit::RunUnitTestsWithCoverage, Coverage);
+        on!(project == Some(true), unit::RefreshUnitTests, |this, _, cx| {
+            this.unit_tests().update(cx, |p, cx| p.discover(true, cx))
+        });
+        on!(listed.1, unit::StopTestDiscovery, |this, _, cx| this.unit_tests().update(cx, |p, cx| p.stop(cx)));
+    }
     on!(project == Some(true), crate::reqsync::SyncRequirements, |this, window, cx| {
         crate::reqsync::start(this, None, window, cx)
     });
@@ -718,6 +743,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Jupyter Variables", crate::notebook::ShowJupyterVariables),
         MenuItem::action("Agent", crate::agent::ShowAgent),
         MenuItem::action("npm Scripts", crate::npmscripts::ShowNpmScripts),
+        MenuItem::action("Unit Tests", crate::unittests::ShowUnitTests),
         MenuItem::action("Python Packages", crate::pypackages::ShowPythonPackages),
         MenuItem::action("Python Console", crate::pyconsole::ShowPythonConsole),
         MenuItem::action("Plots", crate::plots::ShowPlots),

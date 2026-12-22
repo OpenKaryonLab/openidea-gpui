@@ -143,11 +143,12 @@ pub enum ToolId {
     Logcat,
     LspConsole,
     FlutterProperties,
+    UnitTests,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 33] = [
+    pub const ALL: [ToolId; 34] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -160,6 +161,7 @@ impl ToolId {
         ToolId::Problems,
         ToolId::Todo,
         ToolId::Inspection,
+        ToolId::UnitTests,
         ToolId::Services,
         ToolId::PythonPackages,
         ToolId::PythonConsole,
@@ -208,6 +210,7 @@ impl ToolId {
             ToolId::Gradle => "Gradle",
             ToolId::Inspection => "Inspection Results",
             ToolId::Coverage => "Coverage",
+            ToolId::UnitTests => "Unit Tests",
             ToolId::Database => "Database",
             ToolId::RemoteHost => "Remote Host",
             ToolId::Services => "Services",
@@ -272,6 +275,7 @@ impl ToolId {
             ToolId::Gradle => "toolwindow-gradle",
             ToolId::Inspection => "toolwindow-inspection",
             ToolId::Coverage => "toolwindow-coverage",
+            ToolId::UnitTests => "toolwindow-unit-tests",
             ToolId::Database => "toolwindow-database",
             ToolId::RemoteHost => "toolwindow-remote-host",
             ToolId::Services => "toolwindow-services",
@@ -321,6 +325,7 @@ impl ToolId {
             | ToolId::Gradle
             | ToolId::Inspection
             | ToolId::Coverage
+            | ToolId::UnitTests
             | ToolId::FlutterProperties
             | ToolId::Logcat
             | ToolId::LspConsole => None,
@@ -569,11 +574,13 @@ impl Workspace {
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
+        let unit_tests = cx.new(|cx| crate::unittests::UnitTestsPanel::new(backend.clone(), run.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
             (ToolId::NpmScripts, npm_scripts.clone().into()),
+            (ToolId::UnitTests, unit_tests.clone().into()),
             (ToolId::Project, tree.clone().into()),
             (ToolId::Structure, cx.new(|cx| crate::structure::StructurePanel::new(editors.clone(), window, cx)).into()),
             (
@@ -834,6 +841,24 @@ impl Workspace {
                 crate::npmscripts::NpmEvent::Open(path, at) => {
                     let (path, at) = (path.clone(), *at);
                     this.intel.update(cx, |i, cx| i.open(path, at, cx));
+                }
+            }),
+            cx.subscribe(&unit_tests, |this, _, event: &crate::unittests::UnitTestsEvent, cx| {
+                use crate::unittests::UnitTestsEvent as Event;
+                match event {
+                    Event::Run(configs) => {
+                        let run = this.run_bar.read(cx).run().clone();
+                        this.show_tool(ToolId::Run, cx);
+                        let configs = configs.clone();
+                        cx.defer(move |cx| run.update(cx, |r, cx| r.start_each(configs, cx)));
+                    }
+                    Event::Debug(config) => this.debug_config((**config).clone(), cx),
+                    Event::Coverage(config) => crate::coverage::run(this, (**config).clone(), cx),
+                    Event::Open(path, at) => {
+                        let (path, at) = (path.clone(), *at);
+                        this.intel.update(cx, |i, cx| i.open(path, at, cx));
+                    }
+                    Event::Tell(text) => this.notify(Level::Info, text.clone(), cx),
                 }
             }),
             cx.subscribe(&gitlab_share, |this, _, event: &crate::gitlab::share::Shared, cx| {
@@ -3536,6 +3561,7 @@ impl Workspace {
                 cx.defer(move |cx| later.update(cx, |p, cx| p.select_first(cx)));
                 panel.read(cx).focus_handle(cx)
             }
+            ToolId::UnitTests => self.unit_tests().read(cx).focus_handle().clone(),
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             _ => self.focus.clone(),
         };
@@ -5442,6 +5468,10 @@ impl Workspace {
 
     pub fn inspection(&self) -> Entity<crate::inspect::InspectPanel> {
         self.panel(ToolId::Inspection).downcast().expect("the inspection panel")
+    }
+
+    pub fn unit_tests(&self) -> Entity<crate::unittests::UnitTestsPanel> {
+        self.panel(ToolId::UnitTests).downcast().expect("the Unit Tests panel")
     }
 
     pub fn npm_scripts(&self) -> Entity<crate::npmscripts::NpmPanel> {

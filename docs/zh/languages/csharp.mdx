@@ -126,9 +126,16 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 引用了 `Microsoft.NET.Test.Sdk`、MSTest、NUnit 或 xUnit，或者设置了 `IsTestProject` 的项目被视为测试项目，每个都会生成一个 `dotnet test (<项目>)` 配置。
 
 - 在编辑器中，标注了 `[Fact]`、`[Theory]`、`[Test]`、`[TestCase]`、`[TestCaseSource]`、`[TestMethod]` 或 `[DataTestMethod]` 的测试方法在行号栏会显示运行图标。
-- **发现 .NET 测试** 会列出所有测试（`dotnet test --list-tests`），**运行 .NET 测试** 会运行它们。两者都在 **查找操作…** 中，作用的项目与上面的构建操作相同。
 
-结果显示在运行工具窗口的测试树中：IDE 让 VSTest 生成 TRX 报告并读取它。基于 Microsoft.Testing.Platform 的项目需要 `Microsoft.Testing.Extensions.TrxReport` 包才能生成报告，**安装 TRX 报告支持** 会按项目所用测试平台的版本添加它。
+结果显示在运行工具窗口的测试树中：IDE 让 VSTest 生成 TRX 报告并读取它。在 Microsoft.Testing.Platform 上，xUnit v3 项目自行生成报告，其他项目需要 `Microsoft.Testing.Extensions.TrxReport` 包。
+
+### 单元测试窗口
+
+**视图 › 单元测试** 按项目、命名空间、类和测试列出所有 .NET 测试项目中的测试，而不运行它们。只有第一次打开时才会构建项目：之后直接显示上次的列表，重新构建过的项目会再次列出。**刷新单元测试** 会构建并列出所有项目。
+
+选中一个或多个节点（不选则为全部测试），在工具栏或右键菜单中选择 **运行**、**调试** 或 **带覆盖率运行**。多个项目的测试逐个项目运行；调试和覆盖率每次只针对一个项目。无论从哪里启动，每次 .NET 测试运行都会把最近的结果和输出保留在对应的测试上。按 `Enter`、`F4` 或双击可打开 C# 测试的源码。
+
+无法构建的项目会标记为 **build failed**，选中它可以查看错误。
 
 测试树和重新运行失败测试等内容见[测试](/zh/guide/testing)。
 

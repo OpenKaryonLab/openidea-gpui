@@ -303,3 +303,63 @@ fn a_migration_is_added_through_the_startup_project(cx: &mut TestAppContext) {
         })
     });
 }
+
+/// The Unit Tests window lists the tests without running them, runs one from it and keeps its result; a nested
+/// `global.json` hands its project to Microsoft.Testing.Platform.
+#[gpui_kit::test]
+fn the_unit_tests_window_lists_and_runs_tests(cx: &mut TestAppContext) {
+    if !std::process::Command::new("dotnet").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return skipped("dotnet is not installed");
+    }
+    use ide_gpui::testtree::Status;
+    use ide_gpui::unittests::ShowUnitTests;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dotnet-tests");
+    let names = [
+        "Shop/Shop.csproj",
+        "Shop/Cart.cs",
+        "Mtp.Tests/Mtp.Tests.csproj",
+        "Mtp.Tests/ShippingTests.cs",
+        "Mtp.Tests/global.json",
+        "Broken.Tests/Broken.Tests.csproj",
+        "Broken.Tests/BrokenTests.cs",
+    ];
+    let texts: Vec<Vec<u8>> = names.iter().map(|n| std::fs::read(fixture.join(n)).unwrap()).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().copied().zip(texts.iter().map(Vec::as_slice)).collect();
+    let mut rig = rig_with(cx, &files);
+    rig.trust();
+    rig.cx.dispatch_action(ShowUnitTests);
+    rig.cx.run_until_parked();
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.unit_tests());
+    let p = panel.clone();
+    rig.until("the listed tests", |cx| {
+        cx.update(|window, _| window.refresh());
+        p.read_with(cx, |p, _| p.projects().len() == 2 && !p.discovering())
+    });
+    let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.row_names());
+    let status =
+        |rig: &Rig, name: &str| rows(rig).into_iter().find(|r| r.0 == name).unwrap_or_else(|| panic!("{name}")).2;
+    assert_eq!(status(&rig, "ShipsFreeFromHundred"), None, "listed, not run");
+    panel.update(&mut rig.cx, |p, cx| p.select_name("Broken.Tests", cx));
+    assert!(panel.read_with(&rig.cx, |p, _| p.output().join("\n")).contains("CS0103"));
+
+    click(&mut rig, "unit-test-ShipsFreeFromHundred");
+    click(&mut rig, "unit-tests-run");
+    let p = panel.clone();
+    rig.until("the result", |cx| {
+        p.read_with(cx, |p, _| {
+            p.row_names().iter().any(|r| r.0 == "ShipsFreeFromHundred" && r.2 == Some(Status::Passed))
+        })
+    });
+    assert_eq!(status(&rig, "KeepsPositiveTotals"), None, "only the selected test ran");
+
+    rig.cx.dispatch_action(ShowUnitTests);
+    rig.cx.run_until_parked();
+    click(&mut rig, "unit-test-ShipsFreeFromHundred");
+    rig.cx.simulate_keystrokes("f4");
+    let ws = rig.ws.clone();
+    rig.until("the test's source", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.active_editor(cx).is_some_and(|e| e.read(cx).path.ends_with("Mtp.Tests/ShippingTests.cs"))
+        })
+    });
+}

@@ -147,9 +147,16 @@ The startup project and target framework are asked for only when there are sever
 Projects that reference `Microsoft.NET.Test.Sdk`, MSTest, NUnit or xUnit, or set `IsTestProject`, are test projects. Each gets a `dotnet test (<Project>)` configuration.
 
 - In the editor, test methods marked `[Fact]`, `[Theory]`, `[Test]`, `[TestCase]`, `[TestCaseSource]`, `[TestMethod]` or `[DataTestMethod]` get gutter run icons.
-- **Discover .NET Tests** lists the tests (`dotnet test --list-tests`), and **Run .NET Tests** runs them. Both are in **Find Action…** and use the same project as the build actions above.
 
-Results appear in the test tree of the Run tool window. The IDE asks VSTest for a TRX report and reads it. Projects on Microsoft.Testing.Platform need the `Microsoft.Testing.Extensions.TrxReport` package for that; **Install TRX reporting** adds it in the version matching the project's testing platform.
+Results appear in the test tree of the Run tool window. The IDE asks VSTest for a TRX report and reads it. On Microsoft.Testing.Platform, xUnit v3 projects write the report themselves; other projects need the `Microsoft.Testing.Extensions.TrxReport` package.
+
+### The Unit Tests window
+
+**View › Unit Tests** shows the tests of every .NET test project, grouped by project, namespace, class and test, without running them. Opening it builds a project the first time only: later its last listing is shown, and a project that was built since is listed again. **Refresh Unit Tests** builds and lists every project.
+
+Select one or more nodes, or none for all tests, and choose **Run**, **Debug** or **Run with Coverage** in the toolbar or the context menu. Tests of several projects run one project after another; debugging and coverage take one project at a time. Each .NET test run, wherever it was started, leaves its last result and output on its tests. `Enter`, `F4` or a double click opens the source of a C# test.
+
+A project that does not build is marked **build failed**; select it to see the errors.
 
 See [Testing](/en/guide/testing) for the test tree and rerunning failed tests.
 

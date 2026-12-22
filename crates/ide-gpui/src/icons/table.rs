@@ -353,6 +353,7 @@ pub static NAMES: &[(&str, &str)] = &[
     ("toolwindow-structure", "expui/toolwindows/structure"),
     ("toolwindow-terminal", "expui/toolwindows/terminal"),
     ("toolwindow-todo", "expui/toolwindows/todo"),
+    ("toolwindow-unit-tests", "expui/toolwindows/unitTests"),
     ("toolwindow-usages", "expui/actions/findEntireFile"),
     ("trash", "expui/general/delete"),
     ("undo", "expui/general/undo"),

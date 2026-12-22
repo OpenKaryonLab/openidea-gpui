@@ -30,9 +30,66 @@ fn testing_platform(dir: &Path) -> bool {
     })
 }
 
+/// The project file `args` name.
+fn project_arg(args: &[String]) -> Option<usize> {
+    args.iter().take_while(|a| *a != "--").position(|a| {
+        let extension = Path::new(a).extension().map(|e| e.to_string_lossy().to_lowercase());
+        extension.is_some_and(|e| matches!(e.as_str(), "csproj" | "fsproj" | "vbproj"))
+    })
+}
+
+/// `dotnet test` as Microsoft.Testing.Platform takes it: the project after `--project`, xUnit's own filter options, and
+/// the TRX report of xUnit v3 or of the TrxReport extension when the project has one.
+fn platform_args(args: &[String], dir: &Path) -> Vec<String> {
+    let mut args = args.to_vec();
+    let at = project_arg(&args);
+    let text = at.and_then(|at| std::fs::read_to_string(dir.join(&args[at])).ok()).unwrap_or_default();
+    if let Some(at) = at.filter(|&at| at > 0 && args[at - 1] != "--project") {
+        args.insert(at, "--project".into());
+    }
+    let xunit = text.contains("xunit.v3");
+    if xunit && let Some(at) = args.iter().position(|a| a == "--filter").filter(|&at| at + 1 < args.len()) {
+        let methods = args[at + 1].split('|').map(|term| {
+            let term = term.replace('\\', "");
+            let class = term.strip_prefix("FullyQualifiedName~").map(|class| format!("{class}*"));
+            class.or_else(|| term.strip_prefix("FullyQualifiedName=").map(str::to_owned))
+        });
+        if let Some(methods) = methods.collect::<Option<Vec<_>>>() {
+            args.splice(at..at + 2, methods.into_iter().flat_map(|m| ["--filter-method".to_owned(), m]));
+        }
+    }
+    let report = if xunit {
+        Some("--report-xunit-trx")
+    } else {
+        ["Extensions.TrxReport", "MSTest.Sdk"].iter().any(|p| text.contains(p)).then_some("--report-trx")
+    };
+    if let Some(report) = report.filter(|_| !args.iter().any(|a| a.starts_with("--report-"))) {
+        let name = format!("{PREFIX}.trx");
+        let at = args.iter().position(|a| a == "--").map_or(args.len(), |at| at + 1);
+        args.splice(at..at, [report.to_owned(), format!("{report}-filename"), name]);
+    }
+    args
+}
+
 /// `config`, working in `dir`, writing the report the tree is read from.
 pub fn with_report(mut config: RunConfig, dir: Option<&Path>) -> RunConfig {
-    if config.args.iter().any(|a| a.contains(PREFIX)) || dir.is_some_and(testing_platform) {
+    if config.args.iter().any(|a| a.contains(PREFIX)) {
+        return config;
+    }
+    // `dotnet` reads `global.json` from the folder it works in: a project whose own folder selects the platform runs there.
+    let nested = dir.filter(|dir| !testing_platform(dir)).zip(project_arg(&config.args)).and_then(|(dir, at)| {
+        let file = dir.join(&config.args[at]);
+        let own = file.parent().filter(|own| testing_platform(own))?.to_path_buf();
+        Some((at, own, file.file_name()?.to_string_lossy().into_owned()))
+    });
+    if let Some((at, own, name)) = nested {
+        config.args[at] = name;
+        config.args = platform_args(&config.args, &own);
+        config.cwd = Some(own.into());
+        return config;
+    }
+    if let Some(dir) = dir.filter(|dir| testing_platform(dir)) {
+        config.args = platform_args(&config.args, dir);
         return config;
     }
     let at = config.args.iter().position(|a| a == "--").unwrap_or(config.args.len());
@@ -94,7 +151,7 @@ pub fn debug_launch(mut config: RunConfig, dir: Option<&Path>) -> RunConfig {
 }
 
 /// `Shop.Tests (net10.0)`: the assembly, and the framework folder it was built into.
-fn assembly_name(path: &str) -> String {
+pub(crate) fn assembly_name(path: &str) -> String {
     let mut parts = path.rsplit(['/', '\\']);
     let file = parts.next().unwrap_or(path);
     let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
@@ -161,13 +218,15 @@ impl LineParser for TrxParser {
 
 /// The arguments that run only `failed` again: `--filter` with the tests' full names (a data row reruns its method).
 pub fn rerun_args(args: &[String], failed: &[&Vec<String>]) -> Option<Vec<String>> {
+    // As [`platform_args`] wrote them.
+    let xunit = args.iter().any(|a| a == "--report-xunit-trx");
     let mut names: Vec<String> = Vec::new();
     for path in failed {
         let [_, class, method, ..] = path.as_slice() else { return None };
         let name = format!("{class}.{method}");
         let escaped: String =
             name.chars().flat_map(|c| r"\()&|=!~".contains(c).then_some('\\').into_iter().chain([c])).collect();
-        let term = format!("FullyQualifiedName={escaped}");
+        let term = if xunit { name } else { format!("FullyQualifiedName={escaped}") };
         if !names.contains(&term) {
             names.push(term);
         }
@@ -175,9 +234,13 @@ pub fn rerun_args(args: &[String], failed: &[&Vec<String>]) -> Option<Vec<String
     if names.is_empty() {
         return None;
     }
-    let mut out = crate::testtree::drop_flag(args, &["--filter"]);
+    let mut out = crate::testtree::drop_flag(args, &["--filter", "--filter-method"]);
     let at = out.iter().position(|a| a == "--").unwrap_or(out.len());
-    out.splice(at..at, ["--filter".to_owned(), names.join("|")]);
+    if xunit {
+        out.splice(at..at, names.into_iter().flat_map(|name| ["--filter-method".to_owned(), name]));
+    } else {
+        out.splice(at..at, ["--filter".to_owned(), names.join("|")]);
+    }
     Some(out)
 }
 
@@ -222,6 +285,32 @@ mod tests {
         assert_eq!(with_report(RunConfig { args: args.clone(), ..config(&[]) }, None).args, args);
         std::fs::write(dir.path().join("global.json"), r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#).unwrap();
         assert_eq!(with_report(config(&["test"]), Some(dir.path())).args, ["test"]);
+    }
+
+    #[test]
+    fn a_testing_platform_project_runs_in_its_folder_with_its_own_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("T");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("T.csproj"), r#"<PackageReference Include="xunit.v3.mtp-v2" Version="3.2.0" />"#)
+            .unwrap();
+        std::fs::write(own.join("global.json"), r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#).unwrap();
+        let given = config(&["test", "T/T.csproj", "--filter", "FullyQualifiedName=N.C+D.M|FullyQualifiedName~N.E"]);
+        let run = with_report(given, Some(dir.path()));
+        assert_eq!(run.cwd.as_ref().map(|d| d.0.to_path_buf()), Some(own.clone()));
+        assert_eq!(
+            run.args.join(" "),
+            "test --project T.csproj --filter-method N.C+D.M --filter-method N.E* \
+             --report-xunit-trx --report-xunit-trx-filename openidea-tests.trx"
+        );
+        let failed = ["T", "N.C", "M"].map(String::from).to_vec();
+        let again = rerun_args(&run.args, &[&failed]).unwrap();
+        assert_eq!(
+            again[3..],
+            ["--report-xunit-trx", "--report-xunit-trx-filename", "openidea-tests.trx", "--filter-method", "N.C.M"]
+        );
+        std::fs::write(own.join("T.csproj"), r#"<PackageReference Include="TUnit" Version="1.0.0" />"#).unwrap();
+        assert_eq!(with_report(config(&["test", "T.csproj"]), Some(&own)).args, ["test", "--project", "T.csproj"]);
     }
 
     #[test]
