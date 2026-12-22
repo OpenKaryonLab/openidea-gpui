@@ -2969,3 +2969,34 @@ fn a_changed_file_dragged_from_the_commit_window_is_attached(cx: &mut TestAppCon
     a.cx().run_until_parked();
     assert_eq!(a.read(|p, _| p.files.clone()), [file]);
 }
+
+/// A new task's agent settings and Local or Worktree are there again the next time the project is opened.
+#[gpui_kit::test]
+fn new_task_settings_are_remembered(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
+    a.wait("the model picker", |p| p.config_options().iter().any(|o| o.id == "model"));
+    a.update(|p, _, cx| p.choose_config("model", "smart".into(), cx));
+    click(a.cx(), "agent-isolation");
+    assert_eq!(a.read(|p, _| p.isolation), ide_agent::Isolation::Worktree);
+    let provider = a.read(|p, _| p.provider.clone());
+
+    let ws = a.rig.ws.clone();
+    let (backend, overlay) = ws.read_with(a.cx(), |w, _| (w.backend().clone(), w.overlay().clone()));
+    let next = a.cx().update(|window, cx| {
+        let panel = cx.new(|cx| AgentPanel::new(backend, overlay, window, cx));
+        panel.update(cx, |p, cx| p.attach(window, cx));
+        panel
+    });
+    let probe = next.clone();
+    until(a.cx(), "the agents", |cx| probe.read_with(cx, |p, _| !p.providers.is_empty()));
+    next.update(a.cx(), |p, cx| p.load_catalog(cx));
+    until(a.cx(), "the settings", |cx| {
+        probe.read_with(cx, |p, _| {
+            p.config_options().iter().any(|o| o.id == "model" && o.current.as_deref() == Some("smart"))
+        })
+    });
+    assert_eq!(
+        next.read_with(a.cx(), |p, _| (p.isolation, p.provider.clone())),
+        (ide_agent::Isolation::Worktree, provider)
+    );
+}

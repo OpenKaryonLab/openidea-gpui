@@ -21,6 +21,7 @@ mod pictures;
 pub mod plugins;
 pub mod preview;
 pub mod recovery;
+mod remember;
 pub mod replies;
 pub mod rows;
 pub mod skills;
@@ -176,18 +177,6 @@ pub fn append(entries: &mut [AgentEntry], index: u32, from: u32, text: &str, hav
     }
 }
 
-/// The image at `path`, when its extension is one the composer sends as an image.
-pub fn image_of(path: &std::path::Path) -> Option<std::io::Result<AgentImage>> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = IMAGE_TYPES.iter().find(|(e, _)| *e == ext)?.1;
-    Some(std::fs::read(path).map(|bytes| AgentImage {
-        mime_type: mime.into(),
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
-        name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-        inline_number: None,
-    }))
-}
-
 fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |d| d.as_millis() as f64)
 }
@@ -318,6 +307,8 @@ pub struct AgentPanel {
     catalog_for: Option<String>,
     /// Settings chosen for the next new task, by option id.
     pub new_config: BTreeMap<String, String>,
+    /// The project's remembered new-task settings are in place.
+    restored: bool,
     pub isolation: Isolation,
     /// The branch a worktree task starts from; the current one when `None`.
     pub base: Option<String>,
@@ -534,6 +525,7 @@ impl AgentPanel {
             catalog: None,
             catalog_for: None,
             new_config: BTreeMap::new(),
+            restored: false,
             isolation: Isolation::Local,
             base: None,
             branches: None,
@@ -713,6 +705,8 @@ impl AgentPanel {
         self.marked_unread.clear();
         self.branches = None;
         self.base = None;
+        self.new_config.clear();
+        self.restored = false;
         self.find = None;
         self.changes = None;
         self.menu = None;
@@ -747,6 +741,7 @@ impl AgentPanel {
             self.provider = providers.iter().find(|p| p.installed).map(|p| p.id.clone());
         }
         self.providers = providers;
+        self.restore_new_task(cx);
         cx.notify();
     }
 
@@ -1527,10 +1522,8 @@ impl AgentPanel {
                             if this.import.is_some() {
                                 this.load_history(Some(id.clone()), cx);
                             }
-                            this.provider = Some(id.clone());
-                            this.load_catalog(cx);
                             this.picker = None;
-                            cx.notify();
+                            this.choose_provider(&id, cx);
                         }))
                     })
                     .when(!provider.installed, |d| d.opacity(0.5))

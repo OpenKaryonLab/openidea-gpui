@@ -251,6 +251,7 @@ impl AgentPanel {
             }
             None => {
                 self.new_config.insert(option.to_owned(), value);
+                self.remember_new_task(cx);
             }
         }
         cx.notify();
@@ -284,9 +285,10 @@ impl AgentPanel {
 
     pub(super) fn set_catalog(&mut self, catalog: AgentModelCatalog, cx: &mut Context<Self>) {
         if self.provider.as_ref() == Some(&catalog.provider) {
-            if self.catalog.as_ref().is_none_or(|c| c.provider != catalog.provider) {
-                self.new_config.clear();
-            }
+            // A remembered choice the agent no longer offers is dropped.
+            self.new_config.retain(|id, value| {
+                catalog.config.iter().any(|o| o.id == *id && o.values.iter().any(|v| v.value == *value))
+            });
             self.catalog = Some(catalog);
             cx.notify();
         }
@@ -332,7 +334,7 @@ impl AgentPanel {
         }
     }
 
-    /// The next new task starts from the defaults again: the settings were the created task's.
+    /// The next new task starts without the created task's overrides; the agent's settings stay as they were chosen.
     pub(super) fn new_task_created(&mut self) {
         self.new_skills.clear();
         self.new_memory = Default::default();
@@ -549,7 +551,8 @@ impl AgentPanel {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let next = if worktree { Isolation::Local } else { Isolation::Worktree };
-                        this.set_isolation(next, cx)
+                        this.set_isolation(next, cx);
+                        this.remember_new_task(cx);
                     }))
                     .into_any_element(),
             );

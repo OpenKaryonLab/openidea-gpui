@@ -412,8 +412,7 @@ impl AgentPanel {
 
     /// New tasks start with `id`.
     pub fn agent_use_for_new_tasks(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.provider = Some(id.to_owned());
-        self.load_catalog(cx);
+        self.choose_provider(id, cx);
         let name = self.providers.iter().find(|p| p.id == id).map_or_else(|| id.to_owned(), |p| p.name.clone());
         self.agents_notice(format!("New tasks start with {name}."), false, cx);
     }
