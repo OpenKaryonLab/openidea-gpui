@@ -10,6 +10,7 @@
   "1 TODO item found": "Найден 1 элемент TODO",
   "Background tasks · {count} running": "Фоновые задачи · выполняется: {count}",
   "Copied {text}": "Скопировано: {text}",
+  "Copy Session ID": "Копировать ID сеанса",
   "Plan {done}/{total}": "План {done}/{total}",
   "Reveal in Finder": "Показать в файловом менеджере",
   "The agent has not started this session yet": "Агент ещё не начал этот сеанс",

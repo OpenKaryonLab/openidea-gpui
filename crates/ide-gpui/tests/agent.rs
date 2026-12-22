@@ -1026,6 +1026,31 @@ fn several_background_tasks_fold_into_one_row(cx: &mut TestAppContext) {
     assert!(rig::shown(a.cx(), "agent-background-stop-bg2"), "one task is never folded");
 }
 
+/// The task menu copies the agent's session id; a file an edit names has a context menu with its path.
+#[gpui_kit::test]
+fn the_session_id_and_a_files_path_are_copied_from_menus(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let task = a.new_task("edit notes.txt hi");
+    let edit = index_of(&a, |e| matches!(e, AgentEntry::Tool { kind, .. } if kind == "edit"));
+    rig::right_click(a.cx(), &format!("agent-diff-{edit}-0"));
+    let path = a.read(|p, _| p.file_menu.as_ref().map(|(path, _)| path.clone())).expect("the file menu");
+    assert_eq!(path, a.rig.project().join("notes.txt"));
+    click(a.cx(), "agent-file-menu-2");
+    let copied = |a: &mut AgentRig| a.cx().update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied(&mut a), Some(path.display().to_string()));
+    assert!(a.read(|p, _| p.file_menu.is_none()));
+
+    let host = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let id = ide_host::ops::agent::agent_session_id(&host.host, &host.window, task.clone()).unwrap().expect("an id");
+    a.update(|p, _, cx| p.copy_session_id(&task, cx));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while copied(&mut a).as_deref() != Some(&id) {
+        assert!(std::time::Instant::now() < end, "the session id was not copied");
+        a.cx().run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn changes(a: &AgentRig) -> Vec<(String, u32, u32)> {
     a.read(|p, _| {
         p.changes

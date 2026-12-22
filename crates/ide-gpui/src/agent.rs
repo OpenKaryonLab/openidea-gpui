@@ -326,6 +326,7 @@ pub struct AgentPanel {
     /// The message whose context menu is open, and where.
     pub message_menu: Option<(usize, Point<Pixels>)>,
     /// The file whose context menu is open, and where.
+    pub file_menu: Option<(PathBuf, Point<Pixels>)>,
     /// Several background tasks are listed one by one rather than counted.
     pub background_open: bool,
     /// The message just copied, shown with a check for a moment.
@@ -511,6 +512,7 @@ impl AgentPanel {
             shell: HashMap::new(),
             drafts: HashMap::new(),
             message_menu: None,
+            file_menu: None,
             background_open: false,
             copied: None,
             _copied: None,
@@ -869,6 +871,7 @@ impl AgentPanel {
             self.find = None;
             self.context = None;
             self.message_menu = None;
+            self.file_menu = None;
             self.background_open = false;
             self.changes = None;
             self.recovery_menu = None;
@@ -1822,6 +1825,7 @@ impl AgentPanel {
                                     MouseButton::Right,
                                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
+                                        this.open_file_menu(menu_path.clone(), e.position, cx)
                                     }),
                         }))
                         .children(output.map(|(o, lines)| {
@@ -2168,6 +2172,7 @@ impl Render for AgentPanel {
                     .children(self.automation_banner(task, cx))
                     .children(self.find_bar(cx))
                     .children(self.message_menu(cx))
+                    .children(self.file_menu(cx))
                     .child(if loaded {
                         MessageScroller::new("agent-rows", self.scroller.clone(), move |i, _, cx| {
                             weak.update(cx, |this, cx| this.row(i, cx)).unwrap_or_else(|_| div().into_any_element())

@@ -79,8 +79,16 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// Opens the context menu of the file `path` a row names.
+    pub fn open_file_menu(&mut self, path: PathBuf, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.message_menu = None;
+        self.file_menu = Some((path, at));
+        cx.notify();
+    }
+
     /// Runs `item` of the file menu.
     fn file_command(&mut self, item: usize, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.file_menu.take() else { return };
         match item {
             OPEN => cx.emit(AgentPanelEvent::OpenFile { path, line: None, column: None }),
             REVEAL => cx.reveal_path(&path),
@@ -90,6 +98,38 @@ impl AgentPanel {
         cx.notify();
     }
 
+    pub(super) fn file_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, at) = self.file_menu.as_ref()?;
+        let there = path.exists();
+        let rows = [
+            ctxpop::Row::item(OPEN, "Open").when(there),
+            ctxpop::Row::item(REVEAL, "Reveal in Finder").when(there),
+            ctxpop::Row::item(COPY_PATH, "Copy Path"),
+        ];
+        let (pick, close) = (cx.entity(), cx.entity());
+        Some(
+            ctxpop::menu(
+                "agent-file-menu",
+                *at,
+                &rows,
+                move |item| {
+                    let panel = pick.clone();
+                    Box::new(move |_, _, cx| panel.update(cx, |this, cx| this.file_command(item, cx)))
+                },
+                move |_, cx| {
+                    close.update(cx, |this, cx| {
+                        this.file_menu = None;
+                        cx.notify()
+                    })
+                },
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::prelude::v1::test;
