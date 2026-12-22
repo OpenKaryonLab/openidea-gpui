@@ -508,6 +508,7 @@ fn deleted_files_keep_dirty_tabs_and_recreated_ones_keep_theirs(cx: &mut TestApp
 fn an_open_file_follows_the_write_permission_of_the_file(cx: &mut TestAppContext) {
     let all = names(1);
     let mut rig = rig(cx, &all);
+    rig.open(&all[0]);
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tabs()[0].clone());
     let doc = view.read_with(&rig.cx, |v, _| v.doc);
     let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());

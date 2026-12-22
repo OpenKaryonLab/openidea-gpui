@@ -31,6 +31,8 @@ struct Declared {
     tools: BTreeMap<Arc<str>, Vec<crate::workspace::ToolId>>,
     ui: Arc<Vec<UiContribution>>,
     names: BTreeMap<String, String>,
+    /// The capabilities each running plugin declares.
+    capabilities: BTreeMap<String, Vec<String>>,
     titles: BTreeMap<(String, String), (String, Option<String>)>,
     windows: BTreeMap<Arc<str>, Facts>,
     images: BTreeMap<(String, String), Option<Arc<Image>>>,
@@ -46,6 +48,12 @@ pub fn set(snapshot: &PluginsSnapshot, cx: &mut App) {
     let all = cx.default_global::<Declared>();
     all.ui = Arc::new(snapshot.ui.clone());
     all.names = snapshot.plugins.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+    all.capabilities = snapshot
+        .plugins
+        .iter()
+        .filter(|p| p.enabled && p.status != ide_host::plugins::PluginStatus::NeedsConsent)
+        .map(|p| (p.id.clone(), p.capabilities.iter().map(|c| c.id.clone()).collect()))
+        .collect();
     all.titles = titles;
     all.images.clear();
 }
@@ -62,6 +70,20 @@ pub fn declares(point: &str, cx: &App) -> bool {
 
 pub fn plugin_name(plugin: &str, cx: &App) -> String {
     cx.try_global::<Declared>().and_then(|all| all.names.get(plugin).cloned()).unwrap_or_else(|| plugin.to_owned())
+}
+
+/// The enabled plugins: id, name, and whether they declare any capability.
+pub fn plugins(cx: &App) -> Vec<(String, String, bool)> {
+    let Some(all) = cx.try_global::<Declared>() else { return Vec::new() };
+    all.capabilities.iter().map(|(id, caps)| (id.clone(), plugin_name(id, cx), !caps.is_empty())).collect()
+}
+
+/// Whether a network permission of `plugin` takes its host from the setting `key`.
+pub fn reads_host_of(plugin: &str, key: &str, cx: &App) -> bool {
+    let caps = cx.try_global::<Declared>().and_then(|all| all.capabilities.get(plugin));
+    caps.into_iter().flatten().any(|c| {
+        c.strip_prefix("net:setting:").or_else(|| c.strip_prefix("net.http:setting:")).is_some_and(|k| k == key)
+    })
 }
 
 /// The title of a plugin's command.
@@ -233,7 +255,7 @@ pub fn run_toolbar(
 /// a submenu of one row is that row.
 #[allow(clippy::type_complexity)]
 pub fn rows(entries: &[MenuEntry], first: usize) -> Vec<Row> {
-    let mut out: Vec<(Option<(&str, &str)>, Vec<Row>)> = Vec::new();
+    let mut out: Vec<(Option<_>, Vec<Row>)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let row = Row::data(first + i, e.title.clone());
         let group = e.submenu.as_deref().map(|s| (e.plugin.as_str(), s));

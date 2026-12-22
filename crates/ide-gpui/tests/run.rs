@@ -885,6 +885,35 @@ fn rename_and_save(rig: &mut Rig, form: &Entity<ide_gpui::run::ConfigForm>, name
 }
 
 #[gpui_kit::test]
+fn a_configuration_saved_while_the_list_reloads_stays_selected(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    // A detected configuration, which an answer without the saved one selects instead.
+    std::fs::write(rig.project().join("package.json"), r#"{"scripts": {"dev": "true"}}"#).unwrap();
+    let run = run(&rig);
+    let r = run.clone();
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.reload(cx)));
+    rig.until("the detected configuration", |cx| r.read_with(cx, |r, _| r.configs().iter().any(|c| c.detected)));
+    for n in 0..20 {
+        let mut config = sh(&format!("Script {n}"), "true");
+        config.id = format!("script-{n}");
+        let id = config.id.clone();
+        rig.cx.update(|_, cx| {
+            run.update(cx, |r, cx| {
+                r.reload(cx);
+                r.save(config, cx);
+            })
+        });
+        let r = run.clone();
+        rig.until("the saved configuration in the list", |cx| {
+            r.read_with(cx, |r, _| r.configs().iter().any(|c| c.id == id))
+        });
+        let selected = run.read_with(&rig.cx, |r, _| r.selected_config().map(|c| c.id.clone()));
+        assert_eq!(selected.as_deref(), Some(id.as_str()));
+    }
+}
+
+#[gpui_kit::test]
 fn saving_a_renamed_configuration_keeps_its_newlines_and_tabs(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
@@ -2100,4 +2129,38 @@ fn a_configuration_runs_on_a_compose_target_with_ports_of_its_own(cx: &mut TestA
     rig.cx.update(|window, cx| form.update(cx, |f, cx| f.set_run_on(Some(String::new()), window, cx)));
     let local = config(&rig).extras;
     assert_eq!((local.target.as_deref(), local.compose_override), (Some(""), None));
+}
+
+#[gpui_kit::test]
+fn the_console_menu_compares_the_output_with_the_clipboard(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    start(&mut rig, sh("print", "echo one; echo two"));
+    show_run(&mut rig);
+    wait_exit(&mut rig, &run, 0);
+    rig.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("one\nthree".into())));
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-2");
+    let ws = rig.ws.clone();
+    let diff = |cx: &gpui_kit::VisualTestContext| {
+        ws.read_with(cx, |w, cx| w.editors().read(cx).diff_tab().and_then(|(tab, _)| tab.read(cx).sides().cloned()))
+    };
+    rig.until("the comparison", |cx| diff(cx).is_some());
+    let (clipboard, console) = diff(&rig.cx).unwrap();
+    assert_eq!(clipboard, "one\nthree");
+    assert!(console.contains("one\ntwo"), "{console:?}");
+
+    // Select All, then Copy, from the same menu.
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-1");
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-0");
+    let copied = rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap();
+    assert!(copied.contains("one") && copied.contains("two") && !copied.contains("three"), "{copied:?}");
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-3");
+    rig.until("the output cleared", |cx| {
+        run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| !v.read(cx).text().contains("two")))
+    });
 }

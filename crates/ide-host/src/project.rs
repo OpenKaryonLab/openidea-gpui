@@ -2270,7 +2270,8 @@ impl Project {
         Ok(Some(self.repos().at_root(repo.root()).cloned().unwrap_or_else(|| Arc::new(repo))))
     }
 
-    /// Resolves a file reached through a symlink under one of the workspace project folders.
+    /// Resolves a file reached through a symlink that is not already directly owned by a
+    /// registered Git repository under one of the workspace project folders.
     pub(crate) fn linked_file_target(&self, path: &Path) -> Option<PathBuf> {
         let project_root = self.root_of(path);
         let relative = path.strip_prefix(&project_root).ok()?;
@@ -2281,9 +2282,17 @@ impl Project {
         if target == path || !target.is_file() {
             return None;
         }
+        // When a registered repository (such as a symlinked repository root) already owns `path`,
+        // only symlinks strictly below that repository's root need the unregistered fallback.
+        let stop = self
+            .repos()
+            .for_path(path)
+            .filter(|repo| path.starts_with(repo.root()))
+            .map(|repo| repo.root().to_path_buf())
+            .unwrap_or(project_root);
         // A different spelling of the same path is not by itself evidence of a symlink.
         path.ancestors()
-            .take_while(|ancestor| *ancestor != project_root.as_path())
+            .take_while(|ancestor| *ancestor != stop.as_path())
             .any(|ancestor| ancestor.symlink_metadata().is_ok_and(|metadata| metadata.is_symlink()))
             .then_some(target)
     }

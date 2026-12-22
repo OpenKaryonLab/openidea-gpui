@@ -1844,7 +1844,7 @@ fn idle_instances_are_reclaimed_and_schedules_reactivate() {
     assert_eq!(f.host.instances(), 0);
     let info = f.host.info_of("misbehave").unwrap();
     assert_eq!((info.status, info.stats.reclaims), (PluginStatus::Inactive, 1));
-    assert_eq!(f.command_titles("misbehave").len(), 26, "contributions stay");
+    assert_eq!(f.command_titles("misbehave").len(), 27, "contributions stay");
     assert_eq!(f.run("misbehave", "echo", Some("y")).unwrap().as_deref(), Some("y"));
     assert_eq!(f.host.info_of("misbehave").unwrap().stats.activations, 2);
 
@@ -3878,6 +3878,26 @@ fn settings_actions_choose_their_layer_without_losing_the_project() {
         assert_eq!(result["profiles"][0]["name"], name);
         assert_eq!(result["hasProject"], true);
     }
+}
+
+/// API 1.21: radio, segmented, slider, colour and checkbox-list settings, `enumOptions` with
+/// icons and `when` conditions reach the page; the option icons are served sanitised.
+#[test]
+fn settings_controls_project_with_their_option_icons() {
+    let f = fixture(Limits::default());
+    let info = f.install(&sample("settings-controls"));
+    assert!(info.error.is_none(), "{:?}", info.error);
+    let settings = f.host.ui_items("settings").into_iter().find(|s| s.plugin_id == "settings-controls").unwrap();
+    let props = settings.decl["properties"].as_array().unwrap();
+    let presentations: Vec<_> = props.iter().map(|p| p["presentation"].as_str().unwrap_or("")).collect();
+    assert_eq!(presentations, ["segmented", "slider", "radio", "color", "checkbox-list", "slider", ""]);
+    assert_eq!(props[0]["enumOptions"][0]["label"], "Compact");
+    assert_eq!(props[3]["when"], serde_json::json!({"key": "folders", "in": ["specific", "classic"]}));
+    assert!(settings.decl["iconRevision"].is_string());
+    let icons: Vec<_> =
+        f.host.assets("settings-controls", "settingIcon/").unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(icons.len(), 4, "{icons:?}");
+    assert!(icons.contains(&"settingIcon/density/0/dark".to_owned()));
 }
 
 /// API 1.19: a plugin opens Settings at its own node, one of its declared pages or its

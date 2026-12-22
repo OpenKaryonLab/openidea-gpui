@@ -2,6 +2,8 @@
 //! status items, runs and configurations, terminals, content tabs and diffs, tasks, other commands, and the events
 //! it hears.
 
+#![allow(clippy::single_range_in_vec_init)]
+
 mod common;
 
 use common::{Rig, rig_with};
@@ -26,8 +28,8 @@ fn with_plugin(cx: &mut TestAppContext, files: &[(&str, &[u8])], fixture: &str) 
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
     let ws = rig.ws.clone();
-    // This one only provides colours.
-    let commands = fixture != "syntax-decorations";
+    // These have no commands.
+    let commands = !["syntax-decorations", "settings-controls"].contains(&fixture);
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures").join(fixture);
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(fixture, window, cx)));
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
@@ -844,4 +846,195 @@ fn a_plugin_colours_text_from_the_syntax_tree(cx: &mut TestAppContext) {
     let other = open(&mut rig, "a.py");
     rig.settle(std::time::Duration::from_millis(300));
     assert!(other.read_with(&rig.cx, |v, cx| v.plugin_coloured(cx)).is_empty(), "not a language of the plugin");
+}
+
+fn settings_view(rig: &mut Rig) -> gpui_kit::Entity<ide_gpui::settings::SettingsView> {
+    let mut found = None;
+    rig.until("the Settings window", |cx| {
+        found = cx.update(|_, cx| ide_gpui::settings::dialog_view(cx));
+        found.is_some()
+    });
+    refresh(rig);
+    found.unwrap()
+}
+
+fn refresh(rig: &mut Rig) {
+    for _ in 0..2 {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, _| window.refresh());
+    }
+    rig.cx.run_until_parked();
+}
+
+fn choose(rig: &mut Rig, selector: &'static str) {
+    rig.until(selector, |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds(selector).is_some()
+    });
+    let at = rig.cx.debug_bounds(selector).unwrap();
+    // Checkboxes and radios answer on their mark and label, at the start of the row.
+    rig.cx.simulate_click(at.origin + gpui_kit::point(px(8.), px(8.)), Modifiers::default());
+    refresh(rig);
+}
+
+fn plugin_page(rig: &mut Rig, plugin: &str) -> gpui_kit::Entity<ide_gpui::settings::SettingsView> {
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let mut page = None;
+    rig.until("the plugin's page", |cx| {
+        page = cx.update(|_, cx| ide_gpui::plugins::settings::page_id(plugin, None, false, cx));
+        page.is_some()
+    });
+    rig.cx.update(|window, cx| ide_gpui::settings::open(backend, page.as_deref(), window, cx));
+    settings_view(rig)
+}
+
+fn apply_settings(rig: &mut Rig, view: &gpui_kit::Entity<ide_gpui::settings::SettingsView>) {
+    let draft = view.read_with(&rig.cx, |v, _| v.draft.clone());
+    rig.cx.update(|window, cx| ide_gpui::plugins::settings::apply(&draft, false, window, cx).detach());
+    rig.cx.run_until_parked();
+}
+
+fn stored(rig: &Rig, plugin: &str) -> serde_json::Value {
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    serde_json::json!(host.global_settings.effective().plugins.get(plugin))
+}
+
+#[gpui_kit::test]
+fn a_plugin_page_shows_the_controls_its_settings_ask_for(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[("a.txt", b"a\n")], "settings-controls");
+    let view = plugin_page(&mut rig, "settings-controls");
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("plugins.settings-controls"));
+    assert!(rig.cx.debug_bounds("plugin-setting-density").is_some());
+    assert!(rig.cx.debug_bounds("plugin-setting-rowHeight").is_none(), "its condition does not hold");
+    assert!(rig.cx.debug_bounds("plugin-setting-folderColor").is_some());
+
+    choose(&mut rig, "plugin-setting-density-custom");
+    let slider = rig.cx.debug_bounds("plugin-setting-rowHeight").expect("shown for the custom density");
+    // The control is at the right of the row: its left end is the smallest height.
+    rig.cx.simulate_click(gpui_kit::point(slider.right() - px(255.), slider.center().y), Modifiers::default());
+    choose(&mut rig, "plugin-setting-folders-none");
+    assert!(rig.cx.debug_bounds("plugin-setting-folderColor").is_none(), "no folders, no colour");
+    choose(&mut rig, "plugin-setting-packs-react");
+    assert_eq!(stored(&rig, "settings-controls"), serde_json::Value::Null, "nothing is written before Apply");
+
+    apply_settings(&mut rig, &view);
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    rig.until("the write", |_| !host.global_settings.effective().plugins.is_empty());
+    rig.settle(std::time::Duration::from_millis(200));
+    assert_eq!(
+        stored(&rig, "settings-controls"),
+        serde_json::json!({ "density": "custom", "folders": "none", "packs": ["react", "rust"], "rowHeight": 16 })
+    );
+    // Back to the default is a choice too, and is kept.
+    choose(&mut rig, "plugin-setting-density-comfortable");
+    apply_settings(&mut rig, &view);
+    rig.until("the second write", |_| {
+        host.global_settings.effective().plugins["settings-controls"]["density"] == "comfortable"
+    });
+}
+
+#[gpui_kit::test]
+fn a_plugin_opens_its_page_and_an_action_there_applies_the_settings_first(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[("a.txt", b"a\n")], "settings-pages");
+    let ws = rig.ws.clone();
+    let command = |command: &str, arg: Option<&str>| RunCommand {
+        plugin: "settings-pages".into(),
+        command: command.into(),
+        arg: arg.map(Into::into),
+        ..RunCommand::default()
+    };
+    let run = command("open-settings", Some("llm"));
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    let view = settings_view(&mut rig);
+    let page = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.selected(cx)).unwrap().to_string();
+    assert_eq!(page(&rig), "plugins.settings-pages.settings:llm");
+
+    choose(&mut rig, "plugin-setting-profiles-add");
+    choose(&mut rig, "plugin-setting-profiles-add");
+    choose(&mut rig, "plugin-setting-profiles-remove-1");
+    let draft = view.read_with(&rig.cx, |v, _| v.draft.clone());
+    let key = ide_workspace::settings::plugin_setting("settings-pages", "profiles");
+    let limit = |rig: &Rig| {
+        draft.read_with(&rig.cx, |d, _| d.get(&key, ide_gpui::settings::PageScope::Chosen)[0]["limit"].clone())
+    };
+    // Text that is no number is refused, and Apply says so instead of dropping it.
+    choose(&mut rig, "plugin-setting-profiles-0-limit");
+    rig.cx.simulate_input("x");
+    apply_settings(&mut rig, &view);
+    assert_eq!(limit(&rig), 2048);
+    let error = draft.read_with(&rig.cx, |d, _| d.error().map(str::to_owned));
+    assert_eq!(error.as_deref(), Some("The value exceeds this setting's limits."));
+    rig.cx.simulate_keystrokes("backspace 1");
+    assert_eq!(limit(&rig), 12048);
+
+    choose(&mut rig, "plugin-settings-action-0");
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the plugin's answer", |cx| {
+        overlay.read_with(cx, |o, _| o.notice().is_some_and(|(_, text)| text.contains("Read 1 saved profile(s)")))
+    });
+    assert_eq!(stored(&rig, "settings-pages")["profiles"][0]["limit"], 12048);
+
+    let run = command("open-permissions", None);
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    let shown = view.clone();
+    rig.until("the permissions", |cx| {
+        shown.read_with(cx, |v, cx| v.selected(cx)).as_deref() == Some("plugins.settings-pages.permissions")
+    });
+}
+
+#[gpui_kit::test]
+fn a_host_a_setting_names_is_asked_about_when_it_is_applied(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[("a.txt", b"a\n")], "net-setting");
+    let plugins = rig.ws.read_with(&rig.cx, |w, _| w.backend().plugins()).unwrap();
+    let info = move || plugins.list(None).plugins.into_iter().find(|p| p.id == "netsetting").unwrap();
+    let view = plugin_page(&mut rig, "netsetting");
+    choose(&mut rig, "plugin-permission-net:setting:server");
+    let granted = info.clone();
+    rig.until("the permission", |_| granted().capabilities.iter().any(|c| c.id == "net:setting:server" && c.granted));
+    refresh(&mut rig);
+    let field = rig.cx.debug_bounds("plugin-setting-server").unwrap();
+    rig.cx.simulate_click(gpui_kit::point(field.right() - px(100.), field.center().y), Modifiers::default());
+    rig.cx.simulate_input("https://api.example.com/v1");
+    apply_settings(&mut rig, &view);
+    choose(&mut rig, "plugin-host-allow");
+    rig.until("the approval", |_| {
+        info().net_settings.iter().any(|n| !n.http && n.host.as_deref() == Some("api.example.com"))
+    });
+}
+
+#[gpui_kit::test]
+fn a_plugins_secret_is_typed_on_its_page_and_never_shown(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[("a.txt", b"a\n")], "api14");
+    let plugins = rig.ws.read_with(&rig.cx, |w, _| w.backend().plugins()).unwrap();
+    let view = plugin_page(&mut rig, "api14");
+    choose(&mut rig, "plugin-secret-token");
+    rig.cx.simulate_input("s3cret");
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("the secret", |_| plugins.secrets("api14").unwrap() == [("token".to_owned(), true)]);
+    assert!(!view.read_with(&rig.cx, |v, cx| v.draft.read(cx).modified()), "a secret is no setting");
+    choose(&mut rig, "plugin-secret-clear-token");
+    rig.until("no secret", |_| plugins.secrets("api14").unwrap() == [("token".to_owned(), false)]);
+}
+
+#[gpui_kit::test]
+fn a_linked_plugin_waits_until_the_user_allows_it(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"a\n")]);
+    let plugins = rig.ws.read_with(&rig.cx, |w, _| w.backend().plugins()).unwrap();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/settings-pages");
+    plugins.link(&fixture).unwrap();
+    let ws = rig.ws.clone();
+    let page = rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_plugins(window, cx)));
+    page.update(&mut rig.cx, |p, cx| p.refresh(cx));
+    choose(&mut rig, "plugin-review-settings-pages");
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    assert_eq!(
+        overlay.read_with(&rig.cx, |o, _| o.title().map(str::to_owned)).as_deref(),
+        Some("Allow Model Profiles to run?")
+    );
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Allow", window, cx)));
+    rig.until("its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+    refresh(&mut rig);
+    assert!(rig.cx.debug_bounds("plugin-review-settings-pages").is_none());
+    assert!(rig.cx.debug_bounds("plugin-settings-settings-pages").is_some(), "and its settings are a click away");
 }
