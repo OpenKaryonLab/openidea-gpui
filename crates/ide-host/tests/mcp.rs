@@ -558,6 +558,75 @@ async fn run_configurations_are_listed_a_page_at_a_time_and_filtered() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn phpunit_final_methods_have_their_own_run_points() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::write(h.root.join("composer.json"), r#"{"require-dev":{"phpunit/phpunit":"^11"}}"#).unwrap();
+    let src = [
+        "<?php",
+        "use PHPUnit\\Framework\\Attributes\\Test;",
+        "final class CalcTest extends \\PHPUnit\\Framework\\TestCase {",
+        "    #[Test]",
+        "    final public function adds() {}",
+        "    public function helper() {}",
+        "}",
+    ];
+    std::fs::write(h.root.join("CalcTest.php"), src.join("\n")).unwrap();
+    let found = h.json("get_run_configurations", json!({"filePath": "CalcTest.php"})).await;
+    assert_eq!(
+        found["runPoints"],
+        json!([
+            {"line": 3, "description": "Run 'CalcTest'", "elementText": "CalcTest"},
+            {"line": 5, "description": "Run 'CalcTest::adds'", "elementText": "CalcTest::adds"}
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_points_of_a_pest_test_file_are_its_tests() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::write(h.root.join("composer.json"), r#"{"require-dev": {"pestphp/pest": "^5.0"}}"#).unwrap();
+    std::fs::create_dir_all(h.root.join("tests/Shipping")).unwrap();
+    let parcel = [
+        "<?php",
+        "",
+        "describe('parcel', function () {",
+        "    it('bills the volumetric weight', function () {",
+        "        expect(4800)->toBeGreaterThan(2400);",
+        "    });",
+        "",
+        "    it('rejects a skipped status', fn () => true);",
+        "    /*",
+        "    describe('disabled', function () {",
+        "    */",
+        "    arch /* rule */ (",
+        "        // Description",
+        "        'is final' /* note */",
+        "    )->expect(Parcel::class)->toBeFinal();",
+        "});",
+    ];
+    std::fs::write(h.root.join("tests/Shipping/ParcelTest.php"), parcel.join("\n")).unwrap();
+    let found = h.json("get_run_configurations", json!({"filePath": "tests/Shipping/ParcelTest.php"})).await;
+    let points: Vec<(u64, &str)> = found["runPoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["line"].as_u64().unwrap(), p["description"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        points,
+        [
+            (3, "Run 'parcel'"),
+            (4, "Run 'parcel → it bills the volumetric weight'"),
+            (8, "Run 'parcel → it rejects a skipped status'"),
+            (12, "Run 'parcel → is final'"),
+        ],
+        "{found}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn git_status_and_diff_on_a_temporary_repository() {
     let h = Harness::new();
     let git = |args: &[&str]| {
