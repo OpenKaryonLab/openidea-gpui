@@ -4426,6 +4426,8 @@ enum DocOp {
 type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub enum AreaEvent {
+    /// A .NET assembly: it opens as its types.
+    Assembly(PathBuf),
     DartSaved(PathBuf),
     Changed,
     Diff(PathBuf),
@@ -5521,6 +5523,13 @@ impl EditorArea {
                 self.restored_one(&path, None, cx);
             }
             cx.emit(AreaEvent::Notebook(path));
+            return;
+        }
+        if (activate || restore) && crate::assembly::opens(&path) {
+            if restore {
+                self.restored_one(&path, None, cx);
+            }
+            cx.emit(AreaEvent::Assembly(path));
             return;
         }
         if activate {

@@ -339,6 +339,7 @@ impl ToolPrompts {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running.remove(&key);
+                cx.notify();
                 if key.starts_with("jdk:") && result.is_ok() {
                     crate::settings::pages::forget_detected(ide_sdk::SdkKind::Jdk, cx);
                 }

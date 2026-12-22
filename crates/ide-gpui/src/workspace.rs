@@ -385,6 +385,7 @@ pub struct Workspace {
     http_pending: Option<crate::httpclient::Source>,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
+    assembly_pending: Option<PathBuf>,
     /// Ids of the script configurations whose start waits for their Node.js version.
     scripts_waiting: HashSet<String>,
     http_choose_pending: bool,
@@ -783,10 +784,10 @@ impl Workspace {
                     this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
-                TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::Dotnet(command, path) => {
                     crate::dotnetcmds::run(this, *command, Some(path.clone()), window, cx)
                 }
+                TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
                     let action = if *delete_derived_data { Operation::Delete } else { Operation::Clean };
@@ -1033,6 +1034,7 @@ impl Workspace {
                             crate::httpclient::Source { path: path.clone(), text: text.clone(), index: *index };
                         this.http_pending = Some(source);
                     }
+                    AreaEvent::Assembly(path) => this.assembly_pending = Some(path.clone()),
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
                         let config = this.listed(config, cx);
@@ -1115,6 +1117,7 @@ impl Workspace {
             http_subscribed: None,
             http_pending: None,
             notebook_pending: None,
+            assembly_pending: None,
             scripts_waiting: HashSet::new(),
             http_choose_pending: false,
             search_panel: search_panel.clone(),
@@ -1781,6 +1784,21 @@ impl Workspace {
     }
 
     /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
+    pub fn open_assembly(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (key, backend, weak) = (crate::assembly::tab_key(&path), self.backend.clone(), cx.weak_entity());
+        let prompts = self.tool_prompts.clone();
+        let view = self.editors.update(cx, |a, cx| {
+            let make = |cx: &mut Context<EditorArea>| {
+                cx.new(|cx| crate::assembly::AssemblyView::new(weak, prompts, backend, path, cx)).into()
+            };
+            a.open_extra(&key, title, "file-binary", make, cx)
+        });
+        if let Ok(view) = view.downcast::<crate::assembly::AssemblyView>() {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+    }
+
     pub fn open_notebook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -5482,6 +5500,10 @@ impl Render for Workspace {
         if let Some(path) = self.notebook_pending.take() {
             let me = cx.entity();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_notebook(path, window, cx)));
+        }
+        if let Some(path) = self.assembly_pending.take() {
+            let me = cx.entity();
+            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_assembly(path, window, cx)));
         }
         if let Some(source) = self.http_pending.take() {
             let me = cx.entity();
