@@ -53,7 +53,7 @@ fn program_name(command: &str) -> String {
 }
 
 /// Whether a coverage runner is known for `config` (cheap; the host decides for real): cargo test / run / nextest,
-/// go test, Maven / Gradle tests, package.json test scripts, Node.js programs, Python and Ruby.
+/// go test, dotnet test, Maven / Gradle tests, package.json test scripts, Node.js programs, Python and Ruby.
 pub fn supports(config: &RunConfig) -> bool {
     if config.kind == "xcode-test" {
         return true;
@@ -72,6 +72,7 @@ pub fn supports(config: &RunConfig) -> bool {
             args.iter().find(|a| !a.starts_with('+')).is_some_and(|s| matches!(s.as_str(), "test" | "run" | "nextest"))
         }
         "go" => args.first().is_some_and(|a| a == "test"),
+        "dotnet" => config.kind == "dotnet-test" || args.first().is_some_and(|a| a == "test"),
         "mvn" | "mvnw" | "gradle" | "gradlew" => jvm_tests(),
         "npm" | "pnpm" | "yarn" | "bun" | "bundle" | "rake" | "rails" => config.is_test,
         "node" | "npx" | "tsx" | "ts-node" | "ruby" | "rspec" | "jest" | "vitest" | "bunx" => true,
