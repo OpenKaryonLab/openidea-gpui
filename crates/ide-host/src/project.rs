@@ -353,6 +353,7 @@ impl Host {
                     ide_sdk::apply::configure_gradle_toolchains(cfg);
                 }
                 ide_sdk::apply::hold_gradle_import_without_toolchain(cfg, server_root);
+                ide_sdk::apply::configure_java_analyzer_libraries(cfg, root, &effective.project_structure.libraries);
                 if cfg.name == "jdtls" {
                     let problem = ide_lsp::jdtls::configure_formatter(
                         cfg,

@@ -5,6 +5,7 @@ use crate::server::Server;
 use crate::types::LibrarySourceOrigin;
 use crate::{ErrorKind, LspManager, Target, uri};
 use ide_core::{CancellationToken, IdeError, IdeResult, LanguageId};
+use ide_language::LanguageServerConfig;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,22 @@ use std::time::Duration;
 const CLASSPATH: &str = "java-analyzer/projectClasspath";
 const CLASS_FILE: &str = "java-analyzer/classFile";
 const SOURCE_ORIGIN: &str = "java-analyzer/sourceOrigin";
+const REPLACE_LIBRARIES: &str = "java-analyzer/replaceLibraries";
+/// Where java-analyzer's configuration carries the Project Structure libraries: it takes them
+/// through [`REPLACE_LIBRARIES`], not as settings (which it ignores). Written by
+/// `ide_sdk::apply::configure_java_analyzer_libraries`.
+const LIBRARIES_SETTING: &str = "/openidea/libraries";
+const MODULES_SETTING: &str = "/openidea/modules";
+
+fn java_libraries(cfg: &LanguageServerConfig) -> Option<&Value> {
+    cfg.settings.as_ref()?.pointer(LIBRARIES_SETTING)
+}
+
+fn library_snapshot_fits(roots: usize, libraries: &Value) -> bool {
+    const MAX_LIBRARY_BYTES: usize = 16 * 1024 * 1024;
+    serde_json::to_vec(libraries).is_ok_and(|list| list.len().saturating_mul(roots) <= MAX_LIBRARY_BYTES)
+}
+
 /// Asked on every reveal of a cached library file, Autoscroll from Source included.
 const ORIGIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Waiting for the server to start and import the project.
@@ -195,6 +212,52 @@ impl LspManager {
         Ok(None)
     }
 
+    /// Sends a java-analyzer the libraries of its configuration when they differ from `previous`
+    /// (`None` for a new instance). The request is a full snapshot, so an empty one withdraws them.
+    pub(crate) fn send_java_libraries(&self, server: &Server, run: &Running, previous: Option<&LanguageServerConfig>) {
+        if server.name != "java-analyzer" {
+            return;
+        }
+        let config = server.instance_config();
+        let libraries = java_libraries(&config);
+        if libraries == previous.and_then(java_libraries) {
+            return;
+        }
+        let mut roots = Vec::new();
+        if libraries.is_some() {
+            roots = self.server_workspace_roots(server);
+            let modules = config.settings.as_ref().and_then(|s| s.pointer(MODULES_SETTING));
+            roots.extend(
+                modules.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from),
+            );
+            roots.sort();
+            roots.dedup();
+        }
+        let peer = run.peer.clone();
+        // The server answers after import. Build the snapshot off the reconfiguration path.
+        self.runtime.spawn(async move {
+            #[derive(serde::Serialize)]
+            struct Project<'a> {
+                uri: String,
+                libraries: &'a Value,
+            }
+            #[derive(serde::Serialize)]
+            struct Snapshot<'a> {
+                projects: Vec<Project<'a>>,
+            }
+            let libraries = java_libraries(&config).unwrap_or(&Value::Null);
+            // Each module needs the entire list. Bound the product before JSON-RPC expands it.
+            if !library_snapshot_fits(roots.len(), libraries) {
+                tracing::warn!("java-analyzer: Project Structure libraries exceed the snapshot size limit");
+                return;
+            }
+            let projects = roots.iter().map(|root| Project { uri: uri::path_to_uri_string(root), libraries }).collect();
+            if let Err(e) = peer.request::<_, Value>(REPLACE_LIBRARIES, Snapshot { projects }, None).await {
+                tracing::warn!("java-analyzer: Project Structure libraries were not applied: {e}");
+            }
+        });
+    }
+
     /// Runtime (`test == false`) or test classpath of the module at `path` from the first
     /// Java server other than jdtls. `None` when there is none or it doesn't support the query.
     pub async fn java_server_classpath(
@@ -305,6 +368,13 @@ mod tests {
     use ide_core::event::ServerStatus;
     use ide_language::LanguageRegistry;
     use std::sync::Arc;
+
+    #[test]
+    fn library_budget_accounts_for_every_module() {
+        let libraries = json!([{ "path": "a".repeat(1024), "test": false }]);
+        assert!(library_snapshot_fits(1_000, &libraries));
+        assert!(!library_snapshot_fits(20_000, &libraries));
+    }
 
     #[test]
     fn missing_jdtls_leaves_java_analyzer_to_serve_the_module() {
