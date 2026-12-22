@@ -109,7 +109,8 @@ pub async fn svn_repository_info(host: &Host, window: &str, repo: Option<PathBuf
 }
 
 /// Reads a changed path at a fixed revision without requiring a checkout of that path.
-#[command(trust = always)]
+/// It asks the server the working copy names, so the project has to be trusted.
+#[command(trust = trusted)]
 pub async fn svn_repository_file_at(
     host: &Host,
     window: &str,
@@ -117,6 +118,7 @@ pub async fn svn_repository_file_at(
     path: String,
     revision: String,
 ) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
     let project = host.project(window)?;
     blocking(move || {
         with_working_copy(&project, Some(&repo), |wc| {
