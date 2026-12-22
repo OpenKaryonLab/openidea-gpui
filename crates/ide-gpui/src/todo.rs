@@ -26,6 +26,21 @@ pub struct Pattern {
     pub icon: String,
 }
 
+/// `source` with `\b` between ASCII word characters only: the search reads it with Unicode letters, which hides a
+/// keyword that touches Chinese or Cyrillic text (`TODO修复`).
+fn ascii_word_edges(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        match (c == '\\').then(|| chars.next()).flatten() {
+            Some('b') => out.push_str(r"(?-u:\b)"),
+            Some(escaped) => out.extend([c, escaped]),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 impl Pattern {
     /// The patterns of `settings` with a valid regular expression (case-insensitive ones too: Match Case
     /// is the search's own switch).
@@ -51,7 +66,7 @@ impl Pattern {
             .iter()
             .map(|p| {
                 let s = p.regex.as_str();
-                format!("(?:{})", &s[4..s.len() - 2])
+                format!("(?:{})", ascii_word_edges(&s[4..s.len() - 2]))
             })
             .collect();
         (!sources.is_empty()).then(|| sources.join("|"))
@@ -802,7 +817,9 @@ mod tests {
         };
         let patterns = Pattern::all(&settings);
         assert_eq!(patterns.len(), 2, "an invalid expression is left out");
-        assert_eq!(Pattern::query(&patterns).as_deref(), Some("(?:\\bNOTE\\b)|(?:BUG-\\d+)"));
+        assert_eq!(Pattern::query(&patterns).as_deref(), Some(r"(?:(?-u:\b)NOTE(?-u:\b))|(?:BUG-\d+)"));
+        assert_eq!(ascii_word_edges(r"\\b\bx"), r"\\b(?-u:\b)x", "an escaped backslash is not an edge");
+        assert_eq!(new_items(None, "// NOTE修复", &patterns).len(), 1, "text of another script may touch the keyword");
         let found = items_of(&[(0, "// note: and BUG-12".to_owned(), vec![(3, 7), (13, 19)], 0)], &patterns);
         assert_eq!((found[0].keyword.as_str(), found[0].icon.as_str()), ("NOTE", "info"));
         assert_eq!((found[1].keyword.as_str(), found[1].icon.as_str()), ("BUG-12", "error"));
