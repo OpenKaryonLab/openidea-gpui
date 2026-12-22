@@ -59,18 +59,15 @@ pub async fn term_spawn(
         (options, None)
     };
     let key = host.owner_window(window).to_owned();
-    let info = host.terminals.spawn(
+    let info = host.terminals.spawn_shell(
         options,
+        activation.as_deref(),
         key,
         host.window_sink(window),
         Box::new(move |chunk| {
             let _ = on_output.send(chunk);
         }),
-        None,
     )?;
-    if let Some(line) = activation {
-        let _ = host.terminals.write(info.id, &format!(" {line}\r"));
-    }
     Ok(info)
 }
 

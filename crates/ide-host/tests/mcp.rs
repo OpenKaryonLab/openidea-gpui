@@ -249,6 +249,28 @@ async fn reads_unsaved_text_and_searches_the_overlay_with_a_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn external_library_reads_require_project_trust() {
+    let h = Harness::new();
+    let library = h.tmp.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let file = library.join("fixture.txt");
+    std::fs::write(&file, "library text").unwrap();
+    let project = h.host.project("main").unwrap();
+    project
+        .settings
+        .set(
+            ide_workspace::SettingsScope::Project,
+            "projectStructure.libraries",
+            json!([{"name": "sample", "sources": [library]}]),
+        )
+        .unwrap();
+    assert!(h.error("read_file", json!({"file_path": file})).await.contains("outside"));
+    assert!(h.error("list_directory_tree", json!({"directoryPath": library})).await.contains("outside"));
+    h.trust().await;
+    assert_eq!(h.call("read_file", json!({"file_path": file})).await, "L1: library text");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_match_of_a_long_line_is_found_once() {
     let h = Harness::new();
     std::fs::write(
@@ -271,6 +293,7 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
         Some(FocusedEditor {
             path: path.clone().into(),
             selection: Range::new(Pos::new(1, 2), Pos::new(1, 4)),
+            agent_fallback: false,
             selected_text: "ed".into(),
         }),
         true,
@@ -290,6 +313,7 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
     let focused = h.json("get_current_file", json!({})).await;
     assert_eq!(focused["selectedText"], "ed");
     assert_eq!(focused["selection"]["startColumn"], 3);
+    assert_eq!(focused["visible"], true);
     let problems = h.json("get_file_problems", json!({"filePath":"src/a.txt","errorsOnly":false})).await;
     assert_eq!(problems["errors"][0]["description"], "reported warning");
     assert_eq!(h.json("get_project_problems", json!({})).await["files"], json!([]), "errors only by default");
@@ -303,6 +327,31 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agent_tab_selection_is_current_only_in_its_window_and_does_not_claim_focus() {
+    let h = Harness::new();
+    h.host.open_project("other", &h.root).unwrap();
+    let reports = &h.host.mcp_reports;
+    reports.set_focused_editor(
+        "main",
+        Some(FocusedEditor {
+            path: h.root.join("src/a.txt").into(),
+            selection: Range::new(Pos::new(1, 2), Pos::new(1, 4)),
+            selected_text: "ed".into(),
+            agent_fallback: true,
+        }),
+        true,
+    );
+    let current = h.json("get_current_file", json!({})).await;
+    assert_eq!(current["filePath"], "src/a.txt");
+    assert_eq!(current["visible"], false);
+    assert_eq!(current["selectedText"], "ed");
+    assert_eq!(current["selection"]["startColumn"], 3);
+    assert_eq!(h.json("get_all_open_file_paths", json!({})).await["activeFilePath"], Value::Null);
+    reports.set_focused_editor("other", None, true);
+    assert_eq!(h.json("get_current_file", json!({})).await, json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn editor_tools_answer_for_the_window_of_the_project_used_last() {
     let h = Harness::new();
     h.host.open_project("twin", &h.root).unwrap();
@@ -313,6 +362,7 @@ async fn editor_tools_answer_for_the_window_of_the_project_used_last() {
                 path: h.root.join(file).into(),
                 selection: Range::new(Pos::new(0, 0), Pos::new(0, 0)),
                 selected_text: String::new(),
+                agent_fallback: false,
             }),
             true,
         );
@@ -898,6 +948,237 @@ async fn paths_reach_an_attached_worktree_the_repository_ignores() {
     assert_eq!(items.iter().filter(|i| i["filePath"] == ".wt/feature/src/b.txt").count(), 1, "{all}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn search_file_matches_fs_read_dir_for_ignored_names_excluded_folders_and_gitignore() {
+    let h = Harness::new();
+    h.trust().await;
+    let git = |dir: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&h.root, &["init"]);
+    std::fs::write(h.root.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+    std::fs::write(h.root.join(".ignore"), "extra_ignored.txt\n").unwrap();
+
+    // Normal files, Settings › File Types ignored names (`*.pyc`, `node_modules`), excluded folder
+    // not in `.gitignore`, `.gitignore`/`.ignore` entries, and a nested Git repository.
+    std::fs::create_dir_all(h.root.join("pkg")).unwrap();
+    std::fs::write(h.root.join("pkg/keep.py"), "x = 1\n").unwrap();
+    std::fs::write(h.root.join("pkg/cache.pyc"), "bin\n").unwrap();
+    std::fs::create_dir_all(h.root.join("node_modules/dep")).unwrap();
+    std::fs::write(h.root.join("node_modules/dep/index.js"), "export {}\n").unwrap();
+    std::fs::create_dir_all(h.root.join("generated/sub")).unwrap();
+    std::fs::write(h.root.join("generated/sub/out.txt"), "gen\n").unwrap();
+    std::fs::create_dir_all(h.root.join("ignored_dir")).unwrap();
+    std::fs::write(h.root.join("ignored_dir/secret.txt"), "secret\n").unwrap();
+    std::fs::write(h.root.join("src/ignored.log"), "log\n").unwrap();
+    std::fs::write(h.root.join("extra_ignored.txt"), "ripgrep-ignore\n").unwrap();
+    std::fs::create_dir_all(h.root.join("nested_repo")).unwrap();
+    git(&h.root.join("nested_repo"), &["init"]);
+    std::fs::write(h.root.join("nested_repo/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::write(h.root.join("nested_repo/local.tmp"), "tmp\n").unwrap();
+    std::fs::write(h.root.join("nested_repo/ok.txt"), "ok\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(h.root.join("src"), h.root.join("link_dir")).unwrap();
+
+    // Settings › File Types ignored names + excluded folder not listed in `.gitignore`.
+    ide_host::ops::project::set_settings(
+        &h.host,
+        "main",
+        ide_workspace::settings::SettingsScope::Project,
+        "files.ignoredNames",
+        r#"["*.pyc", "node_modules"]"#,
+    )
+    .unwrap();
+    ide_host::ops::project::set_settings(
+        &h.host,
+        "main",
+        ide_workspace::settings::SettingsScope::Project,
+        "projectStructure.excluded",
+        r#"["generated"]"#,
+    )
+    .unwrap();
+
+    // Attached external project with its own `.gitignore` and excluded folder.
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("attached_ext");
+    std::fs::create_dir_all(attached.join("src")).unwrap();
+    std::fs::create_dir_all(attached.join("ignored_ext")).unwrap();
+    std::fs::create_dir_all(attached.join("gen_ext")).unwrap();
+    git(&attached, &["init"]);
+    std::fs::write(attached.join(".gitignore"), "ignored_ext/\n").unwrap();
+    std::fs::write(attached.join("src/lib.rs"), "pub fn ext() {}\n").unwrap();
+    std::fs::write(attached.join("ignored_ext/drop.rs"), "fn drop() {}\n").unwrap();
+    std::fs::write(attached.join("gen_ext/drop.txt"), "gen\n").unwrap();
+    std::fs::create_dir_all(attached.join(".openidea")).unwrap();
+    std::fs::write(attached.join(".openidea/settings.toml"), "[projectStructure]\nexcluded = [\"gen_ext\"]\n").unwrap();
+    h.host.trust.decide(&attached, true, false).unwrap();
+    ide_host::ops::project::attach_workspace(&h.host, "main", &attached).unwrap();
+    let attached_shown = |rel: &str| attached.join(rel).to_string_lossy().replace('\\', "/");
+
+    // Reference walk using `ops::fs::fs_read_dir` + `FileMask` (the exact source of truth).
+    fn reference_walk_dir<'a>(
+        host: &'a Arc<ide_host::Host>,
+        root: &'a Path,
+        dir: PathBuf,
+        base: &'a Path,
+        include_excluded: bool,
+        mask: Option<&'a ide_search::FileMask>,
+        out: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+        Box::pin(async move {
+            let mut entries = ide_host::ops::fs::fs_read_dir(host, "main", dir).await.unwrap();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in entries {
+                if entry.name == ".git" || (!include_excluded && (entry.ignored || entry.excluded)) {
+                    continue;
+                }
+                let Ok(in_base) = entry.path.strip_prefix(base) else { continue };
+                let in_base = in_base.to_string_lossy().replace('\\', "/");
+                if mask.is_some_and(|m| {
+                    !m.matches(&in_base) || (entry.kind == ide_vfs::EntryKind::Dir && m.excludes_dir(&in_base))
+                }) {
+                    continue;
+                }
+                match entry.kind {
+                    ide_vfs::EntryKind::Dir => {
+                        reference_walk_dir(host, root, entry.path.0, base, include_excluded, mask, out).await;
+                    }
+                    ide_vfs::EntryKind::File => {
+                        let shown = entry
+                            .path
+                            .0
+                            .strip_prefix(root)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| entry.path.0.to_string_lossy().replace('\\', "/"));
+                        out.push(shown);
+                    }
+                    ide_vfs::EntryKind::Symlink => {}
+                }
+            }
+        })
+    }
+
+    let items_of = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|i| i["filePath"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let project = h.host.project("main").unwrap();
+    let walk_roots = vec![h.root.clone(), attached.clone()];
+    for include_excluded in [false, true] {
+        let mut expected = Vec::new();
+        for base in &walk_roots {
+            let mask = if include_excluded {
+                None
+            } else {
+                Some(ide_search::FileMask::new(&[], &project.search_excludes_in(base)).unwrap())
+            };
+            reference_walk_dir(&h.host, &h.root, base.clone(), base, include_excluded, mask.as_ref(), &mut expected)
+                .await;
+        }
+        let actual =
+            items_of(&h.json("search_file", json!({"q":"**/*","includeExcluded":include_excluded,"limit":500})).await);
+        assert_eq!(actual, expected, "parity mismatch for includeExcluded={include_excluded}");
+
+        if !include_excluded {
+            assert!(actual.contains(&"pkg/keep.py".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"nested_repo/ok.txt".to_owned()), "{actual:?}");
+            assert!(actual.contains(&attached_shown("src/lib.rs")), "{actual:?}");
+            for absent in [
+                "pkg/cache.pyc".to_owned(),
+                "node_modules/dep/index.js".to_owned(),
+                "generated/sub/out.txt".to_owned(),
+                "ignored_dir/secret.txt".to_owned(),
+                "src/ignored.log".to_owned(),
+                "extra_ignored.txt".to_owned(),
+                "nested_repo/local.tmp".to_owned(),
+                attached_shown("ignored_ext/drop.rs"),
+                attached_shown("gen_ext/drop.txt"),
+            ] {
+                assert!(!actual.contains(&absent), "{absent} should be excluded: {actual:?}");
+            }
+            // Paging slices match the exact reference order.
+            let page2 = items_of(&h.json("search_file", json!({"q":"**/*","limit":2,"offset":2})).await);
+            assert_eq!(page2, expected[2..4]);
+        } else {
+            assert!(actual.contains(&"pkg/cache.pyc".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"node_modules/dep/index.js".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"generated/sub/out.txt".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"ignored_dir/secret.txt".to_owned()), "{actual:?}");
+        }
+    }
+
+    // Prefix-narrowed queries obey the same exclusions, `.git` skip, and symlink skip.
+    assert!(items_of(&h.json("search_file", json!({"q":"generated/**/*.txt"})).await).is_empty());
+    assert_eq!(
+        items_of(&h.json("search_file", json!({"q":"generated/**/*.txt","includeExcluded":true})).await),
+        ["generated/sub/out.txt"]
+    );
+    assert!(items_of(&h.json("search_file", json!({"q":"ignored_dir/**/*.txt"})).await).is_empty());
+    assert!(items_of(&h.json("search_file", json!({"q":"node_modules/**/*.js"})).await).is_empty());
+    assert!(items_of(&h.json("search_file", json!({"q":".git/**","includeExcluded":true})).await).is_empty());
+    #[cfg(unix)]
+    assert!(items_of(&h.json("search_file", json!({"q":"link_dir/**","includeExcluded":true})).await).is_empty());
+
+    // Absolute query targeting an attached project narrows directly to it and respects its ignores.
+    let ext_src = format!("{}/src/*.rs", attached_shown("").trim_end_matches('/'));
+    assert_eq!(items_of(&h.json("search_file", json!({"q": ext_src})).await), [attached_shown("src/lib.rs")]);
+    let ext_ignored = format!("{}/ignored_ext/*.rs", attached_shown("").trim_end_matches('/'));
+    assert!(items_of(&h.json("search_file", json!({"q": ext_ignored})).await).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_file_respects_trust_rules_and_prefix_narrowing() {
+    let h = Harness::new();
+    // Do NOT trust the project yet: an external content root configured by the project is ignored.
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("untrusted_attached");
+    std::fs::create_dir_all(attached.join("src")).unwrap();
+    std::fs::write(attached.join("src/ext.rs"), "pub fn ext() {}\n").unwrap();
+    std::fs::create_dir_all(h.root.join("MixedCase")).unwrap();
+    std::fs::write(h.root.join("MixedCase/Item.rs"), "pub fn item() {}\n").unwrap();
+    ide_host::ops::project::set_settings(
+        &h.host,
+        "main",
+        ide_workspace::settings::SettingsScope::Project,
+        "projectStructure.contentRoots",
+        &json!([attached]).to_string(),
+    )
+    .unwrap();
+
+    let items_of = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|i| i["filePath"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let ext_shown = attached.join("src/ext.rs").to_string_lossy().replace('\\', "/");
+    let ext_glob = format!("{}/src/*.rs", attached.to_string_lossy().replace('\\', "/"));
+
+    // Untrusted: external content root is neither walked nor accepted in `q`.
+    assert!(!items_of(&h.json("search_file", json!({"q":"**/*.rs"})).await).contains(&ext_shown));
+    let err = h.error("search_file", json!({"q": ext_glob})).await;
+    assert!(err.contains("outside of the project directory"), "{err}");
+
+    // Trusted: external content root is included and directly reachable via absolute `q`.
+    h.trust().await;
+    assert!(items_of(&h.json("search_file", json!({"q":"**/*.rs"})).await).contains(&ext_shown));
+    assert_eq!(items_of(&h.json("search_file", json!({"q": ext_glob})).await), [ext_shown]);
+
+    // Prefix narrowing: exact file, non-existent prefix, and on-disk casing preservation.
+    assert_eq!(items_of(&h.json("search_file", json!({"q":"src/a.txt"})).await), ["src/a.txt"]);
+    assert!(items_of(&h.json("search_file", json!({"q":"does/not/exist/**/*.rs"})).await).is_empty());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert_eq!(items_of(&h.json("search_file", json!({"q":"mixedcase/*.rs"})).await), ["MixedCase/Item.rs"]);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn reformat_uses_the_formatter_chain_and_preserves_a_dirty_buffer() {
@@ -1263,6 +1544,25 @@ async fn brave_mode_runs_tools_without_asking_only_from_the_global_settings() {
     .unwrap();
     assert!(!format!("{result:?}").contains("denied"), "{result:?}");
     assert!(!h.events.lock().unwrap().iter().any(|(_, e)| matches!(e, IdeEvent::McpRequest { .. })), "nothing asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_files_reports_the_managed_vue_release_missing_from_the_project() {
+    let h = Harness::new();
+    std::fs::write(h.root.join("package.json"), r#"{"dependencies":{"vue":"^2.7.16"}}"#).unwrap();
+    std::fs::write(h.root.join("src/App.vue"), "<template><div /></template>").unwrap();
+    h.trust().await;
+
+    let result = h.json("check_files", json!({"filePaths": ["src/App.vue"], "timeout": 5000})).await;
+    let vue = result["files"][0]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "vue-language-server")
+        .expect("Vue language server");
+    assert_eq!(vue["status"], "missing", "{vue}");
+    let message = vue["message"].as_str().unwrap();
+    assert!(message.contains("3.0.x") && !message.contains("npm i -g"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

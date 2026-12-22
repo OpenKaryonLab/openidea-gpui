@@ -140,7 +140,7 @@ pub enum Watch {
     Failed(String),
 }
 
-fn header(p: &theme::Palette) -> Div {
+pub(crate) fn header(p: &theme::Palette) -> Div {
     div()
         .flex_none()
         .flex()
@@ -153,7 +153,7 @@ fn header(p: &theme::Palette) -> Div {
         .border_color(p.border)
 }
 
-fn button(id: &'static str, icon: &str, tip: &str, enabled: bool, cx: &App) -> Stateful<Div> {
+pub(crate) fn button(id: &'static str, icon: &str, tip: &str, enabled: bool, cx: &App) -> Stateful<Div> {
     let p = theme::palette(cx);
     div()
         .id(id)
@@ -170,7 +170,7 @@ fn button(id: &'static str, icon: &str, tip: &str, enabled: bool, cx: &App) -> S
         .child(icons::icon(icon, metrics::ICON, cx))
 }
 
-fn failure(why: &str, cx: &App) -> Div {
+pub(crate) fn failure(why: &str, cx: &App) -> Div {
     div().flex_none().px(px(8.)).py(px(4.)).text_color(theme::palette(cx).danger).child(why.to_owned())
 }
 

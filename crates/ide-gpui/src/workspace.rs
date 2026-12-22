@@ -5,6 +5,7 @@
 
 mod contexts;
 mod detached;
+mod plugintools;
 mod windowing;
 
 pub use windowing::{Side, is_linked_worktree};
@@ -163,6 +164,7 @@ pub enum ToolId {
     UnitTests,
     /// The ports open on a remote project's machine.
     Ports,
+    Plugin(&'static crate::plugins::view::PluginTool),
 }
 
 impl ToolId {
@@ -246,19 +248,37 @@ impl ToolId {
             ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
             ToolId::Ports => "Ports",
+            ToolId::Plugin(t) => &t.title,
+        }
+    }
+
+    /// What tells the tool window from the others: the title of a plugin's may be that of another one.
+    pub fn name(self) -> &'static str {
+        match self {
+            ToolId::Plugin(t) => &t.key,
+            _ => self.label(),
         }
     }
 
     /// Structure stands below Project, in the lower half of the left side.
     pub fn is_left_low(self) -> bool {
-        matches!(self, ToolId::Structure | ToolId::Bookmarks)
+        match self {
+            ToolId::Plugin(t) => t.location == "left" && t.secondary,
+            _ => matches!(self, ToolId::Structure | ToolId::Bookmarks),
+        }
     }
 
     pub fn is_left(self) -> bool {
+        if let ToolId::Plugin(t) = self {
+            return t.location == "left";
+        }
         matches!(self, ToolId::Project | ToolId::Commit | ToolId::PullRequests | ToolId::Structure | ToolId::Bookmarks)
     }
 
     pub fn is_right(self) -> bool {
+        if let ToolId::Plugin(t) = self {
+            return t.location == "right";
+        }
         matches!(
             self,
             ToolId::Hierarchy
@@ -316,6 +336,7 @@ impl ToolId {
             ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
             ToolId::Ports => "toolwindow-remote-host",
+            ToolId::Plugin(_) => "plugin",
         }
     }
 
@@ -361,7 +382,8 @@ impl ToolId {
             | ToolId::FlutterProperties
             | ToolId::Logcat
             | ToolId::LspConsole
-            | ToolId::Ports => None,
+            | ToolId::Ports
+            | ToolId::Plugin(_) => None,
         }
     }
 }
@@ -419,6 +441,7 @@ pub struct Workspace {
     detached_terminal: Option<AnyWindowHandle>,
     pub(crate) overlay: Entity<Overlay>,
     pub(crate) run_bar: Entity<RunBar>,
+    unity: Entity<crate::unity::UnityBar>,
     /// Widths and heights the user dragged; kept for the session even while a tool window is hidden.
     side_split: Entity<ResizableState>,
     low_split: Entity<ResizableState>,
@@ -466,6 +489,13 @@ pub struct Workspace {
     bookmarks: Entity<crate::bookmarks::Bookmarks>,
     /// Tools whose stripe button stays; the others are under More Tool Windows until opened.
     pinned: std::collections::HashSet<ToolId>,
+    plugin_tools: Vec<ToolId>,
+    pub(crate) plugin_panels: HashMap<String, Entity<crate::plugins::view::PluginViewPanel>>,
+    pub(crate) view_badges: HashMap<(String, String), String>,
+    /// The plugins' tool windows whose stripe button was hidden, and those of the left, its lower half, the bottom and
+    /// the right that open once their plugin is there.
+    hidden_tools: std::collections::HashSet<String>,
+    absent_tools: [Option<String>; 4],
     more: Option<Point<Pixels>>,
     stripe_menu: Option<(ToolId, Point<Pixels>)>,
     pub(crate) gear: Option<Point<Pixels>>,
@@ -573,6 +603,7 @@ impl Workspace {
         let maven = cx.new(|cx| crate::maven::MavenPanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
         tree.update(cx, |t, _| t.set_maven(maven.clone()));
         let run_bar = cx.new(|cx| RunBar::new(run.clone(), weak.clone(), debugger.clone(), window, cx));
+        let unity = cx.new(|_| crate::unity::UnityBar::new(backend.clone(), weak.clone()));
         let quick = cx.new(|cx| QuickOpen::new(backend.clone(), intel.clone(), window, cx));
         quick.update(cx, |q, _| {
             let editors = editors.clone();
@@ -1133,6 +1164,17 @@ impl Workspace {
                 IntelEvent::Reveal(path, pos) => {
                     this.editors.update(cx, |area, cx| area.reveal_source(path.clone(), *pos, window, cx))
                 }
+                IntelEvent::OpenReadOnly(path, pos) => {
+                    this.open_file(path.clone(), *pos, window, cx);
+                    this.with_synced_view(
+                        path.clone(),
+                        true,
+                        window,
+                        cx,
+                        |view, _, cx| view.update(cx, |v, cx| v.set_read_only(true, cx)),
+                        |_| {},
+                    );
+                }
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
@@ -1222,6 +1264,7 @@ impl Workspace {
                             this.debugger().update(cx, |d, cx| d.flutter_restart(false, true, cx));
                         }
                     }
+                    AreaEvent::IgnoreSaved(path) => this.offer_unstage_ignored(path.clone(), cx),
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                     AreaEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                     AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
@@ -1279,6 +1322,7 @@ impl Workspace {
             editors,
             overlay,
             run_bar,
+            unity,
             build,
             gradle,
             maven,
@@ -1324,6 +1368,11 @@ impl Workspace {
             bookmarks_popup: None,
             bookmarks: bookmarks.clone(),
             pinned: ToolId::PINNED.into_iter().collect(),
+            plugin_tools: Vec::new(),
+            plugin_panels: HashMap::new(),
+            view_badges: HashMap::new(),
+            hidden_tools: Default::default(),
+            absent_tools: Default::default(),
             more: None,
             stripe_menu: None,
             gear: None,
@@ -1541,6 +1590,10 @@ impl Workspace {
     /// The side tool window and the bottom one: the split state holds the panel sizes.
     pub fn splits(&self) -> (&Entity<ResizableState>, &Entity<ResizableState>) {
         (&self.side_split, &self.bottom_split)
+    }
+
+    pub fn unity(&self) -> &Entity<crate::unity::UnityBar> {
+        &self.unity
     }
 
     pub fn run_bar(&self) -> &Entity<RunBar> {
@@ -1790,8 +1843,9 @@ impl Workspace {
                     return;
                 }
                 self.open_tool(ToolId::Run, window, cx);
-                let terminal =
-                    self.backend.call(cx, |host, w| async move { Ok(ops::project::settings_get(&host, &w).terminal) });
+                let terminal = self
+                    .backend
+                    .call(cx, |host, w| async move { Ok(crate::backend::effective_settings(&host, &w).terminal) });
                 cx.spawn(async move |_, cx| {
                     let terminal = terminal.await.unwrap_or_default();
                     let config = crate::mcp::agent_config(&name, &command, cwd, &env, &target, &terminal);
@@ -2134,7 +2188,7 @@ impl Workspace {
 
     /// The deployment settings in force for this window (the project's over the global ones).
     pub fn deployment_settings(&self) -> ide_core::remote_settings::DeploymentSettings {
-        ops::project::settings_get(&self.backend.host, &self.backend.window).deployment
+        self.backend.effective().deployment
     }
 
     /// The credential prompts of `ssh`, `git` and `svn` waiting for an answer.
@@ -2187,11 +2241,13 @@ impl Workspace {
         cx.notify();
     }
 
+    fn ssh_configurations(&self) -> Vec<ide_core::remote_settings::SshConfiguration> {
+        self.backend.host.global_settings.effective().ssh.configs
+    }
+
     /// How the SSH configuration (or FTP server) `key` signs in, and the `user@host` it names.
     fn ssh_login(&self, key: &str) -> (ide_core::remote_settings::SshAuth, String) {
-        ops::project::settings_get_global(&self.backend.host)
-            .ssh
-            .configs
+        self.ssh_configurations()
             .into_iter()
             .find(|c| c.id == key)
             .map(|c| (c.auth, c.label()))
@@ -2249,7 +2305,7 @@ impl Workspace {
                         let set = cx
                             .update(|_, cx| {
                                 backend.call(cx, move |host, w| async move {
-                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save);
+                                    ops::ssh::ssh_set_secret(&host, &w, key, Some(secret), save).await;
                                     Ok(())
                                 })
                             })
@@ -2493,7 +2549,7 @@ impl Workspace {
         cx.subscribe_in(&view, window, |this, view, event: &crate::deploy::ConfigEvent, window, cx| {
             use crate::deploy::ConfigEvent as E;
             let result = match event {
-                E::Add(form) => this.add_deployment_server(form),
+                E::Add(form) => return this.add_deployment_server(form, view, cx),
                 E::Remove(id) => this.change_deployment(|d| {
                     d.servers.retain(|s| &s.id != id);
                     d.groups.iter_mut().for_each(|g| g.servers.retain(|s| s != id));
@@ -2526,15 +2582,7 @@ impl Workspace {
                 }),
                 E::Close => return this.close_deploy_dialog(window, cx),
             };
-            if let Err(e) = result {
-                view.update(cx, |v, cx| {
-                    v.error = Some(e.message);
-                    cx.notify();
-                });
-            }
-            let settings = this.deployment_settings();
-            view.update(cx, |v, cx| v.set_servers(&settings, cx));
-            this.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, cx));
+            this.deployment_changed(view, result, cx);
         })
         .detach();
         self.show_deploy_dialog(view.into(), None, window, cx);
@@ -2578,14 +2626,66 @@ impl Workspace {
         Ok(())
     }
 
-    /// Adds the SSH configuration and the SFTP server of the form; the first server becomes the default.
-    fn add_deployment_server(&mut self, form: &crate::deploy::ServerForm) -> ide_core::IdeResult<()> {
-        let mut configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
+    /// Shows the servers after a change, or why it failed.
+    fn deployment_changed(
+        &mut self,
+        view: &Entity<crate::deploy::ConfigDialog>,
+        result: ide_core::IdeResult<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = result {
+            view.update(cx, |v, cx| {
+                v.error = Some(e.message);
+                cx.notify();
+            });
+        }
+        let settings = self.deployment_settings();
+        view.update(cx, |v, cx| v.set_servers(&settings, cx));
+        let ssh = self.ssh_configurations();
+        self.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
+    }
+
+    /// Adds the server of the form once its password is stored, so that connecting to it finds the password.
+    fn add_deployment_server(
+        &mut self,
+        form: &crate::deploy::ServerForm,
+        view: &Entity<crate::deploy::ConfigDialog>,
+        cx: &mut Context<Self>,
+    ) {
+        let configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
         let ssh_ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let server_ids: Vec<String> = self.deployment_settings().servers.iter().map(|s| s.id.clone()).collect();
         let (ssh, server) = crate::deploy::server_from(form, &ssh_ids, &server_ids);
-        configs.push(ssh.clone());
+        let (id, password, save) = (ssh.id.clone(), form.password.clone(), form.save_password);
+        let stored = (!password.is_empty()).then(|| {
+            self.backend.call(cx, move |host, w| async move {
+                ops::ssh::ssh_set_secret(&host, &w, id, Some(password), save).await;
+                Ok(())
+            })
+        });
+        let view = view.clone();
+        cx.spawn(async move |this, cx| {
+            if let Some(stored) = stored {
+                stored.await.ok();
+            }
+            this.update(cx, |this, cx| {
+                let result = this.store_deployment_server(ssh, server);
+                this.deployment_changed(&view, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Stores the SSH configuration and its SFTP server; the first server becomes the default.
+    fn store_deployment_server(
+        &mut self,
+        ssh: ide_core::remote_settings::SshConfiguration,
+        server: ide_core::remote_settings::DeploymentServer,
+    ) -> ide_core::IdeResult<()> {
         let (host, w) = (self.backend.host.clone(), self.backend.window.clone());
+        let mut configs = ops::project::settings_get_global(&host).ssh.configs;
+        configs.push(ssh);
         ops::project::settings_set(
             &host,
             &w,
@@ -2593,9 +2693,6 @@ impl Workspace {
             "ssh.configs".into(),
             serde_json::to_string(&configs).map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
         )?;
-        if !form.password.is_empty() {
-            ops::ssh::ssh_set_secret(&host, &w, ssh.id.clone(), Some(form.password.clone()), form.save_password);
-        }
         self.change_deployment(move |d| {
             if d.servers.is_empty() && d.default_server.is_empty() {
                 d.default_server = server.id.clone();
@@ -2610,18 +2707,26 @@ impl Workspace {
         let panel = self.remote_host_panel();
         let generation = panel.read(cx).generation();
         if server.is_empty() {
-            panel.update(cx, |p, cx| p.set_settings(&settings, cx));
+            let ssh = self.ssh_configurations();
+            panel.update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
             return;
         }
-        let Some(found) = settings.servers.iter().find(|s| s.id == server).cloned() else { return };
-        let connection = crate::deploy::connection(&found);
-        let id = found.id.clone();
+        let Some(target) = panel.read(cx).targets.iter().find(|t| t.id() == server).cloned() else { return };
+        let folder = panel.read(cx).folder.clone().unwrap_or_else(|| "~".to_owned());
         let task = self.with_ssh(
-            crate::deploy::secret_key(&found),
+            target.secret_key(),
             move |backend, cx| {
-                let (id, connection) = (id.clone(), connection.clone());
+                let (target, connection, folder) = (target.clone(), target.connection(), folder.clone());
                 backend.call_trusted(cx, move |host, w| async move {
-                    let root = ops::deploy::deploy_server_root(&w, &host, id).await?;
+                    let root = match target {
+                        crate::deploy::HostTarget::Deployment(server) => {
+                            ops::deploy::deploy_server_root(&w, &host, server.id).await?
+                        }
+                        crate::deploy::HostTarget::Ssh(_) => {
+                            let root = ops::deploy::remote_resolve_root(&host, connection.clone(), folder).await?;
+                            ide_remote::DeploymentRoot { root, mappings: Vec::new() }
+                        }
+                    };
                     let entries = ops::deploy::remote_list(&host, connection, root.root.clone()).await?;
                     Ok((root, entries))
                 })
@@ -2644,11 +2749,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let settings = self.deployment_settings();
-        let Some(found) = settings.servers.iter().find(|s| s.id == server).cloned() else { return };
-        let connection = crate::deploy::connection(&found);
+        let panel = self.remote_host_panel();
+        let Some(target) = panel.read(cx).targets.iter().find(|t| t.id() == server).cloned() else { return };
+        let connection = target.connection();
         let task = self.with_ssh(
-            crate::deploy::secret_key(&found),
+            target.secret_key(),
             move |backend, cx| {
                 let (connection, path) = (connection.clone(), entry.path.clone());
                 backend.call_trusted(cx, move |host, _| async move {
@@ -3660,15 +3765,20 @@ impl Workspace {
         let sizes = self.sizes;
         let session = self.editors.read(cx).snapshot(cx).map(|mut s| {
             s.tools = Some(crate::session::Tools {
-                left: self.left.map(|t| t.label().to_owned()),
-                left_low: self.left_low.map(|t| t.label().to_owned()),
-                bottom: self.bottom.map(|t| t.label().to_owned()),
+                left: self.left.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[0].clone()),
+                left_low: self.left_low.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[1].clone()),
+                bottom: self.bottom.map(|t| t.name().to_owned()).or_else(|| self.absent_tools[2].clone()),
                 left_size: sizes.0,
                 bottom_size: sizes.1,
                 window: self.window_place,
                 pinned: Some(
                     ToolId::ALL.into_iter().filter(|t| self.pinned.contains(t)).map(|t| t.label().to_owned()).collect(),
                 ),
+                hidden: {
+                    let mut hidden: Vec<String> = self.hidden_tools.iter().cloned().collect();
+                    hidden.sort();
+                    hidden
+                },
             });
             s
         });
@@ -3682,24 +3792,40 @@ impl Workspace {
         }
         let Some(session) = crate::session::load(&self.backend.dirs.data, root) else { return };
         if let Some(tools) = &session.tools {
-            let find = |name: &Option<String>| ToolId::ALL.into_iter().find(|t| Some(t.label()) == name.as_deref());
+            let all = self.tools();
+            let find = |name: &Option<String>| all.iter().copied().find(|t| Some(t.name()) == name.as_deref());
             self.sizes = (tools.left_size, tools.bottom_size);
             self.sizes_pending = self.sizes != (None, None);
             let left = find(&tools.left).filter(|t| t.is_left());
             self.left = left.filter(|t| !t.is_left_low());
             self.left_low = find(&tools.left_low).or(left).filter(|t| t.is_left_low());
             self.bottom = find(&tools.bottom).filter(|t| !t.is_left());
+            let absent = |name: &Option<String>| {
+                name.clone().filter(|n| n.starts_with("plugin.") && !all.iter().any(|t| t.name() == n))
+            };
+            self.absent_tools = [absent(&tools.left), absent(&tools.left_low), absent(&tools.bottom), None];
+            self.hidden_tools = tools.hidden.iter().cloned().collect();
             if let Some(names) = &tools.pinned {
                 self.pinned = ToolId::ALL.into_iter().filter(|t| names.iter().any(|n| n == t.label())).collect();
             }
+            let shown = self.plugin_tools.iter().filter(|t| !self.hidden_tools.contains(t.name()));
+            self.pinned.extend(shown.copied());
+            self.pinned.retain(|t| !self.hidden_tools.contains(t.name()));
         }
         self.editors.update(cx, |a, cx| a.restore(&session, window, cx));
+    }
+
+    fn note_shown(&mut self, tool: ToolId) {
+        self.hidden_tools.remove(tool.name());
+        let at = [tool.is_left_low(), tool.is_left(), tool.is_right(), true].iter().position(|on| *on).unwrap_or(3);
+        self.absent_tools[[1, 0, 3, 2][at]] = None;
     }
 
     pub fn show_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         if self.focus_detached_terminal(tool, cx) {
             return;
         }
+        self.note_shown(tool);
         *self.slot(tool) = Some(tool);
         self.pinned.insert(tool);
         if tool == ToolId::LspConsole {
@@ -3798,6 +3924,10 @@ impl Workspace {
         Some(match id {
             toolbar::PROJECT => self.project_widget.clone().into_any_element(),
             toolbar::VCS => self.git_bar.clone().into_any_element(),
+            toolbar::RUN if self.unity.read(cx).is_unity() => {
+                let (run, unity) = (self.run_bar.clone(), self.unity.clone());
+                div().flex().flex_row().items_center().gap(px(4.)).child(run).child(unity).into_any_element()
+            }
             toolbar::RUN => self.run_bar.clone().into_any_element(),
             toolbar::BUILD => {
                 let building = self.build.read(cx).is_running();
@@ -3806,7 +3936,6 @@ impl Workspace {
                     .when(building, |b| b.opacity(0.4).cursor_default())
                     .when(!building, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
-                            this.show_tool(ToolId::Build, cx);
                             let cmake = this.selected_cmake_build(cx);
                             this.build().update(cx, |b, cx| b.start(ide_build::compile::BuildKind::Build, cmake, cx));
                         }))
@@ -3857,7 +3986,7 @@ impl Workspace {
     /// Asks whether rust-analyzer's diagnostics come from `cargo check` or `cargo clippy`, with which extra
     /// arguments, and whether the check runs on save.
     pub fn choose_rust_linter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rust = ops::project::settings_get(&self.backend.host, &self.backend.window).languages.rust;
+        let rust = self.backend.effective().languages.rust;
         let clippy = rust.check_command == "clippy";
         let set = |values: Vec<(&'static str, serde_json::Value)>, backend: Backend| {
             move |args: Option<String>, _: &mut Window, cx: &mut App| {
@@ -3957,6 +4086,10 @@ impl Workspace {
             ToolId::UnitTests => self.unit_tests().read(cx).focus_handle().clone(),
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             ToolId::Endpoints => self.endpoints().read(cx).focus_handle(cx),
+            ToolId::Plugin(t) => match self.plugin_panels.get(&t.key) {
+                Some(panel) => panel.read(cx).focus_handle(cx),
+                None => self.focus.clone(),
+            },
             _ => self.tool_focus[&tool].clone(),
         };
         window.focus(&focus, cx);
@@ -3980,6 +4113,9 @@ impl Workspace {
     /// The stripe button menu's Hide: the button goes under More Tool Windows and the window closes.
     pub fn hide_stripe_button(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         self.pinned.remove(&tool);
+        if matches!(tool, ToolId::Plugin(_)) {
+            self.hidden_tools.insert(tool.name().to_owned());
+        }
         let slot = self.slot(tool);
         if *slot == Some(tool) {
             *slot = None;
@@ -4000,6 +4136,7 @@ impl Workspace {
         let slot = self.slot(tool);
         *slot = if *slot == Some(tool) { None } else { Some(tool) };
         if *slot == Some(tool) {
+            self.note_shown(tool);
             self.pinned.insert(tool);
             if tool == ToolId::LspConsole {
                 self.lsp_console().update(cx, |p, cx| p.reload(cx));
@@ -4116,11 +4253,18 @@ impl Workspace {
                 if let Some(p) = self.project.as_mut().filter(|p| p.root == **root) {
                     p.trusted = *trusted;
                     crate::mcp::set_ready(&self.backend, *trusted, cx).detach();
+                    self.unity.update(cx, |u, cx| u.trust_changed(*trusted, cx));
                     if *trusted {
                         self.agent_panel().update(cx, |a, cx| a.project_trusted(cx));
                     }
                     cx.notify();
                 }
+            }
+            BackendEvent::Ide(IdeEvent::UnityEditor { state }) => {
+                self.unity.update(cx, |u, cx| u.set_state(*state, cx));
+            }
+            BackendEvent::Ide(IdeEvent::UnityPipeline { state }) => {
+                self.unity.update(cx, |u, cx| u.set_pipeline(*state, cx));
             }
             BackendEvent::Ide(IdeEvent::McpRequest { id, request }) => {
                 self.mcp_request(*id, request.clone(), window, cx)
@@ -4420,7 +4564,7 @@ impl Workspace {
             cx.notify();
         }));
         self._subscriptions.push(cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
-            crate::remote::SessionEvent::Reconnected => this.reconnected(window, cx),
+            crate::remote::SessionEvent::Reconnected { restarted } => this.reconnected(*restarted, window, cx),
         }));
         if let Ok(ports) = self.panel(ToolId::Ports).downcast::<crate::remote::PortsPanel>() {
             ports.update(cx, |p, cx| p.set_session(session.clone(), cx));
@@ -4431,10 +4575,10 @@ impl Workspace {
     }
 
     /// The remote project's machine is back: everything the window shows of it is brought up to date.
-    fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editors.update(cx, |a, cx| a.reconnected(window, cx));
-        self.term.update(cx, |t, cx| t.reconnected(cx));
-        self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.reconnected(cx));
+    fn reconnected(&mut self, restarted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors.update(cx, |a, cx| a.reconnected(restarted, window, cx));
+        self.term.update(cx, |t, cx| t.reconnected(restarted, cx));
+        self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.reconnected(restarted, cx));
         self.tree.update(cx, |t, cx| t.reload(window, cx));
         self.git_bar.read(cx).git().clone().update(cx, |g, cx| g.refresh(cx));
         self.backend.call(cx, |host, w| async move { ops::lsp::lsp_resend_diagnostics(&host, &w) }).detach();
@@ -4631,15 +4775,90 @@ impl Workspace {
 
     /// Closes this window after the unsaved work was dealt with.
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.guard_unsaved(|window, _| window.remove_window(), window, cx);
+        let this = cx.weak_entity();
+        self.guard_unsaved(
+            move |window, cx| {
+                this.update(cx, |this, cx| this.leave(window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// What closing does with a running remote server: `None` when there is none, or it is kept without asking.
+    fn server_on_close(&self, cx: &App) -> Option<String> {
+        self.remote.as_ref().filter(|s| s.read(cx).is_connected())?;
+        let choice = self.backend.host.global_settings.effective().general.close_remote_window;
+        (choice != "keep").then_some(choice)
+    }
+
+    /// Closes the window for good, once it is settled what happens to the server of a remote project.
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.server_on_close(cx) else { return window.remove_window() };
+        if choice == "stop" {
+            return self.stop_server_and_close(window, cx);
+        }
+        let host = self.remote.as_ref().map(|s| s.read(cx).label()).unwrap_or_default();
+        let remember = std::rc::Rc::new(std::cell::Cell::new(false));
+        let save = |choice: &'static str, remember: &std::rc::Rc<std::cell::Cell<bool>>, backend: &Backend| {
+            if remember.get() {
+                let (key, value) = ("general.closeRemoteWindow".into(), format!("\"{choice}\""));
+                let scope = ide_workspace::SettingsScope::Global;
+                if let Err(e) = ops::project::settings_set(&backend.host, &backend.window, scope, key, value) {
+                    tracing::warn!("cannot remember what closing a remote window does: {}", e.message);
+                }
+            }
+        };
+        let (keep, stop, this) = (remember.clone(), remember.clone(), cx.weak_entity());
+        let (keeping, stopping) = (self.backend.clone(), self.backend.clone());
+        let prompt = Prompt {
+            title: "Close Remote Development Window".into(),
+            body: crate::locale::message(
+                "Keep the IDE backend on {host} running so you can reconnect later, or stop it and end its terminals, runs and agent tasks.",
+                "host",
+                &host,
+            ),
+            input: None,
+            choices: vec![
+                Choice::new("Keep Backend Running", move |_, window, _| {
+                    save("keep", &keep, &keeping);
+                    window.remove_window();
+                })
+                .primary(),
+                Choice::new("Stop Backend", move |_, window, cx| {
+                    save("stop", &stop, &stopping);
+                    this.update(cx, |this, cx| this.stop_server_and_close(window, cx)).ok();
+                })
+                .danger(),
+                Choice::cancel(),
+            ],
+        };
+        self.overlay.update(cx, |o, cx| o.ask_with_check(prompt, "Don't ask again", remember, window, cx));
+    }
+
+    fn stop_server_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.backend.host.remote_link().cloned() else { return window.remove_window() };
+        let task = self.backend.call(cx, move |_, _| async move { link.stop_server().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => window.remove_window(),
+                Err(e) => {
+                    let text = format!("{}: {}", crate::locale::text("Could not stop the remote backend"), e.message);
+                    this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_session(cx);
-        if self.editors.read(cx).unsaved(cx) == 0 {
+        if self.editors.read(cx).unsaved(cx) == 0 && self.server_on_close(cx).is_none() {
             return true;
         }
-        self.guard_unsaved(|window, _| window.remove_window(), window, cx);
+        self.close_window(window, cx);
         false
     }
 
@@ -4963,6 +5182,8 @@ impl Workspace {
                         }
                         crate::wintabs::update_dock(&this.backend.recent, cx);
                         crate::filecolor::invalidate(&this.backend.window, cx);
+                        let unity = info.unity.as_ref().map(|u| (root.clone(), info.trusted, u.package));
+                        this.unity.update(cx, |u, cx| u.set_project(unity, cx));
                         this.project = Some(ProjectState {
                             root: root.clone(),
                             name: info.name,
@@ -4974,17 +5195,21 @@ impl Workspace {
                         this.update_title(window, cx);
                         this.pull_requests().update(cx, |p, cx| p.reset(cx));
                         this.plots().update(cx, |p, cx| p.project_changed(cx));
-                        this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
+                        let unity = this.unity.read(cx).is_unity();
+                        this.tree.update(cx, |t, cx| {
+                            t.set_unity(unity);
+                            t.set_root(Some(root.clone()), window, cx)
+                        });
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
                         this.logcat().update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
                         this.lsp_console().update(cx, |p, cx| p.reset(cx));
                         this.editors.update(cx, |a, cx| a.set_root(Some(root.clone()), cx));
                         this.reset_database(window, cx);
                         this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
-                        let servers = this.deployment_settings();
+                        let (servers, ssh) = (this.deployment_settings(), this.ssh_configurations());
                         this.remote_host_panel().update(cx, |p, cx| {
                             p.choose(None, cx);
-                            p.set_settings(&servers, cx);
+                            p.set_settings(&servers, &ssh, cx);
                         });
                         this.gitlab.update(cx, |g, cx| g.reload(cx));
                         this.restore_session(&root, window, cx);
@@ -5009,6 +5234,7 @@ impl Workspace {
                         }
                         this.offer_recovery(window, cx);
                         this.check_npm_install(None, cx);
+                        this.warn_invalid_settings(cx);
                         if !info.trusted {
                             this.ask_trust(root_for_trust.clone(), window, cx);
                         }
@@ -5046,9 +5272,14 @@ impl Workspace {
             return;
         }
         let Some(root) = self.project.as_ref().filter(|p| p.trusted).map(|p| p.root.clone()) else { return };
+        let project = self.backend.host.project(&self.backend.window).ok();
+        let manager = project.map(|p| p.settings.read_effective(|s| s.languages.node.package_manager.clone()));
         let task = cx.background_spawn({
             let root = root.clone();
-            async move { crate::npminstall::check(&root, changed.as_deref()) }
+            async move {
+                let found = crate::npminstall::check(&root, changed.as_deref());
+                crate::npminstall::with_manager(found, manager.as_deref().unwrap_or_default())
+            }
         });
         cx.spawn(async move |this, cx| {
             let found = task.await;
@@ -5141,12 +5372,7 @@ impl Workspace {
                     if !trusted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
                     }
-                    // The build model is read for a trusted project only.
-                    this.gradle.update(cx, |g, cx| g.trusted(cx));
-                    this.maven.update(cx, |m, cx| m.trusted(cx));
-                    this.gitlab.update(cx, |g, cx| g.reload(cx));
-                    this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
-                    this.check_npm_install(None, cx);
+                    this.trust_granted(cx);
                     cx.notify();
                 }
                 Err(e) => this.notify(Level::Error, format!("Cannot trust the project: {}", e.message), cx),
@@ -5191,6 +5417,15 @@ impl Workspace {
         .detach();
     }
 
+    /// Reads what only a trusted project may be asked for.
+    fn trust_granted(&mut self, cx: &mut Context<Self>) {
+        self.gradle.update(cx, |g, cx| g.trusted(cx));
+        self.maven.update(cx, |m, cx| m.trusted(cx));
+        self.gitlab.update(cx, |g, cx| g.reload(cx));
+        self.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
+        self.check_npm_install(None, cx);
+    }
+
     pub fn decide_trust(&mut self, root: PathBuf, decision: crate::trust::Decision, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, {
             let root = root.clone();
@@ -5211,7 +5446,7 @@ impl Workspace {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
                     }
                     if trusted {
-                        this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
+                        this.trust_granted(cx);
                     }
                     cx.notify();
                 }
@@ -5335,6 +5570,7 @@ impl Workspace {
                 crate::plugins::PluginsEvent::Install(path) => this.install_plugin(path.clone(), window, cx),
                 crate::plugins::PluginsEvent::Changed => this.refresh_plugins(cx),
                 crate::plugins::PluginsEvent::Pick { theme } => this.pick_plugin_source(*theme, window, cx),
+                crate::plugins::PluginsEvent::Review(plugin) => this.review_plugin(plugin, window, cx),
             });
             self.plugins_subscription = Some((page.entity_id(), subscription));
         }
@@ -5607,6 +5843,9 @@ impl Workspace {
 
     /// The count on a stripe button: errors on Problems, changed files on Git.
     pub fn badge(&self, tool: ToolId, cx: &App) -> Option<String> {
+        if let ToolId::Plugin(t) = tool {
+            return self.plugin_tool_badge(t, cx);
+        }
         let n = match tool {
             ToolId::Problems => crate::problems::counts(self.intel.read(cx)).0,
             ToolId::Agent => self.agent_panel().read(cx).badge_count(),
@@ -5627,8 +5866,8 @@ impl Workspace {
             None => tool.label().to_string(),
         };
         div()
-            .id(tool.label())
-            .debug_selector(move || format!("stripe-{}", tool.label()))
+            .id(tool.name())
+            .debug_selector(move || format!("stripe-{}", tool.name()))
             .size(metrics::stripe_button())
             .flex_none()
             .flex()
@@ -5639,7 +5878,10 @@ impl Workspace {
             .when(active, |d| d.bg(p.stripe_selected))
             .when(!active, |d| d.hover(|d| d.bg(p.stripe_hover)))
             .relative()
-            .child(icons::icon(tool.icon(), metrics::ICON_STRIPE, cx))
+            .child(match tool {
+                ToolId::Plugin(t) => crate::plugins::view::icon(t, metrics::ICON_STRIPE, &self.backend, cx),
+                _ => icons::icon(tool.icon(), metrics::ICON_STRIPE, cx),
+            })
             .children(self.badge(tool, cx).map(|text| {
                 div()
                     .absolute()
@@ -5731,14 +5973,14 @@ impl Workspace {
                         .on_click(move |e, _, cx| options.update(cx, |t, cx| t.open_options(e.position(), cx))),
                 )
             })
-            .child(button(format!("options-{}", tool.label()).into(), "more", "Options", cx).on_click(cx.listener(
+            .child(button(format!("options-{}", tool.name()).into(), "more", "Options", cx).on_click(cx.listener(
                 move |this, e: &ClickEvent, _, cx| {
                     this.options_menu = Some((tool, e.position()));
                     cx.notify();
                 },
             )))
             .child(
-                button(format!("hide-{}", tool.label()).into(), "hide", "Hide", cx)
+                button(format!("hide-{}", tool.name()).into(), "hide", "Hide", cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(tool, cx))),
             )
             .when(project, |d| d.opacity(0.).group_hover("island", |s| s.opacity(1.)));
@@ -5772,8 +6014,8 @@ impl Workspace {
     fn island(&self, tool: ToolId, cx: &mut Context<Self>) -> Div {
         let p = *theme::palette(cx);
         div()
-            .debug_selector(move || format!("island-{}", tool.label()))
-            .track_focus(&self.tool_focus[&tool])
+            .debug_selector(move || format!("island-{}", tool.name()))
+            .when_some(self.tool_focus.get(&tool), |d, focus| d.track_focus(focus))
             .group("island")
             .size_full()
             .flex()
@@ -5854,6 +6096,9 @@ impl Workspace {
     }
 
     pub(crate) fn panel(&self, tool: ToolId) -> AnyView {
+        if let Some(panel) = self.plugin_panels.get(tool.name()) {
+            return panel.clone().into();
+        }
         self.panels.iter().find(|(id, _)| *id == tool).map(|(_, v)| v.clone()).expect("every tool has a panel")
     }
 }
@@ -5884,6 +6129,7 @@ impl Render for Workspace {
         let hidden = *self.slot(ToolId::Project) != Some(ToolId::Project);
         self.editors.update(cx, |a, _| a.project_hidden = hidden);
         self.publish_plugin_facts(cx);
+        self.update_plugin_tools(cx);
         let p = *theme::palette(cx);
         let root = div()
             .key_context("Workspace")
@@ -5907,6 +6153,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| this.editors.update(cx, |a, cx| a.save_active(cx))))
             .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
+                let away = this.remote.as_ref().is_some_and(|s| !s.read(cx).is_connected());
+                if away && this.editors.read(cx).unsaved(cx) > 0 {
+                    let text = crate::locale::text("Not saved: not connected, the text is kept here");
+                    return this.overlay.update(cx, |o, cx| o.notify(Level::Error, text, cx));
+                }
                 this.editors.update(cx, |a, cx| a.save_everything_then(|_, _| {}, window, cx))
             }))
             .on_action(
@@ -6202,10 +6453,11 @@ impl Render for Workspace {
         let shown = |t: &ToolId| {
             self.pinned.contains(t) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(*t))
         };
-        let more_tools: Vec<ToolId> =
-            ToolId::ALL.into_iter().filter(|t| !shown(t) && (*t != ToolId::Ports || self.remote.is_some())).collect();
+        let tools = self.tools();
+        let listed = |t: &ToolId| !shown(t) && (*t != ToolId::Ports || self.remote.is_some());
+        let more_tools: Vec<ToolId> = tools.iter().copied().filter(listed).collect();
         let mut top: Vec<_> =
-            ToolId::ALL.into_iter().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
+            tools.iter().copied().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
         if !more_tools.is_empty() {
             top.push(
                 self.title_button("stripe-more", "more", "More Tool Windows", cx)
@@ -6222,21 +6474,21 @@ impl Render for Workspace {
             let rows: Vec<_> = more_tools
                 .iter()
                 .map(|t| {
-                    let at = ToolId::ALL.iter().position(|x| x == t).unwrap_or(0);
+                    let at = tools.iter().position(|x| x == t).unwrap_or(0);
                     crate::ctxpop::Row::item(at, t.label())
                 })
                 .collect();
-            let (pick, close) = (me.clone(), me.clone());
+            let (pick, close, listed) = (me.clone(), me.clone(), tools.clone());
             crate::ctxpop::menu(
                 "stripe-more-menu",
                 at,
                 &rows,
                 move |id| {
-                    let ws = pick.clone();
+                    let (ws, tool) = (pick.clone(), listed[id]);
                     Box::new(move |_, _, cx| {
                         ws.update(cx, |w, cx| {
                             w.more = None;
-                            w.show_tool(ToolId::ALL[id], cx);
+                            w.show_tool(tool, cx);
                         })
                     })
                 },
@@ -6468,13 +6720,14 @@ impl Render for Workspace {
             )
             .into_any_element()
         });
-        let low: Vec<_> = ToolId::ALL
-            .into_iter()
+        let low: Vec<_> = tools
+            .iter()
+            .copied()
             .filter(|t| !t.is_left() && !t.is_right() && shown(t))
             .map(|t| self.stripe_button(t, cx))
             .collect();
         let right_buttons: Vec<_> =
-            ToolId::ALL.into_iter().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
+            tools.iter().copied().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
         let right_strip = (!right_buttons.is_empty()).then(|| {
             div()
                 .flex_none()

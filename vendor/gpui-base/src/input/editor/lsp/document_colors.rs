@@ -16,17 +16,10 @@ pub trait DocumentColorProvider {
     /// textDocument/documentColor
     ///
     /// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_documentColor
-    fn document_colors(
-        &self,
-        _text: &Rope,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<Result<Vec<ColorInformation>>>;
+    fn document_colors(&self, _text: &Rope, window: &mut Window, cx: &mut App) -> Task<Result<Vec<ColorInformation>>>;
 }
 
-fn document_colors_from_response(
-    colors: &[ColorInformation],
-) -> Option<Vec<(lsp_types::Range, Hsla)>> {
+fn document_colors_from_response(colors: &[ColorInformation]) -> Option<Vec<(lsp_types::Range, Hsla)>> {
     if colors.len() > MAX_DOCUMENT_COLORS {
         return None;
     }
@@ -34,13 +27,8 @@ fn document_colors_from_response(
     let mut document_colors = colors
         .iter()
         .map(|info| {
-            let color = gpui::Rgba {
-                r: info.color.red,
-                g: info.color.green,
-                b: info.color.blue,
-                a: info.color.alpha,
-            }
-            .into();
+            let color =
+                gpui::Rgba { r: info.color.red, g: info.color.green, b: info.color.blue, a: info.color.alpha }.into();
 
             (info.range, color)
         })
@@ -63,9 +51,7 @@ impl Lsp {
         self.document_colors
             .iter()
             .filter_map(|(range, color)| {
-                if (range.start.line as usize) > visible_range.end
-                    || (range.end.line as usize) < visible_range.start
-                {
+                if (range.start.line as usize) > visible_range.end || (range.end.line as usize) < visible_range.start {
                     return None;
                 }
 
@@ -96,13 +82,9 @@ impl Lsp {
 
         // debounce timer 100ms
         self._document_color_task = cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
+            cx.background_executor().timer(Duration::from_millis(100)).await;
 
-            let task_result = cx
-                .update(|window, cx| provider.document_colors(&text, window, cx))
-                .ok();
+            let task_result = cx.update(|window, cx| provider.document_colors(&text, window, cx)).ok();
 
             if let Some(task) = task_result {
                 if let Ok(colors) = task.await {
@@ -130,25 +112,12 @@ mod tests {
     #[test]
     fn test_document_colors_from_response_enforces_limit() {
         let color = ColorInformation {
-            range: lsp_types::Range::new(
-                lsp_types::Position::new(0, 0),
-                lsp_types::Position::new(0, 1),
-            ),
-            color: lsp_types::Color {
-                red: 1.,
-                green: 0.,
-                blue: 0.,
-                alpha: 1.,
-            },
+            range: lsp_types::Range::new(lsp_types::Position::new(0, 0), lsp_types::Position::new(0, 1)),
+            color: lsp_types::Color { red: 1., green: 0., blue: 0., alpha: 1. },
         };
         let colors = vec![color; MAX_DOCUMENT_COLORS + 1];
 
-        assert_eq!(
-            document_colors_from_response(&colors[..MAX_DOCUMENT_COLORS])
-                .unwrap()
-                .len(),
-            MAX_DOCUMENT_COLORS
-        );
+        assert_eq!(document_colors_from_response(&colors[..MAX_DOCUMENT_COLORS]).unwrap().len(), MAX_DOCUMENT_COLORS);
         assert!(document_colors_from_response(&colors).is_none());
     }
 
@@ -157,23 +126,11 @@ mod tests {
         let text = Rope::from_str("01234567890123456789");
         let mut lsp = Lsp::default();
         lsp.document_colors.extend([
-            (
-                LspRange::new(Position::new(0, 10), Position::new(0, 5)),
-                gpui::red(),
-            ),
-            (
-                LspRange::new(Position::new(0, 10), Position::new(0, 10)),
-                gpui::green(),
-            ),
-            (
-                LspRange::new(Position::new(0, 5), Position::new(0, 10)),
-                gpui::blue(),
-            ),
+            (LspRange::new(Position::new(0, 10), Position::new(0, 5)), gpui::red()),
+            (LspRange::new(Position::new(0, 10), Position::new(0, 10)), gpui::green()),
+            (LspRange::new(Position::new(0, 5), Position::new(0, 10)), gpui::blue()),
         ]);
 
-        assert_eq!(
-            lsp.document_colors_for_range(&text, &(0..0)),
-            vec![(5..10, gpui::blue())]
-        );
+        assert_eq!(lsp.document_colors_for_range(&text, &(0..0)), vec![(5..10, gpui::blue())]);
     }
 }

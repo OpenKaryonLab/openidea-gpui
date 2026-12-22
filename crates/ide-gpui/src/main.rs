@@ -14,6 +14,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 fn main() {
+    // Started by the app itself to send Ctrl+C to the console of a run it stops.
+    #[cfg(windows)]
+    if let Some(code) = ide_run::run_interrupt_helper() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     let attached = console::attach();
     // Started by `ssh` or `git` as their askpass program: hand the prompt to the running app and print its answer.
@@ -51,6 +56,7 @@ fn main() {
     // A Finder launch has no shell PATH. Both calls change the environment, so they run before any thread starts.
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
+    ide_core::process::raise_open_file_limit();
     ide_gpui::daemons::mark_process();
     let dirs = Dirs::from_env();
     let args = ide_gpui::commands::arguments(std::env::args_os().skip(1).map(PathBuf::from));

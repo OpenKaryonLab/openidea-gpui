@@ -50,7 +50,7 @@ impl CodeActionMenuState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HoverPopoverState {
     pub symbol_range: Range<usize>,
     pub hover: Hover,
@@ -85,12 +85,7 @@ impl InputBaseState<EditorMode> {
 
     /// OpenIDEA: a typed commit character accepts the selected item when the user navigated to it
     /// (web: `commitsLookup`). Returns true when the typed `(` was already inserted by the item.
-    pub(crate) fn commit_completion_on(
-        &mut self,
-        typed: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn commit_completion_on(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         const COMMIT_CHARS: [char; 7] = ['.', ',', ';', '=', ' ', ':', '('];
         let menu = &self.extras.context_menu_content.completion;
         let mut chars = typed.chars();
@@ -103,10 +98,7 @@ impl InputBaseState<EditorMode> {
         let Some(item) = menu.items.get(menu.selected).cloned() else {
             return false;
         };
-        let by_item = item
-            .commit_characters
-            .as_ref()
-            .is_some_and(|all| all.iter().any(|s| s.chars().eq([c])));
+        let by_item = item.commit_characters.as_ref().is_some_and(|all| all.iter().any(|s| s.chars().eq([c])));
         if !COMMIT_CHARS.contains(&c) && !by_item {
             return false;
         }
@@ -128,10 +120,7 @@ impl InputBaseState<EditorMode> {
         items: Vec<CompletionItem>,
         cx: &mut Context<Self>,
     ) {
-        self.extras
-            .context_menu_content
-            .completion
-            .trigger_start_offset = Some(trigger_start_offset);
+        self.extras.context_menu_content.completion.trigger_start_offset = Some(trigger_start_offset);
         self.extras.context_menu_content.completion.query = query.into();
         self.extras.context_menu_content.completion.items = items;
         self.extras.context_menu_content.completion.open =
@@ -142,34 +131,18 @@ impl InputBaseState<EditorMode> {
 
     pub fn present_code_actions(&mut self, items: Vec<CodeActionItem>, cx: &mut Context<Self>) {
         self.extras.context_menu_content.code_action.items = items;
-        self.extras.context_menu_content.code_action.open = !self
-            .extras
-            .context_menu_content
-            .code_action
-            .items
-            .is_empty();
+        self.extras.context_menu_content.code_action.open =
+            !self.extras.context_menu_content.code_action.items.is_empty();
         self.extras.context_menu_content.code_action.bump();
         cx.notify();
     }
 
-    pub fn present_hover(
-        &mut self,
-        symbol_range: Range<usize>,
-        hover: Hover,
-        cx: &mut Context<Self>,
-    ) {
-        self.extras.hover_popover = Some(HoverPopoverState {
-            symbol_range,
-            hover,
-        });
+    pub fn present_hover(&mut self, symbol_range: Range<usize>, hover: Hover, cx: &mut Context<Self>) {
+        self.extras.hover_popover = Some(HoverPopoverState { symbol_range, hover });
         cx.notify();
     }
 
-    pub fn present_diagnostic(
-        &mut self,
-        diagnostic: crate::input::DiagnosticEntry,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn present_diagnostic(&mut self, diagnostic: crate::input::DiagnosticEntry, cx: &mut Context<Self>) {
         self.diagnostic_popover = Some(Rc::new(diagnostic));
         cx.notify();
     }
@@ -233,8 +206,8 @@ impl InputBaseState<EditorMode> {
             match edit {
                 lsp_types::CompletionTextEdit::Edit(edit) => {
                     new_text.clone_from(&edit.new_text);
-                    range = self.text.position_to_offset(&edit.range.start)
-                        ..self.text.position_to_offset(&edit.range.end);
+                    range =
+                        self.text.position_to_offset(&edit.range.start)..self.text.position_to_offset(&edit.range.end);
                 }
                 lsp_types::CompletionTextEdit::InsertAndReplace(edit) => {
                     new_text.clone_from(&edit.new_text);

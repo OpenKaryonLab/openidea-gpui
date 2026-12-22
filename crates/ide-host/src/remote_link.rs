@@ -27,6 +27,7 @@ pub const SERVER_WINDOW: &str = "main";
 
 /// How long a thread that has no runtime (the UI's) waits for a command that isn't async.
 const UI_WAIT: Duration = Duration::from_secs(5);
+const STOP_WAIT: Duration = Duration::from_secs(10);
 const HELLO_WAIT: Duration = Duration::from_secs(30);
 
 type Receiver = Arc<dyn Fn(Value) + Send + Sync>;
@@ -57,11 +58,17 @@ pub struct RemoteLink {
     on_event: Box<dyn Fn(LinkEvent) + Send + Sync>,
     /// The project's folder over there, once it was opened.
     root: RwLock<Option<PathBuf>>,
+    instance: RwLock<String>,
 }
 
 impl RemoteLink {
     pub fn root(&self) -> Option<PathBuf> {
         self.root.read().clone()
+    }
+
+    /// The server of the latest connection, see [`ServerInfo::instance`]; empty when it did not say.
+    pub fn instance(&self) -> String {
+        self.instance.read().clone()
     }
 
     pub fn set_root(&self, root: PathBuf) {
@@ -83,6 +90,7 @@ impl RemoteLink {
         });
         Arc::new(Self {
             root: RwLock::default(),
+            instance: RwLock::default(),
             peer: RwLock::default(),
             generation: AtomicU64::new(0),
             channels: Mutex::default(),
@@ -124,6 +132,7 @@ impl RemoteLink {
                 return Err(IdeError::new(ide_core::error::ErrorKind::Cancelled, "Another connection was started."));
             }
             *slot = Some((generation, peer.clone()));
+            *self.instance.write() = info.instance.clone();
         }
         let link = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -141,6 +150,19 @@ impl RemoteLink {
     pub fn disconnect(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.drop_peer(None);
+    }
+
+    /// Ends the server with its terminals, runs and agents, then the connection.
+    pub async fn stop_server(&self) -> IdeResult<()> {
+        let peer = self.peer.read().as_ref().map(|(_, p)| p.clone());
+        let peer = peer.ok_or_else(|| IdeError::unavailable("The remote project is not connected."))?;
+        let asked = peer.request::<_, Value>("shutdown", Value::Null, None);
+        tokio::time::timeout(STOP_WAIT, asked)
+            .await
+            .map_err(|_| IdeError::unavailable("The remote server did not answer."))?
+            .map_err(rpc::error_from_reply)?;
+        self.disconnect();
+        Ok(())
     }
 
     pub fn connected(&self) -> bool {

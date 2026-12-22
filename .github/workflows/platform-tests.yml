@@ -101,6 +101,8 @@ jobs:
             # Ahead of the image's LLVM, whose lldb-dap crashes on Rust frames.
             echo 'C:\lldb\bin' >> "$GITHUB_PATH"
           fi
+      - uses: ./.github/actions/dotnet-tools
+        if: matrix.part != 'gpui'
       - name: Test
         env:
           TARGETS: ${{ inputs.targets }}

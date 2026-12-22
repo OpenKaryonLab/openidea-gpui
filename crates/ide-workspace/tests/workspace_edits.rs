@@ -106,6 +106,102 @@ fn edit(path: &Path, text: &str) -> FileEdit {
     }
 }
 
+/// A refactoring writes a file in place, so its other hard links see the change; undoing it
+/// must put the old text back the same way rather than replace only this path.
+#[cfg(unix)]
+#[test]
+fn undo_restores_a_hard_linked_file_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    let link = tmp.path().join("b.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    std::fs::hard_link(&file, &link).unwrap();
+    let (docs, events) = recorded_documents();
+    docs.apply_workspace_edit(&WorkspaceEdit { files: vec![edit(&file, "new")], ..Default::default() }).unwrap();
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "new\n");
+    docs.undo_workspace_edit(undo_id(&events)).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "old\n");
+}
+
+/// Undo of a path another file was moved to puts a copy back, and leaves that other file's
+/// hard links with their own text.
+#[cfg(unix)]
+#[test]
+fn undo_does_not_write_into_a_file_moved_onto_the_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [a, b, c, link] = ["a.txt", "b.txt", "c.txt", "link.txt"].map(|name| tmp.path().join(name));
+    std::fs::write(&a, "aaa\n").unwrap();
+    std::fs::write(&c, "ccc\n").unwrap();
+    std::fs::hard_link(&c, &link).unwrap();
+    let (docs, events) = recorded_documents();
+    docs.apply_workspace_edit(&WorkspaceEdit {
+        files: vec![
+            FileEdit::Rename { from: a.clone().into(), to: b.clone().into() },
+            FileEdit::Rename { from: c.clone().into(), to: a.clone().into() },
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    docs.undo_workspace_edit(undo_id(&events)).unwrap();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "aaa\n");
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "ccc\n");
+    assert!(!b.exists());
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "ccc\n");
+}
+
+/// The copy kept while a hard-linked file is written in place goes with the undo snapshot, not
+/// beside the file, so a folder that allows no new file can still be undone.
+#[cfg(unix)]
+#[test]
+fn undo_restores_a_hard_linked_file_in_a_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("a.txt");
+    let link = tmp.path().join("b.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    std::fs::hard_link(&file, &link).unwrap();
+    let (docs, events) = recorded_documents();
+    docs.apply_workspace_edit(&WorkspaceEdit { files: vec![edit(&file, "new")], ..Default::default() }).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Privileged test runners can bypass directory permissions.
+    if std::fs::File::create(dir.join("probe")).is_ok() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let undone = docs.undo_workspace_edit(undo_id(&events));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    undone.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "old\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no copy left behind");
+}
+
+/// A file with no other link is replaced on undo, as before, not truncated and written in place.
+#[cfg(unix)]
+#[test]
+fn undo_replaces_a_file_with_one_link() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let (docs, events) = recorded_documents();
+    docs.apply_workspace_edit(&WorkspaceEdit { files: vec![edit(&file, "new")], ..Default::default() }).unwrap();
+    // Held open, the edited file keeps its inode number from being reused.
+    let mut edited = std::fs::File::open(&file).unwrap();
+    docs.undo_workspace_edit(undo_id(&events)).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    assert_ne!(std::fs::metadata(&file).unwrap().ino(), edited.metadata().unwrap().ino());
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut edited, &mut text).unwrap();
+    assert_eq!(text, "new\n", "the edited file was replaced, not written");
+}
+
 #[test]
 fn later_failure_preserves_disk_and_unsaved_buffer() {
     let tmp = tempfile::tempdir().unwrap();
@@ -594,7 +690,7 @@ fn a_versioned_edit_of_a_file_the_same_edit_creates_applies() {
     let created = tmp.path().join("main_test.go");
     let docs = documents();
     // Not the system line separator, which a new file gets.
-    let mut defaults = docs.file_defaults();
+    let mut defaults = (*docs.file_defaults()).clone();
     defaults.line_ending = ide_text::LineEnding::Lf;
     docs.set_file_defaults(defaults);
     let insert = FileEdit::Edit {
@@ -678,7 +774,7 @@ fn an_unmodified_native_to_ascii_buffer_matches_its_escaped_file() {
     let path = tmp.path().join("messages_fr.properties");
     std::fs::write(&path, "greeting=Caf\\u00e9\nfarewell=Au revoir\n").unwrap();
     let docs = documents();
-    let mut defaults = docs.file_defaults();
+    let mut defaults = (*docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     docs.set_file_defaults(defaults);
     let info = docs.open(&path).unwrap();
@@ -920,7 +1016,7 @@ fn an_overwritten_open_file_keeps_the_editorconfig_charset() {
     let path = tmp.path().join("A.java");
     std::fs::write(&path, "class A {}\n").unwrap();
     let docs = documents();
-    let mut defaults = docs.file_defaults();
+    let mut defaults = (*docs.file_defaults()).clone();
     defaults.project_fallback = "iso-8859-15".into();
     docs.set_file_defaults(defaults);
     let doc = docs.open(&path).unwrap();

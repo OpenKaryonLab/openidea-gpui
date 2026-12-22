@@ -262,6 +262,19 @@ fn marks_of(label: &str, chars: &[u32]) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// The characters of `label` that the UTF-16 units `units` fall on.
+fn unit_marks(label: &str, units: &[u32]) -> Vec<Range<usize>> {
+    let mut unit = 0;
+    label
+        .char_indices()
+        .filter_map(|(at, c)| {
+            let hit = units.contains(&unit);
+            unit += c.len_utf16() as u32;
+            hit.then(|| at..at + c.len_utf8())
+        })
+        .collect()
+}
+
 fn is_type(kind: SymbolKind) -> bool {
     use SymbolKind::*;
     matches!(kind, Class | Interface | Trait | Struct | Enum | TypeAlias)
@@ -927,7 +940,7 @@ impl Everywhere {
                                 .into_iter()
                                 .filter(|m| (sec == Sec::Classes || !is_type(m.kind)) && !off_kinds.contains(&m.kind))
                                 .map(|m| Entry {
-                                    marks: marks_of(&m.name, &m.indices),
+                                    marks: unit_marks(&m.name, &m.indices),
                                     icon: crate::deco_ui::symbol_icon(m.kind),
                                     detail: format!("{} {}", m.container.unwrap_or_default(), m.rel_path)
                                         .trim()
@@ -1111,10 +1124,10 @@ fn action_entry(title: &str, name: &'static str, marks: Vec<Range<usize>>) -> En
 fn file_entry(path: PathBuf, rel: String, indices: &[u32], root: &std::path::Path) -> Entry {
     let rel = if rel.is_empty() { path.strip_prefix(root).unwrap_or(&path).display().to_string() } else { rel };
     let label = path.file_name().map_or_else(|| rel.clone(), |n| n.to_string_lossy().into_owned());
-    let skip = rel.chars().count() - label.chars().count();
+    let skip = rel.encode_utf16().count() - label.encode_utf16().count();
     let in_name: Vec<u32> = indices.iter().filter(|&&i| i as usize >= skip).map(|&i| i - skip as u32).collect();
     Entry {
-        marks: marks_of(&label, &in_name),
+        marks: unit_marks(&label, &in_name),
         icon: crate::icons::file_icon_name(&label),
         label,
         detail: rel,
@@ -1359,7 +1372,7 @@ impl Render for Everywhere {
 
 #[cfg(test)]
 mod tests {
-    use super::{DoubleShift, Tab, match_text, split_command};
+    use super::{DoubleShift, Entry, Tab, file_entry, match_text, split_command, unit_marks};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1415,5 +1428,15 @@ mod tests {
         assert!(!d.modifiers(false, false, at(50)));
         d.key("shift");
         assert!(d.modifiers(true, false, at(100)));
+    }
+
+    #[test]
+    fn match_highlights_count_utf16_units() {
+        let marked = |e: &Entry| e.marks.iter().map(|r| &e.label[r.clone()]).collect::<String>();
+        let root = std::path::Path::new("/p");
+        let entry = |rel: &str, units: &[u32]| file_entry(root.join(rel), rel.into(), units, root);
+        assert_eq!(marked(&entry("🚀docs/readme.md", &[7, 8, 9])), "rea");
+        assert_eq!(marked(&entry("notes/𠮷野.md", &[6, 7, 8])), "𠮷野");
+        assert_eq!(unit_marks("𠮷Order", &[2, 3]), [4..5, 5..6]);
     }
 }

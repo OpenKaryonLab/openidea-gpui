@@ -18,11 +18,7 @@ pub struct InlineToken {
 impl InlineToken {
     pub fn new(id: impl Into<SharedString>, text: impl Into<SharedString>) -> Self {
         let text = text.into();
-        Self {
-            id: id.into(),
-            label: text.clone(),
-            text,
-        }
+        Self { id: id.into(), label: text.clone(), text }
     }
     pub fn with_label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = label.into();
@@ -40,11 +36,9 @@ impl InlineToken {
 
     fn validate(&self) -> Result<(), InlineTokenError> {
         if self.id.trim().is_empty()
-            || [&self.text, &self.label].iter().any(|s| {
-                s.is_empty()
-                    || s.chars()
-                        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-            })
+            || [&self.text, &self.label]
+                .iter()
+                .any(|s| s.is_empty() || s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
         {
             return Err(InlineTokenError::InvalidToken);
         }
@@ -67,16 +61,8 @@ impl InlineTokenSpan {
     }
     fn shifted(&self, delta: isize) -> Self {
         Self {
-            range: self
-                .range
-                .start
-                .checked_add_signed(delta)
-                .expect("valid token start")
-                ..self
-                    .range
-                    .end
-                    .checked_add_signed(delta)
-                    .expect("valid token end"),
+            range: self.range.start.checked_add_signed(delta).expect("valid token start")
+                ..self.range.end.checked_add_signed(delta).expect("valid token end"),
             token: self.token.clone(),
         }
     }
@@ -93,19 +79,12 @@ pub struct InputContent {
 }
 impl InputContent {
     pub fn new(text: impl Into<SharedString>) -> Self {
-        Self {
-            text: text.into(),
-            tokens: vec![],
-        }
+        Self { text: text.into(), tokens: vec![] }
     }
     /// Attach a token to a half-open UTF-8 byte range of the text. The range
     /// must be nonempty, sit on grapheme boundaries, contain exactly the
     /// token's text and not overlap another token.
-    pub fn with_token(
-        mut self,
-        range: Range<usize>,
-        token: InlineToken,
-    ) -> Result<Self, InlineTokenError> {
+    pub fn with_token(mut self, range: Range<usize>, token: InlineToken) -> Result<Self, InlineTokenError> {
         token.validate()?;
         validate_range(&self.text, &range)?;
         if range.is_empty() {
@@ -114,14 +93,8 @@ impl InputContent {
         if &self.text[range.clone()] != token.text.as_ref() {
             return Err(InlineTokenError::TextMismatch);
         }
-        let ix = self
-            .tokens
-            .partition_point(|span| span.range.end <= range.start);
-        if self
-            .tokens
-            .get(ix)
-            .is_some_and(|span| span.range.start < range.end)
-        {
+        let ix = self.tokens.partition_point(|span| span.range.end <= range.start);
+        if self.tokens.get(ix).is_some_and(|span| span.range.start < range.end) {
             return Err(InlineTokenError::OverlappingTokens);
         }
         self.tokens.insert(ix, InlineTokenSpan { range, token });
@@ -180,9 +153,7 @@ impl std::fmt::Display for InlineTokenError {
         f.write_str(match self {
             Self::InvalidRange => "token range is outside the document or empty",
             Self::InvalidBoundary => "token range splits a Unicode grapheme",
-            Self::InvalidToken => {
-                "token requires a nonempty ID, text and label without control characters"
-            }
+            Self::InvalidToken => "token requires a nonempty ID, text and label without control characters",
             Self::OverlappingTokens => "token ranges overlap",
             Self::TextMismatch => "token text does not match its range or input normalization",
             Self::UnsupportedMode => "tokens are not supported by this input mode",
@@ -197,8 +168,7 @@ fn validate_range(text: &str, range: &Range<usize>) -> Result<(), InlineTokenErr
     if range.start > range.end || range.end > text.len() {
         return Err(InlineTokenError::InvalidRange);
     }
-    let boundary =
-        |offset| offset == text.len() || text.grapheme_indices(true).any(|(ix, _)| ix == offset);
+    let boundary = |offset| offset == text.len() || text.grapheme_indices(true).any(|(ix, _)| ix == offset);
     if !boundary(range.start) || !boundary(range.end) {
         return Err(InlineTokenError::InvalidBoundary);
     }
@@ -240,35 +210,24 @@ impl InlineTokenStore {
                 true
             }
         });
-        self.spans
-            .extend(inserted.iter().map(|s| s.shifted(range.start as isize)));
+        self.spans.extend(inserted.iter().map(|s| s.shifted(range.start as isize)));
         if !inserted.is_empty() {
             self.spans.sort_by_key(|s| s.range.start);
         }
-        (!removed.is_empty() || !inserted.is_empty()).then(|| {
-            Box::new(TokenDelta {
-                removed,
-                inserted: inserted.to_vec(),
-            })
-        })
+        (!removed.is_empty() || !inserted.is_empty())
+            .then(|| Box::new(TokenDelta { removed, inserted: inserted.to_vec() }))
     }
 }
 
 impl<M: InputModeKind> InputBaseState<M> {
     pub(super) fn token_spans(&self) -> &[InlineTokenSpan] {
-        self.inline_tokens
-            .as_ref()
-            .map_or(&[], |store| &store.spans)
+        self.inline_tokens.as_ref().map_or(&[], |store| &store.spans)
     }
     pub(super) fn token_boundary(&self, offset: usize, bias: sum_tree::Bias) -> usize {
         let spans = self.token_spans();
         let ix = spans.partition_point(|s| s.range.end <= offset);
         if let Some(span) = spans.get(ix).filter(|s| s.range.start < offset) {
-            if bias == sum_tree::Bias::Left {
-                span.range.start
-            } else {
-                span.range.end
-            }
+            if bias == sum_tree::Bias::Left { span.range.start } else { span.range.end }
         } else {
             offset
         }
@@ -285,24 +244,15 @@ impl<M: InputModeKind> InputBaseState<M> {
                 ..self.token_boundary(range.end, sum_tree::Bias::Right)
         }
     }
-    pub(super) fn edit_tokens(
-        &mut self,
-        range: &Range<usize>,
-        new_len: usize,
-    ) -> Option<Box<TokenDelta>> {
+    pub(super) fn edit_tokens(&mut self, range: &Range<usize>, new_len: usize) -> Option<Box<TokenDelta>> {
         if self.replaying_history {
             return None;
         }
-        let inserted = self.pending_token.take().map(|token| InlineTokenSpan {
-            range: 0..new_len,
-            token,
-        });
+        let inserted = self.pending_token.take().map(|token| InlineTokenSpan { range: 0..new_len, token });
         if inserted.is_some() && self.inline_tokens.is_none() {
             self.inline_tokens = Some(Box::default());
         }
-        self.inline_tokens
-            .as_mut()?
-            .replace(range, new_len, inserted.as_slice())
+        self.inline_tokens.as_mut()?.replace(range, new_len, inserted.as_slice())
     }
     pub(super) fn replay_tokens(
         &mut self,
@@ -311,15 +261,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         delta: Option<&TokenDelta>,
         undo: bool,
     ) {
-        let inserted = delta
-            .map(|d| {
-                if undo {
-                    &d.removed[..]
-                } else {
-                    &d.inserted[..]
-                }
-            })
-            .unwrap_or_default();
+        let inserted = delta.map(|d| if undo { &d.removed[..] } else { &d.inserted[..] }).unwrap_or_default();
         if !inserted.is_empty() && self.inline_tokens.is_none() {
             self.inline_tokens = Some(Box::default());
         }
@@ -357,11 +299,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.is_valid_input(&next, cx) {
             return Err(InlineTokenError::ValidationRejected);
         }
-        if self
-            .token_spans()
-            .iter()
-            .any(|s| s.range == range && s.token == token)
-        {
+        if self.token_spans().iter().any(|s| s.range == range && s.token == token) {
             return Ok(());
         }
         let new_text = token.text.clone();
@@ -370,9 +308,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
         let range_utf16 = self.range_to_utf16(&range);
         self.validated_token_edit = true;
-        self.with_edits_allowed(|state| {
-            state.replace_text_in_range(Some(range_utf16), &new_text, window, cx)
-        });
+        self.with_edits_allowed(|state| state.replace_text_in_range(Some(range_utf16), &new_text, window, cx));
         self.validated_token_edit = false;
         self.pending_token = None;
         Ok(())
@@ -384,11 +320,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub(super) fn install_tokens(&mut self, content: InputContent) {
         let supported = !M::CODE_EDITOR && self.mask_pattern.is_none();
         let text_kept = self.text == content.text.as_ref();
-        self.inline_tokens = (supported && text_kept && !content.tokens.is_empty()).then(|| {
-            Box::new(InlineTokenStore {
-                spans: content.tokens,
-            })
-        });
+        self.inline_tokens = (supported && text_kept && !content.tokens.is_empty())
+            .then(|| Box::new(InlineTokenStore { spans: content.tokens }));
     }
 }
 
@@ -438,37 +371,22 @@ macro_rules! token_api {
                 if self.text != content.text.as_ref() {
                     return Err(InlineTokenError::TextMismatch);
                 }
-                let cuts = |at: usize| {
-                    content
-                        .tokens
-                        .iter()
-                        .any(|span| span.range.start < at && at < span.range.end)
-                };
-                if self
-                    .selections
-                    .iter()
-                    .any(|selection| cuts(selection.start) || cuts(selection.end))
-                {
+                let cuts = |at: usize| content.tokens.iter().any(|span| span.range.start < at && at < span.range.end);
+                if self.selections.iter().any(|selection| cuts(selection.start) || cuts(selection.end)) {
                     return Err(InlineTokenError::SplitsSelection);
                 }
                 if self.token_spans() == content.tokens.as_slice() {
                     return Ok(());
                 }
                 self.document_revision = self.document_revision.wrapping_add(1);
-                self.inline_tokens = (!content.tokens.is_empty()).then(|| {
-                    Box::new(InlineTokenStore {
-                        spans: content.tokens,
-                    })
-                });
+                self.inline_tokens =
+                    (!content.tokens.is_empty()).then(|| Box::new(InlineTokenStore { spans: content.tokens }));
                 cx.notify();
                 Ok(())
             }
             /// The text with its tokens, as `set_value` accepts it.
             pub fn content(&self) -> InputContent {
-                InputContent {
-                    text: self.value(),
-                    tokens: self.token_spans().to_vec(),
-                }
+                InputContent { text: self.value(), tokens: self.token_spans().to_vec() }
             }
         }
     };

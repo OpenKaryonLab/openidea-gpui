@@ -3,6 +3,7 @@
 
 use super::{CommitAnswer, CommitRequest, CommitSelection, PluginContextKey, PluginEvent, PluginEventSink};
 use ide_core::ipc_path::to_ipc;
+use ide_core::real_path::strip_real_prefix;
 use ide_core::{CancellationToken, TextEdit};
 use ide_extension::Capability;
 use ide_extension::Package;
@@ -654,6 +655,269 @@ fn take_text(buf: &mut Vec<u8>, max: usize, eof: bool) -> String {
     }
     buf.drain(..consumed);
     out
+}
+
+/// How long captured pipes are drained after the direct child exits. A descendant
+/// may keep stdout or stderr open past that exit.
+const PIPE_DRAIN: Duration = Duration::from_secs(1);
+const PIPE_POLL: Duration = Duration::from_millis(20);
+const READER_STOP: Duration = Duration::from_millis(250);
+
+struct CapturedPipe {
+    bytes: Mutex<Vec<u8>>,
+    overflow: AtomicBool,
+    eof: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl CapturedPipe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bytes: Mutex::new(Vec::new()),
+            overflow: AtomicBool::new(false),
+            eof: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        })
+    }
+
+    fn push(&self, chunk: &[u8], max_output: usize) {
+        if self.overflow.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut bytes = self.bytes.lock();
+        if bytes.len() >= max_output {
+            self.overflow.store(true, Ordering::Relaxed);
+            return;
+        }
+        let room = max_output - bytes.len();
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            self.overflow.store(true, Ordering::Relaxed);
+        } else {
+            bytes.extend_from_slice(chunk);
+        }
+    }
+
+    fn snapshot(&self, max_output: usize) -> (String, bool, bool) {
+        let bytes = self.bytes.lock();
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let mut end = text.len().min(max_output);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        (text, self.overflow.load(Ordering::Relaxed), self.eof.load(Ordering::Acquire))
+    }
+}
+
+fn spawn_capture_thread<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_output: usize,
+    stop: Arc<AtomicBool>,
+    captured: Arc<CapturedPipe>,
+    read: impl FnOnce(&mut R, usize, &AtomicBool, &CapturedPipe) -> std::io::Result<()> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let _ = read(&mut pipe, max_output, &stop, &captured);
+        } else {
+            captured.eof.store(true, Ordering::Release);
+        }
+        captured.finished.store(true, Ordering::Release);
+    })
+}
+
+#[cfg(unix)]
+fn spawn_capture<R: Read + std::os::fd::AsFd + Send + 'static>(
+    pipe: Option<R>,
+    max_output: usize,
+    stop: Arc<AtomicBool>,
+    captured: Arc<CapturedPipe>,
+) -> std::thread::JoinHandle<()> {
+    spawn_capture_thread(pipe, max_output, stop, captured, read_captured_pipe)
+}
+
+#[cfg(windows)]
+fn spawn_capture<R: Read + std::os::windows::io::AsRawHandle + Send + 'static>(
+    pipe: Option<R>,
+    max_output: usize,
+    stop: Arc<AtomicBool>,
+    captured: Arc<CapturedPipe>,
+) -> std::thread::JoinHandle<()> {
+    spawn_capture_thread(pipe, max_output, stop, captured, read_captured_pipe)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn spawn_capture<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_output: usize,
+    stop: Arc<AtomicBool>,
+    captured: Arc<CapturedPipe>,
+) -> std::thread::JoinHandle<()> {
+    spawn_capture_thread(pipe, max_output, stop, captured, read_captured_pipe)
+}
+
+#[cfg(unix)]
+fn read_captured_pipe(
+    pipe: &mut (impl Read + std::os::fd::AsFd),
+    max_output: usize,
+    stop: &AtomicBool,
+    captured: &CapturedPipe,
+) -> std::io::Result<()> {
+    set_pipe_nonblocking(pipe)?;
+    read_captured_pipe_loop(pipe, max_output, stop, captured, pipe_ready)
+}
+
+#[cfg(windows)]
+fn read_captured_pipe(
+    pipe: &mut (impl Read + std::os::windows::io::AsRawHandle),
+    max_output: usize,
+    stop: &AtomicBool,
+    captured: &CapturedPipe,
+) -> std::io::Result<()> {
+    read_captured_pipe_loop(pipe, max_output, stop, captured, pipe_ready)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_captured_pipe(
+    pipe: &mut impl Read,
+    max_output: usize,
+    stop: &AtomicBool,
+    captured: &CapturedPipe,
+) -> std::io::Result<()> {
+    read_captured_pipe_loop(pipe, max_output, stop, captured, pipe_ready)
+}
+
+fn read_captured_pipe_loop<R: Read>(
+    pipe: &mut R,
+    max_output: usize,
+    stop: &AtomicBool,
+    captured: &CapturedPipe,
+    mut ready: impl FnMut(&R) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 8 << 10];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !ready(pipe)? {
+            continue;
+        }
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                captured.eof.store(true, Ordering::Release);
+                return Ok(());
+            }
+            Ok(n) => captured.push(&buf[..n], max_output),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_pipe_nonblocking(pipe: &impl std::os::fd::AsFd) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(pipe).map_err(std::io::Error::from)?;
+    rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK).map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn pipe_ready(pipe: &impl std::os::fd::AsFd) -> std::io::Result<bool> {
+    let wait = rustix::event::Timespec { tv_sec: 0, tv_nsec: PIPE_POLL.subsec_nanos() as _ };
+    let mut fds = [rustix::event::PollFd::new(pipe, rustix::event::PollFlags::IN)];
+    match rustix::event::poll(&mut fds, Some(&wait)) {
+        Ok(0) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn pipe_ready(pipe: &impl std::os::windows::io::AsRawHandle) -> std::io::Result<bool> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            handle: *mut std::ffi::c_void,
+            buffer: *mut std::ffi::c_void,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            total_avail: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+    }
+    let mut avail = 0u32;
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle().cast(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(109) {
+            return Ok(true);
+        }
+        return Err(err);
+    }
+    if avail == 0 {
+        std::thread::sleep(PIPE_POLL);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pipe_ready(_pipe: &impl Read) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+fn drain_captured_pipes(
+    stdout: &CapturedPipe,
+    stderr: &CapturedPipe,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<(), HostError> {
+    let drain_until = deadline.min(Instant::now() + PIPE_DRAIN);
+    loop {
+        if stdout.finished.load(Ordering::Acquire) && stderr.finished.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        if Instant::now() >= drain_until || Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop_readers(
+    stop: &AtomicBool,
+    stdout: &CapturedPipe,
+    stderr: &CapturedPipe,
+    stdout_thread: std::thread::JoinHandle<()>,
+    stderr_thread: std::thread::JoinHandle<()>,
+) {
+    stop.store(true, Ordering::Release);
+    let until = Instant::now() + READER_STOP;
+    while Instant::now() < until
+        && !(stdout.finished.load(Ordering::Acquire) && stderr.finished.load(Ordering::Acquire))
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if stdout.finished.load(Ordering::Acquire) {
+        let _ = stdout_thread.join();
+    }
+    if stderr.finished.load(Ordering::Acquire) {
+        let _ = stderr_thread.join();
+    }
 }
 
 /// Ends descendants before reaping an exited leader, while its process id is
@@ -1493,10 +1757,21 @@ impl PluginApi {
     }
 
     fn require_process_trust(&self, root: Option<&Path>) -> Result<(), HostError> {
-        if let Some(root) = root
-            && !self.shared.workspace().is_some_and(|workspace| workspace.trusted(root))
-        {
-            return Err(HostError::Denied("project is not trusted for process execution".into()));
+        match root {
+            Some(root) => {
+                if !self.shared.workspace().is_some_and(|workspace| workspace.trusted(root)) {
+                    return Err(HostError::Denied("project is not trusted for process execution".into()));
+                }
+            }
+            None => {
+                if self
+                    .shared
+                    .workspace()
+                    .is_some_and(|workspace| workspace.projects().iter().any(|p| !workspace.trusted(p)))
+                {
+                    return Err(HostError::Denied("project is not trusted for process execution".into()));
+                }
+            }
         }
         Ok(())
     }
@@ -3144,10 +3419,7 @@ impl HostApi for PluginApi {
     }
 
     fn vcs_remotes(&self, root: &Path) -> Result<Vec<(String, String)>, HostError> {
-        if self.shared.workspace().is_some_and(|w| !w.git_enabled(root)) {
-            return Ok(Vec::new());
-        }
-        let Some(repo) = ide_vcs::Repo::discover(root).map_err(failed)? else { return Ok(Vec::new()) };
+        let Some(repo) = self.repo(root)? else { return Ok(Vec::new()) };
         plugin_remotes(&repo)
     }
 
@@ -3756,37 +4028,24 @@ impl HostApi for PluginApi {
                 let _ = pipe.write_all(input.as_bytes());
             });
         }
-        let read = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut out = Vec::new();
-                let mut overflow = false;
-                if let Some(p) = pipe {
-                    let mut p = p;
-                    let _ = p.by_ref().take((max_output + 1) as u64).read_to_end(&mut out);
-                    if out.len() > max_output {
-                        overflow = true;
-                        out.truncate(max_output);
-                    }
-                    let _ = std::io::copy(&mut p, &mut std::io::sink());
-                }
-                let mut text = String::from_utf8_lossy(&out).into_owned();
-                let mut end = text.len().min(max_output);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-                (text, overflow)
-            })
-        };
-        let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-        let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stdout_cap = CapturedPipe::new();
+        let stderr_cap = CapturedPipe::new();
+        let stdout_thread = spawn_capture(child.stdout.take(), max_output, stop.clone(), stdout_cap.clone());
+        let stderr_thread = spawn_capture(child.stderr.take(), max_output, stop.clone(), stderr_cap.clone());
         let deadline = Instant::now() + timeout;
         let status = loop {
-            if let Some(status) = try_wait_process(&mut child).map_err(|e| HostError::Failed(e.to_string()))? {
-                break status;
+            match try_wait_process(&mut child) {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => {
+                    stop_readers(&stop, &stdout_cap, &stderr_cap, stdout_thread, stderr_thread);
+                    return Err(HostError::Failed(e.to_string()));
+                }
             }
             if cancel.is_cancelled() || Instant::now() >= deadline {
                 ide_core::process::kill_tree(&mut child);
+                stop_readers(&stop, &stdout_cap, &stderr_cap, stdout_thread, stderr_thread);
                 return Err(if cancel.is_cancelled() {
                     HostError::Cancelled
                 } else {
@@ -3795,8 +4054,13 @@ impl HostApi for PluginApi {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let (stdout, stdout_overflow) = stdout.join().unwrap_or_default();
-        let (stderr, stderr_overflow) = stderr.join().unwrap_or_default();
+        if let Err(err) = drain_captured_pipes(&stdout_cap, &stderr_cap, cancel, deadline) {
+            stop_readers(&stop, &stdout_cap, &stderr_cap, stdout_thread, stderr_thread);
+            return Err(err);
+        }
+        stop_readers(&stop, &stdout_cap, &stderr_cap, stdout_thread, stderr_thread);
+        let (stdout, stdout_overflow, stdout_eof) = stdout_cap.snapshot(max_output);
+        let (stderr, stderr_overflow, stderr_eof) = stderr_cap.snapshot(max_output);
         if options.is_some() {
             // run_captured fails explicitly if either stdout or stderr exceeds the configured limit.
             if stdout_overflow || stderr_overflow {
@@ -3814,6 +4078,9 @@ impl HostApi for PluginApi {
                     "process {stream} exceeded limit"
                 );
                 return Err(HostError::Failed(format!("{} {stream} exceeded {} MiB limit", cmd.program, limit_mib)));
+            }
+            if !stdout_eof || !stderr_eof {
+                return Err(HostError::Failed(format!("{} output was not fully captured", cmd.program)));
             }
         } else if stdout_overflow {
             // Documented legacy behavior for run / run-command: stdout overflow fails, but
@@ -4321,6 +4588,13 @@ impl HostApi for PluginApi {
             Err(e) => return Err(not_writable(real, e)),
         };
         let private = self.plugin_dir().is_ok_and(|dir| real.starts_with(dir));
+        if !private
+            && let Some(workspace) = self.shared.workspace()
+            && let Some(root) = self.project_of(real)
+            && !workspace.trusted(&root)
+        {
+            return Err(HostError::Denied("project is not trusted for file writes".into()));
+        }
         check_write_path(real)?;
         if private {
             let bytes = ide_vfs::encode(text, &encoding, has_bom).map_err(|e| not_writable(real, e))?;
@@ -4333,11 +4607,18 @@ impl HostApi for PluginApi {
     fn write_bytes_file(&self, real: &Path, bytes: &[u8]) -> Result<(), HostError> {
         check_unsaved(self.shared.workspace(), real)?;
         let private = self.plugin_dir().is_ok_and(|dir| real.starts_with(dir));
+        if !private
+            && let Some(workspace) = self.shared.workspace()
+            && let Some(root) = self.project_of(real)
+            && !workspace.trusted(&root)
+        {
+            return Err(HostError::Denied("project is not trusted for file writes".into()));
+        }
         check_write_path(real)?;
         if private {
             ide_vfs::write_atomic_private(real, bytes).map(drop).map_err(|e| not_writable(real, e))
         } else {
-            ide_vfs::write_atomic(real, bytes).map(drop).map_err(|e| not_writable(real, e))
+            ide_vfs::save_file(real, bytes).map(drop).map_err(|e| not_writable(real, e))
         }
     }
 }
@@ -4345,8 +4626,11 @@ impl HostApi for PluginApi {
 /// Approved write paths are already resolved. Refuse substitutions since approval.
 fn check_write_path(path: &Path) -> Result<(), HostError> {
     let parent = path.parent().ok_or_else(|| HostError::Invalid("no directory to put it in".into()))?;
-    let checked = ide_plugin::resolve_writable_in_root(parent, &to_ipc(path)).map_err(HostError::Invalid)?;
-    if checked != path {
+    // IPC slash conversion breaks Windows verbatim paths. Creating the parent after approval
+    // can also make canonicalization add a verbatim prefix. Every other component must match.
+    let native = path.to_str().ok_or_else(|| HostError::Invalid("invalid UTF-8 in write path".into()))?;
+    let checked = ide_plugin::resolve_writable_in_root(parent, native).map_err(HostError::Invalid)?;
+    if strip_real_prefix(&checked, path) != Some(Path::new("")) {
         return Err(HostError::Invalid(format!("{}: file path changed before writing", path.display())));
     }
     Ok(())
@@ -4424,7 +4708,8 @@ fn valid_range(document: &ide_text::Document, range: ide_core::Range) -> bool {
 impl PluginApi {
     /// The repository of `root`, which may execute only when `root` is a trusted project.
     /// Status needs it there: a restricted repository is read without its config, so it knows
-    /// no upstream. The other reads use [`Self::read_repo`] and never execute.
+    /// no upstream. Remotes run `git remote -v`, so they use the project's git too. The other
+    /// reads use [`Self::read_repo`] and never execute.
     fn repo(&self, root: &Path) -> Result<Option<ide_vcs::Repo>, HostError> {
         if self.shared.workspace().is_some_and(|w| !w.git_enabled(root)) {
             return Ok(None);

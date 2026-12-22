@@ -184,9 +184,16 @@ async fn a_working_copy_through_the_shared_commands() {
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("a.txt".into(), ChangeKind::Untracked)]);
     vcs::vcs_stage(&host, "main", vec![a.clone()]).await.unwrap();
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("a.txt".into(), ChangeKind::Added)]);
-    let rev = vcs::vcs_commit(&host, "main", None, "add a 中文".into(), commit_options(std::slice::from_ref(&a)))
-        .await
-        .unwrap();
+    let rev = vcs::vcs_commit(
+        &host,
+        "main",
+        None,
+        "add a 中文".into(),
+        commit_options(std::slice::from_ref(&a)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
     assert_eq!(rev, "2");
     let log = vcs::vcs_log(&host, "main", None, LogQuery { limit: 10, ..Default::default() }).await.unwrap();
     assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["add a 中文", "layout"]);
@@ -235,7 +242,16 @@ async fn a_working_copy_through_the_shared_commands() {
     std::fs::write(&a, "merged\n").unwrap();
     vcs::vcs_stage(&host, "main", vec![a.clone()]).await.unwrap();
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("a.txt".into(), ChangeKind::Modified)]);
-    vcs::vcs_commit(&host, "main", None, "merged".into(), commit_options(std::slice::from_ref(&a))).await.unwrap();
+    vcs::vcs_commit(
+        &host,
+        "main",
+        None,
+        "merged".into(),
+        commit_options(std::slice::from_ref(&a)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
 
     // VCS › Subversion: properties, locks, repository info, cleanup.
     svn::svn_set_property(&host, "main", a.clone(), "review".into(), Some("yes".into())).await.unwrap();
@@ -267,8 +283,16 @@ async fn an_image_at_a_revision() {
     let png = root.join("pic.png");
     std::fs::write(&png, b"\x89PNG first").unwrap();
     vcs::vcs_stage(&host, "main", vec![png.clone()]).await.unwrap();
-    let rev =
-        vcs::vcs_commit(&host, "main", None, "pic".into(), commit_options(std::slice::from_ref(&png))).await.unwrap();
+    let rev = vcs::vcs_commit(
+        &host,
+        "main",
+        None,
+        "pic".into(),
+        commit_options(std::slice::from_ref(&png)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
     std::fs::write(&png, b"\x89PNG second").unwrap();
     let image = vcs::vcs_image_at(&host, "main", png.clone(), rev).await.unwrap().unwrap();
     assert_eq!(image, format!("data:image/png;base64,{}", ide_vfs::base64(b"\x89PNG first")));
@@ -456,9 +480,16 @@ async fn svn_changelists_through_the_backend_changelist_commands() {
 
     // A commit drops the committed file's list.
     fx.svn(&root, &["changelist", "-q", "ui", "a.txt"]);
-    vcs::vcs_commit(&host, "main", Some(root.clone()), "a".into(), commit_options(std::slice::from_ref(&a)))
-        .await
-        .unwrap();
+    vcs::vcs_commit(
+        &host,
+        "main",
+        Some(root.clone()),
+        "a".into(),
+        commit_options(std::slice::from_ref(&a)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
     assert!(lists().await.is_empty());
 }
 
@@ -740,6 +771,34 @@ async fn a_working_copy_inside_a_git_project() {
     assert_eq!(project.backends()[0].root(), root.join("parts"));
 }
 
+/// Importing a module checked out elsewhere: its working copy is known at once, without a build
+/// sync or reopening the project, and forgotten when the module is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imported_module_is_a_root_of_its_own_at_once() {
+    use ide_workspace::settings::SettingsScope;
+    let Some(fx) = fixture() else { return };
+    let (wc, module) = (fx.checkout("wc"), fx.checkout("module"));
+    let (host, project) = open(&fx.base, &wc).await;
+    for p in [&wc, &module] {
+        std::fs::write(p.join("pom.xml"), "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>").unwrap();
+    }
+    let known = || project.backends().iter().any(|b| b.root() == module);
+    assert!(!known());
+    for (key, value) in [
+        ("projectStructure.contentRoots", module.clone()),
+        ("languages.java.maven.linkedProjects", module.join("pom.xml")),
+    ] {
+        let set = |list: &[PathBuf]| {
+            let value = serde_json::to_string(list).unwrap();
+            ide_host::ops::project::set_settings(&host, "main", SettingsScope::Project, key, &value).unwrap();
+        };
+        set(&[value]);
+        until(&format!("{key}: the module's working copy"), known).await;
+        set(&[]);
+        until(&format!("{key}: no working copy of the removed module"), || !known()).await;
+    }
+}
+
 /// Review #3 Medium-10: a Git project in an unversioned folder of a checkout is the Git
 /// repository's alone; the whole checkout was a root of it too, its files the project's changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -799,22 +858,11 @@ async fn undo_of_a_delete_takes_the_deletion_back() {
     fx.svn(&root, &["add", "-q", "notes.txt", "docs"]);
     fx.svn(&root, &["commit", "-q", "-m", "notes"]);
     std::fs::write(&file, "edited before the delete\n").unwrap();
-    let (host, project) = open(&fx.base, &root).await;
+    let (host, _project) = open(&fx.base, &root).await;
 
-    // What Delete does (`delete_recorded`: the same paths, history, removal and backend hook),
-    // without the system Trash `fs_delete_with_undo` moves things to.
-    let delete = |path: &Path| {
-        let paths = ide_workspace::file_ops::deletion_paths(path).unwrap();
-        let undo = project.history.capture_deletion_undo(&paths, 1 << 20);
-        if path.is_dir() {
-            std::fs::remove_dir_all(path).unwrap()
-        } else {
-            std::fs::remove_file(path).unwrap()
-        }
-        project.with_backend_of(path, |b| b.files_deleted(&paths)).unwrap();
-        undo
-    };
-    let undo = delete(&file);
+    // Delete Permanently: the same paths, history, removal and backend hook, without the system Trash.
+    let delete = |path: PathBuf| ide_host::ops::fs::fs_delete_with_undo(&host, "main", path, Some(true));
+    let undo = delete(file.clone()).await.unwrap();
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("notes.txt".into(), ChangeKind::Deleted)]);
     ide_host::ops::fs::fs_undo_delete(&host, "main", undo).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited before the delete\n");
@@ -822,7 +870,7 @@ async fn undo_of_a_delete_takes_the_deletion_back() {
     assert!(fx.svn(&root, &["status", "notes.txt"]).starts_with('M'), "no longer scheduled for deletion");
 
     // A folder: every file in it comes back, none scheduled for deletion.
-    let undo = delete(&root.join("docs"));
+    let undo = delete(root.join("docs")).await.unwrap();
     assert!(fx.svn(&root, &["status", "docs"]).lines().all(|l| l.starts_with('D')));
     ide_host::ops::fs::fs_undo_delete(&host, "main", undo).await.unwrap();
     assert_eq!(std::fs::read_to_string(root.join("docs/b.txt")).unwrap(), "b\n");
@@ -836,7 +884,7 @@ async fn undo_of_a_delete_takes_the_deletion_back() {
     fx.svn(&root, &["move", "-q", "docs/a.txt", "moved.txt"]);
     let before = kinds(&vcs::vcs_status(&host, "main").await.unwrap());
     for path in [added.clone(), root.join("moved.txt")] {
-        let undo = delete(&path);
+        let undo = delete(path.clone()).await.unwrap();
         ide_host::ops::fs::fs_undo_delete(&host, "main", undo).await.unwrap();
         assert!(path.is_file());
     }
@@ -1062,7 +1110,9 @@ async fn a_working_copy_through_the_server_protocol() {
     assert_eq!(status[0]["unstaged"], "untracked");
     let options = json!({ "amend": false, "signOff": false, "author": null, "runHooks": true, "stage": [notes] });
     let revision =
-        invoke("vcs_commit", json!({ "repo": null, "message": "Add notes", "options": options })).await.unwrap();
+        invoke("vcs_commit", json!({ "repo": null, "message": "Add notes", "options": options, "request": 1 }))
+            .await
+            .unwrap();
     assert_eq!(revision, "2");
     assert_eq!(invoke("vcs_status", json!({})).await.unwrap(), json!([]));
     let query = json!({ "branch": null, "path": null, "author": null, "text": null, "skip": 0, "limit": 10 });

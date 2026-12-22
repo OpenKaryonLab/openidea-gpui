@@ -93,7 +93,6 @@ pub mod cmd {
     pub const SHOW_HIDDEN: usize = 27;
     pub const SHOW_EXCLUDED: usize = 28;
     pub const SINGLE_CLICK_OPEN: usize = 29;
-    pub const AUTOSCROLL_TO_SOURCE: usize = 30;
     pub const SHOW_ROOT_PATHS: usize = 31;
     pub const FILE_DETAILS: usize = 32;
     pub const REFORMAT: usize = 33;
@@ -134,6 +133,7 @@ pub mod cmd {
     pub const SYNC_REQUIREMENTS: usize = 63;
     pub const INSTALL_DEPENDENCIES: usize = 80;
     pub const ADD_MAVEN: usize = 81;
+    pub const UNITY_META: usize = 85;
     /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
     pub const DOTNET: usize = 110;
     pub const UNMARK: usize = 82;
@@ -167,6 +167,8 @@ const ROLES: [(RootKind, &str, &str); 5] = [
 #[serde(default)]
 struct Options {
     always_select: bool,
+    /// The former duplicate of `single_click_open`: read from older files, no longer written.
+    #[serde(skip_serializing)]
     autoscroll_to_source: bool,
     sort: Sort,
     folders_first: bool,
@@ -181,6 +183,7 @@ struct Options {
     nesting_rules: nesting::Rules,
     /// The plugin and the id of the pane shown instead of the built-in one.
     pane: Option<(String, String)>,
+    unity_meta_warnings: bool,
 }
 
 impl Default for Options {
@@ -193,13 +196,14 @@ impl Default for Options {
             show_hidden: false,
             show_excluded: true,
             single_click_open: false,
-            preview_tab: true,
+            preview_tab: false,
             show_root_paths: true,
             file_details: false,
             compact: true,
             nesting: false,
             nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
             pane: None,
+            unity_meta_warnings: true,
         }
     }
 }
@@ -447,6 +451,11 @@ fn libraries_node() -> &'static Path {
     Path::new("External Libraries")
 }
 
+fn tip(marks: &[(String, ide_plugin::FileDecoration)]) -> Option<String> {
+    let lines: Vec<&str> = marks.iter().filter_map(|(_, m)| m.tooltip.as_deref()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub(crate) fn status_colour(kind: ChangeKind, p: &theme::Palette) -> Hsla {
     match kind {
         ChangeKind::Added => p.vcs_added,
@@ -691,7 +700,6 @@ pub struct Tree {
     native: Option<ide_run::RunConfig>,
     runs: Option<gpui::WeakEntity<crate::run::Run>>,
     autoscroll: bool,
-    autoscroll_to_source: bool,
     show_root_paths: bool,
     file_details: bool,
     compact: bool,
@@ -700,6 +708,9 @@ pub struct Tree {
     folded_files: HashSet<PathBuf>,
     nesting_rules: nesting::Rules,
     panes: panes::Panes,
+    /// Set while a Unity project is open.
+    unity: Option<crate::unitytree::Marks>,
+    unity_meta_warnings: bool,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -740,6 +751,7 @@ pub struct Tree {
     sticky: Option<usize>,
     /// The last rename (`refactor_move_files`), which Undo takes back with the references it updated.
     renamed: Option<Renamed>,
+    _plugin_marks: Subscription,
     _subscription: Subscription,
     _area: Subscription,
 }
@@ -837,20 +849,21 @@ impl Tree {
             native: None,
             runs: None,
             autoscroll: o.always_select,
-            autoscroll_to_source: o.autoscroll_to_source,
             show_root_paths: o.show_root_paths,
             file_details: o.file_details,
             compact: o.compact,
             nesting: o.nesting,
             nesting_rules: o.nesting_rules,
             panes: panes::Panes::new(o.pane),
+            unity: None,
+            unity_meta_warnings: o.unity_meta_warnings,
             nested_parents: HashSet::new(),
             folded_files: HashSet::new(),
             sort: o.sort,
             folders_first: o.folders_first,
             show_hidden: o.show_hidden,
             show_excluded: o.show_excluded,
-            single_click_open: o.single_click_open,
+            single_click_open: o.single_click_open || o.autoscroll_to_source,
             preview_tab: o.preview_tab,
             followed: None,
             reveal: None,
@@ -879,6 +892,7 @@ impl Tree {
             sticky: sticky_setting(cx),
             renamed: None,
             _subscription: subscription,
+            _plugin_marks: crate::plugins::decorations::observe(cx, |_, cx| cx.notify()),
             _area: area,
         }
     }
@@ -1074,6 +1088,7 @@ impl Tree {
                     match result {
                         Ok(entries) => {
                             this.children.insert(dir.clone(), entries);
+                            this.mark_unity(&dir, cx);
                             this.prefetch(&dir, window, cx);
                         }
                         Err(e) => {
@@ -1143,6 +1158,38 @@ impl Tree {
 
     pub fn set_svn_roots(&mut self, roots: Vec<PathBuf>) {
         self.svn_roots = roots;
+    }
+
+    /// Whether the project that opens next is a Unity project.
+    pub fn set_unity(&mut self, unity: bool) {
+        self.unity = unity.then(Default::default);
+    }
+
+    fn mark_unity(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let (Some(root), Some(marks)) = (self.root.clone(), self.unity.as_mut()) else { return };
+        for path in marks.folder(&root, dir, &self.children) {
+            let file = path.clone();
+            let task =
+                self.backend.call(cx, move |host, w| async move { ops::fs::fs_read_text(&host, &w, file).await });
+            let root = root.clone();
+            cx.spawn(async move |this, cx| {
+                let Ok(text) = task.await else { return };
+                this.update(cx, |this, cx| {
+                    if let Some(marks) = this.unity.as_mut().filter(|_| this.root.as_ref() == Some(&root)) {
+                        marks.set_name(path, &text);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// What the tree shows beside `path` in a Unity project: a missing `.meta` file and its assembly's name.
+    pub fn unity_marks(&self, path: &Path) -> (bool, Option<String>) {
+        let Some(marks) = &self.unity else { return (false, None) };
+        (self.unity_meta_warnings && marks.missing_meta(path), marks.assembly(path).map(str::to_owned))
     }
 
     /// Colours the names of the files git reports as changed.
@@ -1498,10 +1545,11 @@ impl Tree {
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
         let known = self.libs.is_some();
-        let caches = self.caches.clone();
+        let mut caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
+            caches.build_cache = project.as_ref().map(|p| p.build_cache_dir());
             Ok(tokio::task::spawn_blocking(move || {
                 // The last good roots stay while a manifest is half-typed or has merge markers.
                 if known && crate::modules::manifests_unreadable(&root) {
@@ -1604,14 +1652,6 @@ impl Tree {
             self.toggle(path, window, cx);
         } else {
             cx.emit(TreeEvent::Open(path));
-        }
-    }
-
-    fn select_preview(&mut self, index: usize, cx: &mut Context<Self>) {
-        let path = self.rows[index].path.clone();
-        self.select(path.clone(), cx);
-        if path.extension().is_none_or(|e| e != "jar") {
-            cx.emit(TreeEvent::Preview(path));
         }
     }
 
@@ -1787,13 +1827,19 @@ impl Tree {
         .detach();
     }
 
+    /// Shows the selected file as the options ask, keeping the focus in the tree: in the preview tab, else in a tab
+    /// of its own. A file another tool opens waits for a double click or Enter.
     fn peek(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.selected.clone().filter(|_| self.autoscroll_to_source && self.multi.is_empty()) else {
+        if !(self.preview_tab || self.single_click_open) || !self.multi.is_empty() {
             return;
-        };
-        if self.rows.iter().any(|r| r.path == path && !r.dir) {
-            cx.emit(TreeEvent::Peek(path));
         }
+        let Some(path) = self.selected.clone() else { return };
+        if path.extension().is_some_and(|e| e == "jar" || e == "cpuprofile")
+            || !self.rows.iter().any(|r| r.path == path && !r.dir && !r.new)
+        {
+            return;
+        }
+        cx.emit(if self.preview_tab { TreeEvent::Preview(path) } else { TreeEvent::Peek(path) });
     }
 
     fn step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
@@ -2577,7 +2623,7 @@ impl Tree {
             body: "They move to the trash.".into(),
             input: None,
             choices: vec![
-                Choice::new("Delete", move |_, window, cx| this.update(cx, |t, cx| t.delete(paths, window, cx)))
+                Choice::new("Delete", move |_, window, cx| this.update(cx, |t, cx| t.delete(paths, false, window, cx)))
                     .danger(),
                 Choice::cancel(),
             ],
@@ -2585,16 +2631,17 @@ impl Tree {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
-    fn delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Moves `paths` to the Trash; `permanently`, chosen after the Trash refused them, deletes them.
+    fn delete(&mut self, paths: Vec<PathBuf>, permanently: bool, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, {
             let paths = paths.clone();
             move |host, w| async move {
                 let mut gone = Vec::new();
                 let mut failures = Vec::new();
                 for path in paths {
-                    match ops::fs::fs_delete(&host, &w, path.clone()).await {
+                    match ops::fs::fs_delete(&host, &w, path.clone(), Some(permanently)).await {
                         Ok(()) => gone.push(path),
-                        Err(e) => failures.push(e),
+                        Err(e) => failures.push((path, e)),
                     }
                 }
                 Ok((gone, failures))
@@ -2603,18 +2650,63 @@ impl Tree {
         let editors = self.editors.clone();
         let reload = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
         self.after_with(task, reload, window, cx, move |this, (gone, failures), window, cx| {
-            this.selected = None;
+            let (refused, failures): (Vec<_>, Vec<_>) = failures.into_iter().partition(|(_, e)| no_trash(e));
+            // What the Trash refused is still there, and stays selected.
+            this.selected = refused.first().map(|(path, _)| path.clone());
             for path in &gone {
                 editors.update(cx, |a, cx| a.forget_under(path, window, cx));
             }
             for parent in paths.iter().filter_map(|p| p.parent()).collect::<std::collections::BTreeSet<_>>() {
                 this.load(parent.to_path_buf(), window, cx);
             }
-            for e in failures {
+            for (_, e) in failures {
                 this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
             }
             cx.emit(TreeEvent::Deleted(gone));
+            if let Some((_, e)) = refused.first() {
+                let reason = e.message.clone();
+                let paths: Vec<PathBuf> = refused.into_iter().map(|(path, _)| path).collect();
+                let tree = cx.entity();
+                let prompt = delete_permanently_prompt(paths, &reason, move |paths, window, cx| {
+                    tree.update(cx, |t, cx| t.delete(paths, true, window, cx))
+                });
+                this.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+            }
         });
+    }
+}
+
+/// Whether a delete failed because the item cannot go to a Trash; the item is still in place.
+pub(crate) fn no_trash(e: &ide_core::IdeError) -> bool {
+    e.data == Some(ide_core::error::ErrorData::TrashUnavailable)
+}
+
+/// Asks whether to delete `paths`, which the Trash refused for `reason`, for good.
+pub(crate) fn delete_permanently_prompt(
+    paths: Vec<PathBuf>,
+    reason: &str,
+    delete: impl FnOnce(Vec<PathBuf>, &mut Window, &mut App) + 'static,
+) -> Prompt {
+    let title = match paths.as_slice() {
+        [one] => crate::locale::message(
+            "Delete {name} permanently?",
+            "name",
+            &one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        ),
+        many => crate::locale::message("Delete {count} items permanently?", "count", &many.len().to_string()),
+    };
+    Prompt {
+        title,
+        body: crate::locale::message(
+            "They could not be moved to the Trash: {reason}\nThis cannot be undone.",
+            "reason",
+            reason,
+        ),
+        input: None,
+        choices: vec![
+            Choice::new("Delete Permanently", move |_, window, cx| delete(paths, window, cx)).danger(),
+            Choice::cancel(),
+        ],
     }
 }
 
@@ -2983,19 +3075,23 @@ impl Tree {
         let mark = |on: bool| if on { "\u{2713}" } else { "" };
         let mut rows = self.pane_rows(cx);
         rows.extend([
+            MenuRow::item(PREVIEW_TAB, "Enable Preview Tab").hint(mark(self.preview_tab)),
+            MenuRow::item(SINGLE_CLICK_OPEN, "Open Files with Single Click").hint(mark(self.single_click_open)),
             MenuRow::item(AUTOSCROLL, "Always Select Opened File").hint(mark(self.autoscroll)),
             MenuRow::item(FOLDERS_FIRST, "Sort Folders First").hint(mark(self.folders_first)),
             MenuRow::item(SHOW_HIDDEN, "Show Hidden Files").hint(mark(self.show_hidden)),
             MenuRow::item(SHOW_EXCLUDED, "Show Excluded Files").hint(mark(self.show_excluded)),
-            MenuRow::item(SINGLE_CLICK_OPEN, "Open Files with Single Click").hint(mark(self.single_click_open)),
-            MenuRow::item(PREVIEW_TAB, "Enable Preview Tab").hint(mark(self.preview_tab)),
-            MenuRow::item(AUTOSCROLL_TO_SOURCE, "Autoscroll to Source").hint(mark(self.autoscroll_to_source)),
             MenuRow::item(SHOW_ROOT_PATHS, "Show Root Paths").hint(mark(self.show_root_paths)),
             MenuRow::item(FILE_DETAILS, "File Details").hint(mark(self.file_details)),
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
             MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
             MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
             MenuRow::item(STICKY, "Sticky Folders").hint(mark(self.sticky.is_some())),
+        ]);
+        if self.unity.is_some() {
+            rows.push(MenuRow::item(UNITY_META, "Show Missing Meta Warnings").hint(mark(self.unity_meta_warnings)));
+        }
+        rows.extend([
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
@@ -3353,10 +3449,10 @@ impl Tree {
             SORT_NAME => self.sort = Sort::Name,
             SORT_TYPE => self.sort = Sort::Type,
             SORT_MODIFIED => self.sort = Sort::Modified,
-            AUTOSCROLL_TO_SOURCE => self.autoscroll_to_source = !self.autoscroll_to_source,
             SHOW_ROOT_PATHS => self.show_root_paths = !self.show_root_paths,
             FILE_DETAILS => self.file_details = !self.file_details,
             COMPACT => self.compact = !self.compact,
+            UNITY_META => self.unity_meta_warnings = !self.unity_meta_warnings,
             FILE_NESTING => {
                 self.nesting = !self.nesting;
                 self.folded_files.clear();
@@ -3401,7 +3497,7 @@ impl Tree {
         }
         if (AUTOSCROLL..=SORT_MODIFIED).contains(&command)
             || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command)
-            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING)
+            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING | UNITY_META)
         {
             self.save_options();
         }
@@ -3412,7 +3508,7 @@ impl Tree {
     fn save_options(&self) {
         let options = Options {
             always_select: self.autoscroll,
-            autoscroll_to_source: self.autoscroll_to_source,
+            autoscroll_to_source: false,
             sort: self.sort,
             folders_first: self.folders_first,
             show_hidden: self.show_hidden,
@@ -3425,6 +3521,7 @@ impl Tree {
             nesting: self.nesting,
             nesting_rules: self.nesting_rules.clone(),
             pane: self.panes.chosen.clone(),
+            unity_meta_warnings: self.unity_meta_warnings,
         };
         crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
@@ -3752,6 +3849,14 @@ impl Render for Tree {
                             .get(&row.path)
                             .or_else(|| this.dirs.get(&row.path))
                             .map(|k| status_colour(*k, &p));
+                        let marks = match &this.root {
+                            Some(root) => crate::plugins::decorations::of_file(root, &row.path, cx),
+                            None => Vec::new(),
+                        };
+                        let colour = marks
+                            .iter()
+                            .find_map(|(_, m)| crate::plugins::decorations::style_color(&m.style, &p))
+                            .or(colour);
                         let details = (this.file_details && !row.dir)
                             .then(|| {
                                 let entry =
@@ -3759,6 +3864,7 @@ impl Render for Tree {
                                 Some(file_details(entry.size, entry.mtime_ms))
                             })
                             .flatten();
+                        let (no_meta, assembly) = this.unity_marks(&row.path);
                         let lower = row.name.to_lowercase();
                         let hit = (!q.is_empty())
                             .then(|| lower.find(&q))
@@ -3829,6 +3935,9 @@ impl Render for Tree {
                             )
                             .child(if let Some(icon) = this.virtual_icon(&row.path) {
                                 icons::icon(icon, metrics::ICON, cx)
+                            } else if let Some(icon) = crate::plugins::decorations::file_icon(&marks, &this.backend, cx)
+                            {
+                                icon
                             } else if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {
@@ -3836,6 +3945,27 @@ impl Render for Tree {
                             })
                             .child(name)
                             .children(this.root_branch(&i.to_string(), &row.path, cx))
+                            .when(no_meta, |d| {
+                                d.child(
+                                    div()
+                                        .id(("no-meta", i))
+                                        .flex_none()
+                                        .child(icons::icon("warning", metrics::ICON, cx))
+                                        .tooltip(theme::tooltip("This asset has no .meta file")),
+                                )
+                            })
+                            .when_some(assembly, |d, name| {
+                                d.child(
+                                    div()
+                                        .id(("assembly", i))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics::fs_small())
+                                        .text_color(p.fg_subtle)
+                                        .child(name.clone())
+                                        .tooltip(theme::tooltip_raw(name)),
+                                )
+                            })
                             .when_some(row.detail.clone().filter(|_| this.show_root_paths), |d, text| {
                                 d.child(
                                     div()
@@ -3846,6 +3976,22 @@ impl Render for Tree {
                                         .child(text),
                                 )
                             })
+                            .children(marks.iter().filter_map(|(_, m)| m.note.clone()).map(|note| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(metrics::fs_small())
+                                    .text_color(p.fg_subtle)
+                                    .child(note)
+                            }))
+                            .children(marks.iter().filter_map(|(_, m)| m.badge.clone()).map(|badge| {
+                                div()
+                                    .flex_none()
+                                    .debug_selector(move || format!("tree-badge-{i}"))
+                                    .text_size(metrics::fs_small())
+                                    .child(badge)
+                            }))
+                            .when_some(tip(&marks), |d, tip| d.tooltip(theme::tooltip_raw(tip)))
                             .on_drag(
                                 TreeDrag {
                                     paths: if selected { this.selection() } else { vec![row.path.clone()] },
@@ -3888,16 +4034,7 @@ impl Render for Tree {
                                 if mods.shift || (mods.platform || mods.control) {
                                     this.click_select(i, mods);
                                     cx.notify();
-                                } else if event.click_count() < 2
-                                    && this.preview_tab
-                                    && !this.single_click_open
-                                    && this.rows.get(i).is_some_and(|r| !r.dir && !r.new)
-                                {
-                                    this.select_preview(i, cx);
-                                } else if event.click_count() >= 2
-                                    || this.single_click_open
-                                    || this.rows.get(i).is_some_and(|r| r.dir)
-                                {
+                                } else if event.click_count() >= 2 || this.rows.get(i).is_some_and(|r| r.dir) {
                                     this.activate(i, window, cx);
                                 } else {
                                     this.click_select(i, mods);

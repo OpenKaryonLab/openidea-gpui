@@ -214,8 +214,7 @@ impl AgentPanel {
             Ok(Some(ops::project::settings_project_blocked_commands(&host, &w).await.map_err(|e| e.message)))
         });
         self.after(own, |this, own, _| own.into_iter().for_each(|own| this.set_project_rules(own)), cx);
-        let call =
-            self.backend.call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).agent_security) });
+        let call = self.backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().agent_security) });
         self.after(
             call,
             |this, security, _| {
@@ -264,7 +263,7 @@ impl AgentPanel {
             return self.edit_project_rules(pattern, add, cx);
         }
         let call = self.backend.call(cx, move |host, w| async move {
-            let mut security = ops::project::settings_get_global(&host).agent_security;
+            let mut security = host.global_settings.effective().agent_security;
             let patterns = match list {
                 RuleList::Allowed => &mut security.allowed_commands,
                 RuleList::Blocked | RuleList::ProjectBlocked => &mut security.blocked_commands,

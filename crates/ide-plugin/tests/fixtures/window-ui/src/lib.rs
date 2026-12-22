@@ -1,5 +1,8 @@
 //! What a plugin asks of its window (API 1.22): prompts, runs, terminals, tabs and events. Each command shows its
 //! outcome in the status bar item `answer`.
+use openidea_plugin::views::{
+    Body, Button, Field, FieldValue, Table, TableSort, TreeItem, View, ViewEvent, Viewport, Views,
+};
 use openidea_plugin::{
     ConsoleLinkRule, ConsoleRule, ContentAction, ContentDiff, ContentTab, ContentTabAction, ContentTabReply, Error,
     Event, EventKind, Invocation, PickItem, Plugin, RevisionComparison, RunConfigDraft, StatusItem, host,
@@ -10,6 +13,9 @@ use openidea_plugin::{
 struct WindowUi {
     seen: Vec<String>,
     run: Option<String>,
+    open: bool,
+    name: String,
+    descending: bool,
 }
 
 fn show(text: impl Into<String>) -> Result<Option<String>, Error> {
@@ -50,6 +56,15 @@ impl Plugin for WindowUi {
                 }
                 host::subscribe_paths("document-changed", &["**"])?;
                 show("subscribed")
+            }
+            "reveal" => {
+                host::reveal_view(arg.unwrap_or("numbers"))?;
+                show("revealed")
+            }
+            "badge" => {
+                let (view, badge) = arg.and_then(|a| a.split_once('=')).unwrap_or(("outline", "3"));
+                host::set_view_badge(view, Some(badge).filter(|b| !b.is_empty()))?;
+                show("badged")
             }
             "drain" => show(std::mem::take(&mut self.seen).join(" ")),
             "run" => {
@@ -203,4 +218,56 @@ impl Plugin for WindowUi {
     }
 }
 
-register_plugin!(WindowUi);
+impl Views for WindowUi {
+    fn render(&mut self, view: &str, viewport: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
+        Ok(match view {
+            "outline" => {
+                let mut group = TreeItem::new("group:1", "Group");
+                group.expandable = true;
+                group.expanded = self.open;
+                let mut items = vec![group];
+                if self.open {
+                    let mut leaf = TreeItem::new("leaf:1", "Leaf");
+                    leaf.parent = Some("group:1".into());
+                    items.push(leaf);
+                }
+                items.push(TreeItem::new("leaf:2", "Other"));
+                View::new(Body::Tree(items)).button(Button::new("reset", "Reset").icon("refresh")).status("2 items")
+            }
+            "form" => View::new(Body::Form(vec![
+                Field::new("name", "Name", FieldValue::Text(self.name.clone())),
+                Field::new("on", "Enabled", FieldValue::Checkbox(self.open)),
+            ])),
+            "numbers" => {
+                let rows = Viewport::range(viewport, 1000, 20);
+                let table = Table {
+                    columns: vec!["Number".into(), "Square".into()],
+                    total_rows: 1000,
+                    first_row: rows.start,
+                    rows: rows.map(|n| vec![n.to_string(), (n * n).to_string()]).collect(),
+                    editable: true,
+                };
+                View::new(Body::sortable_table(&table, Some(TableSort { column: 0, descending: self.descending })))
+            }
+            _ => View::message(&ctx.editor().map_or_else(|| "no editor".into(), |e| e.path().to_owned())),
+        })
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
+        match &event {
+            ViewEvent::Expand(_) => self.open = true,
+            ViewEvent::Collapse(_) => self.open = false,
+            ViewEvent::Button(id) if id == "reset" => self.open = false,
+            ViewEvent::Field(key, value) if key == "name" => self.name = value.clone(),
+            ViewEvent::Field(_, value) => self.open = value == "true",
+            _ => {}
+        }
+        if let Some(sort) = event.sort() {
+            self.descending = sort.descending;
+        }
+        host::refresh_view(view);
+        show(format!("{view} {event:?}")).map(drop)
+    }
+}
+
+register_plugin!(WindowUi, views);

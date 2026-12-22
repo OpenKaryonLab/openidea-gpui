@@ -437,6 +437,29 @@ are always available. Calling a gated function without its capability returns
 
 ## 3. Writing code (Rust SDK)
 
+- **Native input-method actions (`ide.commands`).** A plugin with the `ide.commands`
+  capability can call these **hidden stable actions** through
+  `host::execute_command(id, arg)` to switch the local operating system's input language
+  (Windows only):
+
+  | Action id                     | `arg`               | Effect                                              |
+  | ----------------------------- | ------------------- | --------------------------------------------------- |
+  | `inputMethod.switchToEnglish` | `EN=<hkl>,CN=<hkl>` | Switch to an English layout.                        |
+  | `inputMethod.switchToChinese` | `EN=<hkl>,CN=<hkl>` | Switch to a Chinese layout or open the Chinese IME. |
+  | `inputMethod.toggle`          | `EN=<hkl>,CN=<hkl>` | Toggle between English and Chinese.                 |
+
+  `EN` and `CN` are optional Win32 HKL handles in hex (for example `EN=0409,CN=08040804`).
+  An omitted value is discovered from the installed layouts; `CN` can be omitted when
+  no Chinese layout is installed. The switch is performed in the desktop process on
+  the UI thread, including from a remote project window, because the OS input state
+  is local to that desktop. These actions have no default shortcut and are hidden
+  from Find Action. On macOS/Linux the underlying commands return `unavailable`;
+  a plugin should treat that as "switching not supported here" and keep any
+  reminder or status display it already shows.
+
+  An IDE action that is registered but currently disabled returns `Error::Failed`
+  (`Action unavailable: <id>`) to the plugin; an unknown action id stays not-found.
+
 ### API 1.19
 
 API 1.19.0 is in development on `main`. Use `engines.openidea = "^1.19"` and the
@@ -977,7 +1000,7 @@ then run `openidea-plugin check`.
 | `host::confirm(title, body)`                                                                                   | `ui.confirm`                                 | OK / Cancel; `true` on OK. Same rules as `pick`.                                                                                                                                                                                                                                                                                                                                                                                            |
 | `host::locale()`                                                                                               | `ui.locale`                                  | The IDE's UI language as a BCP 47 tag (`en`, `fr`, `zh-CN`); no capability. See _Translations_.                                                                                                                                                                                                                                                                                                                                             |
 | `host::log(level, msg)`                                                                                        | `log`                                        | IDE log, tagged with the plugin id. `eprintln!` output is logged too and shown when the plugin crashes.                                                                                                                                                                                                                                                                                                                                     |
-| `Project::find_files(glob, limit)`                                                                             | `workspace.project.find-files`               | Project-relative glob (`**/*Mapper.xml`); honours `.gitignore`; at most `limit` paths.                                                                                                                                                                                                                                                                                                                                                      |
+| `Project::find_files(glob, limit)`                                                                             | `workspace.project.find-files`               | Project-relative glob (`**/*Mapper.xml`); honours `.gitignore`; at most `limit` paths. Stops before the call deadline and returns an error instead of trapping when cancelled or timed out.                                                                                                                                                                                                                                                 |
 | `Project::symbols(query, limit)`                                                                               | `workspace.symbols`                          | New in 1.3; `project.read`. Fuzzy in-memory search (no LSP): name, camelCase kind, container and UTF-16 location. Queries ≤ 256 UTF-8 bytes; limits capped at 1000. Snapshot notes below.                                                                                                                                                                                                                                                   |
 | `host::publish_diagnostics(path, items)`                                                                       | `diagnostics.publish`                        | Replaces this plugin's problems for the file (editor squiggles and the Problems view); an empty list clears them.                                                                                                                                                                                                                                                                                                                           |
 | `host::fetch(request)` → `{status, headers, body}`                                                             | `net.fetch`                                  | See _Network_.                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -1811,7 +1834,13 @@ the tool that found them (`source`) and be `unnecessary` (faded) or
 `deprecated` (struck through).
 Editor providers run under the edit-path budget: 50 ms, after which the
 result is dropped, and an interruption at 500 ms. Every plugin providing a
-kind is asked at the same time, so each has the whole budget.
+kind is asked at the same time, so each has the whole budget. When a
+plugin's `line-markers` call is dropped, the editor keeps the markers it
+shows from that plugin until the next edit or plugin event asks it again. Saving
+a file also asks `line-markers` again in the visible editors of the same
+project root whose language a plugin declares along with the saved file's
+(hidden tabs ask once shown), so markers built from other files follow their
+saved changes.
 
 Providers run in the plugin's one instance, with its commands, events and
 views: they see the same memory (Checkstyle answers quick fixes from the
@@ -2132,6 +2161,10 @@ Only a grant's last path segment may contain `*`, for example
 `ipc:$TMPDIR/discord-ipc-*`. It never grants TCP. A remote project's connection
 runs on the server. Reads and writes honor cancellation and the call budget;
 reads return empty bytes on timeout or EOF, and each operation is capped at 1 MiB.
+Like `process` and `net`, connect, write and read stop shortly before the call's
+deadline, so a peer that stalls comes back as an error (or an empty read) the
+plugin can handle, not a timeout of the whole call. A write that fails may have
+sent part of its bytes; drop a framed connection after one.
 
 Secrets declared under `[[contributes.secrets]]` are entered by the user in
 Settings › Plugins and kept in the system keychain. The plugin never reads
@@ -3135,12 +3168,79 @@ prevents the command; a command error appears beside the button. Successful
 commands report through plugin notifications. Cancel after an action does not
 undo settings that action already applied. Secrets remain under
 `[[contributes.secrets]]`; never store API keys in a profile table. Custom web
-settings pages and conditional fields are unsupported; use a plugin view for
-other custom UI.
+settings pages are unsupported; use a plugin view for other custom UI.
 
 See the [complete two-page fixture](../crates/ide-plugin/tests/fixtures/settings-pages)
 for a model-profile table and working Test action, and the
 [Rust SDK settings example](../sdk/rust/openidea-plugin/README.md#multi-page-settings-api-13).
+
+#### Controls, option labels and conditions (API 1.21)
+
+Require `engines.openidea = "^1.21"` when a property uses `presentation`,
+`enumOptions` or `when`:
+
+```json
+{
+  "properties": {
+    "density": {
+      "type": "string", "title": "Density", "presentation": "segmented",
+      "enum": ["compact", "custom"], "default": "compact",
+      "enumOptions": [
+        { "value": "compact", "label": "Compact", "description": "Smaller rows",
+          "icon": "icons/compact.svg", "iconDark": "icons/compact_dark.svg" },
+        { "value": "custom", "label": "Custom" }
+      ]
+    },
+    "rowHeight": {
+      "type": "integer", "title": "Row height", "presentation": "slider",
+      "minimum": 16, "maximum": 40, "step": 2, "default": 24,
+      "when": { "key": "density", "equals": "custom" }
+    },
+    "accent": { "type": "string", "title": "Accent", "presentation": "color", "default": "#3574f0" },
+    "packs": {
+      "type": "array", "title": "Icon packs", "presentation": "checkbox-list",
+      "items": { "type": "string", "enum": ["react", "rust"] }, "default": ["rust"]
+    }
+  }
+}
+```
+
+`presentation` chooses the control of a setting of the page (not of a list item
+or table column):
+
+| `presentation`  | Setting                                             | Control                                                                        |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `select`        | `string` with `enum`                                | Drop-down (the default)                                                        |
+| `radio`         | `string` with `enum`                                | A radio button per value, its description below                                |
+| `segmented`     | `string` with `enum`                                | Adjoining buttons, the description as a tooltip                                |
+| `slider`        | `number` / `integer` with `minimum` below `maximum` | Slider moving by `step` (default 1, or 1/100 of the range for a `number`)      |
+| `color`         | `string` without `enum` or `multiline`              | Swatch opening the colour picker, `#rrggbb` field; the value must be `#rrggbb` |
+| `checkbox-list` | `array` whose `items` are strings with `enum`       | A checkbox per value; the list holds each value once, in `enum` order          |
+
+`enumOptions` describes each value of the `enum` beside it exactly once
+(`value`, `label`, `description?`, `icon?`, `iconDark?`); the page shows the
+labels in `enum` order, the description as a hint, and the icon — a package SVG
+sanitised like file icons, `iconDark` needing `icon` — in radio buttons,
+segments, drop-downs and checkbox lists. Settings search matches labels and
+descriptions, and `locales/` translates them; `host::setting` still returns the
+`enum` value. Icons are for settings of the page and their list `items`, not
+table columns; a plugin has at most 256 option icons.
+
+`minimum`, `maximum` and `step` apply to any `number` or `integer` setting or
+table column: a stored value outside the bounds reads as the default, and a
+missing `default` is 0 brought within them. Manifests that admit an API older
+than 1.21 keep ignoring these three words, as older IDEs did.
+
+`when` (`{"key", "equals"}` or `{"key", "in": [...]}`, 1–100 values) hides the
+setting, rather than disabling it, unless the named setting of the **same page**
+has one of the values. It names a boolean, string or number setting and the
+values must be valid for it; conditions may chain (a hidden setting hides those
+that depend on it) but not form a cycle. The value of a hidden setting is kept.
+
+Installing and `openidea-plugin check` refuse a presentation that doesn't fit
+its setting, `enumOptions` with a missing, extra or repeated value, an
+unreadable or unsafe icon, and a `when` naming an unknown, list or own key. See
+the [`settings-controls` fixture](../crates/ide-plugin/tests/fixtures/settings-controls).
 
 ### Remote projects
 
@@ -3170,7 +3270,11 @@ WASI, plus the host functions above. Every call into the plugin is bounded:
   providers (syntax, completion, code actions, navigation, line markers) get
   50 ms — a later result is dropped, but the instance keeps running — and are
   interrupted at 500 ms;
-- **memory:** 256 MiB of linear memory.
+- **memory:** 256 MiB total across all of the plugin's linear memories;
+- **table elements:** 1,048,576 total across all of the plugin's tables.
+
+Typical Rust components are unaffected. If growing a table would exceed
+the total element limit, the plugin traps.
 
 Each active plugin runs on its own thread; calls are queued, never run
 concurrently in one instance. A panic, trap, permission violation or exceeded

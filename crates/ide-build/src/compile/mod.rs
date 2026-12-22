@@ -39,7 +39,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Diagnostics source of build messages in the Problems view and the editor.
 pub const DIAGNOSTICS_SOURCE: &str = "build";
@@ -335,7 +336,7 @@ pub fn plan(
             BuildSystem::CMake => cmake_steps(&dir, kind, cmake.and_then(<[_]>::first)),
             BuildSystem::Meson => meson_steps(&dir, kind),
             BuildSystem::Make => make_steps(&dir, kind),
-            BuildSystem::Dotnet => dotnet_steps(&dir, kind)?,
+            BuildSystem::Dotnet => dotnet_steps(&dir, kind, file)?,
             BuildSystem::SwiftPm => swiftpm_steps(&dir, kind),
             // Never detected from a folder: it comes from the Project Structure (`structure_plan`).
             BuildSystem::Javac => return Err(IdeError::invalid("no build tool to run")),
@@ -401,16 +402,14 @@ pub(super) fn maven_steps(
     };
     // The reactor root containing the module builds it with what it depends on (`-pl … -am`).
     let rel = rel_str(root, module);
-    if !m.projects.iter().any(|p| p.dir == rel) {
+    let Some(target) = m.projects.iter().find(|p| p.dir == rel) else {
         return Err(IdeError::not_found("no linked Maven project found for module"));
-    }
+    };
     let top = maven_reactor(m, &rel).ok_or_else(|| IdeError::not_found("no linked Maven project found for module"))?;
-    let top_dir = subdir(root, &top.dir);
-    if module == top_dir {
-        return Ok(vec![step(top, &[])]);
+    if let Some(pl) = maven::module_selector(root, top, target) {
+        return Ok(vec![step(top, &["-pl".into(), pl, "-am".into()])]);
     }
-    let pl = module.strip_prefix(&top_dir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or(rel);
-    Ok(vec![step(top, &["-pl".into(), pl, "-am".into()])])
+    Ok(vec![step(top, &[])])
 }
 
 fn gradle_steps(root: &Path, model: &BuildModel, kind: BuildKind, module: Option<&Path>) -> IdeResult<Vec<BuildStep>> {
@@ -547,7 +546,8 @@ fn cmake_steps(dir: &Path, kind: BuildKind, profile: Option<&CMakeProfile>) -> V
     // configure again so the targets, and their run configurations, become known.
     let fresh = !build_path.join("CMakeCache.txt").is_file();
     if fresh || !build_path.join(ide_core::cmake_file_api::REPLY).is_dir() {
-        // Best effort: without the queries the build still runs, only the targets stay unknown.
+        // Best effort: without the queries the build still runs. Ninja targets can already be
+        // listed; the reply is what fills sources, cache variables and the other generators.
         let _ = ide_core::cmake_file_api::write_queries(&build_path);
         let mut configure = match preset {
             // The preset sets the generator and cache variables.
@@ -629,6 +629,30 @@ fn meson_steps(dir: &Path, kind: BuildKind) -> Vec<BuildStep> {
     steps
 }
 
+/// Project build for a folder of independent Go modules, after the root's own
+/// build and any Java Project Structure have both been ruled out.
+pub fn go_modules_plan(
+    root: &Path,
+    kind: BuildKind,
+    skip_dir: &dyn Fn(&Path) -> bool,
+    cancel: &CancellationToken,
+) -> IdeResult<Option<BuildPlan>> {
+    // Never recover a broken workspace by building unlisted modules.
+    if has(root, &["go.mod", "go.work"]) {
+        return Ok(None);
+    }
+    let modules = ide_core::go::discover_modules(root, skip_dir, cancel);
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    if modules.is_empty() {
+        return Ok(None);
+    }
+    let steps = modules.iter().flat_map(|dir| go_module_steps(dir, kind)).collect();
+    let title = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
+    Ok(Some(BuildPlan { system: BuildSystem::Go, title, steps }))
+}
+
 fn go_steps(dir: &Path, kind: BuildKind) -> IdeResult<Vec<BuildStep>> {
     if dir.join("go.work").is_file() {
         let work_file = dunce::canonicalize(dir.join("go.work"))?;
@@ -685,10 +709,57 @@ fn dotnet_target(dir: &Path) -> Option<PathBuf> {
     solution.or_else(|| files.iter().find(|p| matches!(ext(p).as_str(), "csproj" | "fsproj" | "vbproj"))).cloned()
 }
 
-/// `dotnet build` of the directory's solution or project; Rebuild skips incremental builds,
+/// Whether the `dotnet` CLI can drive `file`: solutions and projects without legacy .NET
+/// Framework markers. A non-SDK-style project (`<Project xmlns="…msbuild/2003">`, like the New
+/// Project templates check, or one declaring `TargetFrameworkVersion`) targets the full .NET
+/// Framework, whose MSBuild the CLI cannot run — its build dies in `GenerateResource` (MSB4216).
+fn builds_with_dotnet(file: &Path) -> bool {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if matches!(ext.as_str(), "sln" | "slnx") {
+        return true;
+    }
+    let Ok(src) = std::fs::read_to_string(file) else { return true };
+    let Ok(doc) = roxmltree::Document::parse(&src) else { return true };
+    let root = doc.root_element();
+    if !root.tag_name().name().eq_ignore_ascii_case("Project") || root.has_attribute("Sdk") {
+        return true;
+    }
+    let legacy_namespace =
+        root.namespaces().any(|ns| ns.uri() == "http://schemas.microsoft.com/developer/msbuild/2003");
+    // Matches the New Project templates' SDK-style check.
+    !legacy_namespace && !src.to_ascii_lowercase().contains("<targetframeworkversion")
+}
+
+/// The actionable error for a legacy .NET Framework project, which the `dotnet` CLI cannot build.
+fn dotnet_framework_error(file: &Path) -> IdeError {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    IdeError::invalid(format!(
+        "{name} is a legacy .NET Framework project and the dotnet CLI can only build SDK-style projects; \
+         build it with the full .NET Framework MSBuild from Visual Studio or the Build Tools, or convert it to an SDK-style project"
+    ))
+}
+
+/// `dotnet build` of `file` when it is a solution or project in `dir` (a run configuration's
+/// project), else of the directory's solution or project; Rebuild skips incremental builds,
 /// Build Artifacts publishes. The summary that repeats every message is left out.
-fn dotnet_steps(dir: &Path, kind: BuildKind) -> IdeResult<Vec<BuildStep>> {
-    let target = dotnet_target(dir).ok_or_else(|| IdeError::not_found("no .NET solution or project found"))?;
+fn dotnet_steps(dir: &Path, kind: BuildKind, file: Option<&Path>) -> IdeResult<Vec<BuildStep>> {
+    let given = file.filter(|f| {
+        f.parent() == Some(dir)
+            && f.is_file()
+            && f.extension().is_some_and(|e| {
+                matches!(
+                    e.to_string_lossy().to_ascii_lowercase().as_str(),
+                    "sln" | "slnx" | "csproj" | "fsproj" | "vbproj"
+                )
+            })
+    });
+    let target = given
+        .map(Path::to_path_buf)
+        .or_else(|| dotnet_target(dir))
+        .ok_or_else(|| IdeError::not_found("no .NET solution or project found"))?;
+    if !builds_with_dotnet(&target) {
+        return Err(dotnet_framework_error(&target));
+    }
     let target = target.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let verb = if kind == BuildKind::Artifacts { "publish" } else { "build" };
     let mut step = BuildStep::new("dotnet", &[verb, &target, "-nologo", "-clp:NoSummary"], dir, Format::Msbuild);
@@ -961,6 +1032,45 @@ fn progress_of(line: &str) -> Option<(String, Option<f32>)> {
     None
 }
 
+/// One build at a time per project root. Two overlapping starts of the same
+/// project (e.g. duplicate analyzer generations of one server, #10362) each
+/// spawn a compile against the same `target/classes`, and the two processes
+/// clear and overwrite each other's output. The later build waits here for its
+/// turn instead of racing the one already running.
+static BUILD_SLOTS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn build_slot(root: &Path) -> Arc<Mutex<()>> {
+    let map = BUILD_SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Arc::clone(map.lock().unwrap().entry(key).or_default())
+}
+
+/// Waits for the project root's build turn. A cancelled build gives the turn
+/// up without taking it; a poisoned slot (a build panicked mid-step) still
+/// hands out the lock so later builds are not wedged forever.
+fn acquire_build_turn<'a>(
+    slot: &'a Mutex<()>,
+    cancel: &'a CancellationToken,
+    on_wait: impl FnOnce(),
+) -> IdeResult<std::sync::MutexGuard<'a, ()>> {
+    let mut on_wait = Some(on_wait);
+    loop {
+        match slot.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if cancel.is_cancelled() {
+                    return Err(IdeError::cancelled());
+                }
+                if let Some(said) = on_wait.take() {
+                    said();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+        }
+    }
+}
+
 /// Runs `plan`, streaming console output, messages and progress to `on_event`.
 /// Returns `cancelled` when `cancel` fires (the processes are killed).
 pub fn run(
@@ -969,6 +1079,13 @@ pub fn run(
     cancel: &CancellationToken,
     on_event: &(dyn Fn(BuildEvent) + Sync),
 ) -> IdeResult<BuildResult> {
+    let slot = build_slot(root);
+    let _turn = acquire_build_turn(&slot, cancel, || {
+        on_event(BuildEvent::Progress {
+            message: "Waiting for the running build of this project".into(),
+            fraction: None,
+        })
+    })?;
     let started = Instant::now();
     on_event(BuildEvent::Started { system: plan.system, title: plan.title.clone() });
     let paths = PathMap::new(root);
@@ -979,7 +1096,11 @@ pub fn run(
     let mut last_error_line = String::new();
     for step in &plan.steps {
         let command = step.display();
-        on_event(BuildEvent::Step { command: command.clone(), cwd: step.cwd.clone().into() });
+        let step_command = match step.cwd.strip_prefix(root).ok().filter(|r| !r.as_os_str().is_empty()) {
+            Some(rel) => format!("{command}  (in {})", rel.to_string_lossy().replace('\\', "/")),
+            None => command.clone(),
+        };
+        on_event(BuildEvent::Step { command: step_command, cwd: step.cwd.clone().into() });
         on_event(BuildEvent::Progress { message: command.clone(), fraction: None });
         if let Some((action, _)) = &step.action {
             match action.run(cancel) {
@@ -1207,17 +1328,7 @@ pub fn has_non_java_sources(module: &Path) -> bool {
 }
 
 fn reactor_projects<'a>(m: &'a maven::MavenModel, top: &'a maven::MavenProject) -> Vec<&'a maven::MavenProject> {
-    let mut projects = Vec::new();
-    let mut pending = vec![top];
-    let mut seen = HashSet::new();
-    while let Some(p) = pending.pop() {
-        if !seen.insert(&p.pom) {
-            continue;
-        }
-        projects.push(p);
-        pending.extend(m.projects.iter().filter(|child| p.modules.contains(&child.pom)));
-    }
-    projects
+    maven::reactor_projects(m, top)
 }
 
 /// A step running Maven, its output parsed as Maven's.
@@ -1243,7 +1354,7 @@ pub(crate) fn reactor_projects_of<'a>(
 }
 
 fn maven_reactor<'a>(m: &'a maven::MavenModel, module: &str) -> Option<&'a maven::MavenProject> {
-    m.projects.iter().filter(|p| !p.aggregated).find(|top| reactor_projects(m, top).iter().any(|p| p.dir == module))
+    maven::reactor_for_dir(m, module)
 }
 
 /// Launch module first, followed by its upstream modules in the same Maven reactor.
@@ -1254,12 +1365,65 @@ fn maven_launch_projects<'a>(
     module: &Path,
     test: bool,
 ) -> Vec<&'a maven::MavenProject> {
+    maven_upstream_projects(root, m, module, test, false).into_iter().map(|(project, _)| project).collect()
+}
+
+/// The upstream reactor modules whose classes a launch's classpath carries, using Maven
+/// runtime scope for production launches.
+/// Maven's runtime classpath leaves `provided` out — the container supplies those — while a
+/// `provided` reactor module is still built by `-am` for the app to compile against, so
+/// handing its `target/classes` to the launched JVM loads classes the app must not see.
+fn maven_classpath_projects<'a>(
+    root: &Path,
+    m: &'a maven::MavenModel,
+    module: &Path,
+    test: bool,
+) -> Vec<&'a maven::MavenProject> {
+    // Maven's test classpath, like javac's compile classpath, does include `provided`.
+    maven_class_projects(root, m, module, test, !test)
+}
+
+/// Of [`maven_upstream_projects`], those whose classes are on the classpath. A jar another
+/// classifier selects holds only what the module packs into it, so Maven's resolved classpath
+/// supplies that jar and the module's whole output stays off (#12209).
+fn maven_class_projects<'a>(
+    root: &Path,
+    m: &'a maven::MavenModel,
+    module: &Path,
+    test: bool,
+    runtime_only: bool,
+) -> Vec<&'a maven::MavenProject> {
+    maven_upstream_projects(root, m, module, test, runtime_only)
+        .into_iter()
+        .filter_map(|(project, classes)| classes.then_some(project))
+        .collect()
+}
+
+/// The launch module and its upstream modules in the same reactor, and whether a dependency
+/// asks for each one's own classes rather than only for a jar with another classifier.
+fn maven_upstream_projects<'a>(
+    root: &Path,
+    m: &'a maven::MavenModel,
+    module: &Path,
+    test: bool,
+    runtime_only: bool,
+) -> Vec<(&'a maven::MavenProject, bool)> {
     let rel = rel_str(root, module);
     let Some(top) = maven_reactor(m, &rel) else { return Vec::new() };
     let reactor = reactor_projects(m, top);
     let Some(start) = reactor.iter().find(|p| p.dir == rel) else { return Vec::new() };
+    let dependency_key =
+        |dep: &'a maven::MavenDependency| (&dep.group_id, &dep.artifact_id, &dep.kind, &dep.classifier);
+    // A direct declaration wins over an occurrence through another reactor module.
+    let non_runtime: HashSet<_> = start
+        .dependencies
+        .iter()
+        .filter(|dep| runtime_only && dep.resolved() && matches!(dep.scope.as_str(), "provided" | "test"))
+        .map(dependency_key)
+        .collect();
     let mut pending = vec![*start];
     let mut seen = HashSet::new();
+    let mut classes = HashSet::from([&start.pom]);
     let mut projects = Vec::new();
     while let Some(p) = pending.pop() {
         if !seen.insert(&p.pom) {
@@ -1267,7 +1431,11 @@ fn maven_launch_projects<'a>(
         }
         projects.push(p);
         for dep in &p.dependencies {
-            if !dep.resolved() || dep.scope == "system" || (dep.scope == "test" && (!test || p.pom != start.pom)) {
+            if !dep.resolved()
+                || dep.scope == "system"
+                || (dep.scope == "test" && (!test || p.pom != start.pom))
+                || (runtime_only && (dep.scope == "provided" || non_runtime.contains(&dependency_key(dep))))
+            {
                 continue;
             }
             if let Some(upstream) = reactor.iter().find(|u| {
@@ -1275,11 +1443,14 @@ fn maven_launch_projects<'a>(
                     && u.artifact_id == dep.artifact_id
                     && dep.version.as_ref().is_none_or(|v| *v == u.version)
             }) {
+                if matches!(dep.classifier.as_deref(), None | Some("" | "tests")) || dep.kind == "test-jar" {
+                    classes.insert(&upstream.pom);
+                }
                 pending.push(*upstream);
             }
         }
     }
-    projects
+    projects.into_iter().map(|p| (p, classes.contains(&p.pom))).collect()
 }
 
 /// Whether a launch requires the external JVM compiler. Maven includes upstream
@@ -1303,10 +1474,12 @@ fn launch_plan(
     cancel: &CancellationToken,
 ) -> IdeResult<BuildPlan> {
     let mut plan = plan(root, model, kind, Some(module), None, None, cancel)?;
-    if plan.system == BuildSystem::Maven && !test {
+    // Up to the phase after compiling: goals bound to `process-classes` (bytecode enhancers) are
+    // why a module is left to Maven at all.
+    if plan.system == BuildSystem::Maven {
         for step in &mut plan.steps {
             if let Some(goal) = step.args.last_mut() {
-                *goal = "compile".into();
+                *goal = if test { "process-test-classes" } else { "process-classes" }.into();
             }
         }
     }
@@ -1358,6 +1531,8 @@ fn merged_launch_plan(
 pub struct LaunchBuild {
     pub class_dirs: Vec<PathBuf>,
     pub failure: Option<String>,
+    /// The class files the IDE's Java build wrote; empty when Maven or Gradle compiled.
+    pub written_classes: Vec<PathBuf>,
 }
 
 /// Compiles the module at `module` with its build system before a JVM launch and
@@ -1389,36 +1564,53 @@ pub fn build_for_launches(
 ) -> IdeResult<Vec<LaunchBuild>> {
     let plan = merged_launch_plan(root, model, modules, test, kind, cancel)?;
     let result = run(root, &plan, cancel, on_event)?;
-    let failure = if !result.success {
-        let errors: Vec<String> = result
-            .messages
-            .iter()
-            .filter(|m| m.severity == Severity::Error)
-            .take(5)
-            .map(|m| match (&m.path, m.range) {
-                (Some(p), Some(r)) => format!("{}:{}: {}", p.display(), r.start.line + 1, m.text),
-                _ => m.text.clone(),
-            })
-            .collect();
-        Some(format!("Build failed:\n{}", errors.join("\n")))
-    } else {
-        None
-    };
+    let failure = launch_failure(&result);
     let class_dirs = |module: &Path| {
         if plan.system == BuildSystem::Maven
             && let Some(m) = &model.maven
         {
-            maven_launch_output_dirs(root, m, module, test).into_iter().filter(|dir| dir.is_dir()).collect()
+            maven_classpath_output_dirs(root, m, module, test).into_iter().filter(|dir| dir.is_dir()).collect()
         } else {
             launch_class_dirs(plan.system, module, test)
         }
     };
-    Ok(modules.iter().map(|m| LaunchBuild { class_dirs: class_dirs(m), failure: failure.clone() }).collect())
+    Ok(modules
+        .iter()
+        .map(|m| LaunchBuild { class_dirs: class_dirs(m), failure: failure.clone(), written_classes: Vec::new() })
+        .collect())
+}
+
+/// What a failed launch build reports: its first errors. `None` when it succeeded.
+pub fn launch_failure(result: &BuildResult) -> Option<String> {
+    if result.success {
+        return None;
+    }
+    let errors: Vec<String> = result
+        .messages
+        .iter()
+        .filter(|m| m.severity == Severity::Error)
+        .take(5)
+        .map(|m| match (&m.path, m.range) {
+            (Some(p), Some(r)) => format!("{}:{}: {}", p.display(), r.start.line + 1, m.text),
+            _ => m.text.clone(),
+        })
+        .collect();
+    Some(format!("Build failed:\n{}", errors.join("\n")))
 }
 
 /// Maven output directories for a launch, including directories that have yet to be created.
 pub fn maven_launch_output_dirs(root: &Path, model: &maven::MavenModel, module: &Path, test: bool) -> Vec<PathBuf> {
-    maven_launch_projects(root, model, module, test)
+    output_dirs_of(maven_launch_projects(root, model, module, test), root, module, test)
+}
+
+/// Maven output directories on the launch classpath, including directories yet to be created.
+/// Runtime classpaths exclude dependencies with `provided` or `test` scope.
+pub fn maven_classpath_output_dirs(root: &Path, model: &maven::MavenModel, module: &Path, test: bool) -> Vec<PathBuf> {
+    output_dirs_of(maven_classpath_projects(root, model, module, test), root, module, test)
+}
+
+fn output_dirs_of(projects: Vec<&maven::MavenProject>, root: &Path, module: &Path, test: bool) -> Vec<PathBuf> {
+    projects
         .into_iter()
         .flat_map(|p| {
             let dir = subdir(root, &p.dir);
@@ -1427,8 +1619,8 @@ pub fn maven_launch_output_dirs(root: &Path, model: &maven::MavenModel, module: 
         .collect()
 }
 
-/// The class directories of a Maven launch that must hold classes after its build: those of
-/// the launch projects with sources in a conventional JVM source root. One that is missing
+/// The launch classpath directories that must hold classes after a Maven build: those of
+/// the classpath projects with sources in a conventional JVM source root. One that is missing
 /// or holds no class was caught mid-rewrite, e.g. cleaned by a concurrent `mvn` (#5404).
 pub fn launch_required_class_dirs(root: &Path, model: &BuildModel, module: &Path, test: bool) -> Vec<PathBuf> {
     fn has_sources(dir: &Path, depth: u32) -> bool {
@@ -1449,7 +1641,7 @@ pub fn launch_required_class_dirs(root: &Path, model: &BuildModel, module: &Path
     };
     let Some(m) = &model.maven else { return Vec::new() };
     let mut dirs = Vec::new();
-    for p in maven_launch_projects(root, m, module, test) {
+    for p in maven_classpath_projects(root, m, module, test) {
         let dir = subdir(root, &p.dir);
         if test && dir == module && compiles(&dir, "test") {
             dirs.push(subdir(&dir, "target/test-classes"));
@@ -1488,6 +1680,29 @@ pub fn launch_class_dirs(system: BuildSystem, module: &Path, test: bool) -> Vec<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_module_fallback_respects_exclusions_cancellation_and_explicit_workspaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let plan = |cancel: &CancellationToken| {
+            go_modules_plan(root, BuildKind::Rebuild, &|dir| dir.ends_with("excluded"), cancel)
+        };
+        let cancel = CancellationToken::new();
+        assert!(plan(&cancel).unwrap().is_none());
+        for module in ["services/team/notes/api", "services/excluded/team/service", "vendor/library"] {
+            write(root, &format!("{module}/go.mod"), "module example.com/test\n");
+        }
+        let build = plan(&cancel).unwrap().unwrap();
+        assert_eq!(build.steps.len(), 1);
+        assert_eq!(build.steps[0].cwd, root.join("services/team/notes/api"));
+        assert_eq!(build.steps[0].args, ["build", "-a", "./..."]);
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        assert_eq!(plan(&stopped).unwrap_err().kind, ide_core::error::ErrorKind::Cancelled);
+        write(root, "go.work", "go 1.22\nuse ./missing\n");
+        assert!(plan(&cancel).unwrap().is_none());
+    }
+
     #[test]
     fn go_workspace_build_commands_compile_members_with_local_dependencies() {
         let Some(go) = ide_core::process::find_executable("go", &ide_core::tool_path::search_path()) else {
@@ -2093,6 +2308,36 @@ mod tests {
         let p = plan(&net, &BuildModel::default(), BuildKind::Artifacts, None, None, None, &CancellationToken::new())
             .unwrap();
         assert_eq!(p.steps[0].args[0], "publish");
+        // A run configuration's project is built even when its folder holds other projects or a
+        // solution that sort first (#8179).
+        write(&net, "src/Host/Legacy.csproj", "<Project/>");
+        write(&net, "src/Host/Main.csproj", "<Project/>");
+        write(&net, "src/Host/All.sln", "");
+        for name in ["Main.csproj", "All.sln", "Legacy.csproj"] {
+            let file = net.join("src/Host").join(name);
+            let p = plan(
+                &net,
+                &BuildModel::default(),
+                BuildKind::Build,
+                Some(&file),
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert_eq!(p.steps[0].args[1], name);
+        }
+        let p = plan(
+            &net,
+            &BuildModel::default(),
+            BuildKind::Build,
+            Some(&net.join("src/Host/Program.cs")),
+            None,
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(p.steps[0].args[1], "All.sln");
 
         // A JS project with an iOS Package.swift stays a JS project.
         let mixed = tmp.path().join("mixed");
@@ -2297,6 +2542,33 @@ mod tests {
         assert_eq!(d[&root.join("src/a.ts")][0].source.as_deref(), Some("build"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn nested_step_event_includes_relative_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let sub = root.join("nested/subproj");
+        std::fs::create_dir_all(&sub).unwrap();
+        let plan = BuildPlan {
+            system: BuildSystem::CMake,
+            title: "subproj: CMake Configure".into(),
+            steps: vec![BuildStep::cmake("true", Vec::new(), sub.clone(), BTreeMap::new())],
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let res = run(&root, &plan, &CancellationToken::new(), &|e| events.lock().unwrap().push(e)).unwrap();
+        assert!(res.success);
+        let step_cmd = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                BuildEvent::Step { command, .. } => Some(command.clone()),
+                _ => None,
+            })
+            .expect("step event emitted");
+        assert_eq!(step_cmd, "true  (in nested/subproj)");
+    }
+
     #[test]
     fn runs_a_failing_build_and_reports_messages() {
         if cfg!(windows) {
@@ -2328,6 +2600,74 @@ mod tests {
             steps: vec![BuildStep::new("sh", &["-c", "sleep 5"], &root, Format::Go)],
         };
         assert_eq!(run(&root, &slow, &cancel, &|_| {}).err().unwrap().kind, ide_core::error::ErrorKind::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_builds_of_one_root_wait_for_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        let long = BuildPlan {
+            system: BuildSystem::Go,
+            title: "p".into(),
+            steps: vec![BuildStep::new("sh", &["-c", "sleep 0.6"], &root, Format::Go)],
+        };
+        let holder_root = root.clone();
+        let holder = std::thread::spawn(move || {
+            run(&holder_root, &long, &CancellationToken::new(), &|_| {}).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        // The duplicate start of the same project must not compile over the
+        // running build's outputs; it waits for the turn.
+        let quick = BuildPlan {
+            system: BuildSystem::Go,
+            title: "p".into(),
+            steps: vec![BuildStep::new("sh", &["-c", "true"], &root, Format::Go)],
+        };
+        let started = Instant::now();
+        let waiting = std::sync::atomic::AtomicBool::new(false);
+        let res = run(&root, &quick, &CancellationToken::new(), &|e| {
+            if matches!(e, BuildEvent::Progress { ref message, .. } if message.starts_with("Waiting for the running build")) {
+                waiting.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert!(res.success);
+        assert!(waiting.load(std::sync::atomic::Ordering::Relaxed), "the waiting build says why it has not started");
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(450), "the second build waited for the first, took {waited:?}");
+        holder.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_duplicate_build_gives_up_the_turn_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        let long = BuildPlan {
+            system: BuildSystem::Go,
+            title: "p".into(),
+            steps: vec![BuildStep::new("sh", &["-c", "sleep 0.6"], &root, Format::Go)],
+        };
+        let holder_root = root.clone();
+        let holder = std::thread::spawn(move || {
+            run(&holder_root, &long, &CancellationToken::new(), &|_| {}).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let plan = BuildPlan {
+            system: BuildSystem::Go,
+            title: "p".into(),
+            steps: vec![BuildStep::new("sh", &["-c", "true"], &root, Format::Go)],
+        };
+        let started = Instant::now();
+        let error = run(&root, &plan, &cancel, &|_| {}).unwrap_err();
+        assert_eq!(error.kind, ide_core::error::ErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(450), "cancelled without waiting: {:?}", started.elapsed());
+        holder.join().unwrap();
     }
 
     mod parking_lot_free {
@@ -2434,7 +2774,7 @@ mod tests {
         let root = tmp.path();
         write(root, "app/pom.xml", "<project/>");
         let model = reactor_model();
-        for (test, goal) in [(false, "compile"), (true, "test-compile")] {
+        for (test, goal) in [(false, "process-classes"), (true, "process-test-classes")] {
             // A normal launch is incremental: no `clean` (IDEA's Make, not Rebuild).
             let plan = launch_plan(root, &model, &root.join("app"), test, BuildKind::Build, &CancellationToken::new())
                 .unwrap();
@@ -2498,7 +2838,7 @@ mod tests {
         let plan = merged_launch_plan(root, &model, &modules(&["lib", "app", "lib"]), false, BuildKind::Build, &cancel)
             .unwrap();
         assert_eq!(plan.steps.len(), 1);
-        assert_eq!(plan.steps[0].args.last().unwrap(), "compile");
+        assert_eq!(plan.steps[0].args.last().unwrap(), "process-classes");
         assert_eq!(selection(plan), Some(("app,lib".into(), "-am".into(), 10)));
         // One module: exactly the single launch's step.
         let single = merged_launch_plan(root, &model, &modules(&["app"]), true, BuildKind::Rebuild, &cancel).unwrap();
@@ -2518,6 +2858,34 @@ mod tests {
             merged_launch_plan(root, &model, &modules(&["app", "unrelated"]), false, BuildKind::Build, &cancel)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sibling_reactor_launch_uses_relative_module_selector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "parent/pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><modules><module>../common</module><module>../app</module></modules></project>",
+        );
+        write(
+            root,
+            "common/pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent><artifactId>common</artifactId></project>",
+        );
+        write(
+            root,
+            "app/pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId><artifactId>parent</artifactId><version>1</version><relativePath>../parent/pom.xml</relativePath></parent><artifactId>app</artifactId></project>",
+        );
+        let model = BuildModel { maven: Some(maven::load(root)), ..Default::default() };
+        let plan =
+            launch_plan(root, &model, &root.join("app"), false, BuildKind::Build, &CancellationToken::new()).unwrap();
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].cwd, root.join("parent"));
+        let pl = plan.steps[0].args.iter().position(|a| a == "-pl").unwrap();
+        assert_eq!(&plan.steps[0].args[pl..pl + 3], &["-pl", "../app", "-am"]);
     }
 
     #[cfg(unix)]
@@ -2904,5 +3272,60 @@ mod tests {
         assert!(!failed.success);
         let at = failed.messages.iter().find(|m| m.path.as_deref() == Some(template.as_path()));
         assert_eq!(at.and_then(|m| m.range).map(|r| r.start.line), Some(0), "{:?}", failed.messages);
+    }
+
+    /// The `dotnet` CLI only builds SDK-style projects: a legacy (non-SDK-style) project targets
+    /// the full .NET Framework, and the SDK's MSBuild dies in `GenerateResource` (MSB4216), so
+    /// build/publish plans reject it with an actionable error instead.
+    #[test]
+    fn dotnet_build_and_publish_reject_a_legacy_framework_project_with_an_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = concat!(
+            "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\" ToolsVersion=\"15.0\">",
+            "<PropertyGroup><TargetFrameworkVersion>v4.8</TargetFrameworkVersion><OutputType>WinExe</OutputType></PropertyGroup>",
+            "</Project>"
+        );
+        std::fs::create_dir_all(dir.path().join("Legacy")).unwrap();
+        let project = dir.path().join("Legacy/Legacy.csproj");
+        std::fs::write(&project, legacy).unwrap();
+        std::fs::write(dir.path().join("LegacyRoot.csproj"), legacy).unwrap();
+        for plan in [
+            dotnet_steps(project.parent().unwrap(), BuildKind::Build, Some(&project)).map(|_| ()),
+            dotnet_steps(project.parent().unwrap(), BuildKind::Artifacts, Some(&project)).map(|_| ()),
+            dotnet_steps(dir.path(), BuildKind::Build, None).map(|_| ()),
+        ] {
+            let err = plan.unwrap_err().to_string();
+            assert!(err.contains("MSBuild"), "{err}");
+            assert!(err.contains(".NET Framework"), "{err}");
+        }
+        // Both legacy markers alone reject too: the msbuild/2003 namespace, or a declared
+        // TargetFrameworkVersion without the namespace.
+        for (name, xml) in [
+            ("LegacyNamespace.csproj", "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\" />"),
+            (
+                "LegacyVersion.csproj",
+                "<Project><PropertyGroup><TargetFrameworkVersion>v4.8</TargetFrameworkVersion></PropertyGroup></Project>",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, xml).unwrap();
+            assert!(dotnet_steps(dir.path(), BuildKind::Build, Some(&path)).is_err(), "{name}");
+        }
+        // SDK-style, plain and hybrid projects keep building with dotnet.
+        for (name, xml) in [
+            ("Modern.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("Plain.csproj", "<Project />"),
+            (
+                "Hybrid.csproj",
+                "<Project xmlns=\"http://schemas.microsoft.com/developer/msbuild/2003\" Sdk=\"Microsoft.NET.Sdk\" />",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, xml).unwrap();
+            assert!(dotnet_steps(dir.path(), BuildKind::Build, Some(&path)).is_ok(), "{name}");
+        }
+        let sln = dir.path().join("Apps.sln");
+        std::fs::write(&sln, "").unwrap();
+        assert!(dotnet_steps(dir.path(), BuildKind::Build, None).is_ok(), "a solution still builds");
     }
 }

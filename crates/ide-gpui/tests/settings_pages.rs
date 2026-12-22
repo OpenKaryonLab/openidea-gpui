@@ -418,7 +418,7 @@ fn an_edited_live_template_expands_with_its_new_text_after_apply(cx: &mut TestAp
     rig.until("the write", |_| done.get().is_some());
     assert_eq!(done.get(), Some(true));
     let user = t::User::load(&config);
-    let main = t::applicable(&user, "rust", std::path::Path::new("a.rs"), true)
+    let main = t::applicable(&user, "rust", std::path::Path::new("main.rs"), true)
         .into_iter()
         .find(|t| t.abbrev == "main")
         .unwrap();

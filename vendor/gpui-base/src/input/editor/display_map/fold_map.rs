@@ -90,32 +90,20 @@ impl FoldMap {
 
     /// How many wrap rows the runs before `index` hide.
     fn hidden_before(&self, index: usize) -> usize {
-        self.hidden
-            .get(index)
-            .map_or(self.total_hidden, |run| run.hidden_before)
+        self.hidden.get(index).map_or(self.total_hidden, |run| run.hidden_before)
     }
 
     /// Convert wrap_row to display_row
     /// Returns None if the wrap_row is hidden by folding
     pub(super) fn wrap_row_to_display_row(&self, wrap_row: usize) -> Option<usize> {
         if self.folded.is_empty() {
-            return if wrap_row < self.cached_wrap_row_count {
-                Some(wrap_row)
-            } else {
-                None
-            };
+            return if wrap_row < self.cached_wrap_row_count { Some(wrap_row) } else { None };
         }
         if wrap_row >= self.projected_wrap_row_count {
             return None;
         }
-        let index = self
-            .hidden
-            .partition_point(|run| run.wrap_rows.end <= wrap_row);
-        if self
-            .hidden
-            .get(index)
-            .is_some_and(|run| run.wrap_rows.start <= wrap_row)
-        {
+        let index = self.hidden.partition_point(|run| run.wrap_rows.end <= wrap_row);
+        if self.hidden.get(index).is_some_and(|run| run.wrap_rows.start <= wrap_row) {
             return None;
         }
         Some(wrap_row - self.hidden_before(index))
@@ -124,18 +112,12 @@ impl FoldMap {
     /// Convert display_row to wrap_row
     pub(super) fn display_row_to_wrap_row(&self, display_row: usize) -> Option<usize> {
         if self.folded.is_empty() {
-            return if display_row < self.cached_wrap_row_count {
-                Some(display_row)
-            } else {
-                None
-            };
+            return if display_row < self.cached_wrap_row_count { Some(display_row) } else { None };
         }
         if display_row >= self.display_row_count() {
             return None;
         }
-        let index = self
-            .hidden
-            .partition_point(|run| run.display_start() <= display_row);
+        let index = self.hidden.partition_point(|run| run.display_start() <= display_row);
         Some(display_row + self.hidden_before(index))
     }
 
@@ -153,12 +135,8 @@ impl FoldMap {
         let visible_before = if wrap_row >= self.projected_wrap_row_count {
             self.display_row_count()
         } else {
-            let index = self
-                .hidden
-                .partition_point(|run| run.wrap_rows.end <= wrap_row);
-            self.hidden
-                .get(index)
-                .map_or(self.display_row_count(), HiddenRows::display_start)
+            let index = self.hidden.partition_point(|run| run.wrap_rows.end <= wrap_row);
+            self.hidden.get(index).map_or(self.display_row_count(), HiddenRows::display_start)
         };
         visible_before.saturating_sub(1)
     }
@@ -172,11 +150,7 @@ impl FoldMap {
 
         // Remove any folded ranges that are no longer in candidates
         let folded = self.folded.len();
-        self.folded.retain(|fold| {
-            self.candidates
-                .iter()
-                .any(|c| c.start_line == fold.start_line)
-        });
+        self.folded.retain(|fold| self.candidates.iter().any(|c| c.start_line == fold.start_line));
         if self.folded.len() != folded {
             self.version = self.version.wrapping_add(1);
         }
@@ -197,9 +171,7 @@ impl FoldMap {
         // Remove old candidates within the edit range (already done by adjust_folds_for_edit)
         // But do it again in case adjust wasn't called or range differs
         new_candidates.extend(
-            self.candidates
-                .drain(..)
-                .filter(|c| c.start_line < edit_start_line || c.start_line > edit_end_line),
+            self.candidates.drain(..).filter(|c| c.start_line < edit_start_line || c.start_line > edit_end_line),
         );
         // The sort is stable, so the new candidate leads its start line and survives dedup.
         new_candidates.sort_by_key(|r| r.start_line);
@@ -280,18 +252,11 @@ impl FoldMap {
     /// - Folds/candidates after the edit are shifted by line_delta
     ///
     /// This avoids expensive full tree traversal on every keystroke.
-    pub(super) fn adjust_folds_for_edit(
-        &mut self,
-        edit_start_line: usize,
-        edit_end_line: usize,
-        line_delta: isize,
-    ) {
+    pub(super) fn adjust_folds_for_edit(&mut self, edit_start_line: usize, edit_end_line: usize, line_delta: isize) {
         // Adjust folded ranges
         if !self.folded.is_empty() {
             self.version = self.version.wrapping_add(1);
-            self.folded.retain(|fold| {
-                !(fold.start_line <= edit_end_line && fold.end_line >= edit_start_line)
-            });
+            self.folded.retain(|fold| !(fold.start_line <= edit_end_line && fold.end_line >= edit_start_line));
 
             if line_delta != 0 {
                 for fold in &mut self.folded {
@@ -305,8 +270,7 @@ impl FoldMap {
 
         // Adjust candidates the same way
         if !self.candidates.is_empty() {
-            self.candidates
-                .retain(|c| !(c.start_line <= edit_end_line && c.end_line >= edit_start_line));
+            self.candidates.retain(|c| !(c.start_line <= edit_end_line && c.end_line >= edit_start_line));
 
             if line_delta != 0 {
                 for c in &mut self.candidates {
@@ -394,10 +358,7 @@ impl FoldMap {
                 continue;
             }
             self.total_hidden += range.len();
-            self.hidden.push(HiddenRows {
-                hidden_before: self.total_hidden - range.len(),
-                wrap_rows: range,
-            });
+            self.hidden.push(HiddenRows { hidden_before: self.total_hidden - range.len(), wrap_rows: range });
         }
     }
 }
@@ -408,10 +369,7 @@ mod tests {
 
     /// The per-row tables the projection used to be stored as: display row to
     /// wrap row, and wrap row to display row.
-    fn dense_projection(
-        wrap_row_count: usize,
-        hidden: &[Range<usize>],
-    ) -> (Vec<usize>, Vec<Option<usize>>) {
+    fn dense_projection(wrap_row_count: usize, hidden: &[Range<usize>]) -> (Vec<usize>, Vec<Option<usize>>) {
         let mut visible = Vec::new();
         let mut display_rows = vec![None; wrap_row_count];
         for (wrap_row, display_row) in display_rows.iter_mut().enumerate() {
@@ -446,20 +404,12 @@ mod tests {
             assert_eq!(fold_map.display_row_count(), visible.len(), "{hidden:?}");
             for wrap_row in 0..wrap_row_count + 2 {
                 let display_row = display_rows.get(wrap_row).copied().flatten();
-                assert_eq!(
-                    fold_map.wrap_row_to_display_row(wrap_row),
-                    display_row,
-                    "{hidden:?}, wrap row {wrap_row}"
-                );
+                assert_eq!(fold_map.wrap_row_to_display_row(wrap_row), display_row, "{hidden:?}, wrap row {wrap_row}");
                 let nearest = match visible.binary_search(&wrap_row) {
                     Ok(index) => index,
                     Err(index) => index.saturating_sub(1),
                 };
-                assert_eq!(
-                    fold_map.nearest_visible_display_row(wrap_row),
-                    nearest,
-                    "{hidden:?}, wrap row {wrap_row}"
-                );
+                assert_eq!(fold_map.nearest_visible_display_row(wrap_row), nearest, "{hidden:?}, wrap row {wrap_row}");
             }
             for display_row in 0..wrap_row_count + 2 {
                 assert_eq!(
@@ -474,21 +424,10 @@ mod tests {
     #[test]
     fn merged_candidate_replaces_the_old_one_on_its_start_line() {
         let mut fold_map = FoldMap::new();
-        fold_map.set_candidates(vec![
-            FoldRange::new(0, 9),
-            FoldRange::new(1, 3),
-            FoldRange::new(6, 8),
-        ]);
+        fold_map.set_candidates(vec![FoldRange::new(0, 9), FoldRange::new(1, 3), FoldRange::new(6, 8)]);
         // An edit on line 4 extended the range starting on line 1; the one on
         // line 0 encloses it and is extracted again unchanged.
         fold_map.merge_candidates_for_edit(4, 4, vec![FoldRange::new(0, 9), FoldRange::new(1, 4)]);
-        assert_eq!(
-            fold_map.fold_candidates(),
-            &[
-                FoldRange::new(0, 9),
-                FoldRange::new(1, 4),
-                FoldRange::new(6, 8),
-            ]
-        );
+        assert_eq!(fold_map.fold_candidates(), &[FoldRange::new(0, 9), FoldRange::new(1, 4), FoldRange::new(6, 8),]);
     }
 }

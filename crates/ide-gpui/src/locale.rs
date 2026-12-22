@@ -139,7 +139,7 @@ mod tests {
         /// Names that read the same in Russian.
         #[rustfmt::skip]
         const SAME_IN_RUSSIAN: &[&str] = &[
-            "OpenIDEA GPUI", "CMake", "Flutter", "Flutter Doctor", "Git", "GitHub Actions", "GitLab", "Logcat",
+            ".NET", "Subversion", "OpenIDEA GPUI", "CMake", "Flutter", "Flutter Doctor", "Git", "GitHub Actions", "GitLab", "Logcat",
             "Pub Get", "Pub Outdated", "Pub Upgrade", "TODO", "Vim",
         ];
         fn labels(menu: &Menu, out: &mut Vec<String>) {

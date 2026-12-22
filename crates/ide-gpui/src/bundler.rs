@@ -159,7 +159,7 @@ impl Bundle {
         let gemfile = self.gemfile.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let root = host.project(&w)?.root.clone();
-            let settings = ide_host::ops::project::settings_get(&host, &w);
+            let settings = crate::backend::effective_settings(&host, &w);
             tokio::task::spawn_blocking(move || {
                 if !in_project(&gemfile, &root) {
                     return Ok(Check::default());
@@ -208,7 +208,7 @@ impl Bundle {
         let gemfile = self.gemfile.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let root = host.project(&w)?.root.clone();
-            let settings = ide_host::ops::project::settings_get(&host, &w);
+            let settings = crate::backend::effective_settings(&host, &w);
             let sink = host.window_sink(&w);
             tokio::task::spawn_blocking(move || {
                 if !in_project(&gemfile, &root) {

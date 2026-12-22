@@ -112,9 +112,16 @@ fn parse_web_args(args: &[String]) -> Result<ParsedWebArgs, String> {
         } else if let Some(v) = arg.strip_prefix("--home=") {
             home_override = Some(PathBuf::from(v));
         } else if arg == "--token" {
-            auth_token = Some(next_val(&mut i, "--token")?);
+            let token = next_val(&mut i, "--token")?;
+            if token.trim().is_empty() {
+                return Err("--token cannot be empty; use --no-auth to disable authentication".to_owned());
+            }
+            auth_token = Some(token);
             no_auth = false;
         } else if let Some(v) = arg.strip_prefix("--token=") {
+            if v.trim().is_empty() {
+                return Err("--token cannot be empty; use --no-auth to disable authentication".to_owned());
+            }
             auth_token = Some(v.to_owned());
             no_auth = false;
         } else if arg == "--no-auth" {
@@ -145,6 +152,10 @@ fn parse_web_args(args: &[String]) -> Result<ParsedWebArgs, String> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = ide_run::run_interrupt_helper() {
+        std::process::exit(code);
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     if let Some(project) = ide_mcp::stdio_request(&raw_args) {
         let base = server_home();
@@ -184,20 +195,14 @@ fn main() {
         // `--replace`: stop another build's backend that still holds the project.
         let replace = args.get(2).is_some_and(|a| a == "--replace");
         let home = dirs::home_dir().unwrap_or_default();
-        let code = match ide_host::daemon::attach(
-            &base,
-            &home,
-            project_path,
-            replace,
-            std::io::stdin(),
-            std::io::stdout().lock(),
-        ) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        };
+        let code =
+            match ide_host::daemon::attach(&base, &home, project_path, replace, std::io::stdin(), std::io::stdout()) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            };
         std::process::exit(code);
     }
 
@@ -255,6 +260,7 @@ fn init_tracing() {
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("OPENIDEA_LOG").unwrap_or_else(|_| "info".into()))
         .init();
+    ide_core::process::raise_open_file_limit();
 }
 
 fn init_process_env(base: &std::path::Path) {

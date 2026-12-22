@@ -6,7 +6,7 @@
 //! name belongs to someone else or is a symbolic link, under a folder of a random name instead.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `<temp>/openidea-<uid>/<name>`, created when missing. `name` is a plain folder name.
 pub fn dir(name: &str) -> io::Result<PathBuf> {
@@ -19,7 +19,7 @@ pub fn dir(name: &str) -> io::Result<PathBuf> {
 /// Writes `bytes` to `path` with owner-only (`0o600`) permissions on Unix, syncing before return.
 /// Any existing file at `path` is removed first on Unix so looser permissions cannot linger.
 #[cfg(unix)]
-pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let _ = std::fs::remove_file(path);
@@ -30,13 +30,12 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 
 /// The app data / temp directory is the user's own on non-Unix platforms.
 #[cfg(not(unix))]
-pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(path, bytes)
 }
 
 #[cfg(unix)]
 fn root() -> io::Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     static TAKEN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     if let Some(own) = TAKEN.get() {
         return Ok(own.clone());
@@ -44,27 +43,52 @@ fn root() -> io::Result<PathBuf> {
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
     let root = std::env::temp_dir().join(format!("openidea-{uid}"));
-    match std::fs::DirBuilder::new().mode(0o700).create(&root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let meta = std::fs::symlink_metadata(&root)?;
-    if !meta.is_dir() || meta.uid() != uid {
+    if !claim(&root)? {
         // Someone else took the name: a fresh folder of a random name for the rest of this run,
         // rather than no temporary files at all.
         let own = unique(&root)?;
         return Ok(TAKEN.get_or_init(|| own).clone());
     }
-    if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-    }
     Ok(root)
+}
+
+/// Creates the folder `path` when missing and closes it to other users; false when the name belongs to someone
+/// else or is no folder (a symbolic link).
+#[cfg(unix)]
+fn claim(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return Ok(false);
+    }
+    if meta.mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(true)
+}
+
+/// Windows keeps the temporary folder per user.
+#[cfg(not(unix))]
+fn claim(path: &Path) -> io::Result<bool> {
+    std::fs::create_dir_all(path).map(|()| true)
+}
+
+/// `<temp>/<name>`, whose path is saved in projects and so has to stay: created owner-only, or `dir(fallback)`
+/// while the name is someone else's.
+pub fn fixed(name: &str, fallback: &str) -> io::Result<PathBuf> {
+    let path = std::env::temp_dir().join(name);
+    if claim(&path)? { Ok(path) } else { dir(fallback) }
 }
 
 /// `<root>-XXXXXX`, created owner-only by `mkdtemp`.
 #[cfg(unix)]
-fn unique(root: &std::path::Path) -> io::Result<PathBuf> {
+fn unique(root: &Path) -> io::Result<PathBuf> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     let mut template = root.as_os_str().as_bytes().to_vec();
     template.extend_from_slice(b"-XXXXXX\0");

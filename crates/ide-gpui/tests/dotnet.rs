@@ -401,7 +401,7 @@ fn a_running_program_shows_its_counters_and_heap(cx: &mut TestAppContext) {
     let r = run.clone();
     rig.until("the configuration", |cx| r.read_with(cx, |r, _| r.configs().iter().any(|c| c.kind == "dotnet")));
     let config = run.read_with(&rig.cx, |r, _| r.configs().iter().find(|c| c.kind == "dotnet").unwrap().clone());
-    let target = |cx: &gpui_kit::VisualTestContext| ws.read_with(cx, |w, cx| dotnetdiag::target(w, cx));
+    let target = |cx: &gpui_kit::VisualTestContext| ws.read_with(cx, dotnetdiag::target);
     assert!(target(&rig.cx).is_none(), "nothing runs yet");
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config, cx)));
     rig.until("the program", |cx| target(cx).is_some());

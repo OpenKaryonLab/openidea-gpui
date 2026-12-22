@@ -26,8 +26,21 @@ pub fn format_of(path: &Path) -> Format {
     }
 }
 
+/// Give a Windows launch one PATH key regardless of how each source spells it.
+pub(crate) fn path_key(key: &str) -> &str {
+    if cfg!(windows) && key.eq_ignore_ascii_case("PATH") { "PATH" } else { key }
+}
+
 /// Parses `text`; `lookup` resolves `${VAR}` / `$VAR` not defined earlier in the file.
 pub fn parse(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    parse_with_keys(text, lookup, |key| key)
+}
+
+fn parse_with_keys(
+    text: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    normalize: fn(&str) -> &str,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut lines = text.lines();
     while let Some(raw) = lines.next() {
@@ -37,7 +50,7 @@ pub fn parse(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String
         }
         let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
         let Some((key, rest)) = line.split_once('=') else { continue };
-        let key = key.trim();
+        let key = normalize(key.trim());
         if key.is_empty() || key.contains(char::is_whitespace) {
             continue;
         }
@@ -46,13 +59,13 @@ pub fn parse(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String
             quoted(body, '\'', &mut lines).unwrap_or_else(|| rest.to_owned())
         } else if let Some(body) = rest.strip_prefix('"') {
             let v = quoted(body, '"', &mut lines).unwrap_or_else(|| rest.to_owned());
-            expand(&unescape(&v), &out, lookup)
+            expand(&unescape(&v), &out, lookup, normalize)
         } else {
             let v = match rest.find(" #") {
                 Some(i) => &rest[..i],
                 None => rest,
             };
-            expand(v.trim_end(), &out, lookup)
+            expand(v.trim_end(), &out, lookup, normalize)
         };
         out.retain(|(k, _)| k != key);
         out.push((key.to_owned(), value));
@@ -99,8 +112,14 @@ fn unescape(s: &str) -> String {
     out
 }
 
-fn expand(value: &str, earlier: &[(String, String)], lookup: &dyn Fn(&str) -> Option<String>) -> String {
+fn expand(
+    value: &str,
+    earlier: &[(String, String)],
+    lookup: &dyn Fn(&str) -> Option<String>,
+    normalize: fn(&str) -> &str,
+) -> String {
     let resolve = |name: &str| {
+        let name = normalize(name);
         earlier
             .iter()
             .rev()
@@ -426,16 +445,35 @@ pub fn load(
     paths: &[std::path::PathBuf],
     base: &BTreeMap<String, String>,
 ) -> std::io::Result<BTreeMap<String, String>> {
+    load_with_keys(paths, base, |key| key)
+}
+
+pub(crate) fn load_for_launch(
+    paths: &[std::path::PathBuf],
+    base: &BTreeMap<String, String>,
+) -> std::io::Result<BTreeMap<String, String>> {
+    load_with_keys(paths, base, path_key)
+}
+
+fn load_with_keys(
+    paths: &[std::path::PathBuf],
+    base: &BTreeMap<String, String>,
+    normalize: fn(&str) -> &str,
+) -> std::io::Result<BTreeMap<String, String>> {
     let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    let base_path =
+        base.get("PATH").or_else(|| base.iter().find_map(|(key, value)| (normalize(key) == "PATH").then_some(value)));
     for path in paths {
         let text = std::fs::read_to_string(path)
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let lookup =
+            |name: &str| vars.get(name).or_else(|| if name == "PATH" { base_path } else { base.get(name) }).cloned();
         let parsed = match format_of(path) {
-            Format::Dotenv => parse(&text, &|name: &str| vars.get(name).or_else(|| base.get(name)).cloned()),
+            Format::Dotenv => parse_with_keys(&text, &lookup, normalize),
             Format::Yaml => parse_yaml(&text).map_err(|e| invalid(path, &e))?,
             Format::Json => parse_json(&text).map_err(|e| invalid(path, &e))?,
         };
-        vars.extend(parsed);
+        vars.extend(parsed.into_iter().map(|(key, value)| (normalize(&key).to_owned(), value)));
     }
     Ok(vars)
 }

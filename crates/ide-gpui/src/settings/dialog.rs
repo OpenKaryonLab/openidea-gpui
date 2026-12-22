@@ -424,22 +424,16 @@ impl Render for SettingsView {
                 .label(tr("Apply"))
                 .small()
                 .disabled(!modified || applying)
-                .on_click(move |_, window, cx| Draft::apply(&draft, window, cx).detach())
+                .on_click(move |_, window, cx| crate::plugins::settings::apply(&draft, false, window, cx).detach())
         };
         let ok = {
             let draft = self.draft.clone();
-            Button::new("settings-ok").label(tr("OK")).primary().small().disabled(applying).on_click(
-                move |_, window, cx| {
-                    let task = Draft::apply(&draft, window, cx);
-                    window
-                        .spawn(cx, async move |cx| {
-                            if task.await {
-                                cx.update(|window, cx| window.close_dialog(cx)).ok();
-                            }
-                        })
-                        .detach();
-                },
-            )
+            Button::new("settings-ok")
+                .label(tr("OK"))
+                .primary()
+                .small()
+                .disabled(applying)
+                .on_click(move |_, window, cx| crate::plugins::settings::apply(&draft, true, window, cx).detach())
         };
         div()
             .key_context("SettingsDialog")
@@ -475,6 +469,12 @@ impl Render for SettingsView {
 
 /// Opens the dialog, at the page `page` if given.
 pub fn open(backend: Backend, page: Option<&str>, window: &mut Window, cx: &mut App) {
+    if let (Some(page), Some(view)) = (page, current(cx))
+        && view.read(cx).draft.read(cx).backend().window == backend.window
+        && view.update(cx, |v, cx| v.select(page, cx))
+    {
+        return;
+    }
     let view = cx.new(|cx| SettingsView::new(backend, window, cx));
     if let Some(page) = page {
         view.update(cx, |v, cx| v.select(page, cx));
@@ -558,7 +558,8 @@ mod tests {
     /// Names, samples and units that read the same in Russian.
     #[rustfmt::skip]
     const SAME_IN_RUSSIAN: &[&str] = &[
-        "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Detekt", "English", "Epytext",
+        ".NET", "Composer", "Docker", "Docker Compose", "JRE", "Laravel Pint", "Maven", "PHP", "PHP-CS-Fixer",
+        "composer.json", "yappi", "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Detekt", "English", "Epytext",
         "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
         "HotSwap", "IntelliJ IDEA", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
         "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",

@@ -157,6 +157,14 @@ pub fn check(project: &Path, changed: Option<&[PathBuf]>) -> Vec<Pending> {
     roots.iter().filter_map(|r| pending(r)).collect()
 }
 
+/// `found` with the package manager Settings names (`npm`, `pnpm`, `yarn`, `bun`); empty or unknown: the detected ones.
+pub fn with_manager(mut found: Vec<Pending>, configured: &str) -> Vec<Pending> {
+    if let Some(manager) = ["npm", "pnpm", "yarn", "bun"].into_iter().find(|m| *m == configured.trim()) {
+        found.iter_mut().for_each(|p| p.manager = manager);
+    }
+    found
+}
+
 /// A path whose change can make an install due: a `package.json` or a lock file outside `node_modules`.
 pub fn watched(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -292,6 +300,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "package.json", r#"{"dependencies": {"a": "1"}}"#);
         let pending = pending(dir.path()).unwrap();
+        let manager = |configured| with_manager(vec![pending.clone()], configured)[0].manager;
+        assert_eq!((manager("yarn"), manager("")), ("yarn", pending.manager));
         assert!(take_new(&pending));
         assert!(!take_new(&pending), "shown once per state");
         let other = Pending { state: "other".into(), ..pending.clone() };

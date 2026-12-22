@@ -73,6 +73,20 @@ impl Workspace {
         self.focus_comparison(window, cx);
     }
 
+    /// The clipboard beside what a console printed.
+    pub(crate) fn compare_output(
+        &mut self,
+        output: String,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(other) = clipboard(cx) else { return };
+        let name = if selected { "Selection" } else { "Console" };
+        self.open_texts_diff("Console".into(), (other, output), ("Clipboard".into(), name.into()), cx);
+        self.focus_comparison(window, cx);
+    }
+
     fn focus_comparison(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((tab, true)) = self.editors().read(cx).diff_tab() {
             window.focus(&tab.read(cx).focus_handle(cx), cx);

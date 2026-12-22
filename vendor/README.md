@@ -60,6 +60,9 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/input/base/{state,element}.rs`, `src/input/editor/highlighting.rs`, `gpui-component/src/input/input.rs` | `set_fold_end_arrows`, `fold_ending_at`, `fold_end_icon_renderer`: a chevron at the last line of an open block collapses it | bottom folding arrows |
 | `src/input/editor/decorations.rs`, `src/input/base/element.rs` | `RangeDecorationStyle::Rule`: a 1 px line across the text area at the top of the decoration's first row; `TextDecorationCollection::get` | method separators (#120); tests read the rainbow bracket colours |
 | `gpui-component/src/highlighter/{registry,highlighter}.rs`, `gpui-base/src/input/editor/{highlighting,mod}.rs`, `lsp/semantic_tokens.rs` | `HighlightStyleResolver::style_in(language, name)`, `SyntaxColors::{languages, others}`, `ThemeStyle::underline`: styles for one language, names beyond the fixed list, underlined names; unset parts come from the parent name | C#, Rust, Java, Kotlin and JSON attributes of the Color Scheme |
+| `src/input/editor/highlighting.rs`, `src/input/base/state.rs`, `gpui-component/src/highlighter/input_adapter.rs` | `InputHighlighter::syntax_nodes`, `EditorState::syntax_nodes`: the tree's nodes over byte ranges, none while a background parse runs | plugins that colour text from the syntax tree |
+| `src/input/base/{state,element}.rs` | `InlayHint::color`: the text colour, without the chip | messages plugins write after line ends |
+| `src/input/editor/lsp/{mod,hover,overlay}.rs`, `gpui-component/src/input/{overlay,popovers/hover_popover}.rs` | `Lsp::hover_card` draws the host's buttons over its own hover, which loads no images; `replace_hover`; a hover with a new text at the same range is built again | hover cards of plugins |
 
 ## gpui-pre 0.3.15 (the `gpui` of gpui-kit's default feature)
 
