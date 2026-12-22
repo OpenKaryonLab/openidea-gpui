@@ -2,7 +2,10 @@
 //! menu (`onContextMenu`, editor/core/controller.ts) that have a native action, in the web order, with the shortcut of each;
 //! Cut and Copy only with a selection, as there. The gutter menu is `gutterMenu.ts`.
 
-use crate::actions::{FoldAll, ToggleColumnMode, UnfoldAll};
+use crate::actions::{
+    CopyAbsolutePathWithLineNumber, CopyPathWithLineNumber, CopyReference, FoldAll, PasteFromHistory, ToggleColumnMode,
+    UnfoldAll,
+};
 use crate::ctxpop::{self, Row};
 use crate::editor::DocView;
 use crate::jsonstructs::PasteJsonAsStructs;
@@ -44,6 +47,15 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         v.push(item("Copy", Box::new(Copy)));
     }
     v.push(Entry::Item("Paste".into(), Box::new(Paste), read_only));
+    v.push(Entry::Sub(
+        "Copy / Paste Special",
+        vec![
+            item("Copy Reference", Box::new(CopyReference)),
+            item("Copy Path with Line Number", Box::new(CopyPathWithLineNumber)),
+            item("Copy Absolute Path with Line Number", Box::new(CopyAbsolutePathWithLineNumber)),
+            Entry::Item("Paste from History\u{2026}".into(), Box::new(PasteFromHistory), read_only),
+        ],
+    ));
     v.push(item("Column Selection Mode", Box::new(ToggleColumnMode)));
     v.push(Entry::Sep);
     if selection {

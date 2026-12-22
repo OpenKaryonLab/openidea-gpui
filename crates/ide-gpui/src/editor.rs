@@ -1559,8 +1559,15 @@ impl DocView {
         if let Ok(Some(path)) = ide_host::ops::yaml::key_path(host, &self.backend.window, self.doc, &text, pos) {
             return path;
         }
-        let file = self.root.as_ref().and_then(|r| self.path.strip_prefix(r).ok()).unwrap_or(&self.path);
-        format!("{}:{}", file.display(), pos.line + 1)
+        self.path_with_line(false, cx)
+    }
+
+    /// The path (from the project root unless `absolute`) and the caret's line, as `src/main.rs:12`.
+    pub(crate) fn path_with_line(&self, absolute: bool, cx: &App) -> String {
+        let state = self.state.read(cx);
+        let line = lsp::pos_at(state.text(), state.cursor()).line + 1;
+        let inside = self.root.as_ref().filter(|_| !absolute).and_then(|r| self.path.strip_prefix(r).ok());
+        format!("{}:{line}", inside.unwrap_or(&self.path).display())
     }
 
     pub(crate) fn word(&self, cx: &App) -> String {
@@ -4626,9 +4633,11 @@ mod cmd {
     pub const SWIFT_RESOLVE: usize = 26;
     pub const SWIFT_UPDATE: usize = 27;
     pub const SYNC_REQUIREMENTS: usize = 28;
+    pub const COPY_ABSOLUTE_LINE: usize = 29;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
+    pub const COPY_RELATIVE_LINE: usize = 38;
     /// Rows of the overflow list: `TAB + index`.
     pub const TAB: usize = 100;
 }
@@ -6419,8 +6428,10 @@ impl EditorArea {
                 label: "Copy Path/Reference\u{2026}".into(),
                 rows: [
                     Some(Row::item(COPY_ABSOLUTE, "Absolute Path")),
+                    Some(Row::item(COPY_ABSOLUTE_LINE, "Absolute Path with Line Number")),
                     Some(Row::item(COPY_NAME, "File Name")),
                     inside.then(|| Row::item(COPY_RELATIVE, "Path From Content Root")),
+                    inside.then(|| Row::item(COPY_RELATIVE_LINE, "Path with Line Number")),
                     Some(Row::item(COPY_REFERENCE, "Reference").hint(&clipped(&view.read(cx).reference(cx)))),
                 ]
                 .into_iter()
@@ -6548,6 +6559,8 @@ impl EditorArea {
                 self.set_file_color(&path, crate::filecolor::NAMES.get(n - COLOR).map(|c| c.0), cx)
             }
             COPY_ABSOLUTE => copy(path.display().to_string(), cx),
+            COPY_ABSOLUTE_LINE => copy(view.read(cx).path_with_line(true, cx), cx),
+            COPY_RELATIVE_LINE => copy(view.read(cx).path_with_line(false, cx), cx),
             COPY_NAME => copy(view.read(cx).name(), cx),
             COPY_REFERENCE => copy(view.read(cx).reference(cx), cx),
             COPY_RELATIVE => {

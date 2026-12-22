@@ -173,7 +173,13 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             ToggleCase,
             StartNewLine,
             PasteFromHistory,
-            CopyReference
+            CopyReference,
+            CopyPathWithLineNumber,
+            CopyAbsolutePathWithLineNumber,
+            TextStart,
+            TextEnd,
+            TextStartWithSelection,
+            TextEndWithSelection
         );
         let rust = ws.active_editor(cx).is_some_and(|v| {
             let v = v.read(cx);
@@ -959,6 +965,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Cut", Cut),
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Copy Reference", CopyReference),
+                MenuItem::action("Copy Path with Line Number", CopyPathWithLineNumber),
+                MenuItem::action("Copy Absolute Path with Line Number", CopyAbsolutePathWithLineNumber),
                 MenuItem::action("Paste", Paste),
                 MenuItem::action("Paste from History\u{2026}", PasteFromHistory),
                 MenuItem::action("Paste JSON as Structs", crate::jsonstructs::PasteJsonAsStructs),
