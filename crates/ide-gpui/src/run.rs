@@ -957,6 +957,7 @@ impl Run {
             }
         }
         self.reload(cx);
+        self.offer_idea_import(cx);
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {

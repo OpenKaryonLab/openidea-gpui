@@ -1623,6 +1623,7 @@
   "This element can't be renamed": "Этот элемент нельзя переименовать",
   "This module has no tagged versions.": "У модуля нет версий с тегами.",
   "This project": "Для проекта",
+  "This project has run configurations from IntelliJ IDEA (.run, .idea). Import them to run them here.": "В проекте есть конфигурации запуска IntelliJ IDEA (.run, .idea). Импортируйте их, чтобы запускать здесь.",
   "This project is not a git repository.": "Этот проект не является репозиторием Git.",
   "This tab belongs to another project.": "Эта вкладка относится к другому проекту.",
   "Thrown in, e.g. com.acme.* -com.acme.test.*": "Выбрасывается в, например com.acme.* -com.acme.test.*",

@@ -1639,6 +1639,45 @@ fn import_preview_lists_the_settings_each_row_leaves_out(cx: &mut TestAppContext
     assert!(!row("Serve").contains("ignored"), "{body}");
 }
 
+/// Opening a project with JetBrains configurations offers the import once; nothing is imported by itself.
+#[gpui_kit::test]
+fn jetbrains_configurations_are_offered_for_import_once(cx: &mut TestAppContext) {
+    let xml = br#"<component name="ProjectRunConfigurationManager">
+        <configuration default="false" name="Serve" type="PythonConfigurationType">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+        </configuration>
+    </component>"#;
+    let mut rig = common::rig_with(cx, &[(".run/Serve.run.xml", xml)]);
+    rig.trust();
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let offers = |cx: &gpui_kit::VisualTestContext| {
+        overlay.read_with(cx, |o, _| {
+            o.balloons()
+                .iter()
+                .filter(|e| e.actions.iter().any(|a| a.0.starts_with("Import")))
+                .map(|e| e.id)
+                .collect::<Vec<u64>>()
+        })
+    };
+    rig.until("the offer", |cx| offers(cx) != Vec::<u64>::new());
+    let run = run(&rig);
+    assert!(run.read_with(&rig.cx, |r, _| r.configs().iter().all(|c| c.name != "Serve")), "only offered");
+    let id = offers(&rig.cx)[0];
+    let action = rig.cx.update(|_, cx| overlay.update(cx, |o, _| o.take_action(id, 0))).unwrap();
+    rig.cx.update(|window, cx| action(window, cx));
+    rig.until("the import preview", |cx| {
+        overlay.read_with(cx, |o, _| o.title() == Some("Import JetBrains Run Configurations"))
+    });
+    // Trusted again: the project was asked already.
+    rig.cx.update(|_, cx| {
+        run.update(cx, |r, cx| {
+            r.offer_idea_import(cx);
+        })
+    });
+    rig.settle(std::time::Duration::from_millis(200));
+    assert!(offers(&rig.cx).is_empty());
+}
+
 #[gpui_kit::test]
 fn a_launch_of_another_configuration_that_saves_still_reruns_the_automatic_tests(cx: &mut TestAppContext) {
     use std::time::Duration;
