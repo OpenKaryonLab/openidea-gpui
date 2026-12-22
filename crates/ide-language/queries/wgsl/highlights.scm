@@ -1,7 +1,15 @@
 ; WGSL highlighting (the grammar crate ships no query). Later patterns win.
 
 (identifier) @variable
-(type_declaration) @type
+; Not `(type_declaration) @type`: the callee of `helper(1.0)` is one too.
+(variable_identifier_declaration type: (type_declaration) @type)
+(function_return_type_declaration (type_declaration) @type)
+(type_alias_declaration (type_declaration) @type)
+(const_expression (type_declaration) @type)
+(bitcast_expression (type_declaration) @type)
+(type_declaration (type_declaration) @type)
+((type_constructor_or_function_call_expression (type_declaration) @type)
+  (#match? @type "^(array|bool|[fiu](16|32)|vec[234]|mat[234]x[234])"))
 (struct_declaration name: (identifier) @type)
 (function_declaration name: (identifier) @function.definition)
 (type_constructor_or_function_call_expression (type_declaration (identifier) @function.call))

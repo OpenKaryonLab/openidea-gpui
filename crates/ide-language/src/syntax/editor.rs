@@ -1,7 +1,7 @@
 //! The bundled highlight queries in the form the GPUI editor reads: one capture vocabulary, the first
 //! pattern wins for a node, and no predicates the editor does not know.
 
-use super::grammars::{Highlights, SPECS};
+use super::grammars::SPECS;
 use super::highlight::{Paint, SyntaxHighlightKind as K, lua_pattern_to_regex, paint_for};
 use tree_sitter::Language;
 
@@ -21,7 +21,15 @@ pub struct EditorGrammar {
 /// Every bundled grammar with a highlight query.
 pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
     SPECS.iter().filter_map(|spec| {
-        let highlights = editor_query(spec.highlights.as_ref()?);
+        let own = spec.highlights.as_ref()?;
+        let highlights = match spec.name {
+            // The editor keeps the match that ends first: the name alone would win over `let f x`, which ends at `x`.
+            "ocaml" | "ocaml_interface" => {
+                let variables = "(value_path (value_name) @variable)\n(type_variable) @variable";
+                editor_query(&own.query.replace("[(value_name) (type_variable)] @variable", variables), own.first_wins)
+            }
+            _ => editor_query(own.query, own.first_wins),
+        };
         let injections = match spec.name {
             "cfml" => include_str!("../../queries/cfml/injections.scm"),
             _ => "",
@@ -59,9 +67,9 @@ fn editor_name(paint: Paint) -> &'static str {
     }
 }
 
-fn editor_query(source: &Highlights) -> String {
-    let mut patterns: Vec<String> = patterns(source.query).into_iter().filter_map(rewrite).collect();
-    if !source.first_wins {
+fn editor_query(query: &str, first_wins: bool) -> String {
+    let mut patterns: Vec<String> = patterns(query).into_iter().filter_map(rewrite).collect();
+    if !first_wins {
         patterns.reverse();
     }
     patterns.join("\n")
@@ -220,14 +228,11 @@ mod tests {
 
     #[test]
     fn patterns_are_reversed_renamed_and_freed_of_foreign_predicates() {
-        let query = Highlights {
-            query: "; a comment with (parens)\n(id) @variable\n[\"(\" \"@x\"] @punctuation.bracket\n\"if\" @conditional\n\
-                    ((id) @constant (#lua-match? @constant \"^%u+$\"))\n((id) @type (#has-parent? @type x))",
-            first_wins: false,
-        };
+        let query = "; a comment with (parens)\n(id) @variable\n[\"(\" \"@x\"] @punctuation.bracket\n\"if\" @conditional\n\
+                    ((id) @constant (#lua-match? @constant \"^%u+$\"))\n((id) @type (#has-parent? @type x))";
         let expect = "((id) @constant (#match? @constant \"^[A-Z]+$\"))\n\"if\" @keyword\n\
                       [\"(\" \"@x\"] @punctuation\n(id) @variable";
-        let got = editor_query(&query);
+        let got = editor_query(query, false);
         let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(squeeze(&got), squeeze(expect));
     }

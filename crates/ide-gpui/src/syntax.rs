@@ -15,7 +15,8 @@ pub fn register_grammars() {
     ONCE.call_once(|| {
         let registry = LanguageRegistry::singleton();
         for g in ide_language::editor_grammars() {
-            if registry.language(g.name).is_none() {
+            // The kit knows some grammars without a query that colours them (C#, Swift, CMake, Protobuf, GraphQL).
+            if registry.language(g.name).is_none_or(|own| own.highlights.is_empty()) {
                 registry.register(
                     g.name,
                     &GrammarConfig::new(g.name, g.language, Vec::new(), &g.highlights, g.injections, ""),
@@ -118,11 +119,21 @@ mod tests {
                 "main :: proc() {\n\tx := 1 // c\n}\n",
                 &[("proc", "keyword"), ("1", "number"), ("// c", "comment")],
             ),
+            ("csharp", "class A { int b = 1; }\n", &[("class", "keyword"), ("A", "type"), ("1", "number")]),
+            ("swift", "let a = 1 // x\n", &[("let", "keyword"), ("1", "number"), ("// x", "comment")]),
+            ("cmake", "# x\nset(A \"b\")\n", &[("# x", "comment"), ("\"b\"", "string")]),
+            ("proto", "message A { string b = 1; }\n", &[("message", "keyword"), ("A", "type"), ("1", "number")]),
             ("gleam", "pub fn add(a: Int) { a + 1 }\n", &[("fn", "keyword"), ("add", "function"), ("1", "number")]),
             (
                 "wgsl",
-                "struct Out { pos: f32, }\nfn main() -> Out { return helper(1.0); }\n",
-                &[("struct", "keyword"), ("pos", "property"), ("main", "function"), ("helper", "function.call")],
+                "struct Out { pos: f32, }\nfn main() -> Out { return helper(vec2<f32>(1.0)); }\n",
+                &[
+                    ("struct", "keyword"),
+                    ("pos", "property"),
+                    ("main", "function"),
+                    ("helper", "function.call"),
+                    ("vec2<f32>", "type"),
+                ],
             ),
             ("asm", "start:\n\tmov eax, 4\n", &[("start", "label"), ("4", "number")]),
             (
