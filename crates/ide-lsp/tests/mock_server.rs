@@ -10378,3 +10378,36 @@ async fn lsp_console_trace_goes_with_the_project() {
     drop(owned);
     eventually(|| mgr.upgrade().is_none()).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_sends_active_locale_and_restarts_on_locale_change() {
+    let h = harness_for("java", "java", &[("java-analyzer", incremental_caps())], &[]);
+    let locale = Arc::new(Mutex::new(String::from("zh")));
+    {
+        let locale = locale.clone();
+        h.mgr.set_locale_hook(Box::new(move || locale.lock().clone()));
+    }
+    h.open("StreamReader.java", "class StreamReader {}\n");
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    let state = h.launcher.state("java-analyzer");
+    assert_eq!(state.requested("initialize")[0]["locale"], "zh-CN");
+
+    // Reconfiguring without a locale or config change does not restart the server.
+    h.mgr.reconfigure().await;
+    assert_eq!(state.requested("initialize").len(), 1);
+
+    // Switching the UI locale restarts the server with the new BCP 47 tag.
+    *locale.lock() = "en".into();
+    h.mgr.reconfigure().await;
+    eventually(|| state.requested("initialize").len() == 2).await;
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    assert_eq!(state.requested("initialize")[1]["locale"], "en");
+
+    // Switching to Traditional Chinese restarts with zh-TW.
+    *locale.lock() = "zh-TW".into();
+    h.mgr.reconfigure().await;
+    eventually(|| state.requested("initialize").len() == 3).await;
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    assert_eq!(state.requested("initialize")[2]["locale"], "zh-TW");
+    h.mgr.shutdown_all().await;
+}
