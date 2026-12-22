@@ -27,6 +27,7 @@ mod filter;
 mod grid;
 mod heatmap;
 mod import;
+mod menu;
 mod network;
 mod relations;
 mod script;
@@ -915,8 +916,8 @@ pub struct DatabasePanel {
     expanded: HashSet<Node>,
     schemas: HashMap<String, Vec<String>>,
     tables: HashMap<(String, String), Vec<TableInfo>>,
-    /// The columns of the tables unfolded so far.
-    columns: HashMap<Node, Vec<ColumnInfo>>,
+    /// The tables unfolded so far, with their columns.
+    columns: HashMap<Node, ide_db::TableDetails>,
     pub connected: HashSet<String>,
     /// The current node.
     pub selected: Option<Node>,
@@ -1083,7 +1084,7 @@ impl DatabasePanel {
         if !self.expanded.remove(&node) {
             self.expanded.insert(node.clone());
             match &node {
-                Node::Source(id) if !self.schemas.contains_key(id) => self.load_schemas(id.clone(), cx),
+                Node::Source(id) if !self.schemas.contains_key(id) => self.load_schemas(id.clone(), cx).detach(),
                 Node::Schema(id, schema) if !self.tables.contains_key(&(id.clone(), schema.clone())) => {
                     self.load_tables(id.clone(), schema.clone(), cx)
                 }
@@ -1094,7 +1095,16 @@ impl DatabasePanel {
         cx.notify();
     }
 
-    fn load_schemas(&mut self, id: String, cx: &mut Context<Self>) {
+    /// Connects `id` and shows its schemas; the caller hears whether that worked.
+    pub fn connect(&mut self, id: String, cx: &mut Context<Self>) -> Task<ide_core::IdeResult<()>> {
+        if !self.loaded {
+            self.load(cx);
+        }
+        self.expanded.insert(Node::Source(id.clone()));
+        self.load_schemas(id, cx)
+    }
+
+    fn load_schemas(&mut self, id: String, cx: &mut Context<Self>) -> Task<ide_core::IdeResult<()>> {
         let key = id.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             ops::db::db_connect(&host, &w, key.clone()).await?;
@@ -1103,6 +1113,7 @@ impl DatabasePanel {
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            let answer = result.as_ref().map(|_| ()).map_err(Clone::clone);
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -1125,8 +1136,8 @@ impl DatabasePanel {
                 cx.notify();
             })
             .ok();
+            answer
         })
-        .detach();
     }
 
     fn load_tables(&mut self, id: String, schema: String, cx: &mut Context<Self>) {

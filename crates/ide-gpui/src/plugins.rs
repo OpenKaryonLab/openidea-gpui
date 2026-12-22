@@ -1,6 +1,16 @@
 //! Plugins (`features/plugins`): the plugin host every window shares, the Plugins page (installed plugins and the
 //! marketplace, Install from Disk, Import IntelliJ Theme), plugin commands in Find Action, and plugin themes.
 
+pub mod console;
+pub mod content;
+pub mod events;
+pub mod prompts;
+pub mod requests;
+pub mod status;
+pub mod ui;
+pub mod when;
+mod window;
+
 use crate::backend::{Backend, BackendEvent, EVERY_WINDOW, Tagged};
 use crate::theme::{self, metrics};
 use futures::channel::mpsc::UnboundedSender;
@@ -135,6 +145,8 @@ pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     let snapshot = plugins.list(None);
     let list = commands_of(&snapshot);
     cx.default_global::<Commands>().list = list;
+    ui::set(&snapshot, cx);
+    console::refresh(plugins, cx);
     apply_theme(snapshot.active_theme.as_ref(), cx);
 }
 

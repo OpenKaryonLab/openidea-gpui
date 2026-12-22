@@ -17,14 +17,31 @@ pub struct FileTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
-    Url { start: usize, end: usize, url: String },
-    File { start: usize, end: usize, target: FileTarget },
+    Url {
+        start: usize,
+        end: usize,
+        url: String,
+    },
+    File {
+        start: usize,
+        end: usize,
+        target: FileTarget,
+    },
+    /// Text a plugin made clickable: runs its command.
+    Plugin {
+        start: usize,
+        end: usize,
+        tooltip: Option<String>,
+        run: crate::plugins::ui::RunCommand,
+    },
 }
 
 impl Link {
     pub fn range(&self) -> (usize, usize) {
         match self {
-            Link::Url { start, end, .. } | Link::File { start, end, .. } => (*start, *end),
+            Link::Url { start, end, .. } | Link::File { start, end, .. } | Link::Plugin { start, end, .. } => {
+                (*start, *end)
+            }
         }
     }
 }

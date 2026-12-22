@@ -14,7 +14,7 @@ use crate::exprfield::{ExprEvent, ExprField};
 use crate::goroutines;
 use crate::icons;
 use crate::launch;
-use crate::links::{self, Link};
+use crate::links::Link;
 use crate::lsp::Intel;
 use crate::prompt::Level;
 use crate::run::Run;
@@ -365,7 +365,7 @@ impl Session {
 /// What is left of a session that ended: its console and how it exited.
 pub struct Finished {
     pub name: String,
-    config: Option<ide_run::RunConfig>,
+    pub(crate) config: Option<ide_run::RunConfig>,
     pub code: Option<i32>,
     pub console: Vec<Line>,
 }
@@ -421,6 +421,8 @@ pub struct Debugger {
     steps_running: bool,
     /// The folder of the Rust Single File start under way, which its session takes.
     pending_rundir: Option<crate::runtypes::RunDir>,
+    /// The plugin's device the session about to start runs on, once it is ready.
+    device: Option<crate::run::devices::Chosen>,
     /// A tab of the Debug window somebody asked for; the panel takes it on its next frame.
     tab_request: Option<DebugTab>,
     /// The result tree of the Evaluate dialog.
@@ -626,6 +628,7 @@ impl Debugger {
             go_target: Default::default(),
             steps_running: false,
             pending_rundir: None,
+            device: None,
             report: None,
             tab_request: None,
             eval: None,
@@ -2533,6 +2536,14 @@ impl Debugger {
             });
             return run.update(cx, |r, cx| r.debug_after_steps(rerun, done, cx));
         }
+        let asks_first = check
+            && config.kind != "xcode"
+            && matches!(config.debug_adapter.as_deref(), Some("codelldb" | "lldb-dap" | "gdb"));
+        if let Some(device) = self.device.take() {
+            crate::run::devices::on_device(&mut config, &device, true);
+        } else if let Some(chosen) = run.read(cx).chosen_device(&config).filter(|_| !asks_first) {
+            return self.start_on_device(rerun, chosen, run, cx);
+        }
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
         }
@@ -2545,7 +2556,7 @@ impl Debugger {
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);
         }
-        if check && matches!(config.debug_adapter.as_deref(), Some("codelldb" | "lldb-dap" | "gdb")) {
+        if asks_first {
             return self.check_running(config, &root, cx);
         }
         let files = self.breakpoints.read(cx).for_host();
@@ -2640,6 +2651,35 @@ impl Debugger {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| this.started(result, Some(launched), cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Gets the device ready and then starts the session of `config`, whose steps have run.
+    fn start_on_device(
+        &mut self,
+        config: ide_run::RunConfig,
+        chosen: crate::run::devices::Chosen,
+        run: Entity<crate::run::Run>,
+        cx: &mut Context<Self>,
+    ) {
+        self.starting = true;
+        let task = run.update(cx, |r, cx| r.prepare_device(chosen, cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.starting = false;
+                match result {
+                    Ok(device) => {
+                        this.device = Some(device);
+                        this.start_checked(Some(config), false, true, cx);
+                        this.device = None;
+                    }
+                    Err(e) => this.fail(crate::run::devices::prepare_failed(&config.name, &e), cx),
+                }
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -4117,6 +4157,15 @@ impl Render for DebugPanel {
             )
             .into_any_element()
         });
+        let about = {
+            let d = self.debugger.read(cx);
+            let of = |s: &Session| Some((s.id.0.to_string(), s.config.clone()?, s.exit.is_none()));
+            d.current().and_then(of).map(|run| (run, d.backend.clone()))
+        };
+        let plugin_tools = about.map(|((id, config, live), backend)| {
+            crate::plugins::ui::run_toolbar(id, &config, live, true, &backend, cx)
+        });
+        let plugin_tools = plugin_tools.unwrap_or_default();
         let toolbar = div()
             .flex()
             .flex_row()
@@ -4202,6 +4251,7 @@ impl Render for DebugPanel {
                 cx,
                 |d, cx| d.show_execution_point(cx),
             ))
+            .children(plugin_tools)
             .child(
                 div().debug_selector(|| "dbg-more".into()).child(
                     div()
@@ -4557,6 +4607,7 @@ impl Render for DebugPanel {
             }
             DebugTab::Coroutines => self.coroutines_body(cx),
             DebugTab::Console => {
+                let plugin_rules = crate::plugins::console::rules(cx);
                 let lines = console.iter().rev().take(MAX_ROWS).rev().enumerate().map(|(i, l)| {
                     let color = match l.kind {
                         Kind::Err => theme.danger,
@@ -4566,40 +4617,57 @@ impl Render for DebugPanel {
                     };
                     let intel = self.debugger.read(cx).intel.clone();
                     let root = self.debugger.read(cx).key.as_ref().map(|k| k.0.clone());
-                    let mut parts = div().id(("dbg-line", i)).px_2().flex().flex_row().flex_wrap().text_color(color);
-                    let mut at = 0;
-                    let bytes: Vec<usize> = l.text.char_indices().map(|(i, _)| i).chain([l.text.len()]).collect();
-                    for (n, link) in links::find_links(&l.text).into_iter().enumerate() {
-                        let (start, end) = link.range();
-                        let (start, end) = (bytes[start], bytes[end]);
-                        parts = parts.child(div().whitespace_nowrap().child(l.text[at..start].to_owned()));
-                        at = end;
-                        let (intel, root) = (intel.clone(), root.clone());
-                        parts = parts.child(
-                            div()
-                                .id(("dbg-link", i * 1000 + n))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .text_color(theme.primary)
-                                .underline()
-                                .child(l.text[start..end].to_owned())
-                                .on_click(move |_, _, cx| match &link {
-                                    Link::Url { url, .. } => cx.open_url(url),
-                                    Link::File { target, .. } => {
-                                        let pos = target.line.map(|l| {
-                                            Pos::new(l.saturating_sub(1), target.col.map_or(0, |c| c.saturating_sub(1)))
-                                        });
-                                        let path = PathBuf::from(&target.path);
-                                        let path = match &root {
-                                            Some(root) if path.is_relative() => root.join(&path),
-                                            _ => path,
-                                        };
-                                        intel.update(cx, |i, cx| i.open(path, pos, cx));
-                                    }
-                                }),
-                        );
-                    }
-                    parts.child(div().whitespace_nowrap().child(l.text[at..].to_owned()))
+                    let workspace = self.workspace.clone();
+                    let rules = match l.kind {
+                        Kind::Out | Kind::Err => plugin_rules.clone(),
+                        _ => Default::default(),
+                    };
+                    let color_of = |c| crate::term::default_color(c as usize, cx);
+                    let parts = rules.spans(&l.text).into_iter().enumerate().map(|(n, span)| {
+                        let look = span.look;
+                        let part = div()
+                            .id(("dbg-link", i * 1000 + n))
+                            .whitespace_nowrap()
+                            .when(span.link.is_some(), |d| d.cursor_pointer().text_color(theme.primary).underline())
+                            .when_some(look.fg, |d, c| d.text_color(color_of(c)))
+                            .when_some(look.bg, |d, c| d.bg(color_of(c)))
+                            .when(look.bold, |d| d.font_weight(FontWeight::BOLD))
+                            .when(look.italic, |d| d.italic())
+                            .when(look.underline, |d| d.underline())
+                            .when(look.strike, |d| d.line_through())
+                            .when(look.dim, |d| d.opacity(0.66))
+                            .child(l.text[span.range].to_owned());
+                        let Some(link) = span.link else { return part };
+                        let (intel, root, workspace) = (intel.clone(), root.clone(), workspace.clone());
+                        let tip = if let Link::Plugin { tooltip, .. } = &link { tooltip.clone() } else { None };
+                        part.when_some(tip, |d, tip| d.tooltip(theme::tooltip(tip))).on_click(move |_, _, cx| {
+                            match &link {
+                                Link::Url { url, .. } => cx.open_url(url),
+                                Link::Plugin { run, .. } => {
+                                    workspace.update(cx, |w, cx| w.run_plugin(run.clone(), cx)).ok();
+                                }
+                                Link::File { target, .. } => {
+                                    let pos = target.line.map(|l| {
+                                        Pos::new(l.saturating_sub(1), target.col.map_or(0, |c| c.saturating_sub(1)))
+                                    });
+                                    let path = PathBuf::from(&target.path);
+                                    let path = match &root {
+                                        Some(root) if path.is_relative() => root.join(&path),
+                                        _ => path,
+                                    };
+                                    intel.update(cx, |i, cx| i.open(path, pos, cx));
+                                }
+                            }
+                        })
+                    });
+                    div()
+                        .id(("dbg-line", i))
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .text_color(color)
+                        .children(parts.collect::<Vec<_>>())
                 });
                 div()
                     .flex_1()

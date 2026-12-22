@@ -6,6 +6,7 @@
 
 mod automation;
 mod chooser;
+pub(crate) mod devices;
 mod flutter;
 mod imports;
 pub(crate) mod xcode;
@@ -228,6 +229,8 @@ struct Job {
     console: Option<Rc<RefCell<Pending>>>,
     /// The folder a Rust Single File launch compiles into: it goes with the launch to its tab or debug session.
     rundir: Option<runtypes::RunDir>,
+    /// The plugin's device this launch runs on, once it is ready.
+    device: Option<devices::Chosen>,
 }
 
 impl Job {
@@ -271,6 +274,9 @@ fn single_device(found: Result<Vec<ide_android::AndroidDevice>, String>) -> Resu
 
 pub struct Run {
     flutter: flutter::Devices,
+    devices: devices::PluginDevices,
+    /// The configurations whose device is being prepared.
+    devices_preparing: std::collections::HashSet<String>,
     ios: xcode::Destinations,
     workspace: WeakEntity<Workspace>,
     backend: Backend,
@@ -432,6 +438,8 @@ impl Run {
             kotlin: Vec::new(),
             kotlin_serial: 0,
             flutter: Default::default(),
+            devices: Default::default(),
+            devices_preparing: Default::default(),
             ios: Default::default(),
             selected: None,
             message: None,
@@ -977,6 +985,7 @@ impl Run {
         let project_changed = self.key.as_ref().map(|k| &k.0) != key.as_ref().map(|k| &k.0);
         self.key = key;
         self.reset_devices();
+        self.load_device_providers(cx);
         self.reset_ios(cx);
         if project_changed {
             self.clangd_db = cmake::Database::default();
@@ -1301,7 +1310,18 @@ impl Run {
     }
 
     /// Stores `config` as a user configuration (a detected one it replaces stays hidden behind it).
-    pub fn save(&mut self, mut config: RunConfig, cx: &mut Context<Self>) {
+    pub fn save(&mut self, config: RunConfig, cx: &mut Context<Self>) {
+        let task = self.save_checked(config, cx);
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                this.update(cx, |this, cx| this.tell(format!("Cannot save the configuration: {}", e.message), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Saves and selects `config`; the caller hears whether it was written.
+    pub fn save_checked(&mut self, mut config: RunConfig, cx: &mut Context<Self>) -> Task<ide_core::IdeResult<()>> {
         config.detected = false;
         let mut user: Vec<RunConfig> = self.configs.iter().filter(|c| !c.detected).cloned().collect();
         match user.iter_mut().find(|c| c.id == config.id) {
@@ -1313,14 +1333,10 @@ impl Run {
             .backend
             .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| match result {
-                Ok(()) => this.reload(cx),
-                Err(e) => this.tell(format!("Cannot save the configuration: {}", e.message), cx),
-            })
-            .ok();
+            task.await?;
+            this.update(cx, |this, cx| this.reload(cx)).ok();
+            Ok(())
         })
-        .detach();
     }
 
     /// IDEA's Sort Configurations: orders by name the saved list the configuration `like` is in, or every type's.
@@ -1978,6 +1994,10 @@ impl Run {
     /// Every start, rerun and restart ends here: an Android run gets its device now, or the one connected device.
     fn launch(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
         let config = crate::python::with_test_runner(config, &crate::python::test_runner(&self.backend));
+        let own = !job.step && !job.quiet && !matches!(job.watch, Some(OutputWatch::Delve(_)));
+        if let Some(chosen) = self.chosen_device(&config).filter(|_| own && job.device.is_none()) {
+            return self.launch_on_device(config, job, chosen, cx);
+        }
         let config = self.for_device(config, cx);
         if config.kind != "android" || config.env.contains_key("ANDROID_SERIAL") {
             return self.launch_on(config, job, cx);
@@ -2149,6 +2169,9 @@ impl Run {
         }
         crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
+        if let Some(device) = &job.device {
+            devices::on_device(&mut config, device, false);
+        }
         if job.update_snapshots {
             config.args.push("-u".into());
         }
@@ -2424,6 +2447,7 @@ impl Run {
                 cx,
             );
             view.attach(feed, cx);
+            view.plugin_rules = true;
             view.on_link(Rc::new(move |link, cx| {
                 open_link(link, &workspace, handle.get(), &link_backend, cwd.clone(), cx)
             }));
@@ -2839,6 +2863,10 @@ fn open_link_with(
     let target = match link {
         Link::Url { url, .. } => return cx.open_url(&url),
         Link::File { target, .. } => target,
+        Link::Plugin { run, .. } => {
+            workspace.update(cx, |w, cx| w.run_plugin(run, cx)).ok();
+            return;
+        }
     };
     let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
     let base = cwd.map(|c| if c.is_absolute() { c } else { root.clone().unwrap_or_default().join(c) }).or(root);
@@ -2953,6 +2981,14 @@ impl Render for Run {
         let panel = self.tabs.get(self.active).and_then(|t| t.tests.as_ref()).map(|t| t.1.clone());
         let selected_output = panel.as_ref().and_then(|p| p.read(cx).selected_output());
         let output_el = selected_output.map(|l| self.test_output(l, cx).into_any_element());
+        let plugin_tools = self.tabs.get(self.active).map(|t| {
+            let id = t.id.get().map_or_else(|| t.serial.to_string(), |id| id.0.to_string());
+            (id, t.config.clone(), t.exit.is_none())
+        });
+        let plugin_tools = plugin_tools.map(|(id, config, running)| {
+            crate::plugins::ui::run_toolbar(id, &config, running, false, &self.backend, cx)
+        });
+        let plugin_tools = plugin_tools.unwrap_or_default();
         let theme = cx.theme();
         let tabs: Vec<_> = self
             .tabs
@@ -3140,6 +3176,7 @@ impl Render for Run {
                 self.tool("run-clear", "trash", "Clear All", false, has, None, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.clear(this.active, cx))),
             )
+            .children(plugin_tools)
             .child(
                 self.tool(
                     "run-more-actions",
@@ -3241,6 +3278,7 @@ impl Render for Run {
 pub enum Menu {
     Chooser,
     Devices,
+    PluginDevices,
     More,
     /// CLion's CMake profile switcher.
     Profiles,
@@ -3316,7 +3354,10 @@ impl RunBar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscriptions = vec![cx.observe(&run, |_, _, cx| cx.notify())];
+        let subscriptions = vec![cx.observe(&run, |_, run, cx| {
+            run.update(cx, |r, cx| r.list_devices_once(cx));
+            cx.notify()
+        })];
         Self {
             run,
             workspace,
@@ -3341,6 +3382,8 @@ impl RunBar {
             self.run.update(cx, |r, cx| r.load_devices(false, cx));
         } else if self.menu == Some(Menu::Chooser) {
             self.folded = self.run.read(cx).folded_groups();
+        } else if self.menu == Some(Menu::PluginDevices) {
+            self.run.update(cx, |r, cx| r.list_devices(cx));
         }
         cx.notify();
     }
@@ -3819,6 +3862,25 @@ impl Render for RunBar {
                 .tooltip(theme::tooltip("Flutter Device"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Devices, cx)))
         });
+        let plugin_device = self.plugin_device(cx).map(|name| {
+            div()
+                .id("run-devices")
+                .debug_selector(|| "run-devices".into())
+                .h(metrics::toolbar_widget())
+                .max_w(px(180.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(metrics::toolbar_button_radius())
+                .cursor_pointer()
+                .when(self.menu == Some(Menu::PluginDevices), |d| d.bg(p.toolbar_hover))
+                .hover(|d| d.bg(p.toolbar_hover))
+                .child(div().truncate().child(name))
+                .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
+                .tooltip(theme::tooltip("Run Device"))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::PluginDevices, cx)))
+        });
         let chooser = div()
             .id("run-chooser")
             .debug_selector(|| "run-chooser".into())
@@ -3952,6 +4014,7 @@ impl Render for RunBar {
                     Some((_, list)) => self.device_popup(frame, list, cx),
                     None => frame,
                 },
+                Menu::PluginDevices => self.plugin_device_popup(frame, cx),
                 Menu::Chooser => frame
                     .children(self.chooser_rows(selected.as_ref().map(|c| c.id.as_str()), cx))
                     .when(!has_any, |d| {
@@ -4081,11 +4144,12 @@ impl Render for RunBar {
             deferred(frame)
         });
         // Each menu opens under its own button.
-        let (mut profile_popup, mut chooser_popup, mut device_popup) = (None, None, None);
+        let (mut profile_popup, mut chooser_popup, mut device_popup, mut plugin_popup) = (None, None, None, None);
         match self.menu {
             Some(Menu::Profiles) => profile_popup = popup.take(),
             Some(Menu::Chooser) => chooser_popup = popup.take(),
             Some(Menu::Devices) => device_popup = popup.take(),
+            Some(Menu::PluginDevices) => plugin_popup = popup.take(),
             _ => {}
         }
         div()
@@ -4098,6 +4162,7 @@ impl Render for RunBar {
             .children(profiles.map(|d| div().relative().child(d).children(profile_popup)))
             .children(device.map(|d| div().relative().child(d).children(device_popup)))
             .child(div().relative().child(chooser).children(chooser_popup))
+            .children(plugin_device.map(|d| div().relative().child(d).children(plugin_popup)))
             .children(resume_button)
             .child(run_button)
             .child(debug_button)

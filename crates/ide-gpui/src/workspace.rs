@@ -364,13 +364,13 @@ pub struct ProjectState {
 
 pub struct Workspace {
     focus: FocusHandle,
-    backend: Backend,
+    pub(crate) backend: Backend,
     intel: Entity<Intel>,
     tool_prompts: Entity<crate::toolprompt::ToolPrompts>,
     breakpoints: Entity<Breakpoints>,
     debugger: Entity<Debugger>,
     recovery: Recovery,
-    project: Option<ProjectState>,
+    pub(crate) project: Option<ProjectState>,
     /// The folder being opened or open (canonical), so a second request for it finds this window.
     claim: Option<PathBuf>,
     loading: bool,
@@ -378,15 +378,15 @@ pub struct Workspace {
     pending: Vec<PathBuf>,
     welcome: Entity<Welcome>,
     tree: Entity<Tree>,
-    editors: Entity<EditorArea>,
+    pub(crate) editors: Entity<EditorArea>,
     build: Entity<crate::build::BuildPanel>,
     gradle: Entity<crate::gradle::GradlePanel>,
     maven: Entity<crate::maven::MavenPanel>,
     load_changes: Entity<crate::loadchanges::LoadChanges>,
     term: Entity<TermPanel>,
     detached_terminal: Option<AnyWindowHandle>,
-    overlay: Entity<Overlay>,
-    run_bar: Entity<RunBar>,
+    pub(crate) overlay: Entity<Overlay>,
+    pub(crate) run_bar: Entity<RunBar>,
     /// Widths and heights the user dragged; kept for the session even while a tool window is hidden.
     side_split: Entity<ResizableState>,
     low_split: Entity<ResizableState>,
@@ -406,7 +406,10 @@ pub struct Workspace {
     /// Ids of the script configurations whose start waits for their Node.js version.
     scripts_waiting: HashSet<String>,
     /// The pick list of New Scratch File, Run Anything and New from Template.
-    chooser: Entity<crate::chooser::Chooser>,
+    pub(crate) chooser: Entity<crate::chooser::Chooser>,
+    pub(crate) plugin_prompts: crate::plugins::prompts::Prompts,
+    pub(crate) plugin_events: crate::plugins::events::Events,
+    pub(crate) plugin_debugs: Vec<crate::plugins::requests::PluginDebug>,
     search_panel: Entity<SearchPanel>,
     double_shift: crate::everywhere::DoubleShift,
     double_ctrl: crate::everywhere::DoubleShift,
@@ -420,7 +423,7 @@ pub struct Workspace {
     gitlab_snippet: Entity<crate::gitlab::snippet::SnippetDialog>,
     conflicts: Entity<ConflictsDialog>,
     project_widget: Entity<crate::titlebar::ProjectWidget>,
-    status_bar: Entity<crate::statusbar::StatusBar>,
+    pub(crate) status_bar: Entity<crate::statusbar::StatusBar>,
     status_branch: Entity<GitBar>,
     panels: Vec<(ToolId, AnyView)>,
     left: Option<ToolId>,
@@ -1006,6 +1009,7 @@ impl Workspace {
                 this.mark_recent(path.clone(), cx);
                 this.tree.update(cx, |t, cx| t.follow(path, window, cx));
                 this.schedule_mcp_report(window, cx);
+                this.track_plugin_editors(cx);
                 cx.notify()
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -1120,7 +1124,10 @@ impl Workspace {
                 IntelEvent::PickItems(title, items) => {
                     this.quick.update(cx, |q, cx| q.pick(title.clone(), items.clone(), window, cx));
                 }
-                IntelEvent::Diagnostics(..) => cx.notify(),
+                IntelEvent::Diagnostics(..) => {
+                    this.post_plugin_event(ide_plugin::WorkbenchEvent::ProblemsChanged, cx);
+                    cx.notify()
+                }
                 _ => {}
             }),
             cx.subscribe_in(&editors, window, |this, _, event: &AreaEvent, window, cx| {
@@ -1138,6 +1145,13 @@ impl Workspace {
                     }
                     AreaEvent::Endpoint(endpoint) => this.url_actions((**endpoint).clone(), window, cx),
                     AreaEvent::Assembly(path) => this.assembly_pending = Some(path.clone()),
+                    AreaEvent::Edited { path, base_version, version, changes } => {
+                        this.plugin_document_changed(path, *base_version, *version, changes, cx)
+                    }
+                    AreaEvent::Saved(path) => {
+                        let path = path.to_string_lossy().into_owned();
+                        this.post_plugin_event(ide_plugin::WorkbenchEvent::FileSaved(path), cx)
+                    }
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
                         let config = this.listed(config, cx);
@@ -1182,6 +1196,10 @@ impl Workspace {
                 }
                 cx.notify()
             }),
+            cx.observe_in(&overlay, window, |this, _, window, cx| this.next_plugin_prompt(window, cx)),
+            cx.observe(&tree, |this, _, cx| this.track_plugin_tree(cx)),
+            cx.observe(&debugger, |this, _, cx| this.check_plugin_debugs(cx)),
+            cx.observe_in(&chooser, window, |this, _, window, cx| this.next_plugin_prompt(window, cx)),
             cx.on_focus_lost(window, |this, window, cx| {
                 if let Some(view) = this.editors.read(cx).active().cloned() {
                     view.update(cx, |v, cx| v.request_focus(cx));
@@ -1222,6 +1240,9 @@ impl Workspace {
             everywhere,
             find_popup: find_popup.clone(),
             chooser,
+            plugin_prompts: Default::default(),
+            plugin_events: Default::default(),
+            plugin_debugs: Vec::new(),
             http: Default::default(),
             clients_pending: None,
             notebook_pending: None,
@@ -1300,6 +1321,7 @@ impl Workspace {
         this._subscriptions.push(cx.observe_keystrokes(move |this, event, window, cx| {
             let Some(action) = event.action.as_ref().filter(|_| window.window_handle() == own) else { return };
             let keystroke = crate::ctxmenu::keystroke_label(&event.keystroke);
+            this.plugin_action(action.as_ref(), keystroke.clone(), cx);
             this.present(action.as_ref(), Some(keystroke), cx);
         }));
         window.focus(&this.focus, cx);
@@ -3278,6 +3300,7 @@ impl Workspace {
     }
 
     pub fn search_everywhere(&mut self, tab: crate::everywhere::Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish_plugin_facts(cx);
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
         self.everywhere.update(cx, |e, cx| e.show(tab, active, window, cx));
     }
@@ -3984,6 +4007,13 @@ impl Workspace {
                     _ => title.clone(),
                 };
                 self.notify(level, text, cx);
+            }
+            BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
+                self.post_plugin_event(ide_plugin::WorkbenchEvent::SettingsChanged(Vec::new()), cx)
+            }
+            BackendEvent::Ide(IdeEvent::VcsChanged { root, .. }) => {
+                let root = root.0.to_string_lossy().into_owned();
+                self.post_plugin_event(ide_plugin::WorkbenchEvent::VcsChanged(root), cx)
             }
             BackendEvent::Plugin(event) => self.on_plugin_event(event, window, cx),
             BackendEvent::Ide(IdeEvent::LspShowDocument { uri, path, selection, take_focus }) => {
@@ -4999,6 +5029,11 @@ impl Workspace {
         if let Some(plugins) = self.backend.plugins() {
             crate::plugins::refresh(&plugins, cx);
         }
+        self.refresh_plugin_events(cx);
+        self.status_bar.update(cx, |bar, cx| bar.refresh_plugin_items(cx));
+        let run = self.run_bar.read(cx).run().clone();
+        run.update(cx, |r, cx| r.load_device_providers(cx));
+        self.tree.update(cx, |t, cx| t.plugin_panes_changed(cx));
         if let Some(page) = self.plugins_page(cx) {
             page.update(cx, |p, cx| p.refresh(cx));
         }
@@ -5108,76 +5143,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Runs the plugin command Find Action chose.
-    pub fn run_plugin_command(&mut self, cx: &mut Context<Self>) {
-        let (Some(plugins), Some((plugin, command))) = (self.backend.plugins(), crate::plugins::take_command(cx))
-        else {
-            return;
-        };
-        let editor = self.editors.read(cx).active().map(|view| {
-            let view = view.read(cx);
-            let s = view.state.read(cx);
-            let selections = s
-                .selections()
-                .into_iter()
-                .map(|(r, _)| ide_core::Range {
-                    start: lsp::pos_at(s.text(), r.start),
-                    end: lsp::pos_at(s.text(), r.end),
-                })
-                .collect();
-            ide_host::plugins::PluginEditor {
-                path: view.path.to_string_lossy().into_owned(),
-                language: view.language.clone(),
-                selections,
-            }
-        });
-        let task = self.backend.call_trusted(cx, move |host, w| async move {
-            ide_host::plugins::commands::plugin_run_command(
-                &host, &plugins, &w, plugin, command, None, editor, None, None, None, None,
-            )
-            .await
-        });
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = task.await {
-                this.update(cx, |this, cx| this.notify(Level::Error, e.message, cx)).ok();
-            }
-        })
-        .detach();
-    }
-
-    fn on_plugin_event(&mut self, event: &ide_host::plugins::PluginEvent, window: &mut Window, cx: &mut Context<Self>) {
-        use ide_host::plugins::PluginEvent;
-        use ide_plugin::NotificationLevel;
-        match event {
-            PluginEvent::CommandsChanged => self.refresh_plugins(cx),
-            PluginEvent::ThemeChanged { theme } => {
-                crate::plugins::apply_theme(theme.as_ref(), cx);
-                cx.refresh_windows();
-            }
-            PluginEvent::Notification { level, title, body, .. } => {
-                let level = match level {
-                    NotificationLevel::Error => Level::Error,
-                    NotificationLevel::Warning => Level::Warning,
-                    _ => Level::Info,
-                };
-                let text = if body.is_empty() { title.clone() } else { format!("{title}: {body}") };
-                self.notify(level, text, cx);
-            }
-            PluginEvent::CopyToClipboard { text, .. } => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
-            PluginEvent::OpenUrl { url, .. } if url.starts_with("https://") || url.starts_with("http://") => {
-                cx.open_url(url)
-            }
-            PluginEvent::OpenLocation { path, line, column, .. } => {
-                let pos = Pos { line: *line, col: *column };
-                self.open_file(path.0.clone(), Some(pos), window, cx);
-            }
-            PluginEvent::EditorOpen { path, selection, .. } => {
-                self.open_file(path.0.clone(), selection.map(|r| r.start), window, cx);
-            }
-            _ => {}
-        }
-    }
-
     /// Run Anything: recent command lines and the run configurations; a typed line runs through the shell.
     pub fn run_anything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
@@ -5202,6 +5167,7 @@ impl Workspace {
                     let target = match picked {
                         crate::chooser::Picked::Item(i) => targets[i].clone(),
                         crate::chooser::Picked::Text(line) => crate::runany::Target::Line(line),
+                        crate::chooser::Picked::Many(_) => return,
                     };
                     me.update(cx, |this, cx| match target {
                         crate::runany::Target::Project(path) => this.open_project(path, None, window, cx),
@@ -5582,6 +5548,7 @@ impl Render for Workspace {
         crate::look::close_splash(window, cx);
         let hidden = *self.slot(ToolId::Project) != Some(ToolId::Project);
         self.editors.update(cx, |a, _| a.project_hidden = hidden);
+        self.publish_plugin_facts(cx);
         let p = *theme::palette(cx);
         let root = div()
             .key_context("Workspace")
@@ -5759,6 +5726,9 @@ impl Render for Workspace {
                 this.open_plugins(window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::plugins::RunPluginCommand, _, cx| this.run_plugin_command(cx)))
+            .on_action(
+                cx.listener(|this, run: &crate::plugins::ui::RunCommand, _, cx| this.run_plugin(run.clone(), cx)),
+            )
             .on_action(cx.listener(|this, _: &crate::plugins::InstallPluginFromDisk, window, cx| {
                 this.pick_plugin_source(false, window, cx)
             }))

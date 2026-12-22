@@ -2582,5 +2582,18 @@
   "{objects} objects, {size}, process {pid}": "Объектов: {objects}, {size}, процесс {pid}",
   "{path}, from a parent folder. Choosing a version creates global.json in the project folder, which replaces it.": "{path}, из родительской папки. При выборе версии в папке проекта создаётся global.json, который его заменяет.",
   "{project} has no UserSecretsId. dotnet user-secrets init adds one to the project file.": "В {project} нет UserSecretsId. Команда dotnet user-secrets init добавит его в файл проекта.",
-  "{target} is not next to {file}": "{target} нет рядом с {file}"
+  "{target} is not next to {file}": "{target} нет рядом с {file}",
+  "After": "После",
+  "Before": "До",
+  "Cannot prepare the device for '{config}'.": "Не удалось подготовить устройство для «{config}».",
+  "Modified": "Изменено",
+  "No devices found": "Устройства не найдены",
+  "Open Table": "Открыть таблицу",
+  "Preparing {device}": "Подготовка {device}",
+  "Refresh Devices": "Обновить список устройств",
+  "Refreshing": "Обновление",
+  "Run Device": "Устройство запуска",
+  "Select Device": "Выбрать устройство",
+  "Tab ticks a row, Enter confirms": "Tab отмечает строку, Enter подтверждает выбор",
+  "The plugin did not answer": "Плагин не ответил"
 }

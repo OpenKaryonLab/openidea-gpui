@@ -330,6 +330,25 @@ fn rows(entries: Vec<Entry>, window: &Window, focus: &FocusHandle, actions: &mut
         .collect()
 }
 
+/// The plugins' entries of the editor menu, each running with the focused editor, and their Open In entries.
+fn plugin_rows(view: &DocView, selection: bool, actions: &mut Vec<Box<dyn Action>>, cx: &App) -> Vec<Row> {
+    use crate::plugins::ui;
+    if !ui::declares("menus", cx) {
+        return Vec::new();
+    }
+    let mut facts = ui::facts(&view.backend, cx);
+    facts.extend(ui::editor_facts(&view.path, &view.language, view.read_only, selection));
+    let paths = [view.path.clone()];
+    let list = ui::menu("editor.context", &facts, &[], cx);
+    let open_in = ui::menu("openIn", &facts, &[ui::resource_facts(&paths, false)], cx);
+    let mut rows = Vec::new();
+    ui::extend_file_menu(&mut rows, &list, &open_in, actions.len());
+    actions.extend(list.iter().map(|e| Box::new(e.action(None, &[])) as Box<dyn Action>));
+    let arg = ui::path_arg(&view.path, None);
+    actions.extend(open_in.iter().map(|e| Box::new(e.action(Some(arg.clone()), &paths)) as Box<dyn Action>));
+    rows
+}
+
 pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> Option<AnyElement> {
     let me = cx.entity();
     let mut actions: Vec<Box<dyn Action>> = Vec::new();
@@ -398,7 +417,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 ));
             }
             list.extend(tool_entries(&view.backend.effective().external_tools));
-            (at, rows(list, window, &focus, &mut actions), "editor-menu")
+            let mut list = rows(list, window, &focus, &mut actions);
+            list.extend(plugin_rows(view, selection, &mut actions, cx));
+            (at, list, "editor-menu")
         }
         Menu::Imports(at) => {
             let list = crate::importpaste::titles(view).into_iter().enumerate().map(|(i, t)| Row::item(i, t)).collect();

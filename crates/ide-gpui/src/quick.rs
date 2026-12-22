@@ -25,7 +25,8 @@ actions!(
         QuickDown,
         QuickLeft,
         QuickRight,
-        QuickClose
+        QuickClose,
+        TickRow
     ]
 );
 

@@ -19,7 +19,8 @@
 //!
 //! [[contributes.statusBar]]
 //! id = "branch"
-//! text = "…"                       # code replaces it with `set-status-item("branch", …)`
+//! icon = "icons/branch.svg"        # API 1.21: built-in name or package SVG (`iconDark` for dark themes); optional if `text` is given
+//! text = "…"                       # optional when `icon` is given (API 1.21); code replaces it with `set-status-item("branch", …)`
 //! command = "show"
 //!
 //! [contributes.settings]
@@ -62,6 +63,11 @@
 //! width = 900                      # pixels, 320–1600
 //! height = 600                     # pixels, 200–1200
 //!
+//! [[contributes.runConfigTypes]]
+//! id = "tomcat"
+//! label = "SmartTomcat"            # shown in Add New Configuration and Edit Configurations
+//! web = "web/run-config.html"      # custom Run/Debug Configurations form (API 1.20)
+//!
 //! [[contributes.fileIcons]]
 //! id = "drawing"
 //! patterns = ["*.excalidraw"]
@@ -98,13 +104,18 @@ pub const KEYMAPS: &str = "keymaps";
 pub const STATUS_BAR: &str = "statusBar";
 pub const SETTINGS: &str = "settings";
 pub const VIEWS: &str = "views";
+pub const PROJECT_VIEW_PANES: &str = "projectViewPanes";
 pub const CUSTOM_EDITORS: &str = "customEditors";
 pub const EDITOR_PANELS: &str = "editorPanels";
 pub const OVERLAYS: &str = "overlays";
 pub const DIALOGS: &str = "dialogs";
+pub const RUN_CONFIG_TYPES: &str = "runConfigTypes";
 pub const RUN_ANYTHING: &str = "runAnything";
+/// Entries of the Clone Repository dialog's source list, each a web page.
+pub const CLONE_SOURCES: &str = "cloneSources";
 /// The points whose declarations can name a `web` page (served, messaged, sent view events).
-pub const WEB_POINTS: [&str; 5] = [VIEWS, CUSTOM_EDITORS, EDITOR_PANELS, OVERLAYS, DIALOGS];
+pub const WEB_POINTS: [&str; 7] =
+    [VIEWS, CUSTOM_EDITORS, EDITOR_PANELS, OVERLAYS, DIALOGS, RUN_CONFIG_TYPES, CLONE_SOURCES];
 pub const FILE_ICONS: &str = "fileIcons";
 pub const MARKER_ICONS: &str = "markerIcons";
 pub const FILE_TEMPLATES: &str = "fileTemplates";
@@ -121,7 +132,15 @@ const SERVICES_MENUS: [&str; 2] = ["services.context", "services.toolbar"];
 const OPEN_IN_MENU: &str = "openIn";
 /// Context menu of tables/views in the Database tool window (API 1.20).
 const DATABASE_TABLE_MENU: &str = "database.table.context";
-const MENU_IDS: [&str; 14] = [
+/// Context menus of data sources, schemas/databases, and columns in the Database tool window (API 1.21).
+const DATABASE_SOURCE_MENU: &str = "database.source.context";
+const DATABASE_SCHEMA_MENU: &str = "database.schema.context";
+const DATABASE_COLUMN_MENU: &str = "database.column.context";
+/// Toolbar of the Run and Debug consoles (API 1.21).
+const RUN_CONSOLE_TOOLBAR_MENU: &str = "runConsole.toolbar";
+pub(super) const GIT_BRANCHES_POPUP_MENU: &str = "git.branches.popup";
+pub(super) const GIT_BRANCH_CONTEXT_MENU: &str = "git.branch.context";
+const MENU_IDS: [&str; 20] = [
     "editor.context",
     "projectView.context",
     "editorTab.context",
@@ -136,6 +155,12 @@ const MENU_IDS: [&str; 14] = [
     SERVICES_MENUS[1],
     OPEN_IN_MENU,
     DATABASE_TABLE_MENU,
+    DATABASE_SOURCE_MENU,
+    DATABASE_SCHEMA_MENU,
+    DATABASE_COLUMN_MENU,
+    RUN_CONSOLE_TOOLBAR_MENU,
+    GIT_BRANCHES_POPUP_MENU,
+    GIT_BRANCH_CONTEXT_MENU,
 ];
 const MAX_TITLE: usize = 256;
 const MAX_SETTINGS: usize = 200;
@@ -173,6 +198,39 @@ fn json<T: Serialize>(v: &T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectViewPaneDecl {
+    id: String,
+    title: String,
+    #[serde(default)]
+    weight: i32,
+}
+
+pub(super) fn project_view_pane(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
+    let pane: ProjectViewPaneDecl = decode(PROJECT_VIEW_PANES, decl)?;
+    pkg.manifest.needs_api("contributes.projectViewPanes", 21)?;
+    validate_item_id(&pane.id, "project view pane id")?;
+    if pane.id == "project" {
+        return Err("contributes.projectViewPanes: `project` is the built-in pane id".into());
+    }
+    if pkg
+        .manifest
+        .declarations(PROJECT_VIEW_PANES)
+        .iter()
+        .filter(|value| value.get("id").and_then(toml::Value::as_str) == Some(&pane.id))
+        .nth(1)
+        .is_some()
+    {
+        return Err(format!("contributes.projectViewPanes: duplicate pane id {:?}", pane.id));
+    }
+    title(PROJECT_VIEW_PANES, &pane.title)?;
+    if pkg.manifest.wasm.is_none() || !pkg.manifest.declares(&ide_extension::Capability::ProjectRead) {
+        return Err("contributes.projectViewPanes needs `wasm` and the `project.read` capability".into());
+    }
+    Ok(UiDecl::new(pane.id.clone(), pane.title.clone(), json(&pane)?))
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MenuDecl {
@@ -186,12 +244,20 @@ struct MenuDecl {
     /// submenu under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submenu: Option<String>,
+    #[serde(rename = "projectViewContext", default, skip_serializing_if = "Option::is_none")]
+    project_view_context: Option<bool>,
 }
 
 pub(super) fn menu(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
     let d: MenuDecl = decode(MENUS, decl)?;
     if !MENU_IDS.contains(&d.menu.as_str()) {
         return Err(format!("contributes.menus: unknown menu {:?} (one of {})", d.menu, MENU_IDS.join(", ")));
+    }
+    if d.project_view_context.is_some() {
+        if d.menu != "projectView.context" {
+            return Err("contributes.menus: projectViewContext only applies to projectView.context".into());
+        }
+        pkg.manifest.needs_api("contributes.menus.projectViewContext", 21)?;
     }
     declared_command(pkg, MENUS, &d.command)?;
     if ["editor.title", "mainToolbar", "problems.context", "searchResults.context"].contains(&d.menu.as_str()) {
@@ -206,8 +272,20 @@ pub(super) fn menu(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
     if d.menu == DATABASE_TABLE_MENU {
         pkg.manifest.needs_api(&format!("contributes.menus: {DATABASE_TABLE_MENU}"), 20)?;
     }
+    if [GIT_BRANCHES_POPUP_MENU, GIT_BRANCH_CONTEXT_MENU].contains(&d.menu.as_str()) {
+        pkg.manifest.needs_api(&format!("contributes.menus: {}", d.menu), 21)?;
+        if d.submenu.is_some() {
+            return Err(format!("contributes.menus: `submenu` is not supported by {:?}", d.menu));
+        }
+    }
+    if [DATABASE_SOURCE_MENU, DATABASE_SCHEMA_MENU, DATABASE_COLUMN_MENU].contains(&d.menu.as_str()) {
+        pkg.manifest.needs_api(&format!("contributes.menus: {}", d.menu), 21)?;
+    }
     if d.menu == OPEN_IN_MENU {
         pkg.manifest.needs_api(&format!("contributes.menus: {OPEN_IN_MENU}"), 19)?;
+    }
+    if d.menu == RUN_CONSOLE_TOOLBAR_MENU {
+        pkg.manifest.needs_api(&format!("contributes.menus: {RUN_CONSOLE_TOOLBAR_MENU}"), 21)?;
     }
     if let Some(w) = &d.when {
         validate_when(w).map_err(|e| format!("contributes.menus: {e}"))?;
@@ -333,10 +411,15 @@ pub(super) fn keymap(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String>
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StatusDecl {
     id: String,
+    #[serde(default)]
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_dark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tooltip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,11 +434,22 @@ fn right() -> String {
     "right".into()
 }
 
+/// Asset id of a status bar item's SVG (`dark`: its dark-theme variant).
+pub fn status_bar_icon_asset(id: &str, dark: bool) -> String {
+    format!("statusBarIcon/{id}/{}", if dark { "dark" } else { "light" })
+}
+
 pub(super) fn status_item(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
     let d: StatusDecl = decode(STATUS_BAR, decl)?;
     validate_item_id(&d.id, "status bar item id")?;
-    if d.text.is_empty() || d.text.len() > 128 || d.tooltip.as_ref().is_some_and(|t| t.len() > 1024) {
-        return Err(format!("status bar item {:?}: `text` 1–128 bytes, `tooltip` up to 1 KiB", d.id));
+    if d.icon.is_some() || d.icon_dark.is_some() || d.text.is_empty() {
+        pkg.manifest.needs_api(&format!("status bar item {:?}: `icon` / empty `text`", d.id), 21)?;
+    }
+    if d.text.len() > 128 || d.tooltip.as_ref().is_some_and(|t| t.len() > 1024) {
+        return Err(format!("status bar item {:?}: `text` up to 128 bytes, `tooltip` up to 1 KiB", d.id));
+    }
+    if d.text.is_empty() && d.icon.is_none() {
+        return Err(format!("status bar item {:?}: `text` (1–128 bytes) or `icon` is required", d.id));
     }
     if d.align != "left" && d.align != "right" {
         return Err(format!("status bar item {:?}: `align` is left or right", d.id));
@@ -366,7 +460,32 @@ pub(super) fn status_item(pkg: &Package, decl: toml::Value) -> Result<UiDecl, St
     if let Some(c) = &d.command {
         declared_command(pkg, STATUS_BAR, c)?;
     }
-    Ok(UiDecl::new(d.id.clone(), d.text.clone(), json(&d)?))
+    let mut files = Vec::new();
+    let mut assets = Vec::new();
+    if let Some(icon) = &d.icon {
+        if icon.ends_with(".svg") {
+            let path = PathBuf::from(icon);
+            let svg = super::icons::read_icon(pkg, &path, super::icons::MAX_SVG)?;
+            files.push(path);
+            assets.push((status_bar_icon_asset(&d.id, false), svg));
+        } else if icon.trim().is_empty() || icon.len() > 128 || icon.chars().any(char::is_control) {
+            return Err(format!("status bar item {:?}: `icon` is 1–128 bytes without controls", d.id));
+        }
+    }
+    if let Some(dark) = &d.icon_dark {
+        if !d.icon.as_deref().is_some_and(|i| i.ends_with(".svg")) || !dark.ends_with(".svg") {
+            return Err(format!("status bar item {:?}: `iconDark` requires an .svg `icon` and an .svg path", d.id));
+        }
+        let path = PathBuf::from(dark);
+        let svg = super::icons::read_icon(pkg, &path, super::icons::MAX_SVG)?;
+        files.push(path);
+        assets.push((status_bar_icon_asset(&d.id, true), svg));
+    }
+    let label = if d.text.is_empty() { d.tooltip.clone().unwrap_or_else(|| d.id.clone()) } else { d.text.clone() };
+    let mut out = UiDecl::new(d.id.clone(), label, json(&d)?);
+    out.files = files;
+    out.assets = assets;
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -999,6 +1118,10 @@ struct DialogDecl {
     web: String,
     width: u32,
     height: u32,
+    /// API 1.21: a lightweight popup (the title in its header, no title bar) that closes when
+    /// the user clicks outside it or switches to another window, as Search Everywhere does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    popup: bool,
 }
 
 const DIALOG_WIDTH: std::ops::RangeInclusive<u32> = 320..=1600;
@@ -1013,6 +1136,9 @@ pub(super) fn dialog(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String>
     pkg.manifest.needs_api(&format!("contributes.{DIALOGS}"), 18)?;
     validate_item_id(&d.id, "dialog id")?;
     let what = format!("dialog {:?}", d.id);
+    if d.popup {
+        pkg.manifest.needs_api(&format!("{what}: `popup`"), 21)?;
+    }
     // `views.reveal(id)` opens it, so it can't share an id with a tool window.
     if pkg.manifest.declarations(VIEWS).iter().any(|v| v.get("id").and_then(|i| i.as_str()) == Some(&d.id)) {
         return Err(format!("{what}: a view has the same id"));
@@ -1029,6 +1155,201 @@ pub(super) fn dialog(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String>
     let mut out = UiDecl::new(d.id.clone(), d.title.clone(), json(&d)?);
     out.files = files;
     Ok(out)
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunConfigTypeDecl {
+    id: String,
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon_dark: Option<String>,
+    web: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    debug_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    owns_working_directory: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    owns_environment: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    owns_before_launch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepare_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    match_config_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    defaults: BTreeMap<String, String>,
+}
+
+const RUN_CONFIG_HEIGHT: std::ops::RangeInclusive<u32> = 120..=1200;
+
+/// `[[contributes.runConfigTypes]]` (API 1.20): a custom Run/Debug Configurations
+/// form rendered by a package web page (`openidea.runConfig`).
+pub(super) fn run_config_type(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
+    let d: RunConfigTypeDecl = decode(RUN_CONFIG_TYPES, decl)?;
+    pkg.manifest.needs_api(&format!("contributes.{RUN_CONFIG_TYPES}"), 20)?;
+    if d.owns_before_launch {
+        pkg.manifest.needs_api("runConfigTypes.ownsBeforeLaunch", 21)?;
+    }
+    validate_item_id(&d.id, "run config type id")?;
+    let what = format!("run config type {:?}", d.id);
+    for point in [VIEWS, CUSTOM_EDITORS, EDITOR_PANELS, OVERLAYS, DIALOGS] {
+        if pkg.manifest.declarations(point).iter().any(|v| v.get("id").and_then(|i| i.as_str()) == Some(&d.id)) {
+            return Err(format!("{what}: {point} already declares the same id"));
+        }
+    }
+    if d.label.trim().is_empty() || d.label.len() > MAX_TITLE {
+        return Err(format!("{what}: `label` is 1–{MAX_TITLE} bytes"));
+    }
+    if let Some(desc) = &d.description
+        && (desc.trim().is_empty() || desc.len() > MAX_TITLE)
+    {
+        return Err(format!("{what}: `description` is 1–{MAX_TITLE} bytes"));
+    }
+    if let Some(group) = &d.group
+        && (group.trim().is_empty() || group.len() > 128)
+    {
+        return Err(format!("{what}: `group` is 1–128 bytes"));
+    }
+    if let Some(layout) = &d.layout
+        && layout != "embedded"
+        && layout != "full"
+    {
+        return Err(format!("{what}: `layout` is embedded or full"));
+    }
+    if let Some(height) = d.height
+        && !RUN_CONFIG_HEIGHT.contains(&height)
+    {
+        return Err(format!("{what}: `height` is {}–{} pixels", RUN_CONFIG_HEIGHT.start(), RUN_CONFIG_HEIGHT.end()));
+    }
+    if let Some(cmd) = &d.command {
+        let trimmed = cmd.trim();
+        if trimmed != cmd
+            || trimmed.is_empty()
+            || trimmed.len() > 256
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control() || "|&;<>$`()".contains(c))
+            || (trimmed.contains(['/', '\\']) && !Path::new(trimmed).is_absolute())
+        {
+            return Err(format!(
+                "{what}: `command` must be a 1–256 byte program name or absolute path without whitespace or shell syntax"
+            ));
+        }
+    }
+    if !d.args.is_empty() && d.command.is_none() {
+        return Err(format!("{what}: `args` requires `command`"));
+    }
+    if d.args.len() > 64 || d.args.iter().any(|a| a.len() > 4096 || a.contains('\0')) {
+        return Err(format!("{what}: at most 64 arguments of up to 4096 bytes without NUL"));
+    }
+    if let Some(adapter) = &d.debug_adapter
+        && (adapter.is_empty() || adapter.len() > 128 || adapter.chars().any(|c| c.is_whitespace() || c == '\0'))
+    {
+        return Err(format!("{what}: `debugAdapter` is 1–128 bytes without whitespace"));
+    }
+    if let Some(cmd) = &d.prepare_command {
+        declared_command(pkg, RUN_CONFIG_TYPES, cmd)?;
+    }
+    if let Some(prefix) = &d.match_config_prefix
+        && (prefix.len() > 128 || prefix.contains('\0'))
+    {
+        return Err(format!("{what}: `matchConfigPrefix` is up to 128 bytes without NUL"));
+    }
+    if d.defaults.len() > 64
+        || d.defaults
+            .iter()
+            .any(|(k, v)| k.is_empty() || k.len() > 128 || k.contains('\0') || v.len() > 16384 || v.contains('\0'))
+    {
+        return Err(format!("{what}: `defaults` allows at most 64 entries"));
+    }
+
+    let mut files = super::web::web_files(pkg, &d.web, &what)?;
+    let mut assets = Vec::new();
+    if let Some(icon) = &d.icon {
+        if icon.ends_with(".svg") {
+            let path = PathBuf::from(icon);
+            let svg = super::icons::read_icon(pkg, &path, super::icons::MAX_SVG)?;
+            files.push(path);
+            assets.push((format!("runConfigIcon/{}", d.id), svg));
+        } else if icon.trim().is_empty() || icon.len() > 128 || icon.chars().any(char::is_control) {
+            return Err(format!("{what}: `icon` is 1–128 bytes without controls"));
+        }
+    }
+    if let Some(dark) = &d.icon_dark {
+        if !d.icon.as_deref().is_some_and(|i| i.ends_with(".svg")) || !dark.ends_with(".svg") {
+            return Err(format!("{what}: `iconDark` requires an .svg `icon` and an .svg path"));
+        }
+        let path = PathBuf::from(dark);
+        let svg = super::icons::read_icon(pkg, &path, super::icons::MAX_SVG)?;
+        files.push(path);
+        assets.push((format!("runConfigIconDark/{}", d.id), svg));
+    }
+
+    let mut out = UiDecl::new(d.id.clone(), d.label.clone(), json(&d)?);
+    out.files = files;
+    out.assets = assets;
+    Ok(out)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CloneSourceDecl {
+    id: String,
+    label: String,
+    /// An IDE icon name (`branch`, `git-pull`) or a package SVG (`icons/gitee.svg`),
+    /// as on a view: the pane lists the service's own logo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    /// The page that lists repositories and posts the chosen clone URL.
+    /// Required: the dialog has nothing else to show for a source.
+    web: String,
+}
+
+pub(super) fn clone_source(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
+    let d: CloneSourceDecl = decode(CLONE_SOURCES, decl)?;
+    pkg.manifest.needs_api(&format!("contributes.{CLONE_SOURCES}"), 21)?;
+    validate_item_id(&d.id, "clone source id")?;
+    title(CLONE_SOURCES, &d.label)?;
+    let what = format!("clone source {:?}", d.id);
+    if d.icon.as_ref().is_some_and(|i| i.len() > 64) {
+        return Err(format!("clone source {:?}: icon names are up to 64 bytes", d.id));
+    }
+    let files = super::web::web_files(pkg, &d.web, &what)?;
+    // The key is namespaced with the point: a source's page is served, messaged
+    // and sent view events under it, and it cannot collide with a view's id.
+    let mut out = UiDecl::new(format!("{CLONE_SOURCES}/{}", d.id), d.label.clone(), json(&d)?);
+    out.files = files;
+    if let Some(icon) = d.icon.as_deref().filter(|i| i.ends_with(".svg")) {
+        let path = std::path::PathBuf::from(icon);
+        let svg = super::icons::read_icon(pkg, &path, super::icons::MAX_SVG)?;
+        out.assets.push((clone_source_icon_asset(&d.id), svg));
+        out.files.push(path);
+    }
+    Ok(out)
+}
+
+/// Asset id of a clone source's SVG icon, fetched by the workbench for the dialog.
+pub fn clone_source_icon_asset(id: &str) -> String {
+    format!("cloneSourceIcon/{id}")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1379,6 +1700,21 @@ pub(super) fn locales(pkg: &Package, _decl: toml::Value) -> Result<UiDecl, Strin
 #[cfg(test)]
 mod tests {
     #[test]
+    fn git_menus_require_api21_and_accept_conditions_on_declared_commands() {
+        for (api, valid) in [("^1.20", false), ("^1.21", true)] {
+            let source = format!(
+                "id='comparison'\nname='Comparison'\nversion='1.0.0'\nengines.openidea='{api}'\n[[contributes.commands]]\nid='compare'\ntitle='Compare'"
+            );
+            let pkg = Package::new(ide_extension::Manifest::parse(&source).unwrap(), PathBuf::from("/unused"));
+            for location in [GIT_BRANCHES_POPUP_MENU, GIT_BRANCH_CONTEXT_MENU] {
+                let decl = format!("menu='{location}'\ncommand='compare'\nwhen='projectOpen'");
+                assert_eq!(menu(&pkg, toml::from_str(&decl).unwrap()).is_ok(), valid);
+                assert!(menu(&pkg, toml::from_str(&format!("{decl}\nsubmenu='Nested'")).unwrap()).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn database_table_menu_requires_api20_and_a_declared_command() {
         use ide_extension::{Manifest, Package};
         for (api, valid) in [("^1.19", false), ("^1.20", true)] {
@@ -1390,6 +1726,21 @@ mod tests {
             assert_eq!(super::menu(&pkg, decl).is_ok(), valid);
             let undeclared = toml::from_str("menu='database.table.context'\ncommand='unknown'").unwrap();
             assert!(super::menu(&pkg, undeclared).is_err());
+        }
+    }
+
+    #[test]
+    fn database_granular_menus_require_api21() {
+        use ide_extension::{Manifest, Package};
+        for location in ["database.source.context", "database.schema.context", "database.column.context"] {
+            for (api, valid) in [("^1.20", false), ("^1.21", true)] {
+                let source = format!(
+                    "id='schema'\nname='Schema'\nversion='1.0.0'\nengines.openidea='{api}'\n[[contributes.commands]]\nid='inspect'\ntitle='Inspect'"
+                );
+                let pkg = Package::new(Manifest::parse(&source).unwrap(), std::path::PathBuf::from("/unused"));
+                let decl = toml::from_str(&format!("menu='{location}'\ncommand='inspect'")).unwrap();
+                assert_eq!(super::menu(&pkg, decl).is_ok(), valid, "{api}:{location}");
+            }
         }
     }
     use super::*;
@@ -1837,7 +2188,11 @@ height = 600
             serde_json::json!({"id": "preview", "title": "SQL Preview", "web": "web/preview.html", "width": 900, "height": 600})
         );
         assert_eq!(valid.files, [PathBuf::from("web/preview.html")]);
+        // API 1.21: a popup dialog.
+        let popup = source.replace("^1.18", "^1.21").replace("height = 600", "height = 600\npopup = true");
+        assert_eq!(check(&popup).unwrap().json["popup"], true);
         for (bad, error) in [
+            (source.replace("height = 600", "height = 600\npopup = true"), "1.21"),
             (source.replace("^1.18", "^1.17"), "1.18"),
             (source.replace("width = 900", "width = 319"), "320–1600"),
             (source.replace("height = 600", "height = 1201"), "`height`"),
@@ -1853,6 +2208,96 @@ modal = false",
             (source.replace("web/preview.html", "web/missing.html"), "no such file"),
             (source.replace(r#"id = "preview""#, r#"id = "Pre View""#), "id"),
             (format!("{source}\n[[contributes.views]]\nid = \"preview\"\ntitle = \"P\"\n"), "same id"),
+        ] {
+            let err = check(&bad).unwrap_err();
+            assert!(err.contains(error), "{bad}\n→ {err}");
+        }
+    }
+
+    #[test]
+    fn run_config_types_validate_api_fields_icons_and_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("web")).unwrap();
+        std::fs::create_dir_all(dir.path().join("icons")).unwrap();
+        std::fs::write(dir.path().join("web/form.html"), "<form></form>").unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>"#;
+        std::fs::write(dir.path().join("icons/tomcat.svg"), svg).unwrap();
+        std::fs::write(dir.path().join("icons/tomcat_dark.svg"), svg).unwrap();
+
+        let minimal = r#"id = "acme.tomcat"
+name = "Tomcat"
+version = "0.1.0"
+engines.openidea = "^1.20"
+
+[[contributes.runConfigTypes]]
+id = "smart-tomcat"
+label = "SmartTomcat"
+web = "web/form.html"
+"#;
+        let check = |source: &str| {
+            let manifest = ide_extension::Manifest::parse(source)?;
+            let decl = manifest.declarations(RUN_CONFIG_TYPES).into_iter().next().unwrap();
+            run_config_type(&Package::new(manifest, dir.path().to_path_buf()), decl)
+        };
+
+        let valid = check(minimal).unwrap();
+        assert_eq!((valid.key.as_str(), valid.label.as_str()), ("smart-tomcat", "SmartTomcat"));
+        assert_eq!(valid.files, [PathBuf::from("web/form.html")]);
+        assert!(valid.assets.is_empty());
+
+        let full = format!(
+            "{minimal}\
+description = \"Local Tomcat runner\"\n\
+group = \"Servers\"\n\
+icon = \"icons/tomcat.svg\"\n\
+iconDark = \"icons/tomcat_dark.svg\"\n\
+layout = \"full\"\n\
+height = 420\n\
+command = \"java\"\n\
+args = [\"-jar\", \"bootstrap.jar\"]\n\
+debugAdapter = \"java-debug\"\n\
+terminal = false\n\
+ownsWorkingDirectory = true\n\
+ownsEnvironment = true\n\
+prepareCommand = \"prepare\"\n\
+matchConfigPrefix = \"smart-tomcat:\"\n\
+defaults = {{ httpPort = \"8080\" }}\n\
+\n\
+[[contributes.commands]]\n\
+id = \"prepare\"\n\
+title = \"Prepare\"\n"
+        );
+        let valid_full = check(&full).unwrap();
+        assert_eq!(valid_full.json["layout"], "full");
+        assert_eq!(valid_full.json["height"], 420);
+        assert_eq!(valid_full.json["ownsWorkingDirectory"], true);
+        assert_eq!(valid_full.json["ownsEnvironment"], true);
+        assert_eq!(valid_full.json["defaults"]["httpPort"], "8080");
+        assert_eq!(
+            valid_full.assets.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["runConfigIcon/smart-tomcat", "runConfigIconDark/smart-tomcat"]
+        );
+
+        for (bad, error) in [
+            (minimal.replace("^1.20", "^1.19"), "1.20"),
+            (minimal.replace(r#"label = "SmartTomcat""#, r#"label = " ""#), "`label`"),
+            (format!("{minimal}layout = \"modal\"\n"), "`layout`"),
+            (format!("{minimal}height = 119\n"), "120–1200"),
+            (format!("{minimal}height = 1201\n"), "120–1200"),
+            (format!("{minimal}args = [\"--port\"]\n"), "requires `command`"),
+            (format!("{minimal}command = \"java -jar\"\n"), "`command`"),
+            (format!("{minimal}command = \"./bin/tool\"\n"), "`command`"),
+            (format!("{minimal}prepareCommand = \"missing\"\n"), "not declared"),
+            (format!("{minimal}icon = \"terminal\"\niconDark = \"icons/tomcat_dark.svg\"\n"), "`iconDark`"),
+            (format!("{minimal}defaults = {{ \"\" = \"1\" }}\n"), "`defaults`"),
+            (minimal.replace("web/form.html", "web/missing.html"), "no such file"),
+            (format!("{minimal}\n[[contributes.views]]\nid = \"smart-tomcat\"\ntitle = \"V\"\n"), "already declares"),
+            (
+                format!(
+                    "{minimal}\n[[contributes.dialogs]]\nid = \"smart-tomcat\"\ntitle = \"D\"\nweb = \"web/form.html\"\nwidth = 400\nheight = 300\n"
+                ),
+                "already declares",
+            ),
         ] {
             let err = check(&bad).unwrap_err();
             assert!(err.contains(error), "{bad}\n→ {err}");
@@ -1912,6 +2357,59 @@ modal = false",
     }
 
     #[test]
+    fn status_bar_validates_icon_and_empty_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("icons")).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>"#;
+        std::fs::write(dir.path().join("icons/status.svg"), svg).unwrap();
+        std::fs::write(dir.path().join("icons/status_dark.svg"), svg).unwrap();
+
+        let check = |source: &str| {
+            let manifest = ide_extension::Manifest::parse(source)?;
+            let decl = manifest.declarations(STATUS_BAR).into_iter().next().unwrap();
+            status_item(&Package::new(manifest, dir.path().to_path_buf()), decl)
+        };
+
+        let legacy = "id = \"p\"\nname = \"P\"\nversion = \"0.1.0\"\nengines.openidea = \"^1.0\"\n\n[[contributes.statusBar]]\nid = \"s\"\ntext = \"Hello\"\n";
+        let legacy_out = check(legacy).unwrap();
+        assert_eq!(legacy_out.label, "Hello");
+        assert!(legacy_out.assets.is_empty());
+
+        let svg_only = "id = \"p\"\nname = \"P\"\nversion = \"0.1.0\"\nengines.openidea = \"^1.21\"\n\n[[contributes.statusBar]]\nid = \"s\"\nicon = \"icons/status.svg\"\niconDark = \"icons/status_dark.svg\"\ntooltip = \"My Status\"\n";
+        let svg_out = check(svg_only).unwrap();
+        assert_eq!(svg_out.label, "My Status");
+        assert_eq!(svg_out.files, [PathBuf::from("icons/status.svg"), PathBuf::from("icons/status_dark.svg")]);
+        assert_eq!(
+            svg_out.assets.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["statusBarIcon/s/light", "statusBarIcon/s/dark"]
+        );
+
+        let builtin = "id = \"p\"\nname = \"P\"\nversion = \"0.1.0\"\nengines.openidea = \"^1.21\"\n\n[[contributes.statusBar]]\nid = \"s\"\nicon = \"terminal\"\n";
+        let builtin_out = check(builtin).unwrap();
+        assert_eq!(builtin_out.label, "s");
+        assert!(builtin_out.assets.is_empty());
+
+        for (bad, error) in [
+            (svg_only.replace("^1.21", "^1.20"), "1.21"),
+            (legacy.replace("text = \"Hello\"", "text = \"\"").replace("^1.0", "^1.20"), "1.21"),
+            (
+                "id = \"p\"\nname = \"P\"\nversion = \"0.1.0\"\nengines.openidea = \"^1.21\"\n\n[[contributes.statusBar]]\nid = \"s\"\n"
+                    .to_owned(),
+                "`text`",
+            ),
+            (
+                "id = \"p\"\nname = \"P\"\nversion = \"0.1.0\"\nengines.openidea = \"^1.21\"\n\n[[contributes.statusBar]]\nid = \"s\"\nicon = \"terminal\"\niconDark = \"icons/status_dark.svg\"\n"
+                    .to_owned(),
+                "`iconDark`",
+            ),
+            (svg_only.replace("icons/status.svg", "icons/missing.svg"), "no such file"),
+        ] {
+            let err = check(&bad).unwrap_err();
+            assert!(err.contains(error), "{bad}\n→ {err}");
+        }
+    }
+
+    #[test]
     fn invalid_catalogs_are_refused() {
         for (name, text) in [
             ("fr.json", "{"),
@@ -1923,5 +2421,49 @@ modal = false",
             let (_dir, pkg) = package_with_catalogs(&[(name, text)]);
             assert!(locales(&pkg, toml::Value::Table(Default::default())).is_err(), "{name}: {text}");
         }
+    }
+
+    #[test]
+    fn run_console_toolbar_and_owns_before_launch_require_api_21() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("web")).unwrap();
+        std::fs::write(dir.path().join("web/form.html"), "<html></html>").unwrap();
+
+        let bad_menu = ide_extension::Manifest::parse(
+            "id = \"p\"\nname = \"P\"\nversion = \"1.0.0\"\nengines.openidea = \"^1.20\"\n\
+             [[contributes.commands]]\nid = \"redeploy\"\ntitle = \"Redeploy\"\n\
+             [[contributes.menus]]\nmenu = \"runConsole.toolbar\"\ncommand = \"redeploy\"\n",
+        )
+        .unwrap();
+        let decl = bad_menu.declarations(MENUS).into_iter().next().unwrap();
+        assert!(menu(&Package::new(bad_menu, dir.path().to_path_buf()), decl).is_err());
+
+        let good_menu = ide_extension::Manifest::parse(
+            "id = \"p\"\nname = \"P\"\nversion = \"1.0.0\"\nengines.openidea = \"^1.21\"\n\
+             [[contributes.commands]]\nid = \"redeploy\"\ntitle = \"Redeploy\"\n\
+             [[contributes.menus]]\nmenu = \"runConsole.toolbar\"\ncommand = \"redeploy\"\n",
+        )
+        .unwrap();
+        let decl = good_menu.declarations(MENUS).into_iter().next().unwrap();
+        assert!(menu(&Package::new(good_menu, dir.path().to_path_buf()), decl).is_ok());
+
+        let bad_rc = ide_extension::Manifest::parse(
+            "id = \"p\"\nname = \"P\"\nversion = \"1.0.0\"\nengines.openidea = \"^1.20\"\n\
+             [[contributes.runConfigTypes]]\nid = \"t\"\nlabel = \"T\"\nweb = \"web/form.html\"\nownsBeforeLaunch = true\n",
+        )
+        .unwrap();
+        let decl = bad_rc.declarations(RUN_CONFIG_TYPES).into_iter().next().unwrap();
+        assert!(run_config_type(&Package::new(bad_rc, dir.path().to_path_buf()), decl).is_err());
+
+        let good_rc = ide_extension::Manifest::parse(
+            "id = \"p\"\nname = \"P\"\nversion = \"1.0.0\"\nengines.openidea = \"^1.21\"\n\
+             [[contributes.runConfigTypes]]\nid = \"t\"\nlabel = \"T\"\nweb = \"web/form.html\"\nownsBeforeLaunch = true\n",
+        )
+        .unwrap();
+        let decl = good_rc.declarations(RUN_CONFIG_TYPES).into_iter().next().unwrap();
+        assert!(
+            run_config_type(&Package::new(good_rc, dir.path().to_path_buf()), decl).unwrap().json["ownsBeforeLaunch"]
+                == true
+        );
     }
 }

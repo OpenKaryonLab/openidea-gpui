@@ -724,7 +724,9 @@ impl Everywhere {
                         }
                     }
                 }
-                hits.extend(crate::plugins::commands(cx).into_iter().filter_map(|c| {
+                let facts = crate::plugins::ui::facts(&backend, cx);
+                let offered = |c: &crate::plugins::PluginCommand| crate::plugins::ui::offered(c, &facts);
+                hits.extend(crate::plugins::commands(cx).into_iter().filter(offered).filter_map(|c| {
                     let title = c.title();
                     match_text(&title, &query).map(|(score, at)| {
                         let marks = marks_of(&title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
