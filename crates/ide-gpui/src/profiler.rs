@@ -429,8 +429,12 @@ pub fn flame(profile: &Profile, zoom: u32) -> Vec<FlameBox> {
 
 /// The nodes on the way from the root down the heaviest child while it holds most of its parent: opened at first.
 pub fn hot_path(profile: &Profile) -> HashSet<u32> {
-    let mut open = HashSet::from([0]);
-    let mut at = 0u32;
+    hot_path_from(profile, 0)
+}
+
+fn hot_path_from(profile: &Profile, start: u32) -> HashSet<u32> {
+    let mut open = HashSet::from([start]);
+    let mut at = start;
     while let Some(&child) = profile.nodes.get(at as usize).and_then(|n| n.children.first()) {
         let (parent, heavy) = (&profile.nodes[at as usize], &profile.nodes[child as usize]);
         if heavy.total < parent.total * 0.5 {
@@ -442,8 +446,9 @@ pub fn hot_path(profile: &Profile) -> HashSet<u32> {
     open
 }
 
-/// The call tree as shown: `(node, depth)` of every row under the open nodes, the root left out.
-pub fn tree_rows(profile: &Profile, open: &HashSet<u32>) -> Vec<(u32, usize)> {
+/// The call tree as shown: `(node, depth)` of every row under the open nodes, the root left out. A `focused` node is
+/// the only one at the top.
+pub fn tree_rows(profile: &Profile, open: &HashSet<u32>, focused: Option<u32>) -> Vec<(u32, usize)> {
     fn walk(profile: &Profile, node: u32, depth: usize, open: &HashSet<u32>, out: &mut Vec<(u32, usize)>) {
         for &child in &profile.nodes[node as usize].children {
             out.push((child, depth));
@@ -453,7 +458,12 @@ pub fn tree_rows(profile: &Profile, open: &HashSet<u32>) -> Vec<(u32, usize)> {
         }
     }
     let mut out = Vec::new();
-    if !profile.nodes.is_empty() {
+    if let Some(top) = focused {
+        out.push((top, 0));
+        if open.contains(&top) {
+            walk(profile, top, 1, open, &mut out);
+        }
+    } else if !profile.nodes.is_empty() {
         walk(profile, 0, 0, open, &mut out);
     }
     out
@@ -472,6 +482,10 @@ pub struct ProfilerView {
     root: Option<PathBuf>,
     pane: Pane,
     zoom: u32,
+    /// Focus on Subtree: the node the call tree shows alone, with its callees.
+    focused: Option<u32>,
+    /// The call tree's context menu: where it opened and on which node.
+    menu: Option<(Point<Pixels>, u32)>,
     /// The flame box or call tree node shown as selected.
     selected: Option<u32>,
     open: HashSet<u32>,
@@ -494,6 +508,8 @@ impl ProfilerView {
             root,
             pane: Pane::Flame,
             zoom: 0,
+            focused: None,
+            menu: None,
             selected: None,
             open,
             method: None,
@@ -520,7 +536,7 @@ impl ProfilerView {
     }
 
     pub fn rows(&self) -> Vec<(u32, usize)> {
-        tree_rows(&self.profile, &self.open)
+        tree_rows(&self.profile, &self.open, self.focused)
     }
 
     pub fn show(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -577,6 +593,28 @@ impl ProfilerView {
         cx.notify();
     }
 
+    pub fn focused(&self) -> Option<u32> {
+        self.focused
+    }
+
+    /// Shows only `node` and its callees in the call tree, opened along the heaviest ones.
+    pub fn focus_on(&mut self, node: u32, cx: &mut Context<Self>) {
+        self.focused = Some(node);
+        self.selected = Some(node);
+        self.open.extend(hot_path_from(&self.profile, node));
+        self.tree_scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    /// Shows the whole call tree again, with the selection in view.
+    pub fn reset_focus(&mut self, cx: &mut Context<Self>) {
+        self.focused = None;
+        if let Some(row) = self.selected.and_then(|s| self.rows().iter().position(|r| r.0 == s)) {
+            self.tree_scroll.scroll_to_item(row);
+        }
+        cx.notify();
+    }
+
     pub fn toggle(&mut self, node: u32, cx: &mut Context<Self>) {
         if !self.open.remove(&node) {
             self.open.insert(node);
@@ -609,6 +647,10 @@ impl ProfilerView {
                                 self.toggle(node, cx);
                             }
                         }
+                        return cx.stop_propagation();
+                    }
+                    "escape" if self.focused.is_some() => {
+                        self.reset_focus(cx);
                         return cx.stop_propagation();
                     }
                     "enter" => {
@@ -717,8 +759,50 @@ impl Render for ProfilerView {
                         .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
                 )
             })
+            .when_some(self.focused.filter(|_| self.pane == Pane::Tree), |d, node| {
+                let text = crate::locale::message("Focused on {name}", "name", self.name(node));
+                d.child(div().min_w_0().truncate().text_color(p.fg_muted).child(text)).child(
+                    div()
+                        .id("prof-reset-focus")
+                        .debug_selector(|| "prof-reset-focus".into())
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(p.link)
+                        .hover(|d| d.bg(p.toolbar_hover))
+                        .child("Reset Focus (Esc)")
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_focus(cx))),
+                )
+            })
             .child(div().flex_1())
             .child(div().text_color(p.fg_muted).truncate().child(summary));
+        let menu = self.menu.map(|(at, node)| {
+            let (pick, close) = (cx.entity(), cx.entity());
+            crate::ctxpop::menu(
+                "prof-menu",
+                at,
+                &[crate::ctxpop::Row::item(0, "Focus on Subtree")],
+                move |_| {
+                    let view = pick.clone();
+                    Box::new(move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.menu = None;
+                            this.focus_on(node, cx)
+                        })
+                    })
+                },
+                move |_, cx| {
+                    close.update(cx, |this, cx| {
+                        this.menu = None;
+                        cx.notify()
+                    })
+                },
+                cx,
+            )
+            .into_any_element()
+        });
 
         let body = match self.pane {
             Pane::Flame => {
@@ -822,6 +906,15 @@ impl Render for ProfilerView {
                         )
                         .child(cell(format!("{}  {}", share(node.total, total), weight(node.total, &unit)), 120.))
                         .child(cell(weight(node.self_weight, &unit), 120.))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.selected = Some(id);
+                                this.menu = Some((e.position, id));
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                             window.focus(&this.focus, cx);
                             if e.click_count() >= 2 {
@@ -927,6 +1020,7 @@ impl Render for ProfilerView {
             .bg(p.island)
             .child(toolbar)
             .child(body)
+            .children(menu)
     }
 }
 
@@ -986,8 +1080,17 @@ mod tests {
         let p = profile();
         let open = hot_path(&p);
         assert_eq!(open, HashSet::from([0, 1, 2, 3]));
-        assert_eq!(tree_rows(&p, &open), [(1, 0), (2, 1), (3, 2), (4, 2), (5, 1)]);
-        assert_eq!(tree_rows(&p, &HashSet::from([0])), [(1, 0)]);
+        assert_eq!(tree_rows(&p, &open, None), [(1, 0), (2, 1), (3, 2), (4, 2), (5, 1)]);
+        assert_eq!(tree_rows(&p, &HashSet::from([0]), None), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_focused_node_is_the_only_one_at_the_top_of_the_call_tree() {
+        let (p, open) = (profile(), HashSet::from([0, 2]));
+        assert_eq!(tree_rows(&p, &open, Some(2))[0], (2, 0));
+        assert!(tree_rows(&p, &open, Some(2)).contains(&(3, 1)), "its callees under it");
+        assert!(!tree_rows(&p, &open, Some(2)).iter().any(|r| r.0 == 1), "nothing of the other branches");
+        assert_eq!(tree_rows(&p, &HashSet::new(), Some(2)), [(2, 0)]);
     }
 
     #[test]

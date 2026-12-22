@@ -201,6 +201,20 @@ fn a_python_run_under_cprofile_opens_in_the_profiler_tab(cx: &mut TestAppContext
     assert!(rows[work + 1..].iter().any(|r| r.contains("fib")), "{rows:?}");
     assert!(rig.cx.debug_bounds("prof-row-0").is_some());
 
+    // Focus on Subtree of a row's menu shows that call alone with its callees; Escape shows the whole tree.
+    let all = view.read_with(&rig.cx, |v, _| v.rows());
+    let at = rig.cx.debug_bounds(sel(format!("prof-row-{work}"))).unwrap().center();
+    rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    click(&mut rig, "prof-menu-0", 1);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.focused()), Some(all[work].0));
+    let shown = view.read_with(&rig.cx, |v, _| v.rows());
+    assert_eq!(shown[0], (all[work].0, 0));
+    assert!(shown.len() > 1 && shown[1..].iter().all(|r| r.1 > 0), "{shown:?}");
+    assert!(rig.cx.debug_bounds("prof-reset-focus").is_some());
+    rig.cx.simulate_keystrokes("escape");
+    assert_eq!(view.read_with(&rig.cx, |v, _| (v.focused(), v.rows().len())), (None, all.len()));
+
     // The method list, heaviest first; Enter opens the selected method.
     front(&mut rig);
     click(&mut rig, "prof-tab-methods", 1);
