@@ -4005,10 +4005,24 @@ impl SelectItem for Adapter {
     }
 }
 
-fn adapter_items(current: &str) -> Vec<Adapter> {
+/// Whether the form lists `adapter` by itself; the others come from the language definitions.
+pub(crate) fn has_template(adapter: &str) -> bool {
+    ADAPTERS.iter().any(|(id, _)| *id == adapter)
+}
+
+/// The adapters of the form: the ones with a template, then those the language definitions (a plugin's too) name.
+fn adapter_items(current: &str, languages: &[ide_language::LanguageConfig]) -> Vec<Adapter> {
     let mut items = vec![Adapter(String::new(), "None".into())];
     items.extend(ADAPTERS.iter().map(|(id, label)| Adapter((*id).into(), (*label).into())));
-    if !current.is_empty() && !ADAPTERS.iter().any(|(id, _)| *id == current) {
+    for language in languages {
+        let Some(id) = language.debugger.as_ref().map(|d| d.adapter.trim()).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !items.iter().any(|a| a.0 == id) {
+            items.push(Adapter(id.into(), format!("{id} ({})", language.name).into()));
+        }
+    }
+    if !items.iter().any(|a| a.0 == current) {
         items.push(Adapter(current.into(), format!("{current} (no launch template)").into()));
     }
     items
@@ -4134,7 +4148,7 @@ impl ConfigForm {
             cx,
         );
         let current_adapter = b.and_then(|c| c.debug_adapter.clone()).unwrap_or_default();
-        let items = adapter_items(&current_adapter);
+        let items = adapter_items(&current_adapter, &backend.host.languages.all());
         let at = items.iter().position(|a| a.0 == current_adapter).map(IndexPath::new);
         let adapter = cx.new(|cx| SelectState::new(items, at, window, cx));
         let stop_command = text(
@@ -4274,10 +4288,11 @@ impl ConfigForm {
 
     pub fn set_kind(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.kind = kind.to_owned();
+        let languages = self.backend.host.languages.all();
         // CodeLLDB evaluates Rust; it is installed on the first Debug when missing.
         if kind == "cargo" && self.adapter.read(cx).selected_value().is_none_or(|a| a.is_empty()) {
             self.adapter.update(cx, |s, cx| {
-                s.set_items(adapter_items("codelldb"), window, cx);
+                s.set_items(adapter_items("codelldb", &languages), window, cx);
                 s.set_selected_value(&"codelldb".to_owned(), window, cx)
             });
         }
@@ -4292,7 +4307,7 @@ impl ConfigForm {
                 // Ruby configurations debug with rdbg, as the detected ones do.
                 if matches!(kind, "ruby" | "rake" | "rspec") {
                     self.adapter.update(cx, |s, cx| {
-                        s.set_items(adapter_items("rdbg"), window, cx);
+                        s.set_items(adapter_items("rdbg", &languages), window, cx);
                         s.set_selected_value(&"rdbg".to_owned(), window, cx)
                     });
                 }
@@ -4350,8 +4365,9 @@ impl ConfigForm {
         self.focus_tool_window = x.focus_tool_window;
         self.is_test = t.is_test;
         let adapter = t.debug_adapter.clone().unwrap_or_default();
+        let languages = self.backend.host.languages.all();
         self.adapter.update(cx, |s, cx| {
-            s.set_items(adapter_items(&adapter), window, cx);
+            s.set_items(adapter_items(&adapter, &languages), window, cx);
             s.set_selected_value(&adapter, window, cx)
         });
         let ty = runtypes::type_for(&self.kind);
@@ -5124,6 +5140,16 @@ mod tests {
         add_detected(&mut configs, detected, &["android::app".to_owned()]);
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["saved", "android::wear"]);
+    }
+
+    #[test]
+    fn the_form_offers_the_adapters_of_the_language_definitions_once() {
+        let languages = ide_language::LanguageRegistry::load(None).unwrap().all();
+        let ids: Vec<String> = adapter_items("", &languages).into_iter().map(|a| a.0).collect();
+        assert_eq!(ids.iter().filter(|id| *id == "bash-debug").count(), 1);
+        assert_eq!(ids.iter().filter(|id| *id == "codelldb").count(), 1);
+        assert!(adapter_items("bash-debug", &languages).iter().all(|a| !a.1.contains("no launch template")));
+        assert!(adapter_items("acme", &languages).last().unwrap().1.contains("no launch template"));
     }
 
     #[test]
