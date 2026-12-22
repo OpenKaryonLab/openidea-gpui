@@ -16,6 +16,7 @@ pub mod coroutines;
 mod debugpy;
 mod disassembly;
 mod exception_classes;
+mod frame_source;
 mod java_evaluate;
 pub mod jdwp;
 mod js_cdp;
@@ -262,6 +263,10 @@ pub struct StackFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     pub instruction_pointer_reference: Option<String>,
+    /// The adapter supplied this file through DAP `source`. Open it read-only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[specta(optional)]
+    pub adapter_source: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -2111,8 +2116,7 @@ impl DebugManager {
         let most = levels.unwrap_or(MAX_FRAMES).clamp(1, MAX_FRAMES);
         let session = self.session(s)?;
         session.check_thread(thread_id)?;
-        let java_stop =
-            (session.adapter == adapter::JAVA_ANALYZER).then(|| session.suspended.thread_ticket(thread_id)).flatten();
+        let stop = session.suspended.thread_ticket(thread_id);
         let request = |start: u64, levels: u64| {
             session.conn.request_timeout(
                 "stackTrace",
@@ -2155,7 +2159,12 @@ impl DebugManager {
             frame
         };
         let mut frames: Vec<StackFrame> = raw.iter().map(frame).collect();
-        if let Some(stop) = java_stop {
+        if let Some(top) = frames.first_mut() {
+            session.frame_sources.resolve(&session, thread_id, stop, top, &raw[0]["source"]).await;
+        }
+        if session.adapter == adapter::JAVA_ANALYZER
+            && let Some(stop) = stop
+        {
             session.java_evaluate_frames.lock().stack(&session, thread_id, stop, frames.iter().map(|f| f.id));
         }
         session.kotlin.listed(thread_id, frames.iter().map(|f| f.id));
