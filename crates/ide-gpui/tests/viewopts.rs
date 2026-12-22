@@ -125,3 +125,17 @@ fn code_vision_flips_in_the_project_that_turns_it_off(cx: &mut TestAppContext) {
     let check = on.clone();
     rig.until("Code Vision off again", move |_| !check());
 }
+
+#[gpui_kit::test]
+fn the_inlay_hints_action_flips_the_setting(cx: &mut TestAppContext) {
+    use gpui_kit::Action as _;
+    let mut rig = rig_with(cx, &[("a.rs", b"fn main() {}\n")]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let on = move || ide_host::ops::project::settings_get(&backend.host, &backend.window).editor.inlay_hints;
+    assert!(on());
+    for want in [false, true] {
+        rig.cx.update(|window, cx| window.dispatch_action(ide_gpui::viewopts::ToggleInlayHints.boxed_clone(), cx));
+        let check = on.clone();
+        rig.until("the setting", move |_| check() == want);
+    }
+}

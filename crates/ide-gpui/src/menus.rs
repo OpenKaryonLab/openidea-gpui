@@ -648,6 +648,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(editing, crate::viewopts::ToggleWhitespaces, |this, window, cx| this.toggle_whitespaces(window, cx));
     on!(in_repo, crate::viewopts::ToggleInlineBlame, |this, _, cx| this.toggle_inline_blame(cx));
     on!(project.is_some(), crate::viewopts::ToggleCodeVision, |this, _, cx| this.toggle_code_vision(cx));
+    on!(project.is_some(), crate::viewopts::ToggleInlayHints, |this, _, cx| this.toggle_inlay_hints(cx));
     on!(true, crate::modes::ToggleDistractionFreeMode, |this, window, cx| {
         this.toggle_view_mode(crate::modes::Mode::DistractionFree, window, cx)
     });
@@ -735,6 +736,7 @@ fn tools() -> Vec<MenuItem> {
         MenuItem::action("Soft-Wrap", crate::viewopts::ToggleSoftWrap).checked(crate::viewopts::checks()[0]),
         MenuItem::action("Show Whitespaces", crate::viewopts::ToggleWhitespaces).checked(crate::viewopts::checks()[1]),
         MenuItem::action("Code Vision", crate::viewopts::ToggleCodeVision).checked(crate::viewopts::checks()[3]),
+        MenuItem::action("Toggle Inlay Hints Globally", crate::viewopts::ToggleInlayHints),
         MenuItem::action("Rainbow Brackets", crate::rainbow::ToggleRainbowBrackets)
             .checked(crate::rainbow::look().brackets),
         MenuItem::action("Rainbow Indent Guides", crate::rainbow::ToggleRainbowIndentGuides)

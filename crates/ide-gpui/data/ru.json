@@ -1627,6 +1627,7 @@
   "Toggle Breakpoint": "Переключить точку останова",
   "Toggle Case": "Сменить регистр",
   "Toggle Field Watchpoint": "Переключить наблюдение за полем",
+  "Toggle Inlay Hints Globally": "Переключить встроенные подсказки во всех редакторах",
   "Toggle Line Breakpoint": "Переключить точку останова в строке",
   "Toggle Method Breakpoint": "Переключить точку останова метода",
   "Token": "Токен",
