@@ -324,6 +324,7 @@ impl Interpreters {
             }
             let python = ops::sdk::sdk_python_effective(&host, &w, None).await?.map(|p| p.to_path_buf());
             let missing = !configured.trim().starts_with("target:")
+                && host.remote_link().is_none()
                 && ide_sdk::apply::setting_path(&root, &configured).is_some_and(|p| !p.is_file());
             let sdks = match detected {
                 Some(sdks) => sdks,
@@ -420,7 +421,7 @@ impl Interpreters {
 
 /// Whether the project has Python files, by the file index (as the web version asks it).
 async fn has_python_files(host: &ide_host::Host, window: &str, root: &Path) -> bool {
-    if MARKERS.iter().any(|m| root.join(m).is_file()) {
+    if host.remote_link().is_none() && MARKERS.iter().any(|m| root.join(m).is_file()) {
         return true;
     }
     for query in [".py", "requirements"] {
@@ -1029,6 +1030,13 @@ pub fn apply_debugger_settings(launch: &mut LaunchConfig, settings: &DebuggerSet
     match launch.adapter.as_str() {
         crate::javadebug::JAVA_ADAPTER => return crate::javadebug::apply_step_filters(launch, &settings.stepping),
         "js-debug" => return skip_library_files(launch, settings.skip_library_code),
+        "netcoredbg" => {
+            let extra = launch.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok());
+            let mut extra: serde_json::Map<String, serde_json::Value> = extra.unwrap_or_default();
+            extra.insert("justMyCode".into(), settings.skip_library_code.into());
+            launch.extra_json = Some(serde_json::Value::Object(extra).to_string());
+            return;
+        }
         "debugpy" => {}
         _ => return,
     }

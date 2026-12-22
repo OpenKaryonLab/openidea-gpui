@@ -7,6 +7,7 @@
 
 use super::translate::*;
 use super::*;
+use crate::{AgentEntry, AgentToolStatus};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -125,11 +126,13 @@ for line in sys.stdin:
         name: "Codex".into(),
         driver: crate::provider::Driver::Codex,
         command: script.to_string_lossy().into_owned(),
+        managed_cli: None,
         args: Vec::new(),
         additional_args_len: 0,
         env: Vec::new(),
         login_hint: String::new(),
         source: crate::AgentSource::Builtin,
+        base: None,
     };
     let found = discover(spec, tmp.path().to_path_buf()).await.unwrap();
     let models: Vec<_> = found
@@ -259,6 +262,7 @@ fn settings_follow_the_thread_and_the_models() {
             service_tier: None,
             fast_override: None,
             mode: Mode::Ask,
+            reports_reviewer: false,
             collaboration_mode: DEFAULT_COLLABORATION_MODE.into(),
             collaboration_mode_override: None,
         }
@@ -267,6 +271,23 @@ fn settings_follow_the_thread_and_the_models() {
     let options = config_options(&models, &s);
     let ids: Vec<&str> = options.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
     assert_eq!(ids, [MODEL, EFFORT, MODE, COLLABORATION_MODE]);
+    // The modes carry the names IntelliJ IDEA gives Codex's modes; their ids are what tasks store.
+    let modes: Vec<(&str, &str)> = options[2]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["value"].as_str().unwrap(), o["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("read-only", "Read-only"),
+            ("ask", "Ask"),
+            ("auto", "Workspace access"),
+            ("auto-review", "Auto review"),
+            ("full-access", "Full access"),
+        ]
+    );
     assert_eq!(options[0]["options"].as_array().unwrap().len(), 2, "hidden models are left out");
     assert_eq!(options[1]["category"], "thought_level");
     assert_eq!(options[1]["options"][1]["name"], "Extra high");
@@ -279,6 +300,14 @@ fn settings_follow_the_thread_and_the_models() {
     assert_eq!(config_options(&models, &s).as_array().unwrap().len(), 3);
     assert!(s.set(&models, EFFORT, "low").is_err());
     assert!(s.set(&models, MODEL, "nope").is_err());
+    // A typed model codex doesn't list (a relay's) is sent as written, without another model's effort.
+    let mut relay = Settings::of(&result, &models);
+    relay.set_unlisted_model("relay/glm-6");
+    assert_eq!((relay.effort.as_deref(), relay.model_slug(&models).as_str()), (None, "relay/glm-6"));
+    let options = config_options(&models, &relay);
+    assert_eq!(options[0]["currentValue"], "relay/glm-6");
+    assert_eq!(options[0]["options"][2], json!({"value": "relay/glm-6", "name": "relay/glm-6"}));
+    assert_eq!(options[1]["id"], MODE, "no effort is made up for it");
     s.set(&models, MODE, "full-access").unwrap();
     assert_eq!((s.mode.approval_policy(), s.mode.sandbox_policy()), ("never", json!({"type": "dangerFullAccess"})));
     s.set(&models, COLLABORATION_MODE, PLAN_COLLABORATION_MODE).unwrap();
@@ -309,6 +338,28 @@ fn prompts_become_user_input() {
             json!({"type": "text", "text": "<file path=\"/p/a b.rs\">\nfn x() {}\n</file>"}),
             json!({"type": "text", "text": "/p/big.bin"}),
             json!({"type": "image", "url": "data:image/jpeg;base64,AAA"}),
+        ]
+    );
+
+    // Blob resources fall back to their file path rather than being dropped.
+    let blob_input = user_input(&json!([
+        {"type": "resource", "resource": {"uri": "file:///p/my%20spec.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}},
+    ]));
+    assert_eq!(blob_input, vec![json!({"type": "text", "text": "/p/my spec.pdf"})]);
+}
+
+#[test]
+fn native_codex_passes_the_editor_context_block_as_text() {
+    let input = user_input(&json!([
+        {"type": "text", "text": "fix it"},
+        {"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>",
+         "_meta": {"openidea": {"editorContext": true}}},
+    ]));
+    assert_eq!(
+        input,
+        vec![
+            json!({"type": "text", "text": "fix it"}),
+            json!({"type": "text", "text": "<ide-context>\nThe user has a.rs open in the editor.\n</ide-context>"}),
         ]
     );
 }
@@ -380,9 +431,9 @@ fn file_changes_carry_diffs() {
     assert_eq!(
         call["content"],
         json!([
-            {"type": "diff", "path": "/p/new.txt", "oldText": "", "newText": "hello\n"},
-            {"type": "diff", "path": "/p/a.rs", "oldText": "a\nb\nc\nz\n", "newText": "a\nB\nc\ny\nw\n"},
-            {"type": "diff", "path": "/p/old.rs", "oldText": "gone\n", "newText": ""}
+            {"type": "diff", "path": "/p/new.txt", "oldText": "", "newText": "hello\n", "wholeFile": true},
+            {"type": "diff", "path": "/p/a.rs", "oldText": "a\nb\nc\nz\n", "newText": "a\nB\nc\ny\nw\n", "unifiedDiff": item["changes"][1]["diff"]},
+            {"type": "diff", "path": "/p/old.rs", "oldText": "gone\n", "newText": "", "wholeFile": true}
         ])
     );
     let one = json!({"id": "f", "type": "fileChange", "status": "inProgress", "changes": [
@@ -416,8 +467,14 @@ fn other_items() {
     let spawn = json!({"id": "x", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed"});
     assert!(tool_call(&spawn, true, None, None).is_none());
 
-    let plan = plan(&json!({"plan": [{"step": "a", "status": "completed"}, {"step": "b", "status": "inProgress"}]}));
-    assert_eq!(plan["entries"][1], json!({"content": "b", "priority": "medium", "status": "in_progress"}));
+    let update = plan(&json!({"plan": [{"step": "a", "status": "completed"}, {"step": "b", "status": "inProgress"}]}));
+    assert_eq!(update["entries"][1], json!({"content": "b", "priority": "medium", "status": "in_progress"}));
+    assert!(update.get("explanation").is_none());
+    let explained =
+        plan(&json!({"explanation": " Ship the goal view ", "plan": [{"step": "a", "status": "completed"}]}));
+    assert_eq!(explained["explanation"], "Ship the goal view");
+    let blank = plan(&json!({"explanation": "  ", "plan": [{"step": "a", "status": "completed"}]}));
+    assert!(blank.get("explanation").is_none());
     let u = usage(
         &json!({"tokenUsage": {"last": {"totalTokens": 20}, "total": {"totalTokens": 99}, "modelContextWindow": 1000}}),
     );
@@ -631,6 +688,18 @@ fn history_replays_turns() {
 }
 
 #[test]
+fn a_compaction_in_history_is_one_finished_call_without_a_duration() {
+    let thread =
+        json!({"turns": [{"id": "t", "status": "completed", "items": [{"type": "contextCompaction", "id": "k"}]}]});
+    let updates = history(&thread, None);
+    assert_eq!(updates.len(), 1);
+    let mut timeline = crate::timeline::Timeline::default();
+    timeline.apply(&updates[0]);
+    assert!(matches!(&timeline.entries[..], [AgentEntry::Tool {
+        status: AgentToolStatus::Completed, started_ms: None, compaction: Some(c), .. }] if !c.stopped));
+}
+
+#[test]
 fn viewed_generated_and_attached_images_carry_their_pixels() {
     let dir = tempfile::tempdir().unwrap();
     let png = dir.path().join("shot.png");
@@ -805,10 +874,15 @@ enum Scenario {
     Steer,
     Simple,
     MultiTurn,
-    ServiceTier { first: Option<bool>, second: Option<bool> },
+    ServiceTier {
+        first: Option<bool>,
+        second: Option<bool>,
+    },
     Approvals,
     UsageLimit,
     Subagent,
+    /// Chooses the mode, then sends one prompt.
+    Mode(&'static str),
 }
 
 impl Scenario {
@@ -828,6 +902,7 @@ impl Scenario {
             Scenario::Approvals => "approvals",
             Scenario::UsageLimit => "usage_limit",
             Scenario::Subagent => "subagent",
+            Scenario::Mode(_) => "simple",
         }
     }
 }
@@ -944,6 +1019,10 @@ async fn drive(scenario: Scenario, acp: &Peer, client: &Client, cwd: &str, threa
         Scenario::Approvals => {
             client.answers.lock().extend([Some("accept"), None]);
             out.push(("prompt", request(acp, "session/prompt", prompt("Run `touch b.txt`, then write a.txt.")).await));
+        }
+        Scenario::Mode(mode) => {
+            out.push(("mode", request(acp, "session/set_config_option", set(MODE, mode)).await));
+            out.push(("prompt", request(acp, "session/prompt", prompt("Reply with the single word: hi")).await));
         }
         Scenario::Resume => unreachable!(),
     }
@@ -1159,6 +1238,60 @@ impl Handler for TrustServer {
             "skills/list" => Ok(json!({"data": []})),
             _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
         }
+    }
+}
+
+/// Forks a thread holding two finished turns and one cut off by the fork.
+#[derive(Default)]
+struct ForkServer {
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl Handler for ForkServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        self.calls.lock().push((method.to_owned(), params));
+        match method {
+            "initialize" | "thread/rollback" => Ok(json!({})),
+            "model/list" | "skills/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/fork" => Ok(json!({"thread": {"id": "copy", "turns": [
+                {"id": "t1", "status": "completed"},
+                {"id": "t2", "status": "completed"},
+                {"id": "t3", "status": "interrupted"},
+            ]}})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_keeps_the_asked_turns_of_what_the_fork_holds() {
+    for (turns, rolled_back, kept) in [(Some(2), Some(1), Some(2)), (Some(3), None, Some(3)), (Some(4), None, None)] {
+        let server = Arc::new(ForkServer::default());
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(theirs);
+        let native = Peer::connect_framed(read, write, server.clone(), Framing::Lines);
+        let acp = attach(Arc::new(Client::default()), |events| {
+            let (read, write) = tokio::io::split(ours);
+            Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+        })
+        .unwrap();
+        request(&acp, "initialize", json!({})).await.unwrap();
+        let params = json!({"cwd": "/tmp", "sessionId": "source", "mcpServers": [],
+            "_meta": {"openidea": {"forkTurns": turns}}});
+        let reply = request(&acp, "session/fork", params).await.unwrap();
+        assert_eq!(reply["sessionId"], "copy");
+        assert_eq!(reply.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64), kept);
+        let rollbacks: Vec<Value> =
+            server.calls.lock().iter().filter(|(m, _)| m == "thread/rollback").map(|(_, p)| p.clone()).collect();
+        assert_eq!(
+            rollbacks,
+            rolled_back.map(|n| json!({"threadId": "copy", "numTurns": n})).into_iter().collect::<Vec<_>>()
+        );
+        acp.kill();
+        native.kill();
     }
 }
 
@@ -1511,6 +1644,139 @@ async fn fast_selection_reaches_the_first_and_next_turn_and_standard_clears_it()
     }
 }
 
+#[test]
+fn a_thread_is_auto_review_only_when_it_asks_on_request_through_the_reviewer() {
+    let workspace = json!({"type": "workspaceWrite"});
+    for (approval, sandbox, reviewer, expected) in [
+        (json!("on-request"), &workspace, Some("auto_review"), Mode::AutoReview),
+        (json!("on-request"), &workspace, Some("guardian_subagent"), Mode::AutoReview),
+        (json!("on-request"), &workspace, Some("user"), Mode::Auto),
+        (json!("on-request"), &workspace, None, Mode::Auto),
+        (json!("never"), &workspace, Some("auto_review"), Mode::Auto),
+        (json!({"granular": {}}), &workspace, Some("auto_review"), Mode::Auto),
+        (json!("untrusted"), &workspace, Some("auto_review"), Mode::Ask),
+        (json!("on-request"), &json!({"type": "readOnly"}), Some("auto_review"), Mode::ReadOnly),
+        (json!("on-request"), &json!({"type": "dangerFullAccess"}), Some("auto_review"), Mode::FullAccess),
+    ] {
+        assert_eq!(Mode::of(&approval, sandbox, reviewer), expected, "{approval} {sandbox} {reviewer:?}");
+    }
+}
+
+#[test]
+fn status_names_the_reviewer_codex_is_told_about() {
+    let models = models();
+    let thread = |reviewer: Option<&str>| {
+        let mut result = json!({"model": "big", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}});
+        if let Some(reviewer) = reviewer {
+            result["approvalsReviewer"] = json!(reviewer);
+        }
+        Settings::of(&result, &models)
+    };
+    let status = |settings: &Settings| status_text("s", Some(settings), None, None, None);
+    assert!(status(&thread(Some("user"))).contains("**Reviewer:** user"));
+    // An app-server that never reported a reviewer is told none, and keeps its own default.
+    assert!(!status(&thread(None)).contains("Reviewer"));
+    let mut review = thread(None);
+    review.set(&models, MODE, "auto-review").unwrap();
+    assert!(status(&review).contains("**Reviewer:** auto_review"));
+}
+
+/// The simple recording, with what its thread reported about who reviews escalations replaced.
+fn reviewer_transcript(reported: Option<&str>) -> Transcript {
+    let mut transcript = load(Scenario::Simple.file());
+    let thread = transcript
+        .frames
+        .iter_mut()
+        .find_map(|(out, frame)| (!*out && frame["result"].get("approvalsReviewer").is_some()).then_some(frame))
+        .expect("the thread reports its reviewer");
+    match reported {
+        Some(reviewer) => thread["result"]["approvalsReviewer"] = json!(reviewer),
+        None => {
+            thread["result"].as_object_mut().unwrap().remove("approvalsReviewer");
+        }
+    }
+    transcript
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_mode_tells_codex_who_answers_its_escalations() {
+    // `None` reported: an app-server that predates the field only gets it for Auto review.
+    for (mode, reported, expected) in [
+        ("auto-review", Some("user"), Some("auto_review")),
+        ("auto-review", None, Some("auto_review")),
+        ("auto", Some("user"), Some("user")),
+        ("auto", Some("auto_review"), Some("user")),
+        ("auto", None, None),
+        ("read-only", Some("auto_review"), Some("user")),
+        ("ask", Some("user"), Some("user")),
+        ("full-access", Some("auto_review"), None),
+    ] {
+        let (results, _client, frames, _, _codex) =
+            replay_transcript(Scenario::Mode(mode), reviewer_transcript(reported)).await;
+        assert!(result(&results, "mode").is_ok(), "{mode}");
+        assert!(result(&results, "prompt").is_ok(), "{mode}");
+        let start = &sent(&frames, "turn/start")[0]["params"];
+        assert_eq!(start.get("approvalsReviewer").and_then(Value::as_str), expected, "{mode} after {reported:?}");
+        if mode == "auto-review" {
+            assert_eq!(
+                (start["approvalPolicy"].as_str(), &start["sandboxPolicy"]),
+                (Some("on-request"), &json!({"type": "workspaceWrite"})),
+                "Auto review keeps Workspace access's approvals and sandbox"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_codex_reviews_itself_opens_in_auto_review() {
+    for reported in ["auto_review", "guardian_subagent"] {
+        let (results, _client, frames, _, _codex) =
+            replay_transcript(Scenario::Simple, reviewer_transcript(Some(reported))).await;
+        let options = result(&results, "new").as_ref().unwrap()["configOptions"].as_array().unwrap().clone();
+        assert_eq!(options.iter().find(|o| o["id"] == MODE).unwrap()["currentValue"], "auto-review", "{reported}");
+        assert_eq!(sent(&frames, "turn/start")[0]["params"]["approvalsReviewer"], "auto_review", "{reported}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_auto_review_thread_stays_in_auto_review_and_so_does_its_fork() {
+    let mut transcript = load(Scenario::Resume.file());
+    let resumed = transcript
+        .frames
+        .iter_mut()
+        .find_map(|(out, frame)| (!*out && frame["id"] == 3 && frame.get("result").is_some()).then_some(frame))
+        .expect("thread/resume answers");
+    resumed["result"]["sandbox"] = json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false});
+    resumed["result"]["approvalsReviewer"] = json!("auto_review");
+    let (results, _client, frames, _, _codex) = replay_transcript(Scenario::Resume, transcript).await;
+    let options = result(&results, "load").as_ref().unwrap()["configOptions"].as_array().unwrap().clone();
+    assert_eq!(options.iter().find(|o| o["id"] == MODE).unwrap()["currentValue"], "auto-review");
+    let fork = &sent(&frames, "thread/fork")[0]["params"];
+    assert_eq!(
+        (fork["approvalsReviewer"].as_str(), fork["sandbox"].as_str(), fork["approvalPolicy"].as_str()),
+        (Some("auto_review"), Some("workspace-write"), Some("on-request"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_warning_reaches_the_client() {
+    let mut transcript = load(Scenario::Simple.file());
+    let at = transcript.frames.iter().position(|(out, f)| *out && f["method"] == "turn/start").unwrap();
+    transcript.frames.insert(
+        at,
+        (
+            false,
+            json!({"method": "guardianWarning", "params": {
+                "threadId": "01a18300-0000-7000-8000-000000000001",
+                "message": "Automatic approval review is unavailable"
+            }}),
+        ),
+    );
+    let (results, client, _frames, _, _codex) = replay_transcript(Scenario::Simple, transcript).await;
+    assert!(result(&results, "prompt").is_ok());
+    assert_eq!(*client.warnings.lock(), [json!({"message": "Automatic approval review is unavailable"})]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_apply_to_the_next_turn() {
     let (results, client, frames, _) = replay(Scenario::MultiTurn).await;
@@ -1621,6 +1887,7 @@ async fn informational_commands_report_skills_mcp_and_status() {
             "MCP servers:\n- github: connected, 1 tools\n- docs: failed, 0 tools",
         ),
         ("/status", "", Value::Null, "**Session:**"),
+        ("/status", "", Value::Null, "**Reviewer:** user"),
     ] {
         let calls: &[(&str, Value)] = if method.is_empty() { &[] } else { &[(method, response)] };
         let calls: Vec<(&'static str, Value)> = calls
@@ -2211,6 +2478,82 @@ async fn an_ephemeral_session_starts_an_ephemeral_thread() {
         let (_, start) = calls.iter().find(|(m, _)| m == "thread/start").unwrap();
         assert_eq!(start.get("ephemeral"), ephemeral.then_some(&Value::Bool(true)), "{start}");
         drop(calls);
+        acp.kill();
+        native.kill();
+    }
+}
+
+/// A codex that starts thread `s` and nothing else.
+struct PlainServer;
+
+impl Handler for PlainServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, _: Value) -> Result<Value, (i64, String)> {
+        match method {
+            "initialize" => Ok(json!({})),
+            "model/list" | "skills/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/start" => Ok(json!({"thread": {"id": "s", "turns": []}, "cwd": "/w"})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+/// A session over a codex playing [`PlainServer`]; the codex peer and the ACP peer.
+async fn plain_session(client: Arc<Client>) -> (Peer, Peer) {
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(theirs);
+    let native = Peer::connect_framed(read, write, Arc::new(PlainServer), Framing::Lines);
+    let acp = attach(client, |events| {
+        let (read, write) = tokio::io::split(ours);
+        Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+    })
+    .unwrap();
+    request(&acp, "initialize", json!({})).await.unwrap();
+    request(&acp, "session/new", json!({"cwd": "/w", "mcpServers": []})).await.unwrap();
+    (native, acp)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// How a compaction's row ends when its item completes, and when its turn ends without that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compaction_ends_with_its_item_or_its_turn() {
+    let failed = json!({"id": "t1", "status": "failed", "error": {"message": "Stream disconnected"}});
+    for (completes, turn, expected) in [
+        (true, json!({"id": "t1", "status": "completed"}), (AgentToolStatus::Completed, false, None)),
+        (false, json!({"id": "t1", "status": "completed"}), (AgentToolStatus::Completed, false, None)),
+        (false, json!({"id": "t1", "status": "interrupted"}), (AgentToolStatus::Failed, true, None)),
+        (false, failed, (AgentToolStatus::Failed, false, Some("Stream disconnected".to_owned()))),
+    ] {
+        let client = Arc::new(Client::default());
+        let (native, acp) = plain_session(client.clone()).await;
+        let item = json!({"threadId": "s", "turnId": "t1", "item": {"type": "contextCompaction", "id": "k"}});
+        native.notify("item/started", item.clone()).unwrap();
+        if completes {
+            native.notify("item/completed", item).unwrap();
+        }
+        native.notify("turn/completed", json!({"threadId": "s", "turn": turn})).unwrap();
+        until("the compaction to end", || client.of("s").iter().any(|u| u["sessionUpdate"] == "tool_call_update"))
+            .await;
+        let mut timeline = crate::timeline::Timeline::default();
+        client.of("s").iter().for_each(|u| drop(timeline.apply(u)));
+        let [AgentEntry::Tool { status, output, compaction: Some(c), started_ms, ended_ms, .. }] =
+            &timeline.entries[..]
+        else {
+            panic!("{:?}", timeline.entries)
+        };
+        assert_eq!((*status, c.stopped, output.clone()), expected, "{turn}");
+        assert!(started_ms.is_some() && ended_ms.is_some());
         acp.kill();
         native.kill();
     }

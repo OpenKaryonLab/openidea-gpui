@@ -69,6 +69,57 @@ impl Sample {
     }
 }
 
+/// How busy the machine the project runs on is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Machine {
+    /// `None` on the first reading, which has nothing to compare with.
+    pub cpu: Option<f32>,
+    /// Used and total bytes.
+    pub memory: Option<(u64, u64)>,
+    /// Free and total bytes of the project's volume.
+    pub disk: Option<(u64, u64)>,
+}
+
+impl Machine {
+    pub fn of(m: &ide_host::ops::host_metrics::HostMetrics) -> Self {
+        Self {
+            cpu: m.cpu_percent,
+            memory: m.memory_used_bytes.zip(m.memory_total_bytes).filter(|(_, total)| *total > 0),
+            disk: m.disk_available_bytes.zip(m.disk_total_bytes).filter(|(_, total)| *total > 0),
+        }
+    }
+
+    /// Less than 2 GB or 2% of the volume is free: builds start to fail.
+    pub fn low_disk(&self) -> bool {
+        self.disk.is_some_and(|(free, total)| (free as f64) < 2. * GB || (free as f64) < total as f64 * 0.02)
+    }
+
+    /// After the footprint in the status bar: `CPU 12% · RAM 61%`, and the free space while it is low.
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.cpu.map(|c| format!("CPU {c:.0}%")));
+        parts.extend(self.memory.map(|(used, total)| format!("RAM {:.0}%", used as f64 / total as f64 * 100.)));
+        if self.low_disk() {
+            parts.extend(
+                self.disk
+                    .map(|(free, _)| crate::locale::message("{size} free", "size", &format_size(free)).to_string()),
+            );
+        }
+        parts.join(" \u{b7} ")
+    }
+
+    pub fn tooltip(&self) -> String {
+        let of = |a: u64, b: u64| format!("{} / {}", format_size(a), format_size(b));
+        let mut parts = Vec::new();
+        parts.extend(self.cpu.map(|c| format!("CPU {c:.0}%")));
+        parts.extend(self.memory.map(|(used, total)| format!("RAM {}", of(used, total))));
+        parts.extend(
+            self.disk.map(|(free, total)| format!("{} {}", crate::locale::text("Free disk space:"), of(free, total))),
+        );
+        parts.join(" \u{b7} ")
+    }
+}
+
 /// Reads the footprint of this process and its descendants; blocking, call off the UI thread.
 pub fn sample() -> Option<Sample> {
     use ide_workspace::memory::{ProcessTable, footprint_bytes};
@@ -111,6 +162,18 @@ mod tests {
         let after = Sample { app: 500 << 20, processes: 80 << 20 };
         assert_eq!(released(s, after), "Released 60 MB of memory");
         assert_eq!(released(after, s), "Released 0 B of memory", "a footprint that grew released nothing");
+    }
+
+    #[test]
+    fn the_machine_shows_its_load_and_warns_of_a_full_disk() {
+        let gb = |n: u64| n << 30;
+        let mut m = Machine { cpu: Some(12.4), memory: Some((gb(4), gb(16))), disk: Some((gb(100), gb(500))) };
+        assert_eq!(m.label(), "CPU 12% \u{b7} RAM 25%");
+        assert_eq!(m.tooltip(), "CPU 12% \u{b7} RAM 4 GB / 16 GB \u{b7} Free disk space: 100 GB / 500 GB");
+        m.disk = Some((gb(1), gb(500)));
+        assert!(m.low_disk());
+        assert_eq!(m.label(), "CPU 12% \u{b7} RAM 25% \u{b7} 1 GB free");
+        assert_eq!(Machine::default().label(), "");
     }
 
     #[test]

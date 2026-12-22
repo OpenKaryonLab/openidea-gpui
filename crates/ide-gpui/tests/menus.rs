@@ -15,11 +15,8 @@ fn available(rig: &mut common::Rig, action: &dyn gpui_kit::Action) -> bool {
 fn every_area_has_a_menu() {
     let menus = menus();
     let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
-    let mut expected = vec!["OpenIDEA GPUI", "File", "Edit", "View", "Navigate", "Code", "Run", "Git", "Tools", "Help"];
-    // Window tabs are native to macOS only.
-    if cfg!(target_os = "macos") {
-        expected.push("Window");
-    }
+    let expected =
+        ["OpenIDEA GPUI", "File", "Edit", "View", "Navigate", "Code", "Run", "Git", "Tools", "Window", "Help"];
     assert_eq!(names, expected);
     let items = |name: &str| -> Vec<String> {
         let menu = menus.iter().find(|m| m.name == name).unwrap();
@@ -32,16 +29,18 @@ fn every_area_has_a_menu() {
         ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"].iter().all(|n| items("Edit").contains(&n.to_string()))
     );
     let view = items("View");
-    assert_eq!(view.len(), 49);
+    assert_eq!(view.len(), 50);
     for name in [
         "Project",
         "Problems",
+        "Ports",
         "Agent",
         "IRB Console",
         "Rust Console",
         "Restart Rust Console",
         "Logcat",
         "npm Scripts",
+        "Endpoints",
         "LSP Console",
         "Inspect Semantic Token",
         "Terminal",
@@ -88,7 +87,8 @@ fn actions_that_cannot_run_are_not_available(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(config, cx)));
     let r = run.clone();
     rig.until("the configuration", |cx| r.read_with(cx, |r, _| r.selected_config().is_some()));
-    assert!(available(&mut rig, &RunSelected));
+    // The menu state follows the configuration once the window has been painted again.
+    rig.until("Run", |cx| cx.update(|window, cx| window.is_action_available(&RunSelected, cx)));
     assert!(!available(&mut rig, &StopSelected));
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.run_selected(cx)));
     assert!(available(&mut rig, &StopSelected));

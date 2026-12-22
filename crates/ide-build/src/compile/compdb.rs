@@ -7,7 +7,7 @@ use super::parse::{DirectoryChange, directory_change};
 use super::{MAKEFILES, normalize};
 use crate::process::{self, Stream};
 use ide_core::{CancellationToken, IdeError, IdeResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "compile_commands.json";
 
 /// What wrote the database.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum CompileDatabaseRecorder {
     Bear,
@@ -24,7 +24,7 @@ pub enum CompileDatabaseRecorder {
     Make,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CompileDatabase {
     pub path: PathBuf,

@@ -261,6 +261,7 @@ impl Render for WorktreesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
         let git = self.git.read(cx);
+        let remote = git.backend.is_remote();
         let busy = git.busy.is_some();
         let project = git.key.clone();
         let current = self.current(cx);
@@ -314,7 +315,7 @@ impl Render for WorktreesView {
                     )
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         this.select(pick.clone(), cx);
-                        if e.click_count() > 1 && open.is_dir() {
+                        if e.click_count() > 1 && !remote && open.is_dir() {
                             let path = open.clone();
                             cx.defer(move |cx| {
                                 Workspace::open_target(path, cx);
@@ -329,7 +330,7 @@ impl Render for WorktreesView {
         let (can_open, can_lock, can_remove) = match &current {
             Some(w) => {
                 let here = project.as_deref() == Some(w.path.as_ref());
-                (!here && w.path.is_dir(), !w.main, !w.main && !w.locked && !here)
+                (!here && !remote && w.path.is_dir(), !w.main, !w.main && !w.locked && !here)
             }
             None => (false, false, false),
         };

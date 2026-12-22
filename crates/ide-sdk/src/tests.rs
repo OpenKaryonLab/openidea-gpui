@@ -40,6 +40,9 @@ pub(crate) fn server(name: &str) -> LanguageServerConfig {
         fallback: false,
         replaces: Vec::new(),
         dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -591,6 +594,8 @@ fn typescript_workspace_version() {
     std::fs::create_dir_all(&lib).unwrap();
     std::fs::write(lib.join("tsserver.js"), "").unwrap();
     let mut s = Settings::default();
+    assert_eq!(tsdk(tmp.path(), &s), Some(lib.clone()));
+    s.languages.typescript.version = "bundled".into();
     assert_eq!(tsdk(tmp.path(), &s), None);
     s.languages.typescript.version = "workspace".into();
     assert_eq!(tsdk(tmp.path(), &s), Some(lib.clone()));
@@ -2774,11 +2779,12 @@ fn vue_setup(tmp: &Path, tools_ts: &str, project_ts: &str) -> (std::path::PathBu
 #[test]
 fn vue_language_server_gets_a_typescript_with_the_language_service_api() {
     // Issue #25: `typescript@latest` (7.x) in the tools dir has no `ts.server`.
-    let s = Settings::default();
+    let mut bundled = Settings::default();
+    bundled.languages.typescript.version = "bundled".into();
     let cases = [
         // (tools TypeScript, project TypeScript, expected --tsdk = project lib, launch error)
         ("typescript.js", "typescript.js", false, false), // own TypeScript 5/6 works
-        ("tsc.js", "typescript.js", true, false),         // own TS 7: the project's
+        ("tsc.js", "typescript.js", true, false),         // own TS 7: falls back to project's
         ("tsc.js", "tsc.js", false, true),                // nothing usable: clear error
     ];
     for (tools_ts, project_ts, uses_project, error) in cases {
@@ -2786,22 +2792,39 @@ fn vue_language_server_gets_a_typescript_with_the_language_service_api() {
         let (tools, project) = vue_setup(tmp.path(), tools_ts, project_ts);
         let mut cfg = server("vue-language-server");
         cfg.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
-        configure_server(&mut cfg, &project, &project, &s);
+        configure_server(&mut cfg, &project, &project, &bundled);
         let tsdk = cfg.args.iter().find_map(|a| a.strip_prefix("--tsdk=")).map(std::path::PathBuf::from);
         let project_lib = project.join("node_modules/typescript/lib");
         assert_eq!(tsdk, uses_project.then_some(project_lib), "{tools_ts} / {project_ts}");
         assert_eq!(cfg.launch_error.is_some(), error, "{tools_ts} / {project_ts}");
     }
 
-    // A selected version wins over the server's own.
+    // Default (`auto`) in a trusted project prefers the project's TypeScript; untrusted keeps own.
     let tmp = tempfile::tempdir().unwrap();
     let (tools, project) = vue_setup(tmp.path(), "typescript.js", "typescript.js");
+    let lib = project.join("node_modules/typescript/lib");
+    let mut cfg = server("vue-language-server");
+    cfg.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
+    configure_server(&mut cfg, &project, &project, &Settings::default());
+    assert_eq!(cfg.args, [format!("--tsdk={}", lib.to_string_lossy())]);
+
+    let mut untrusted = server("vue-language-server");
+    untrusted.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
+    crate::apply::configure_server_with_trust(
+        &mut untrusted,
+        &project,
+        &project,
+        &Settings::default(),
+        crate::apply::WorkspaceTrust::Untrusted,
+    );
+    assert!(untrusted.args.is_empty());
+
+    // Explicit `workspace` wins over the server's own too.
     let mut s = Settings::default();
     s.languages.typescript.version = "workspace".into();
     let mut cfg = server("vue-language-server");
     cfg.command = tools.join(".bin/vue-language-server").to_string_lossy().into_owned();
     configure_server(&mut cfg, &project, &project, &s);
-    let lib = project.join("node_modules/typescript/lib");
     assert_eq!(cfg.args, [format!("--tsdk={}", lib.to_string_lossy())]);
 }
 
@@ -2837,7 +2860,30 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
         cfg
     };
     let probes = format!("{},{}", tools.join("@angular/language-server").to_string_lossy(), project.to_string_lossy());
+    let project_lib = project.join("node_modules/typescript/lib").to_string_lossy().into_owned();
+    // Default (`auto`) in a trusted project passes `--tsdk` for the project's TypeScript.
     let cfg = configured(&ngserver.to_string_lossy(), &Settings::default());
+    assert_eq!(
+        cfg.args,
+        [
+            "--stdio",
+            "--ngProbeLocations",
+            &probes,
+            "--tsProbeLocations",
+            &probes,
+            "--tsdk",
+            &project_lib,
+            "--angularCoreVersion",
+            "17.3.0",
+            "--disableLetSyntax"
+        ]
+    );
+    assert_eq!(cfg.launch_error, None);
+
+    // Explicit `bundled` omits `--tsdk` and lets ngserver probe its own package first.
+    let mut bundled = Settings::default();
+    bundled.languages.typescript.version = "bundled".into();
+    let cfg = configured(&ngserver.to_string_lossy(), &bundled);
     assert_eq!(
         cfg.args,
         [
@@ -2853,12 +2899,38 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
     );
     assert_eq!(cfg.launch_error, None);
 
-    // The project's TypeScript when selected.
+    // Untrusted projects omit both `--tsdk` and the project directory from probe locations.
+    let mut untrusted = server("angular-language-server");
+    untrusted.command = ngserver.to_string_lossy().into_owned();
+    untrusted.args = vec!["--stdio".into()];
+    crate::apply::configure_server_with_trust(
+        &mut untrusted,
+        &project,
+        &project,
+        &Settings::default(),
+        crate::apply::WorkspaceTrust::Untrusted,
+    );
+    let own_only = tools.join("@angular/language-server").to_string_lossy().into_owned();
+    assert_eq!(
+        untrusted.args,
+        [
+            "--stdio",
+            "--ngProbeLocations",
+            &own_only,
+            "--tsProbeLocations",
+            &own_only,
+            "--angularCoreVersion",
+            "17.3.0",
+            "--disableLetSyntax"
+        ]
+    );
+
+    // The project's TypeScript when selected explicitly too.
     let mut s = Settings::default();
     s.languages.typescript.version = "workspace".into();
     let args = configured(&ngserver.to_string_lossy(), &s).args;
     let tsdk = args.iter().position(|a| a == "--tsdk").map(|i| args[i + 1].clone());
-    assert_eq!(tsdk, Some(project.join("node_modules/typescript/lib").to_string_lossy().into_owned()));
+    assert_eq!(tsdk, Some(project_lib));
 
     // Found on the selected Node.js's PATH like the launcher finds it, and
     // launched from there.
@@ -3172,6 +3244,44 @@ fn node_on_the_search_path_keeps_its_version_manager_as_source() {
 }
 
 #[test]
+fn nvm_windows_discovers_inactive_versions_in_the_configured_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("nvm home");
+    let root = tmp.path().join("Node Versions");
+    let symlink_location = tmp.path().join("nodejs");
+    for version in [home.join("v16.20.2"), root.join("v20.18.2"), root.join("v22.20.0"), root.join("not-a-version")] {
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("node.exe"), "").unwrap();
+    }
+    std::fs::create_dir(root.join("v24.1.0")).unwrap();
+    std::fs::create_dir(&symlink_location).unwrap();
+    let settings = format!("\u{feff}path: {}\r\nroot: {}\r\n", symlink_location.display(), root.display());
+    std::fs::write(home.join("settings.txt"), &settings).unwrap();
+    std::fs::write(symlink_location.join("settings.txt"), &settings).unwrap();
+    let found = crate::discover::nvm_windows_nodes(Some(&home), Some(&symlink_location), None);
+    assert_eq!(found, [home.join("v16.20.2/node.exe"), root.join("v20.18.2/node.exe"), root.join("v22.20.0/node.exe")]);
+    let found = crate::discover::nvm_windows_nodes(None, Some(&symlink_location), None);
+    assert_eq!(found, [root.join("v20.18.2/node.exe"), root.join("v22.20.0/node.exe")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn nvm_windows_finds_other_versions_from_the_active_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("nvm");
+    let link = tmp.path().join("nodejs");
+    for version in ["v16.20.2", "v22.20.0"] {
+        std::fs::create_dir_all(root.join(version)).unwrap();
+        std::fs::write(root.join(version).join("node.exe"), "").unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("v16.20.2"), &link).unwrap();
+    assert_eq!(
+        crate::discover::nvm_windows_nodes(None, Some(&link), None),
+        [root.join("v16.20.2/node.exe"), root.join("v22.20.0/node.exe")]
+    );
+}
+
+#[test]
 fn php_sources_and_selected_interpreter() {
     let home = Path::new("/home/me");
     let source = |p: &str| crate::discover::php_source(Path::new(p), Some(home));
@@ -3298,6 +3408,59 @@ fn intelephense_gets_the_required_stubs_and_include_paths() {
     let mut other = server("phpactor");
     configure_server(&mut other, tmp.path(), tmp.path(), &s);
     assert_eq!(other.initialization_options, None);
+}
+
+#[test]
+fn phoxite_gets_the_php_settings_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    // Auto: Phoxite reads the version and the `ext-*` stubs from composer.json itself.
+    std::fs::write(tmp.path().join("composer.json"), r#"{"require": {"php": "^8.1", "ext-redis": "*"}}"#).unwrap();
+    let mut cfg = server("phoxite");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!((cfg.initialization_options, cfg.settings), (None, None));
+
+    let mut s = Settings::default();
+    s.languages.php.language_level = "8.3".into();
+    s.languages.php.stubs = vec!["wordpress".into(), " ".into()];
+    s.languages.php.include_paths = vec!["../platform".into()];
+    s.languages.php.interpreter = "/opt/php83/bin/php".into();
+    // As the settings resolve it (a drive is added on Windows).
+    let interpreter = crate::apply::setting_path(tmp.path(), "/opt/php83/bin/php").unwrap();
+    let own = json!({
+        "phpVersion": "8.3",
+        "includePaths": [tmp.path().join("../platform").to_string_lossy()],
+        "stubs": ["wordpress"],
+        "analyzers": {"phpPath": interpreter.to_string_lossy()},
+    });
+    let mut cfg = server("phoxite");
+    cfg.initialization_options = Some(toml::Value::try_from(json!({"cacheDir": "/cache"})).unwrap());
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(
+        serde_json::to_value(&cfg.initialization_options).unwrap(),
+        json!({"cacheDir": "/cache", "settings": own})
+    );
+    // What `workspace/didChangeConfiguration` carries: Phoxite reads the `phoxite` section.
+    assert_eq!(cfg.settings, Some(json!({"phoxite": own})));
+
+    // The server's own settings in Settings › Language Servers go on top, wrapped or not.
+    for user in [
+        json!({"frameworks": {"wordpress": "enabled"}, "phpVersion": "8.4"}),
+        json!({"phoxite": {"frameworks": {"wordpress": "enabled"}, "phpVersion": "8.4"}}),
+    ] {
+        let mut s = s.clone();
+        s.language_servers.entry("phoxite".into()).or_default().settings = Some(user);
+        let mut cfg = server("phoxite");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+        let sent = &cfg.settings.as_ref().unwrap()["phoxite"];
+        assert_eq!(sent["frameworks"], json!({"wordpress": "enabled"}));
+        assert_eq!((&sent["phpVersion"], &sent["stubs"]), (&json!("8.4"), &json!(["wordpress"])));
+        assert_eq!(&serde_json::to_value(&cfg.initialization_options).unwrap()["settings"], sent);
+    }
+
+    let mut other = server("intelephense");
+    configure_server(&mut other, tmp.path(), tmp.path(), &s);
+    assert_eq!(other.settings, None);
 }
 
 #[test]
@@ -4477,4 +4640,31 @@ fn gleam_runs_use_the_pinned_gleam_erlang_and_rebar3() {
     let mut reloaded = [saved];
     apply_to_run_configs(&mut reloaded, &workspace, &s);
     assert_eq!(reloaded[0].env["PATH"], configs[0].env["PATH"]);
+}
+
+#[test]
+fn gleam_lsp_runs_on_the_pinned_gleam_of_a_trusted_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gleam = tmp.path().join("gleam-1.10.0");
+    std::fs::create_dir_all(&gleam).unwrap();
+    std::fs::write(gleam.join(exe("gleam")), "").unwrap();
+    let project = tmp.path().join("exercise");
+    std::fs::create_dir_all(&project).unwrap();
+    let pin = format!("[tools]\n\"aqua:gleam-lang/gleam\" = 'path:{}'\n", gleam.display());
+    std::fs::write(project.join("mise.toml"), pin).unwrap();
+    let first_on_path = |cfg: &LanguageServerConfig| cfg.env.get("PATH").and_then(|p| std::env::split_paths(p).next());
+
+    let mut cfg = server("gleam");
+    configure_server(&mut cfg, &project, &project, &Settings::default());
+    assert_eq!(first_on_path(&cfg), Some(gleam.clone()));
+
+    let mut untrusted = server("gleam");
+    crate::apply::configure_server_with_trust(
+        &mut untrusted,
+        &project,
+        &project,
+        &Settings::default(),
+        crate::apply::WorkspaceTrust::Untrusted,
+    );
+    assert_ne!(first_on_path(&untrusted), Some(gleam));
 }

@@ -198,12 +198,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_tunnel_pipes_each_connection_through_docker_exec() {
-        use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
         let docker = dir.path().join("docker");
-        std::fs::write(&docker, "#!/bin/sh\necho \"$*\"\nexec cat\n").unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&docker, "#!/bin/sh\necho \"$*\"\nexec cat\n");
         let up = Up { container: ID.into(), user: "root".into(), folder: "/w".into() };
         let exec = Arc::new(Exec { docker, up, bin: "/s/openidea-server".into() });
         let tunnel = Tunnel::listen(exec, 0, "localhost", 8000).await.unwrap();
@@ -235,11 +233,9 @@ mod tests {
 
     #[cfg(unix)]
     fn docker_script(script: &str) -> (tempfile::TempDir, Arc<Exec>) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let docker = dir.path().join("docker");
-        std::fs::write(&docker, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&docker, format!("#!/bin/sh\n{script}\n"));
         let up = Up { container: ID.into(), user: "root".into(), folder: "/w".into() };
         let exec = Arc::new(Exec::new(docker, up, "/s/openidea-server".into()));
         (dir, exec)

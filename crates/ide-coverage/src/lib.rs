@@ -16,11 +16,13 @@
 //! | Maven / Gradle tests | JaCoCo (plugin goals / an init script) | JaCoCo XML |
 //! | Xcode tests (`xcodebuild test`) | `-enableCodeCoverage YES` | the result bundle, read with `xccov` |
 //! | Swift packages (`swift test`) | `--enable-code-coverage` | SwiftPM's llvm-cov JSON export |
+//! | .NET (`dotnet test`) | coverlet.collector, or Microsoft.Testing.Extensions.CodeCoverage | Cobertura XML |
 //!
 //! Lines in the model are 0-based, like every IPC coordinate.
 
 mod cobertura;
 mod coveragepy;
+mod dotnet;
 mod goprofile;
 mod import;
 mod jacoco;
@@ -103,8 +105,8 @@ pub enum CoverageReportSpec {
     SimpleCov { path: IpcPath, base: IpcPath },
     /// Every JaCoCo XML report (Maven `target/site/jacoco`, Gradle `build/reports/jacoco`) under `dir`.
     Jacoco { dir: IpcPath },
-    /// The Cobertura reports (`*.cobertura.xml`) a run left in its own directory `dir`. `hint` explains why there
-    /// might be none.
+    /// The Cobertura reports (`*.cobertura.xml`) a run left in its own directory `dir`: for `dotnet test`,
+    /// one per test project and target framework. `hint` explains why there might be none.
     Cobertura { runner: String, dir: IpcPath, base: IpcPath, hint: String },
     /// The tool's raw data is exported to lcov by `argv` first (coverage.py: `… -m coverage lcov -o <lcov>`).
     Exported { runner: String, argv: Vec<String>, cwd: IpcPath, env: BTreeMap<String, String>, lcov: IpcPath },
@@ -242,12 +244,10 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
             Ok(acc.finish("JaCoCo"))
         }
         CoverageReportSpec::Cobertura { runner, dir, base, hint } => {
-            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
-            let mut reports: Vec<_> = entries.filter(|p| p.to_string_lossy().ends_with(".cobertura.xml")).collect();
+            let reports = dotnet::reports(dir);
             if reports.is_empty() {
                 return Err(IdeError::not_found(format!("the run produced no coverage report. {hint}")));
             }
-            reports.sort();
             let mut acc = Accumulator::default();
             for report in reports {
                 let xml = std::fs::read_to_string(&report)?;

@@ -488,15 +488,5 @@ pub fn register(dispatcher: &mut Dispatcher, shell: Arc<WebShellState>) {
         }
     });
 
-    dispatcher.add("http_requests", TrustClass::Trusted, |c| async move {
-        let text: String = c.arg("text")?;
-        Ok(ide_http::parse::requests(&text))
-    });
-
-    dispatcher.add("http_from_curl", TrustClass::Trusted, |c| async move {
-        let command: String = c.arg("command")?;
-        Ok(ide_http::curl::from_curl(&command))
-    });
-
     dispatcher.add("ssh_askpass_answer", TrustClass::Always, |_| async move { Ok(Value::Null) });
 }

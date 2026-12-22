@@ -3,7 +3,7 @@
 //! the render, so it asks the server for nothing and holds no observer or timer: closing it drops the flag and that is all.
 
 use crate::editor::DocView;
-use crate::hints::{TOKEN_TYPES, declaration_mask, token_name};
+use crate::hints::{FileKind, TOKEN_TYPES, host_token_name};
 use crate::locale::text as tr;
 use crate::lsp::{offset_of, pos_at};
 use crate::theme;
@@ -31,6 +31,22 @@ pub struct Last {
     pub answer: Result<Option<SemanticTokens>, IdeError>,
     /// The states of the file's servers when an `Ok(None)` came in; filled by `publish`.
     pub servers: Vec<ServerStatus>,
+    pub file: FileKind,
+    /// Of a server that answers by range: the first and last lines asked for so far.
+    pub asked: Vec<(u32, u32)>,
+}
+
+impl Default for Last {
+    fn default() -> Self {
+        Self { text: Rope::new(), answer: Ok(None), servers: Vec::new(), file: FileKind::default(), asked: Vec::new() }
+    }
+}
+
+impl Last {
+    /// The server can't send the whole file's tokens: the lines on screen are asked for as they come into view.
+    pub fn by_range(&self) -> bool {
+        matches!(&self.answer, Ok(Some(tokens)) if tokens.by_range)
+    }
 }
 
 /// Shared by the highlighting, which fills it, and the inspector, which reads it.
@@ -111,12 +127,13 @@ fn name(list: &[String], index: usize) -> Name {
 fn applied(
     tokens: &SemanticTokens,
     t: &[u32; 5],
-    c_family: bool,
+    word: &str,
+    file: &FileKind,
     style: &impl Fn(&str) -> Option<HighlightStyle>,
 ) -> Applied {
-    let Some(lsp_type) = tokens.token_types.get(t[3] as usize) else { return Applied::Syntax(Why::NoRule) };
-    let declaration = t[4] & declaration_mask(&tokens.token_modifiers) != 0;
-    let Some(i) = token_name(lsp_type, declaration, c_family) else { return Applied::Syntax(Why::NoRule) };
+    let Some(i) = host_token_name(t, &tokens.token_types, &tokens.token_modifiers, word, file) else {
+        return Applied::Syntax(Why::NoRule);
+    };
     let highlight = TOKEN_TYPES[i];
     match style(highlight) {
         Some(s) => Applied::Highlight { name: highlight, colour: s.color },
@@ -132,7 +149,6 @@ pub fn inspect(
     last: Option<&Last>,
     text: &Rope,
     offset: usize,
-    c_family: bool,
     now: &[ServerStatus],
     style: impl Fn(&str) -> Option<HighlightStyle>,
 ) -> Outcome {
@@ -163,15 +179,20 @@ pub fn inspect(
     if over.is_empty() {
         over = line.filter(|&i| caret.col == all[i][1] + all[i][2]).collect();
     }
+    let span = |t: &[u32; 5]| (offset_of(text, Pos::new(t[0], t[1])), offset_of(text, Pos::new(t[0], t[1] + t[2])));
+    let applied = |i: usize| {
+        let (start, end) = span(&all[i]);
+        applied(tokens, &all[i], &text.slice(start..end).to_string(), &last.file, &style)
+    };
     let shown = over
         .iter()
         .rev()
-        .map(|&i| (i, applied(tokens, &all[i], c_family, &style)))
+        .map(|&i| (i, applied(i)))
         .find(|(_, a)| matches!(a, Applied::Highlight { .. }))
-        .or_else(|| over.last().map(|&i| (i, applied(tokens, &all[i], c_family, &style))));
+        .or_else(|| over.last().map(|&i| (i, applied(i))));
     let Some((index, applied)) = shown else { return Outcome::NoToken(tokens.server.clone()) };
     let t = all[index];
-    let (start, end) = (offset_of(text, Pos::new(t[0], t[1])), offset_of(text, Pos::new(t[0], t[1] + t[2])));
+    let (start, end) = span(&t);
     let (from, to) = (text.offset_to_position(start), text.offset_to_position(end));
     let modifiers = (0..32).filter(|bit| t[4] >> bit & 1 == 1).map(|bit| name(&tokens.token_modifiers, bit)).collect();
     let source = if tokens.plugin_tokens.binary_search(&(index as u32)).is_ok() {
@@ -221,9 +242,9 @@ impl DocView {
             },
             _ => Vec::new(),
         };
-        let c_family = crate::lsp::is_c_family(&self.path);
-        inspect(last.as_ref(), state.text(), state.cursor(), c_family, &servers, |n| {
-            HighlightStyleResolver::style(&*theme, n)
+        let grammar = state.language_name();
+        inspect(last.as_ref(), state.text(), state.cursor(), &servers, |n| {
+            HighlightStyleResolver::style_in(&*theme, &grammar, n)
         })
     }
 
@@ -423,8 +444,10 @@ mod tests {
                 token_modifiers: strings(modifiers),
                 server: Some("fake".into()),
                 plugin_tokens: Vec::new(),
+                by_range: false,
             })),
             servers: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -433,7 +456,7 @@ mod tests {
     }
 
     fn look(answer: &Last, text: &str, offset: usize) -> Outcome {
-        inspect(Some(answer), &Rope::from_str(text), offset, false, &[], red)
+        inspect(Some(answer), &Rope::from_str(text), offset, &[], red)
     }
 
     fn found(outcome: Outcome) -> Found {
@@ -504,7 +527,7 @@ mod tests {
         let odd = found(look(&last(text, vec![0, 0, 1, 0, 0], &["event"], &[]), text, 0));
         assert_eq!(odd.applied, Applied::Syntax(Why::NoRule));
         let answer = last(text, vec![0, 0, 1, 0, 0], &["variable"], &[]);
-        let bare = found(inspect(Some(&answer), &rope, 0, false, &[], |_| None));
+        let bare = found(inspect(Some(&answer), &rope, 0, &[], |_| None));
         assert_eq!(bare.applied, Applied::Syntax(Why::NoStyle("variable")));
     }
 
@@ -521,7 +544,7 @@ mod tests {
         let answer = last("let a;\n", vec![0, 0, 3, 0, 0], &["keyword"], &[]);
         assert_eq!(look(&answer, "let b;\n", 0), Outcome::Waiting);
         assert_eq!(look(&answer, "let ab;\n", 0), Outcome::Waiting);
-        assert_eq!(inspect(None, &Rope::from_str("let a;\n"), 0, false, &[], red), Outcome::Waiting);
+        assert_eq!(inspect(None, &Rope::from_str("let a;\n"), 0, &[], red), Outcome::Waiting);
     }
 
     #[test]
@@ -567,14 +590,24 @@ mod tests {
     #[test]
     fn no_answer_is_told_apart_by_the_state_of_the_servers() {
         let text = "x\n";
-        let none = Last { text: Rope::from_str(text), answer: Ok(None), servers: vec![ServerStatus::Ready] };
-        let ask = |servers: &[ServerStatus]| inspect(Some(&none), &Rope::from_str(text), 0, false, servers, red);
+        let none = Last {
+            text: Rope::from_str(text),
+            answer: Ok(None),
+            servers: vec![ServerStatus::Ready],
+            ..Default::default()
+        };
+        let ask = |servers: &[ServerStatus]| inspect(Some(&none), &Rope::from_str(text), 0, servers, red);
         assert_eq!(ask(&[]), Outcome::NoServer);
         assert_eq!(ask(&[ServerStatus::Starting]), Outcome::NotReady(ServerStatus::Starting));
         assert_eq!(ask(&[ServerStatus::Crashed, ServerStatus::Ready]), Outcome::NotReady(ServerStatus::Crashed));
         assert_eq!(ask(&[ServerStatus::Busy]), Outcome::NoTokens);
-        let early = Last { text: Rope::from_str(text), answer: Ok(None), servers: vec![ServerStatus::Starting] };
-        let now = inspect(Some(&early), &Rope::from_str(text), 0, false, &[ServerStatus::Busy], red);
+        let early = Last {
+            text: Rope::from_str(text),
+            answer: Ok(None),
+            servers: vec![ServerStatus::Starting],
+            ..Default::default()
+        };
+        let now = inspect(Some(&early), &Rope::from_str(text), 0, &[ServerStatus::Busy], red);
         assert_eq!(now, Outcome::Waiting);
     }
 
@@ -584,8 +617,9 @@ mod tests {
             text: Rope::from_str("x\n"),
             answer: Err(IdeError::unavailable("Restricted mode: trust the project to run language servers")),
             servers: Vec::new(),
+            ..Default::default()
         };
-        let outcome = inspect(Some(&failed), &Rope::from_str("x\n"), 0, false, &[], red);
+        let outcome = inspect(Some(&failed), &Rope::from_str("x\n"), 0, &[], red);
         assert_eq!(outcome, Outcome::Failed("Restricted mode: trust the project to run language servers".into()));
     }
 

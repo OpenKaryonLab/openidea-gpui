@@ -2,7 +2,7 @@
 //! and the breadcrumb strip under it.
 
 use crate::decor;
-use crate::editor::DocView;
+use crate::editor::{DocView, Highlighting};
 use crate::icons;
 use crate::theme::{self, metrics};
 use crate::workspace::ToolId;
@@ -321,7 +321,13 @@ fn inspection(view: &DocView, cx: &mut Context<DocView>) -> AnyElement {
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.intel.update(cx, |i, cx| i.show(ToolId::Problems, cx))),
         )
-        .when(clean, |d| d.child(icons::icon_tinted("check", px(14.), Some(p.success), cx)))
+        .when(clean && view.highlighting() == Highlighting::All, |d| {
+            d.child(icons::icon_tinted("check", px(14.), Some(p.success), cx))
+        })
+        .when(view.highlighting() != Highlighting::All, |d| {
+            let level = crate::locale::text_in_context("highlighting", view.highlighting().label());
+            d.child(div().debug_selector(|| "highlighting-level".into()).text_color(p.fg_muted).child(level))
+        })
         .children(counts.into_iter().filter(|(n, _)| *n > 0).map(|(n, color)| {
             div()
                 .flex()
@@ -475,6 +481,15 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
         ide_vcs::HunkKind::Deleted => "Deleted lines",
     };
     let old: String = hunk.old_text.lines().take(10).collect::<Vec<_>>().join("\n");
+    let words = if hunk.kind == ide_vcs::HunkKind::Modified && hunk.old_text.starts_with(&old) {
+        let new = view.state.read(cx).text().slice(range.clone()).to_string();
+        crate::difftab::changed_words(&hunk.old_text, &new).0
+    } else {
+        Vec::new()
+    };
+    let mark = HighlightStyle { background_color: Some(p.gutter_modified.opacity(0.35)), ..Default::default() };
+    let words: Vec<_> =
+        words.into_iter().map(|r| r.start..r.end.min(old.len())).filter(|r| !r.is_empty()).map(|r| (r, mark)).collect();
     let last = view.decor.hunks.len() - 1;
     Some(
         div()
@@ -496,8 +511,7 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
             .text_size(metrics::fs_ui())
             .shadow_md()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.decor.popup = None;
-                cx.notify();
+                decor::show_popup(this, None, cx);
             }))
             .child(div().text_color(p.fg_secondary).child(title))
             .when(!old.is_empty(), |d| {
@@ -516,7 +530,12 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                         .font_family(theme.mono_font_family.clone())
                         .text_size(crate::viewopts::code_size())
                         .whitespace_nowrap()
-                        .child(div().debug_selector(|| "hunk-old-text".into()).flex_none().child(old)),
+                        .child(
+                            div()
+                                .debug_selector(|| "hunk-old-text".into())
+                                .flex_none()
+                                .child(StyledText::new(old).with_highlights(words)),
+                        ),
                 )
             })
             .child(
@@ -542,7 +561,7 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let hunk = &this.decor.hunks[index];
                                     let (start, lines) = (hunk.start, hunk.lines);
-                                    this.decor.popup = None;
+                                    decor::show_popup(this, None, cx);
                                     cx.emit(crate::editor::DocEvent::StageHunk(this.path.clone(), start, lines));
                                     cx.notify();
                                 })),
@@ -551,7 +570,7 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                     .child(div().debug_selector(|| "hunk-diff".into()).child(
                         Button::new("hunk-diff").small().ghost().label("Show Diff").on_click(cx.listener(
                             |this, _, _, cx| {
-                                this.decor.popup = None;
+                                decor::show_popup(this, None, cx);
                                 cx.emit(crate::editor::DocEvent::ShowDiff(this.path.clone()));
                                 cx.notify();
                             },

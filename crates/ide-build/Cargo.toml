@@ -17,4 +17,5 @@ serde_json.workspace = true
 specta.workspace = true
 tracing.workspace = true
 dirs.workspace = true
+roxmltree = "0.21"
 tempfile.workspace = true

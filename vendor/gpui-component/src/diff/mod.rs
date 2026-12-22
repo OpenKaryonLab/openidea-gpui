@@ -237,6 +237,7 @@ pub struct Diff {
     change_indicator: DiffChangeIndicator,
     change_background: bool,
     soft_wrap: bool,
+    code_size: Option<Pixels>,
     split_ratio: f32,
     header: HeaderSlots,
     annotations: Rc<Annotations>,
@@ -275,6 +276,7 @@ impl Diff {
             change_indicator: DiffChangeIndicator::default(),
             change_background: true,
             soft_wrap: false,
+            code_size: None,
             split_ratio: 0.5,
             header: HeaderSlots::default(),
             annotations: Rc::default(),
@@ -330,6 +332,12 @@ impl Diff {
     /// Tints changed lines. Default is true. Inline changes stay emphasized.
     pub fn change_background(mut self, value: bool) -> Self {
         self.change_background = value;
+        self
+    }
+
+    /// OpenIDEA: the font size of the code in place of the theme's; rows grow with it.
+    pub fn code_size(mut self, size: Pixels) -> Self {
+        self.code_size = Some(size);
         self
     }
     /// Wraps long lines at the column width instead of scrolling horizontally.
@@ -585,7 +593,7 @@ fn render_diff(
     state.set_window(window.window_handle().window_id());
     state.ensure_presentation(cx);
     let rem = window.rem_size();
-    let font_size = rem * (f32::from(cx.theme().mono_font_size) / 16.);
+    let font_size = props.code_size.unwrap_or(rem * (f32::from(cx.theme().mono_font_size) / 16.));
     let font_family = cx.theme().mono_font_family.clone();
     let row_height = font_size * 1.6;
     let digits = state

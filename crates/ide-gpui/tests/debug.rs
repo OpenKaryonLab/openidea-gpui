@@ -2732,7 +2732,7 @@ fn a_marked_jvm_object_shows_its_label_wherever_it_appears_until_it_is_unmarked(
     let row = at(&mut rig, "dbg-var-1").center();
     rig.cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
     rig.cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::none());
-    let item = at(&mut rig, "dbg-menu-29").center();
+    let item = at(&mut rig, "dbg-menu-31").center();
     rig.cx.simulate_click(item, Modifiers::none());
     rig.cx.run_until_parked();
     rig.cx.simulate_input("first");

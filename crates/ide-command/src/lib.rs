@@ -38,6 +38,10 @@ use syn::{FnArg, GenericArgument, Ident, ItemFn, Pat, PathArguments, ReturnType,
 /// - `desktop_body = async | sync | spawn`: the Tauri adapter calls the hand-written fn of the
 ///   same name in `src-tauri` instead of this one, which stays the server's implementation.
 ///   `spawn` runs that sync body off the invoking thread.
+/// - `remote = local | queued`: on the host of a remote window (`Host::remote_link`) a command that
+///   takes the host is sent to the project's server and its reply returned (`Default` when an
+///   infallible one gets none). `local` keeps it on this machine; `queued` sends it in order
+///   without waiting, for keystrokes and the like.
 ///
 /// ```
 /// # include!("doctest_host.rs");
@@ -175,8 +179,14 @@ pub fn command(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 fn expand_command(opts: Opts, mut f: ItemFn) -> syn::Result<T2> {
-    opts.only(&["trust", "desktop_body"])?;
+    opts.only(&["trust", "desktop_body", "remote"])?;
     let trust = opts.trust()?;
+    let forward = match opts.value("remote") {
+        None => Forward::Reply,
+        Some(Some(m)) if m == "local" => Forward::Local,
+        Some(Some(m)) if m == "queued" => Forward::Queued,
+        Some(v) => return Err(error(v.as_ref().unwrap_or(&f.sig.ident), "`remote = local | queued`")),
+    };
     // `#[default]` is read here and not emitted.
     let defaulted: Vec<bool> = f
         .sig
@@ -212,6 +222,8 @@ fn expand_command(opts: Opts, mut f: ItemFn) -> syn::Result<T2> {
     let mut args = Vec::new(); // the arguments, for the Tauri adapter's signature
     let mut call = Vec::new(); // every parameter in declared order, for the Tauri adapter's call
     let mut rpc_call = Vec::new(); // the same, for the JSON-RPC handler
+    let mut remote_args = Vec::new(); // the arguments, for a remote window's call
+    let mut host = None;
     let mut needs_plugins = false;
     for (input, defaulted) in f.sig.inputs.iter().zip(defaulted) {
         let FnArg::Typed(pt) = input else {
@@ -227,6 +239,7 @@ fn expand_command(opts: Opts, mut f: ItemFn) -> syn::Result<T2> {
         }
         match injected(ident, &pt.ty) {
             Some(Injected::Host) => {
+                host = Some(ident.clone());
                 call.push(quote!((inj host)));
                 rpc_call.push(quote!(&c.host));
                 continue;
@@ -264,10 +277,12 @@ fn expand_command(opts: Opts, mut f: ItemFn) -> syn::Result<T2> {
             args.push(quote!((#ident channel #alias)));
             call.push(quote!((arg channel #ident)));
             rpc_call.push(quote!(c.sender(#key)?));
+            remote_args.push(quote!(__call.channel(#key, #ident);));
         } else {
             let ty = &pt.ty;
             aliases.push(quote!(pub type #alias = #ty;));
             args.push(quote!((#ident plain #alias)));
+            remote_args.push(quote!(__call.arg(#key, &#ident);));
             call.push(quote!((arg plain #ident)));
             rpc_call.push(if defaulted {
                 quote!(c.arg::<::core::option::Option<#ty>>(#key)?.unwrap_or_default())
@@ -301,9 +316,36 @@ fn expand_command(opts: Opts, mut f: ItemFn) -> syn::Result<T2> {
     let module = format_ident!("__cmd_{}", name);
     let tokens = format_ident!("__catalogue_{}", name);
     let name_str = name.unraw().to_string();
+    // The remote window's branch, at the top of the implementation.
+    let sent = match forward {
+        Forward::Local => None,
+        Forward::Queued if is_async => return Err(error(name, "`remote = queued` is for a command that isn't async")),
+        Forward::Queued if fallible => Some(quote!(__call.queue())),
+        Forward::Queued => Some(quote!({
+            __call.queue().ok();
+        })),
+        Forward::Reply => {
+            let reply = if is_async { quote!(__call.send().await) } else { quote!(__call.wait()) };
+            Some(if fallible { reply } else { quote!(#reply.unwrap_or_default()) })
+        }
+    };
+    let remote = host.zip(sent).map(|(host, sent)| {
+        quote! {
+            if let ::core::option::Option::Some(__link) = #host.remote_link() {
+                #[allow(unused_mut)]
+                let mut __call = __link.call(#name_str);
+                #(#remote_args)*
+                return #sent;
+            }
+        }
+    });
+    let (attrs, vis, sig, stmts) = (&f.attrs, &f.vis, &f.sig, &f.block.stmts);
 
     Ok(quote! {
-        #f
+        #(#attrs)* #vis #sig {
+            #remote
+            #(#stmts)*
+        }
 
         // Resolves only if this module's `domain!` lists the command.
         const _: () = self::__listed::#name;
@@ -757,6 +799,16 @@ impl Parse for Catalogue {
         let _ = input.parse::<Option<Token![;]>>()?;
         Ok(Self { bindings, raw })
     }
+}
+
+/// What a call on a remote window's host does.
+enum Forward {
+    /// Runs on the server; the caller gets its reply.
+    Reply,
+    /// Runs on the server after the queued calls before it; the caller doesn't wait.
+    Queued,
+    /// Runs on this machine.
+    Local,
 }
 
 enum Injected {

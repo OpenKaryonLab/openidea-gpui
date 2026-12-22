@@ -3,10 +3,12 @@
 use super::{Git, GitEvent};
 use crate::ctxpop::Row;
 use crate::difftab::ChainFile;
+use crate::plugins::ui;
 use gpui_kit::*;
 use ide_core::RequestId;
 use ide_host::ops::Channel;
 use ide_host::ops::vcs::commands as vcs;
+use ide_plugin::{GitActionBranch, GitActionContext};
 use ide_vcs::{Branch, BranchUpdateStatus};
 
 pub const CHECKOUT: usize = 0;
@@ -20,6 +22,10 @@ pub const UPDATE: usize = 7;
 pub const COMPARE: usize = 8;
 pub const FAVORITE: usize = 9;
 pub const NEW_WORKTREE: usize = 10;
+pub const COPY_NAME: usize = 11;
+
+/// The first of the plugins' entries.
+const PLUGIN: usize = 100;
 
 /// Entries of the web's branch menu that have a host operation.
 pub fn rows(b: &Branch, current: Option<&str>, favorite: bool) -> Vec<Row> {
@@ -50,6 +56,7 @@ pub fn rows(b: &Branch, current: Option<&str>, favorite: bool) -> Vec<Row> {
         rows.push(Row::item(UPDATE, "Update").when(b.upstream.is_some()));
         rows.push(Row::item(RENAME, "Rename\u{2026}"));
     }
+    rows.push(Row::item(COPY_NAME, "Copy Branch Name"));
     rows.push(Row::item(FAVORITE, if favorite { "Remove from Favorites" } else { "Add to Favorites" }));
     if b.current {
         rows.push(Row::item(PUSH, "Push\u{2026}"));
@@ -62,6 +69,38 @@ pub fn rows(b: &Branch, current: Option<&str>, favorite: bool) -> Vec<Row> {
 const DEFAULT_FAVORITES: [&str; 2] = ["main", "master"];
 
 impl Git {
+    /// The menu of branch `b`, with what plugins add to it.
+    pub(super) fn branch_rows(&self, b: &Branch, cx: &App) -> Vec<Row> {
+        let current = self.info.as_ref().and_then(|i| i.head.clone());
+        let mut rows = rows(b, current.as_deref(), self.is_favorite(b));
+        let entries = ui::git_menu(true, &self.backend, cx);
+        if !entries.is_empty() {
+            rows.push(Row::Sep);
+            rows.extend(ui::rows(&entries, PLUGIN));
+        }
+        rows
+    }
+
+    /// Runs a plugin's entry of the branches popup, or of the menu of branch `b`.
+    pub(super) fn run_plugin_entry(
+        &self,
+        entry: &ui::MenuEntry,
+        b: Option<&Branch>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let all = self.roots.iter().map(|r| r.root.0.clone());
+        let repositories: Vec<_> = if b.is_some() { self.key.iter().cloned().collect() } else { all.collect() };
+        let branch = b.map(|b| GitActionBranch {
+            name: b.name.clone(),
+            full_ref: format!("refs/{}/{}", if b.remote { "remotes" } else { "heads" }, b.name),
+            remote: b.remote,
+        });
+        let repositories = repositories.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+        let git = Some(GitActionContext { repositories, branch });
+        window.dispatch_action(Box::new(ui::RunCommand { git, ..entry.action(None, &[]) }), cx);
+    }
+
     /// The user's list, or `main` / `master` (local and remote) until they edit it.
     pub fn is_favorite(&self, b: &Branch) -> bool {
         match &self.favorites {
@@ -174,8 +213,13 @@ impl Git {
     /// Compare with Current: the log of what `name` has that the current branch lacks, and the other way round.
     pub fn compare_with(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self.branch_name().map(str::to_owned) else { return };
+        self.compare_branches(name, current, window, cx);
+    }
+
+    /// The log of what `other` has that `base` lacks, and the other way round.
+    pub fn compare_branches(&mut self, other: String, base: String, window: &mut Window, cx: &mut Context<Self>) {
         self.update_info = None;
-        self.compare = Some((name, current));
+        self.compare = Some((other, base));
         self.compare_side(true, cx);
         let workspace = self.workspace.clone();
         window.defer(cx, move |_, cx| {
@@ -267,6 +311,12 @@ impl Git {
     }
 
     pub fn branch_action(&mut self, b: Branch, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if id >= PLUGIN {
+            if let Some(entry) = ui::git_menu(true, &self.backend, cx).get(id - PLUGIN) {
+                self.run_plugin_entry(entry, Some(&b), window, cx);
+            }
+            return;
+        }
         match id {
             CHECKOUT => self.checkout(b.name, cx),
             NEW_FROM => self.ask_new_branch(Some(b.name), window, cx),
@@ -277,6 +327,7 @@ impl Git {
             DELETE => self.confirm_delete_branch(b.name, window, cx),
             UPDATE => self.update_branch(b.name, cx),
             COMPARE => self.compare_with(b.name, window, cx),
+            COPY_NAME => cx.write_to_clipboard(ClipboardItem::new_string(b.name)),
             FAVORITE => self.toggle_favorite(&b, cx),
             PUSH => {
                 let workspace = self.workspace.clone();

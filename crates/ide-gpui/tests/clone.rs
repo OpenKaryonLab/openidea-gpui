@@ -8,18 +8,9 @@ use common::{Rig, rig};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::clone::CloneDialog;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    common::git_cli(dir, args)
 }
 
 /// A bare repository `name.git` under `dir` with a commit on `main` and one more on `feature`.
@@ -38,6 +29,13 @@ fn upstream(dir: &Path, name: &str) -> PathBuf {
     let bare = dir.join(format!("{name}.git"));
     git(dir, &["clone", "-q", "--bare", work.to_str().unwrap(), bare.to_str().unwrap()]);
     bare
+}
+
+/// `ssh` for the whole process: hangs for `example.invalid`, any other host refuses the key.
+fn fake_ssh() {
+    let script = "f() { case \"$*\" in *example.invalid*) sleep 60;; \
+                  *) echo 'git@codeberg.org: Permission denied (publickey).' >&2; exit 255;; esac; }; f";
+    unsafe { std::env::set_var("GIT_SSH_COMMAND", script) };
 }
 
 fn open(rig: &mut Rig) -> Entity<CloneDialog> {
@@ -159,7 +157,7 @@ fn the_github_source_lists_searches_and_clones(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn cancel_stops_the_clone_and_removes_the_partial_folder(cx: &mut TestAppContext) {
     // The transport hangs after git has created the folder, the way a slow network does.
-    unsafe { std::env::set_var("GIT_SSH_COMMAND", "sleep 60;:") };
+    fake_ssh();
     let mut rig = rig(cx);
     let dialog = open(&mut rig);
     let dest = rig.dir.path().join("slow");
@@ -186,4 +184,51 @@ fn cancel_stops_the_clone_and_removes_the_partial_folder(cx: &mut TestAppContext
         project.canonicalize().ok(),
         "nothing was opened"
     );
+}
+
+#[gpui_kit::test]
+fn a_refused_ssh_key_offers_a_clone_over_https(cx: &mut TestAppContext) {
+    fake_ssh();
+    let mut rig = rig(cx);
+    upstream(rig.dir.path(), "tool");
+    // The HTTPS address leads to the local repository.
+    let base = format!("url.file://{}/.insteadOf", rig.dir.path().display());
+    for (name, value) in [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", base.as_str()),
+        ("GIT_CONFIG_VALUE_0", "https://codeberg.org/12345/"),
+    ] {
+        unsafe { std::env::set_var(name, value) };
+    }
+    let dialog = open(&mut rig);
+    let dest = rig.dir.path().join("clones/tool");
+    let ssh = "git@codeberg.org:12345/tool.git";
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.set_url(ssh, window, cx);
+            d.set_dir(dest.to_str().unwrap(), window, cx);
+            d.start(cx);
+        })
+    });
+    let probe = dialog.clone();
+    rig.until("the refused clone", |cx| probe.read_with(cx, |d, _| !d.running()));
+    assert!(dialog.read_with(&rig.cx, |d, _| d.error().unwrap().contains("Permission denied")));
+    let shown = |rig: &mut Rig| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.debug_bounds("clone-https")
+    };
+    assert!(shown(&mut rig).is_some());
+
+    // Another address has not been refused.
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| d.set_url("git@codeberg.org:12345/other.git", window, cx));
+    });
+    assert_eq!(dialog.read_with(&rig.cx, |d, cx| d.https_retry(cx)), None);
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.set_url(ssh, window, cx)));
+    let at = shown(&mut rig).expect("Clone with HTTPS").center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+    let probe = dialog.clone();
+    rig.until("the clone over HTTPS", |cx| probe.read_with(cx, |d, _| !d.running() && d.cloned().is_some()));
+    assert!(dest.join("README").exists());
 }

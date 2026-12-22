@@ -76,6 +76,22 @@ manifest fields are described in [`plugins/README.md`](README.md).
   `--font-mono`) can be overridden too, but a theme normally leaves them alone
   so that compact mode and the user's font settings keep working.
 
+### A background image
+
+A theme can bring an image that shows through the window while the theme is selected:
+
+```jsonc
+"backgroundImage": {
+  "path": "images/harbor.jpg", // in the package; png, jpg, gif, webp, svg, bmp or avif, at most 8 MiB
+  "opacity": 40, // percent (default 15)
+  "fill": "scale", // "scale" | "plain" | "tile" (default "scale")
+  "anchor": "center", // "center", "top-left", "top", … "bottom-right" (default "center")
+},
+```
+
+`path` is relative to the package directory and may not leave it; the other values are optional.
+An image the user chooses in _Settings › Appearance › Background Image_ replaces the theme's.
+
 ### The editor colour scheme file
 
 ```jsonc
@@ -99,6 +115,11 @@ Three things still layer on top of it:
 - an accent colour picked in *Settings › Appearance* (other than the default),
 - an explicit scheme or attribute overrides in *Settings › Editor › Color Scheme*,
 - the appearance options that change only metrics (compact mode).
+
+A theme that paints the editor (it sets `--syn-*` or the editor's attribute tokens)
+also offers those colours as a color scheme in *Settings › Editor › Color Scheme*,
+named after the theme. Choosing it keeps them
+under any UI theme; *Theme default* follows the selected theme.
 
 The selection is remembered. When the plugin is disabled or uninstalled the
 built-in theme returns.
@@ -338,6 +359,7 @@ when a token is added or renamed.
 | `--bg-selected` | `#2a4371` | `#d0dffe` |
 | `--bg-selected-strong` | `#2e4d89` | `#bdd3ff` |
 | `--bg-current-line` | `#1f2024` | `#f5f8fe` |
+| `--bg-grid-row-hover` | `#26282c` | `#edf5fc` |
 | `--bg-debug-line` | `#2a5091` | `#d4e2ff` |
 | `--bg-backdrop` | `#26282c` | `#e9eaee` |
 | `--bg-input` | `#191a1c` | `#ffffff` |
@@ -389,6 +411,8 @@ when a token is added or renamed.
 | `--success` | `#6db083` | `#338555` |
 | `--db-connected` | `#2fe02f` | `#00ff00` |
 | `--db-connected-ring` | `#1d6b1d` | `#5b995b` |
+| `--db-heatmap-low` | `#57965c70` | `#36965099` |
+| `--db-heatmap-high` | `#bd575770` | `#e46c7899` |
 | `--info` | `#548af7` | `#3871e1` |
 
 ### Vcs (UI theme)

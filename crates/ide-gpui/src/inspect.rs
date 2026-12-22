@@ -23,7 +23,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-actions!(inspect, [InspectCode, InspectCurrentFile, RunInspectionByName, CodeCleanup, InspectionQuickFixes]);
+actions!(
+    inspect,
+    [InspectCode, InspectCurrentFile, RunInspectionByName, CodeCleanup, InspectionQuickFixes, ConfigureCurrentFile]
+);
 
 /// Results arriving from a run show in one batch per this long.
 const FLUSH_AFTER: Duration = Duration::from_millis(150);
@@ -494,6 +497,36 @@ pub fn choose_by_name(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
 }
 
 /// Code › Code Cleanup: the file in front gets its servers' safe fixes as one undo step.
+/// Code › Configure Current File Analysis…: the highlighting level of the active editor.
+pub fn configure_current_file(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    use crate::chooser::{Item, Picked};
+    use crate::editor::Highlighting;
+    let Some(view) = ws.active_editor(cx) else { return };
+    let now = view.read(cx).highlighting();
+    let items = Highlighting::ALL
+        .into_iter()
+        .map(|level| {
+            let item = Item::new(crate::locale::text_in_context("highlighting", level.label()));
+            if level == now { item.icon("check") } else { item }
+        })
+        .collect();
+    ws.chooser().clone().update(cx, |c, cx| {
+        c.show(
+            "Highlighting Level",
+            "Highlight in this file",
+            items,
+            false,
+            move |picked, window, cx| {
+                if let Picked::Item(i) = picked {
+                    view.update(cx, |v, cx| v.set_highlighting(Highlighting::ALL[i], window, cx));
+                }
+            },
+            window,
+            cx,
+        )
+    });
+}
+
 pub fn cleanup_current(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(view) = ws.active_editor(cx) else { return };
     view.update(cx, |v, cx| {
@@ -598,7 +631,7 @@ impl InspectPanel {
     }
 
     fn root(&self) -> Option<PathBuf> {
-        self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone())
+        self.backend.host.project_root(&self.backend.window).ok()
     }
 
     pub fn running(&self) -> bool {

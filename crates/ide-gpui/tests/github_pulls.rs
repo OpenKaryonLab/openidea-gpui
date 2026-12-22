@@ -15,19 +15,11 @@ use ide_gpui::github::pulls::PullRequestsPanel;
 use ide_gpui::workspace::ToolId;
 use serde_json::json;
 use std::path::Path;
-use std::process::Command;
 
 fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    let args: Vec<&str> =
+        ["-c", "user.name=T", "-c", "user.email=t@example.com"].into_iter().chain(args.iter().copied()).collect();
+    common::git_cli(dir, &args).trim().to_owned()
 }
 
 fn pull(number: u64, state: &str, head: &str, head_oid: &str, base_oid: &str) -> serde_json::Value {

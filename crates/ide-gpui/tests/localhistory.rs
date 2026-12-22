@@ -170,3 +170,44 @@ fn recent_changes_open_a_file_history_whose_selected_revisions_diff_each_other(c
         "two selected revisions diff each other, not the disk"
     );
 }
+
+#[gpui_kit::test]
+fn the_history_of_selected_lines_lists_the_revisions_that_changed_them(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\nthree\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    save_as(&mut rig, "a.txt", "x cmd-s", "xone\ntwo\nthree\n");
+    save_as(&mut rig, "a.txt", "down z cmd-s", "xone\nztwo\nthree\n");
+    save_as(&mut rig, "a.txt", "enter cmd-s", "\nxone\nztwo\nthree\n");
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let line = |rig: &mut Rig, text: &str| {
+        state.update_in(&mut rig.cx, |s, window, cx| {
+            let at = s.text().to_string().find(text).unwrap();
+            s.set_selected_range(at..at + 1, cx);
+            s.focus(window, cx);
+        });
+        rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::LocalHistoryShowForSelection), cx));
+        redraw(rig);
+        let tab = the_tab(rig);
+        let probe = tab.clone();
+        rig.until("the revisions", |cx| {
+            probe.read_with(cx, |t, _| !t.is_loading() && t.history.as_ref().is_some_and(|h| h.note.is_none()))
+        });
+        tab
+    };
+    let tab = line(&mut rig, "ztwo");
+    let count = |rig: &Rig, tab: &gpui_kit::Entity<ide_gpui::difftab::DiffTab>| {
+        tab.read_with(&rig.cx, |t, _| t.history.as_ref().unwrap().entries.len())
+    };
+    rig.until("one revision", |cx| {
+        tab.read_with(cx, |t, _| t.sides().is_some_and(|s| *s == ("two\n".to_owned(), "ztwo\n".to_owned())))
+    });
+    assert_eq!(count(&rig, &tab), 1, "the revisions that only moved the line are left out");
+    assert_eq!(tab.read_with(&rig.cx, |t, _| t.heading()), "Local History: a.txt:3-3");
+    redraw(&mut rig);
+    assert!(rig.cx.debug_bounds("history-revert").is_none(), "a part of a file is not reverted");
+
+    let tab = line(&mut rig, "three");
+    redraw(&mut rig);
+    assert_eq!(count(&rig, &tab), 0, "a line that never changed has no history");
+}

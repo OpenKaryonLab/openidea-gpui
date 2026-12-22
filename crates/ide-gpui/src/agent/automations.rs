@@ -12,18 +12,19 @@ use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::{
-    AgentAutomation, AgentCommand, AgentCommandSource, AgentPrompt, AutomationContinuity, AutomationPermissionMode,
-    AutomationRun, AutomationRunOrigin, AutomationRunStatus, AutomationSnapshot, AutomationTrigger,
-    AutomationWorkspace, CreateSessionScheduleInput, Isolation, SaveAutomationInput, SessionSchedule,
-    SessionScheduleKind,
+    AgentAutomation, AgentCommand, AgentCommandSource, AgentConfigChoice, AgentConfigOption, AgentModelCatalog,
+    AgentPrompt, AutomationContinuity, AutomationPermissionMode, AutomationRun, AutomationRunOrigin,
+    AutomationRunStatus, AutomationSnapshot, AutomationTrigger, AutomationWorkspace, CreateSessionScheduleInput,
+    Isolation, SaveAutomationInput, SessionSchedule, SessionScheduleKind,
 };
 use ide_core::{IdeResult, IpcPath};
 use ide_host::ops;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The Automations page.
 pub struct AutomationsPage {
@@ -105,6 +106,10 @@ pub struct AutomationForm {
     pub name: Entity<InputState>,
     pub prompt: Entity<TextareaState>,
     pub provider: Option<String>,
+    /// What `provider` offers; `None` while it is read.
+    pub catalog: Option<AgentModelCatalog>,
+    /// The settings chosen for the runs, by option; the others are the agent's defaults.
+    pub config: BTreeMap<String, String>,
     pub schedule: ScheduleKind,
     /// `HH:MM` for daily, weekday and weekly schedules.
     pub time: Entity<InputState>,
@@ -118,12 +123,53 @@ pub struct AutomationForm {
     pub workspace: WorkspaceKind,
     pub continuity: AutomationContinuity,
     pub permissions: AutomationPermissionMode,
+    /// Whether a run may set when the next one starts and what it is asked.
+    pub allow_agent_schedule: bool,
     pub enabled: bool,
     /// The schedule's next runs, or why it is invalid.
     pub upcoming: Option<Result<Vec<f64>, String>>,
     pub saving: bool,
     pub error: Option<String>,
     _inputs: Vec<Subscription>,
+}
+
+/// The settings New Automation… offers for the chosen model: its own effort and context levels in place of those of
+/// the agent's default model. Approval settings are the form's Unattended permissions.
+pub fn form_options(catalog: &AgentModelCatalog, config: &BTreeMap<String, String>) -> Vec<AgentConfigOption> {
+    let is = |o: &AgentConfigOption, category: &str| o.category.as_deref() == Some(category);
+    let model = catalog.config.iter().find(|o| is(o, "model"));
+    let chosen = model.and_then(|o| config.get(&o.id).or(o.current.as_ref()));
+    let levels = chosen.and_then(|m| catalog.thought_levels.get(m));
+    let changed = model.is_some_and(|o| chosen != o.current.as_ref());
+    let approval = |o: &AgentConfigOption| ["mode", "permissions", "approval"].iter().any(|c| is(o, c));
+    let mut out: Vec<AgentConfigOption> = catalog
+        .config
+        .iter()
+        .filter(|o| is(o, "model") || (levels.is_none() && !(changed && is(o, "thought_level"))))
+        .chain(levels.into_iter().flatten())
+        .filter(|o| !approval(o) && !o.values.is_empty())
+        .cloned()
+        .collect();
+    for option in &mut out {
+        if let Some(value) = config.get(&option.id)
+            && (is(option, "model") || option.values.iter().any(|v| v.value == *value))
+        {
+            option.current = Some(value.clone());
+        }
+    }
+    out
+}
+
+/// The choices of `config` the settings in `options` still offer.
+pub fn kept_choices(options: &[AgentConfigOption], config: &BTreeMap<String, String>) -> Vec<AgentConfigChoice> {
+    options
+        .iter()
+        .filter_map(|o| {
+            let value = config.get(&o.id)?;
+            let known = o.category.as_deref() == Some("model") || o.values.iter().any(|v| v.value == *value);
+            known.then(|| AgentConfigChoice { id: o.id.clone(), value: value.clone() })
+        })
+        .collect()
 }
 
 /// Import .automation.md.
@@ -687,6 +733,8 @@ impl AgentPanel {
             name: name_input,
             prompt: prompt_input,
             provider: existing.as_ref().map(|a| a.provider.clone()).or_else(|| self.provider.clone()),
+            catalog: None,
+            config: existing.iter().flat_map(|a| &a.config).map(|c| (c.id.clone(), c.value.clone())).collect(),
             schedule,
             time,
             minute,
@@ -697,6 +745,7 @@ impl AgentPanel {
             workspace,
             continuity: existing.as_ref().map_or(AutomationContinuity::NewTask, |a| a.continuity),
             permissions: existing.as_ref().map_or(AutomationPermissionMode::Assisted, |a| a.permissions),
+            allow_agent_schedule: existing.as_ref().is_some_and(|a| a.allow_agent_schedule),
             enabled: existing.as_ref().is_none_or(|a| a.enabled),
             upcoming: None,
             saving: false,
@@ -712,6 +761,61 @@ impl AgentPanel {
         // `/automate` and Save as Automation… come from a task: the form takes its place.
         self.select(None, cx);
         self.automation_upcoming(cx);
+        self.automation_load_catalog(cx);
+        cx.notify();
+    }
+
+    /// Reads the models and settings of the form's agent.
+    fn automation_load_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.automation_form().and_then(|f| f.provider.clone()) else { return };
+        let call = self.backend.call_trusted(cx, move |host, w| async move {
+            ops::agent::agent_refresh_models(&host, &w, provider, false, None).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(catalog) = call.await else { return };
+            this.update(cx, |this, cx| this.automation_catalog(&catalog, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// The settings of an agent were read: the form takes those of its own.
+    pub(super) fn automation_catalog(&mut self, catalog: &AgentModelCatalog, cx: &mut Context<Self>) {
+        if let Some(form) = self.automation_form()
+            && form.provider.as_ref() == Some(&catalog.provider)
+        {
+            form.catalog = Some(catalog.clone());
+            cx.notify();
+        }
+    }
+
+    /// Shows the Automations page narrowed to automation `id`.
+    pub fn automation_show(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.automation(id).map(|a| a.name.clone()) else { return };
+        self.select(None, cx);
+        if self.automations_page.is_none() {
+            self.toggle_automations(window, cx);
+        }
+        if let Some(page) = self.automations_page.as_mut() {
+            page.form = None;
+            page.tab = AutomationsTab::Schedules;
+            page.search.clone().update(cx, |s, cx| s.set_value(name, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether automation `id` still exists and, if so, whether its schedule is active.
+    pub(super) fn automation_active(&self, id: &str) -> Option<bool> {
+        self.automation(id).map(|a| a.enabled)
+    }
+
+    /// Sets `option` of the form's agent to `value`, or back to the agent's default.
+    pub fn automation_choose_config(&mut self, option: &str, value: Option<String>, cx: &mut Context<Self>) {
+        if let Some(form) = self.automation_form() {
+            match value {
+                Some(value) => form.config.insert(option.to_owned(), value),
+                None => form.config.remove(option),
+            };
+        }
         cx.notify();
     }
 
@@ -779,6 +883,13 @@ impl AgentPanel {
             }
         };
         let (workspace_kind, editing) = (form.workspace, form.editing.clone());
+        // Until the agent's settings are read, the saved choices stay as they are.
+        let config = match &form.catalog {
+            Some(catalog) if !catalog.config.is_empty() => {
+                kept_choices(&form_options(catalog, &form.config), &form.config)
+            }
+            _ => form.config.iter().map(|(id, v)| AgentConfigChoice { id: id.clone(), value: v.clone() }).collect(),
+        };
         let existing = editing.as_deref().and_then(|id| self.automation(id)).cloned();
         let kept = existing.as_ref();
         let (base, auto_clean_worktree) = match kept.map(|a| &a.workspace) {
@@ -791,16 +902,18 @@ impl AgentPanel {
             id: editing.clone(),
             name: name.clone(),
             enabled: form.enabled,
-            prompt: AgentPrompt { text: prompt, files: Vec::new(), images: Vec::new() },
+            prompt: AgentPrompt { text: prompt, ..Default::default() },
             workspace: AutomationWorkspace::ChatOnly,
             continuity: form.continuity,
             provider: form.provider.clone().unwrap_or_default(),
-            config: kept.map(|a| a.config.clone()).unwrap_or_default(),
+            config,
             permissions: form.permissions,
             mcp_overrides: kept.map(|a| a.mcp_overrides.clone()).unwrap_or_default(),
             skill_overrides: kept.map(|a| a.skill_overrides.clone()).unwrap_or_default(),
             memory_overrides: kept.and_then(|a| a.memory_overrides.clone()),
             trigger,
+            allow_agent_schedule: form.allow_agent_schedule,
+            clear_override: false,
             misfire_policy: kept.and_then(|a| a.misfire_policy),
             disable_after_ms: kept.and_then(|a| a.disable_after_ms),
             max_runs: kept.and_then(|a| a.max_runs),
@@ -812,7 +925,7 @@ impl AgentPanel {
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             let mut input = input;
             if workspace_kind != WorkspaceKind::ChatOnly {
-                let root = host.project(&w)?.root.clone();
+                let root = host.project_root(&w)?;
                 let isolation =
                     if workspace_kind == WorkspaceKind::Worktree { Isolation::Worktree } else { Isolation::Local };
                 input.workspace =
@@ -874,11 +987,8 @@ impl AgentPanel {
         if text.is_empty() {
             return;
         }
-        let input = CreateSessionScheduleInput {
-            task_id: task,
-            prompt: AgentPrompt { text, files: Vec::new(), images: Vec::new() },
-            kind,
-        };
+        let input =
+            CreateSessionScheduleInput { task_id: task, prompt: AgentPrompt { text, ..Default::default() }, kind };
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             ops::agent::agent_session_schedule_create(&host, &w, input).await
         });
@@ -1463,7 +1573,9 @@ impl AgentPanel {
         if auto.enabled
             && let Some(next) = auto.next_run_ms
         {
-            meta.push(format!("Next: {}", crate::difftab::stamp(next)));
+            let by_agent = auto.next_run_override_ms.is_some();
+            let label = if by_agent { "Next (by agent): {time}" } else { "Next: {time}" };
+            meta.push(crate::locale::message(label, "time", &crate::difftab::stamp(next)));
         }
         if let Some(max) = auto.max_runs {
             meta.push(format!("{}/{max} runs", auto.run_count));
@@ -1715,11 +1827,49 @@ impl AgentPanel {
                 form.provider.as_deref() == Some(pr.id.as_str()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(form) = this.automation_form() {
+                if let Some(form) = this.automation_form()
+                    && form.provider.as_ref() != Some(&id)
+                {
                     form.provider = Some(id.clone());
+                    form.catalog = None;
+                    form.config.clear();
+                    this.automation_load_catalog(cx);
                 }
                 cx.notify();
             }))
+        }));
+        let options = form.catalog.as_ref().map(|c| form_options(c, &form.config)).unwrap_or_default();
+        let settings = row().children(options.into_iter().map(|option| {
+            let name = option
+                .values
+                .iter()
+                .find(|v| Some(&v.value) == option.current.as_ref())
+                .map(|v| v.name.clone())
+                .or_else(|| option.current.clone())
+                .unwrap_or_else(|| crate::locale::text("Agent default").to_string());
+            let selector = format!("agent-automation-form-config-{}", option.id);
+            let view = cx.entity();
+            let set_default = form.config.contains_key(&option.id);
+            Button::new(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .small()
+                .outline()
+                .dropdown_caret(true)
+                .label(SharedString::from(format!("{}: {name}", option.name)))
+                .dropdown_menu(move |menu: PopupMenu, _, _| {
+                    let choices = std::iter::once((crate::locale::text("Agent default").to_string(), None))
+                        .chain(option.values.iter().map(|v| (v.name.clone(), Some(v.value.clone()))));
+                    choices.fold(menu.scrollable(true), |menu, (label, value)| {
+                        let (view, id) = (view.clone(), option.id.clone());
+                        let checked = match &value {
+                            Some(value) => set_default && option.current.as_ref() == Some(value),
+                            None => !set_default,
+                        };
+                        menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| this.automation_choose_config(&id, value.clone(), cx))
+                        }))
+                    })
+                })
         }));
         let schedules = row().children(SCHEDULES.iter().map(|&(kind, key, text)| {
             choice(format!("agent-automation-form-schedule-{key}"), text.into(), form.schedule == kind).on_click(
@@ -1880,6 +2030,20 @@ impl AgentPanel {
                 },
             ),
         );
+        let panel = cx.entity();
+        let self_schedule = div().debug_selector(|| "agent-automation-form-self-schedule".into()).child(
+            Checkbox::new("agent-automation-form-self-schedule")
+                .checked(form.allow_agent_schedule)
+                .label(crate::locale::text("Let the agent schedule its next run"))
+                .on_click(move |_, _, cx| {
+                    panel.update(cx, |this, cx| {
+                        if let Some(form) = this.automation_form() {
+                            form.allow_agent_schedule = !form.allow_agent_schedule;
+                        }
+                        cx.notify();
+                    })
+                }),
+        );
         let buttons = row()
             .child(
                 Button::new("agent-automation-form-save")
@@ -1932,6 +2096,7 @@ impl AgentPanel {
                     )
                     .child(label("Agent"))
                     .child(agents)
+                    .child(settings)
                     .child(label("Prompt instructions"))
                     .child(
                         div()
@@ -1949,6 +2114,7 @@ impl AgentPanel {
                     .child(label("Unattended permissions"))
                     .child(permissions)
                     .child(enabled)
+                    .child(self_schedule)
                     .when_some(form.error.clone(), |d, e| {
                         d.child(
                             div().debug_selector(|| "agent-automation-form-error".into()).text_color(p.danger).child(e),
@@ -2090,10 +2256,44 @@ impl AgentPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        AutomationTrigger, ScheduleCommand, describe, interval_label, parse_interval, parse_schedule_command,
-        parse_time,
+        AgentModelCatalog, AutomationTrigger, BTreeMap, ScheduleCommand, describe, form_options, interval_label,
+        kept_choices, parse_interval, parse_schedule_command, parse_time,
     };
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_models_own_levels_replace_the_default_ones_and_stale_choices_are_dropped() {
+        let option = |id: &str, category: &str, values: &[&str]| {
+            serde_json::json!({
+                "id": id, "name": id, "description": null, "category": category, "current": values[0], "via": "option",
+                "values": values.iter().map(|v| serde_json::json!({"value": v, "name": v, "description": null})).collect::<Vec<_>>()
+            })
+        };
+        let catalog: AgentModelCatalog = serde_json::from_value(serde_json::json!({
+            "provider": "p",
+            "config": [option("model", "model", &["a", "b", "c"]), option("mode", "mode", &["ask", "all"]),
+                option("effort", "thought_level", &["low", "high"])],
+            "thoughtLevels": {"b": [option("effort", "thought_level", &["low", "max"])]},
+            "refreshing": false, "refreshedAtMs": null, "retryAtMs": null, "error": null
+        }))
+        .unwrap();
+        let chosen = |model: &str, effort: &str| {
+            BTreeMap::from([("model".to_owned(), model.to_owned()), ("effort".to_owned(), effort.to_owned())])
+        };
+        let ids = |config: &BTreeMap<String, String>| -> Vec<String> {
+            form_options(&catalog, config).into_iter().map(|o| o.id).collect()
+        };
+        assert_eq!(ids(&BTreeMap::new()), ["model", "effort"], "the mode is set by Unattended permissions");
+        let config = chosen("b", "max");
+        let options = form_options(&catalog, &config);
+        assert_eq!(options[1].current.as_deref(), Some("max"));
+        assert_eq!(kept_choices(&options, &config).len(), 2);
+        // `b` has no `high`, and the levels of `c` are not known: neither choice is saved.
+        for config in [chosen("b", "high"), chosen("c", "high")] {
+            let kept = kept_choices(&form_options(&catalog, &config), &config);
+            assert_eq!(kept.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["model"]);
+        }
+    }
 
     #[test]
     fn intervals_read_like_upstream() {

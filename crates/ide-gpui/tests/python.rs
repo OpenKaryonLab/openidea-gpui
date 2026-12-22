@@ -2102,14 +2102,14 @@ fn ctrl_h_in_python_lists_subtypes_and_supertypes_from_the_project_classes(cx: &
         rig.cx.run_until_parked();
     };
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.hierarchy());
-    let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.rows());
+    let rows = |rig: &mut Rig| rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.rows(cx)));
 
     // On the base class: its subclasses in both files.
     at(&mut rig, 0, 7);
     rig.cx.simulate_keystrokes("ctrl-h");
     let p = panel.clone();
-    rig.until("the subtypes of Shape", move |cx| p.read_with(cx, |p, _| p.rows().len() == 3));
-    let mut found = rows(&rig);
+    rig.until("the subtypes of Shape", move |cx| cx.update(|_, cx| p.update(cx, |p, cx| p.rows(cx).len() == 3)));
+    let mut found = rows(&mut rig);
     found[1..].sort();
     assert_eq!(found, ["Shape", "Circle", "Polygon"]);
 
@@ -2118,17 +2118,19 @@ fn ctrl_h_in_python_lists_subtypes_and_supertypes_from_the_project_classes(cx: &
     click(&mut rig, "hierarchy-up");
     let p = panel.clone();
     rig.until("the supertypes of Square", move |cx| {
-        p.read_with(cx, |p, _| p.rows().first().is_some_and(|r| r == "Square") && p.rows().len() == 3)
+        cx.update(|_, cx| {
+            p.update(cx, |p, cx| p.rows(cx).first().is_some_and(|r| r == "Square") && p.rows(cx).len() == 3)
+        })
     });
-    assert_eq!(rows(&rig), ["Square", "Polygon", "Shape"]);
+    assert_eq!(rows(&mut rig), ["Square", "Polygon", "Shape"]);
 
     // A leaf class has no subtypes; a row opens the class where it is declared.
     click(&mut rig, "hierarchy-down");
     let p = panel.clone();
-    rig.until("the subtypes of Square", move |cx| p.read_with(cx, |p, _| p.rows() == ["Square"]));
+    rig.until("the subtypes of Square", move |cx| cx.update(|_, cx| p.update(cx, |p, cx| p.rows(cx) == ["Square"])));
     click(&mut rig, "hierarchy-up");
     let p = panel.clone();
-    rig.until("the supertypes again", move |cx| p.read_with(cx, |p, _| p.rows().len() == 3));
+    rig.until("the supertypes again", move |cx| cx.update(|_, cx| p.update(cx, |p, cx| p.rows(cx).len() == 3)));
     at(&mut rig, 0, 0);
     click(&mut rig, "hierarchy-row-Polygon");
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx).line), 4, "Polygon opens");

@@ -163,10 +163,11 @@ async fn light_notebooks_open_without_interpreter_detection_or_execution() {
     std::fs::write(root.join(".venv/pyvenv.cfg"), "home = python\n").unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let python = bin.join("python");
-        std::fs::write(&python, "#!/bin/sh\nprintf probed > \"$0.probed\"\nprintf 'Python 3.12.0\\n'\n").unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &python,
+            "#!/bin/sh\nprintf probed > \"$0.probed\"\nprintf 'Python 3.12.0\\n'\n",
+        );
     }
     let file = root.join("analysis.ipynb");
     std::fs::write(

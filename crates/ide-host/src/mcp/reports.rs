@@ -28,7 +28,6 @@ pub struct Reports(RwLock<State>);
 #[derive(Default)]
 struct State {
     windows: HashMap<String, Window>,
-    focused: Option<String>,
     /// Windows in the order they were last focused, the most recent last.
     focus_order: Vec<String>,
     remote: HashMap<String, PathBuf>,
@@ -48,7 +47,6 @@ impl Reports {
         let mut state = self.0.write();
         state.windows.entry(window.into()).or_default().focused = editor;
         if focused {
-            state.focused = Some(window.into());
             state.focus_order.retain(|w| w != window);
             state.focus_order.push(window.into());
         }
@@ -80,9 +78,6 @@ impl Reports {
         state.remote.remove(window);
         state.libraries.remove(window);
         state.focus_order.retain(|w| w != window);
-        if state.focused.as_deref() == Some(window) {
-            state.focused = None;
-        }
     }
     pub fn set_remote(&self, window: &str, root: PathBuf) {
         self.0.write().remote.insert(window.into(), root);
@@ -99,9 +94,6 @@ impl Reports {
     }
     pub(super) fn remote_roots(&self) -> Vec<PathBuf> {
         self.0.read().remote.values().cloned().collect()
-    }
-    pub(super) fn focused_window(&self) -> Option<String> {
-        self.0.read().focused.clone()
     }
     pub(crate) fn editors(&self, windows: &[String]) -> Vec<PathBuf> {
         let state = self.0.read();
@@ -135,14 +127,14 @@ impl Reports {
     }
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_set_open_editors(host: &crate::Host, window: &str, paths: Vec<IpcPath>) -> ide_core::IdeResult<()> {
     host.project(window)?;
     host.mcp_reports.set_open_editors(window, paths.into_iter().map(PathBuf::from).collect());
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_set_focused_editor(
     host: &crate::Host,
     window: &str,
@@ -154,7 +146,7 @@ pub fn mcp_set_focused_editor(
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_report_problems(
     host: &crate::Host,
     window: &str,

@@ -30,7 +30,7 @@ const QUICK: Duration = Duration::from_secs(30);
 const WSL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// The project interpreter when it is a run target's.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerPython {
     /// The run target's id.

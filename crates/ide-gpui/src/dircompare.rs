@@ -20,7 +20,7 @@ use ide_vfs::{
     DirectoryCompareEntry, DirectoryCompareMode, DirectoryCompareProgress, DirectoryCompareStatus as Status,
     DirectorySyncAction, DirectorySyncOperation, DirectorySyncProgress, EntryKind,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A line of the tree: an entry that differs, or a folder on the way to one.
@@ -73,6 +73,22 @@ pub fn tree_rows(entries: &[DirectoryCompareEntry]) -> Vec<Row> {
     rows
 }
 
+/// Whether `path` is inside the folder `dir`, both relative.
+fn below(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The entry `rel` of one side: a file in a folder, or in an archive.
+fn entry_path(root: &Path, rel: &str) -> PathBuf {
+    if ide_vfs::is_archive_file(root) && root.is_file() {
+        return ide_vfs::archive_entry_path(root, rel);
+    }
+    match ide_vfs::split_archive_path(root) {
+        Some((archive, dir)) => ide_vfs::archive_entry_path(&archive, format!("{dir}/{rel}").trim_start_matches('/')),
+        None => root.join(rel),
+    }
+}
+
 /// How many entries differ, and how many each side has alone.
 fn summary(rows: &[Row]) -> String {
     let count = |s: Status| rows.iter().filter(|r| !r.dir && r.status == s).count();
@@ -90,7 +106,9 @@ pub struct DirCompareDialog {
     pub left: PathBuf,
     pub right: PathBuf,
     rows: Vec<Row>,
+    /// The row the keys move from; `marked` holds every selected row, this one included.
     selected: Option<usize>,
+    marked: BTreeSet<usize>,
     loading: bool,
     syncing: bool,
     error: Option<String>,
@@ -120,6 +138,7 @@ pub fn open_dir_compare(
             right,
             rows: Vec::new(),
             selected: None,
+            marked: BTreeSet::new(),
             loading: false,
             syncing: false,
             error: None,
@@ -183,6 +202,7 @@ impl DirCompareDialog {
                 let was = self.selected.and_then(|i| self.rows.get(i)).map(|r| r.path.clone());
                 self.rows = tree_rows(&entries);
                 self.selected = was.and_then(|p| self.rows.iter().position(|r| r.path == p));
+                self.marked = self.selected.into_iter().collect();
                 self.error = None;
                 if self.diffed.as_ref().is_some_and(|d| !self.rows.iter().any(|r| r.path == *d)) {
                     (self.diff, self.diffed) = (None, None);
@@ -195,9 +215,25 @@ impl DirCompareDialog {
 
     pub fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if i < self.rows.len() {
-            self.selected = Some(i);
+            (self.selected, self.marked) = (Some(i), BTreeSet::from([i]));
             cx.notify();
         }
+    }
+
+    /// A click on row `i`: Shift selects up to it, Ctrl or Cmd adds or removes it.
+    pub fn click(&mut self, i: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let from = self.selected.unwrap_or(i);
+        if modifiers.shift {
+            self.marked = (from.min(i)..=from.max(i)).collect();
+        } else if modifiers.secondary(cx) {
+            if !self.marked.remove(&i) {
+                self.marked.insert(i);
+            }
+            self.selected = Some(i);
+        } else {
+            return self.select(i, cx);
+        }
+        cx.notify();
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -209,8 +245,8 @@ impl DirCompareDialog {
     /// Shows the diff of row `i` below the tree; a file one side lacks diffs against nothing.
     pub fn open_diff(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(i).filter(|r| !r.dir).cloned() else { return };
-        self.selected = Some(i);
-        let (left, right) = (self.left.join(&row.path), self.right.join(&row.path));
+        (self.selected, self.marked) = (Some(i), BTreeSet::from([i]));
+        let (left, right) = (entry_path(&self.left, &row.path), entry_path(&self.right, &row.path));
         let (read_left, read_right) = (row.status != Status::RightOnly, row.status != Status::LeftOnly);
         let task = self.backend.call(cx, move |_, _| async move {
             let read = |path: PathBuf| async move {
@@ -220,7 +256,7 @@ impl DirCompareDialog {
             let new = if read_right { read(right).await? } else { String::new() };
             Ok((old, new))
         });
-        let path = if read_right { self.right.join(&row.path) } else { self.left.join(&row.path) };
+        let path = entry_path(if read_right { &self.right } else { &self.left }, &row.path);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -240,16 +276,55 @@ impl DirCompareDialog {
         cx.notify();
     }
 
-    /// Whether the selected row can be copied to the right (`true`) or to the left.
-    pub fn can_copy(&self, to_right: bool) -> bool {
-        let Some(row) = self.selected.and_then(|i| self.rows.get(i)) else { return false };
-        !self.is_busy()
-            && match row.status {
+    /// What Copy to Right (`true`) or to the left does with the selected rows: a folder one side lacks goes over
+    /// whole, so what is selected inside it is not named again.
+    fn copied(&self, to_right: bool) -> Vec<Row> {
+        let mut out: Vec<Row> = Vec::new();
+        for row in self.marked.iter().filter_map(|i| self.rows.get(*i)) {
+            let fits = match row.status {
                 Status::Different => !row.dir,
                 Status::LeftOnly => to_right,
                 Status::RightOnly => !to_right,
                 Status::Equal => false,
+            };
+            if fits && !out.iter().any(|r| r.dir && below(&row.path, &r.path)) {
+                out.push(row.clone());
             }
+        }
+        out
+    }
+
+    /// The selected entries that only one side has: what Delete removes.
+    fn deleted(&self) -> Vec<Row> {
+        let mut out: Vec<Row> = Vec::new();
+        for row in self.marked.iter().filter_map(|i| self.rows.get(*i)) {
+            let alone = matches!(row.status, Status::LeftOnly | Status::RightOnly);
+            if alone && !out.iter().any(|r| r.dir && below(&row.path, &r.path)) {
+                out.push(row.clone());
+            }
+        }
+        out
+    }
+
+    /// Neither side is an archive, which is read-only.
+    fn writable(&self) -> bool {
+        ![&self.left, &self.right].into_iter().any(|p| ide_vfs::is_archive_file(p) || ide_vfs::is_archive_path(p))
+    }
+
+    /// Whether a selected row can be copied to the right (`true`) or to the left.
+    pub fn can_copy(&self, to_right: bool) -> bool {
+        !self.is_busy() && self.writable() && !self.copied(to_right).is_empty()
+    }
+
+    pub fn can_delete(&self) -> bool {
+        !self.is_busy() && self.writable() && !self.deleted().is_empty()
+    }
+
+    fn ask(&self, title: String, body: String, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = Prompt { title, body, input: None, choices: vec![choice.danger(), Choice::cancel()] };
+        if let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) {
+            overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+        }
     }
 
     /// Copy to Right / Left: asks first when it replaces an entry of the other side.
@@ -257,43 +332,91 @@ impl DirCompareDialog {
         if !self.can_copy(to_right) {
             return;
         }
-        let Some(row) = self.selected.and_then(|i| self.rows.get(i)).cloned() else { return };
-        if row.status != Status::Different {
-            return self.copy(to_right, cx);
-        }
-        let dialog = cx.entity();
-        let prompt = Prompt {
-            title: crate::locale::messages(
-                if to_right { "Replace {name} on the right?" } else { "Replace {name} on the left?" },
-                &[("name", row.name())],
+        let replaced: Vec<Row> = self.copied(to_right).into_iter().filter(|r| r.status == Status::Different).collect();
+        let (title, body) = match replaced.as_slice() {
+            [] => return self.copy(to_right, cx),
+            [row] => (
+                crate::locale::messages(
+                    if to_right { "Replace {name} on the right?" } else { "Replace {name} on the left?" },
+                    &[("name", row.name())],
+                ),
+                crate::locale::messages(
+                    if to_right {
+                        "{path} on the right is replaced by the one on the left; this cannot be undone."
+                    } else {
+                        "{path} on the left is replaced by the one on the right; this cannot be undone."
+                    },
+                    &[("path", &row.path)],
+                ),
             ),
-            body: crate::locale::messages(
-                if to_right {
-                    "{path} on the right is replaced by the one on the left; this cannot be undone."
-                } else {
-                    "{path} on the left is replaced by the one on the right; this cannot be undone."
-                },
-                &[("path", &row.path)],
-            ),
-            input: None,
-            choices: vec![
-                Choice::new("Replace", move |_, _, cx| dialog.update(cx, |d, cx| d.copy(to_right, cx))).danger(),
-                Choice::cancel(),
-            ],
+            rows => {
+                let n = rows.len().to_string();
+                (
+                    crate::locale::message(
+                        if to_right { "Replace {n} files on the right?" } else { "Replace {n} files on the left?" },
+                        "n",
+                        &n,
+                    ),
+                    crate::locale::text("They are replaced by the ones on the other side; this cannot be undone.")
+                        .to_string(),
+                )
+            }
         };
-        if let Ok(overlay) = self.workspace.read_with(cx, |w, _| w.overlay().clone()) {
-            overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
-        }
+        let dialog = cx.entity();
+        let choice = Choice::new("Replace", move |_, _, cx| dialog.update(cx, |d, cx| d.copy(to_right, cx)));
+        self.ask(title, body, choice, window, cx);
     }
 
-    /// Copies the selected entry over to the other side, replacing what is there, then compares again.
+    /// Copies the selected entries over to the other side, replacing what is there, then compares again.
     pub fn copy(&mut self, to_right: bool, cx: &mut Context<Self>) {
         if !self.can_copy(to_right) {
             return;
         }
-        let Some(row) = self.selected.and_then(|i| self.rows.get(i)).cloned() else { return };
         let action = if to_right { DirectorySyncAction::CopyToRight } else { DirectorySyncAction::CopyToLeft };
-        let ops = vec![DirectorySyncOperation { path: row.path.clone(), action, overwrite: true }];
+        let ops = self
+            .copied(to_right)
+            .into_iter()
+            .map(|r| DirectorySyncOperation { path: r.path, action, overwrite: true })
+            .collect();
+        self.synchronize(ops, cx);
+    }
+
+    /// Delete: asks, then moves the selected entries that only one side has to the Trash.
+    pub fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_delete() {
+            return;
+        }
+        let rows = self.deleted();
+        let title = match rows.as_slice() {
+            [row] => crate::locale::message("Delete {name}?", "name", row.name()),
+            rows => crate::locale::message("Delete {name}?", "name", &{
+                crate::locale::message("{n} files", "n", &rows.len().to_string())
+            }),
+        };
+        let body = rows.iter().take(10).map(|r| r.path.as_str()).collect::<Vec<_>>().join("\n");
+        let dialog = cx.entity();
+        let choice = Choice::new("Delete", move |_, _, cx| dialog.update(cx, |d, cx| d.delete(cx)));
+        self.ask(title, body, choice, window, cx);
+    }
+
+    fn delete(&mut self, cx: &mut Context<Self>) {
+        if !self.can_delete() {
+            return;
+        }
+        let ops = self
+            .deleted()
+            .into_iter()
+            .map(|r| {
+                let left = r.status == Status::LeftOnly;
+                let action = if left { DirectorySyncAction::DeleteLeft } else { DirectorySyncAction::DeleteRight };
+                DirectorySyncOperation { path: r.path, action, overwrite: false }
+            })
+            .collect();
+        self.synchronize(ops, cx);
+    }
+
+    fn synchronize(&mut self, ops: Vec<DirectorySyncOperation>, cx: &mut Context<Self>) {
+        let changed: Vec<String> = ops.iter().map(|o| o.path.clone()).collect();
         let (left, right) = (self.left.clone(), self.right.clone());
         self.syncing = true;
         let task = self.backend.call(cx, move |host, w| async move {
@@ -311,7 +434,7 @@ impl DirCompareDialog {
                     }
                     Err(e) => this.error = Some(e.message),
                 }
-                if this.diffed.as_deref() == Some(row.path.as_str()) {
+                if this.diffed.as_ref().is_some_and(|d| changed.iter().any(|c| c == d || below(d, c))) {
                     (this.diff, this.diffed) = (None, None);
                 }
                 this.load(cx);
@@ -322,10 +445,25 @@ impl DirCompareDialog {
         cx.notify();
     }
 
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Swap Sides: the left folder on the right, and the other way round.
+    pub fn swap(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        std::mem::swap(&mut self.left, &mut self.right);
+        (self.diff, self.diffed) = (None, None);
+        self.load(cx);
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match e.keystroke.key.as_str() {
             "up" => self.step(-1, cx),
             "down" => self.step(1, cx),
+            "delete" | "backspace" => self.ask_delete(window, cx),
+            "a" if e.keystroke.modifiers.secondary(cx) => {
+                self.marked = (0..self.rows.len()).collect();
+                cx.notify();
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -348,12 +486,11 @@ impl Render for DirCompareDialog {
         let p = *theme::palette(cx);
         let rows = self.rows.clone();
         let count = rows.len();
-        let selected = self.selected;
         let list = uniform_list(
             "dircompare-rows",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|i| this.row(i, &rows[i], selected == Some(i), p, cx)).collect()
+                range.map(|i| this.row(i, &rows[i], this.marked.contains(&i), p, cx)).collect()
             }),
         )
         .h(px(220.));
@@ -417,6 +554,25 @@ impl Render for DirCompareDialog {
                                 .label("Copy to Left")
                                 .disabled(!to_left)
                                 .on_click(cx.listener(|this, _, window, cx| this.ask_copy(false, window, cx))),
+                        ),
+                    )
+                    .child(
+                        div().debug_selector(|| "dircompare-delete".to_owned()).child(
+                            Button::new("dircompare-delete")
+                                .small()
+                                .label("Delete")
+                                .tooltip("Delete the selected entries that only one side has")
+                                .disabled(!self.can_delete())
+                                .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
+                        ),
+                    )
+                    .child(
+                        div().debug_selector(|| "dircompare-swap".to_owned()).child(
+                            Button::new("dircompare-swap")
+                                .small()
+                                .label("Swap Sides")
+                                .disabled(self.is_busy())
+                                .on_click(cx.listener(|this, _, _, cx| this.swap(cx))),
                         ),
                     )
                     .children(status.map(|(color, text)| {
@@ -502,7 +658,7 @@ impl DirCompareDialog {
                 if e.click_count() >= 2 {
                     this.open_diff(i, cx);
                 } else {
-                    this.select(i, cx);
+                    this.click(i, e.modifiers(), cx);
                 }
             }))
             .into_any_element()

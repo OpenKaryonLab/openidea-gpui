@@ -4,6 +4,7 @@
 
 use crate::backend::Backend;
 use crate::lsp::{Intel, IntelEvent};
+use crate::mutes::{self, Topic};
 use crate::prompt::{Level, Overlay};
 use futures::StreamExt as _;
 use gpui_kit::*;
@@ -77,10 +78,14 @@ pub struct ToolPrompts {
 
 impl ToolPrompts {
     pub fn new(backend: Backend, overlay: Entity<Overlay>, intel: &Entity<Intel>, cx: &mut Context<Self>) -> Self {
-        let _intel = cx.subscribe(intel, |this, _, event: &IntelEvent, cx| {
-            if let IntelEvent::Unavailable { name, status, message } = event {
+        let _intel = cx.subscribe(intel, |this, _, event: &IntelEvent, cx| match event {
+            IntelEvent::Unavailable { name, status, message } => {
                 this.on_unavailable(name, *status, message.as_deref(), cx);
             }
+            IntelEvent::Warning { name, message, install_tool } => {
+                this.on_warning(name, message, install_tool, cx);
+            }
+            _ => {}
         });
         Self { backend, overlay, prompted: HashSet::new(), offered: HashSet::new(), running: HashSet::new(), _intel }
     }
@@ -95,6 +100,20 @@ impl ToolPrompts {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Shows a warning of a running server once: per tool to install, else per message.
+    fn on_warning(&mut self, name: &str, message: &str, install_tool: &str, cx: &mut Context<Self>) {
+        let what = if install_tool.is_empty() { message } else { install_tool };
+        if !self.prompted.insert(format!("warning:{name}:{what}")) {
+            return;
+        }
+        let text = format!("{name}: {message}");
+        if install_tool.is_empty() {
+            self.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
+        } else {
+            self.offer_tool(install_tool.to_owned(), Level::Warning, text, cx);
         }
     }
 
@@ -119,7 +138,9 @@ impl ToolPrompts {
                     let (key, display) = (key.clone(), display.clone());
                     this_entity.update(cx, |this, cx| this.install(key, display, cx)).ok();
                 });
-                this.overlay.update(cx, |o, cx| o.offer(Level::Warning, text, vec![("Install", install)], cx));
+                let topic = Topic { key: format!("install:{name}"), name: format!("Install {}", tool.display_name) };
+                let actions = vec![("Install", install)];
+                mutes::offer(&this.overlay, &this.backend, topic, Level::Warning, text, actions, cx);
             })
             .ok();
         })
@@ -135,7 +156,7 @@ impl ToolPrompts {
             .or_else(|| toolchain_need(&text));
         // The host lints Swift files below a `.swiftlint.yml` and says once when `swiftlint` is missing.
         if text.contains(SWIFTLINT_MISSING) {
-            return self.offer_tool("swiftlint", level, text, cx);
+            return self.offer_tool("swiftlint".to_owned(), level, text, cx);
         }
         if named.is_none() && !gradle_jdk_failure(&text) && !PHASED_FAILURE.iter().any(|m| text.contains(m)) {
             return self.overlay.update(cx, |o, cx| o.notify(level, text, cx));
@@ -173,7 +194,7 @@ impl ToolPrompts {
     }
 
     /// `text` with an Install action for the registry tool `name`, or alone when it cannot be installed here.
-    fn offer_tool(&mut self, name: &'static str, level: Level, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn offer_tool(&mut self, name: String, level: Level, text: String, cx: &mut Context<Self>) {
         let list = self.backend.call(cx, |host, w| async move { ops::tools::tools_list(&host, &w).await });
         cx.spawn(async move |this, cx| {
             let tools = list.await.unwrap_or_default();
@@ -184,8 +205,8 @@ impl ToolPrompts {
                 };
                 let this_entity = cx.weak_entity();
                 let install: Handler = Rc::new(move |_, cx| {
-                    let display = display.clone();
-                    this_entity.update(cx, |this, cx| this.install(name.to_owned(), display, cx)).ok();
+                    let (name, display) = (name.clone(), display.clone());
+                    this_entity.update(cx, |this, cx| this.install(name, display, cx)).ok();
                 });
                 this.overlay.update(cx, |o, cx| o.offer(level, text, vec![("Install", install)], cx));
             })
@@ -229,7 +250,9 @@ impl ToolPrompts {
         let download: Handler = Rc::new(move |_, cx| {
             this_entity.update(cx, |this, cx| this.download_jdk(version, language_server, cx)).ok();
         });
-        self.overlay.update(cx, |o, cx| o.offer(Level::Warning, text, vec![("Download JDK", download)], cx));
+        let topic = Topic { key: format!("jdk:{name}:{version}"), name: format!("JDK {version} for {name}") };
+        let actions = vec![("Download JDK", download)];
+        mutes::offer(&self.overlay, &self.backend, topic, Level::Warning, text, actions, cx);
     }
 
     /// Progress of a long job in the status bar's background tasks.
@@ -339,6 +362,7 @@ impl ToolPrompts {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running.remove(&key);
+                cx.notify();
                 if key.starts_with("jdk:") && result.is_ok() {
                     crate::settings::pages::forget_detected(ide_sdk::SdkKind::Jdk, cx);
                 }

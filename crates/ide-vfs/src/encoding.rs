@@ -428,24 +428,45 @@ fn retrying(
 /// writes through symlinks. Falls back to an in-place write when the directory
 /// does not allow creating files. Returns the new mtime in ms.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> IdeResult<f64> {
-    write_atomic_impl(path, bytes, true, false)
+    write_atomic_impl(path, bytes, true, false, true)
+}
+
+/// [`write_atomic`] without the fsync: the rename still makes the write atomic, but a
+/// crash can lose the new content or leave it short. For writes the caller remembers as
+/// unsynced and flushes before they become the only copy of something.
+pub fn write_atomic_unsynced(path: &Path, bytes: &[u8]) -> IdeResult<f64> {
+    write_atomic_impl(path, bytes, true, false, false)
+}
+
+/// `sync_all` on an existing file, with the tolerable-filesystem handling of [`write_atomic`].
+pub fn sync_file(path: &Path) -> IdeResult<()> {
+    // Windows flushes a file (`FlushFileBuffers`) only through a handle with write access.
+    let file = fs::OpenOptions::new().read(true).write(cfg!(windows)).open(path)?;
+    sync(&file, path)?;
+    Ok(())
 }
 
 /// Replaces a file atomically without falling back to truncating it in place.
 /// Preserves existing permissions and writes through symlinks; if a sibling
 /// temporary file cannot be created, leaves the existing file untouched.
 pub fn write_atomic_strict(path: &Path, bytes: &[u8]) -> IdeResult<f64> {
-    write_atomic_impl(path, bytes, false, false)
+    write_atomic_impl(path, bytes, false, false, true)
 }
 
 /// Atomically creates/replaces a private file, owner-only from creation.
 /// The parent must be a private directory (including an inheritable owner ACL
 /// on Windows). Existing Unix permissions are restricted to the owner.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> IdeResult<f64> {
-    write_atomic_impl(path, bytes, false, true)
+    write_atomic_impl(path, bytes, false, true, true)
 }
 
-fn write_atomic_impl(path: &Path, bytes: &[u8], allow_in_place: bool, private: bool) -> IdeResult<f64> {
+fn write_atomic_impl(
+    path: &Path,
+    bytes: &[u8],
+    allow_in_place: bool,
+    private: bool,
+    sync_data: bool,
+) -> IdeResult<f64> {
     #[cfg(not(unix))]
     let _ = private;
     let target = match fs::symlink_metadata(path) {
@@ -483,16 +504,8 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], allow_in_place: bool, private: b
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         file.write_all(bytes)?;
-        if let Err(e) = file.sync_all() {
-            // virtio-fs (macOS VMs) and similar filesystems have no fsync/F_FULLFSYNC
-            // (ENOTTY, EINVAL): the write itself already went through, so the rename is
-            // still the best durability the filesystem offers — degrade like SQLite
-            // instead of failing the whole atomic write.
-            if sync_error_is_tolerable(&e) {
-                tracing::debug!("fsync unsupported for {}: {e}; continuing", target.display());
-            } else {
-                return Err(e);
-            }
+        if sync_data {
+            sync(&file, &target)?;
         }
         if let Some(meta) = &existing {
             #[allow(unused_mut)]
@@ -512,6 +525,19 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], allow_in_place: bool, private: b
         return Err(e.into());
     }
     Ok(mtime_ms(&fs::metadata(&target)?))
+}
+
+/// `file.sync_all()`, except that virtio-fs (macOS VMs) and similar filesystems have no
+/// fsync/F_FULLFSYNC (ENOTTY, EINVAL): the write itself already went through, so it is the best
+/// durability the filesystem offers. Degrade like SQLite instead of failing the write.
+fn sync(file: &fs::File, path: &Path) -> std::io::Result<()> {
+    match file.sync_all() {
+        Err(e) if sync_error_is_tolerable(&e) => {
+            tracing::debug!("fsync unsupported for {}: {e}; continuing", path.display());
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]

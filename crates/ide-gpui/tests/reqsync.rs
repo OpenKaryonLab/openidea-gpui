@@ -74,7 +74,7 @@ fn sync_requirements_chooses_applies_cancels_and_finds_nothing_more(cx: &mut Tes
     // Escape closes the dialog and writes nothing.
     let dialog = open_dialog(&mut rig, &path);
     let d = dialog.clone();
-    rig.until("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
+    rig.until_clocked("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
     let plan = dialog.read_with(&rig.cx, |d, _| d.plan().cloned().unwrap());
     let added: Vec<&str> = plan.additions.iter().map(|a| a.package.as_str()).collect();
     assert_eq!(added, ["PyYAML", "Requests"], "{plan:?}");
@@ -89,7 +89,7 @@ fn sync_requirements_chooses_applies_cancels_and_finds_nothing_more(cx: &mut Tes
     // The ambiguous import has to be chosen (or unticked) before Apply does anything.
     let dialog = open_dialog(&mut rig, &path);
     let d = dialog.clone();
-    rig.until("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
+    rig.until_clocked("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
     rig.cx.simulate_keystrokes("enter");
     rig.cx.run_until_parked();
     assert!(rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<SyncDialog>().is_some()), "Apply is not ready");
@@ -107,7 +107,7 @@ fn sync_requirements_chooses_applies_cancels_and_finds_nothing_more(cx: &mut Tes
         rig.ws.update(cx, |w, cx| ide_gpui::reqsync::start(w, Some(path), window, cx))
     });
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
-    rig.until("the notice", |cx| {
+    rig.until_clocked("the notice", |cx| {
         overlay.read_with(cx, |o, _| o.log().iter().any(|n| n.text.starts_with("Nothing to add")))
     });
     assert!(rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<SyncDialog>().is_none()));
@@ -165,7 +165,7 @@ fn an_unsaved_requirements_buffer_is_scanned_and_apply_can_be_undone(cx: &mut Te
 
     let dialog = open_dialog(&mut rig, &path);
     let d = dialog.clone();
-    rig.until("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
+    rig.until_clocked("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
     let plan = dialog.read_with(&rig.cx, |d, _| d.plan().cloned().unwrap());
     let added: Vec<&str> = plan.additions.iter().map(|a| a.package.as_str()).collect();
     assert_eq!(added, ["Requests"], "the buffer already declares PyYAML: {plan:?}");
@@ -216,7 +216,7 @@ fn the_keyboard_toggles_checkboxes_never_applies_from_a_control_and_focus_return
     };
     let dialog = open_dialog(&mut rig, &path);
     let d = dialog.clone();
-    rig.until("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
+    rig.until_clocked("the proposal", |cx| d.read_with(cx, |d, _| d.plan().is_some()));
     let ticked = |rig: &mut common::Rig| dialog.read_with(&rig.cx, |d, _| d.plan().unwrap().additions[0].on);
     assert!(ticked(&mut rig));
     rig.cx.update(|window, cx| window.focus_next(cx));

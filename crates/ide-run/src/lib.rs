@@ -3,6 +3,7 @@
 mod config;
 mod detect;
 pub mod dotnet;
+pub mod dotnet_tests;
 pub mod envfile;
 mod external;
 pub mod go;
@@ -20,6 +21,7 @@ pub mod ruby_reporter;
 pub mod scope;
 pub mod simulator;
 pub mod tomcat;
+pub mod trx;
 mod utf8;
 pub mod wrap;
 pub mod xcode;
@@ -34,7 +36,7 @@ pub use detect::cmake::toolchain as cmake_toolchain;
 pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_file_api, prepare as prepare_cmake};
 pub use detect::meson::{APPLICATION as MESON_APPLICATION, BUILD_DIR as MESON_BUILD_DIR};
 pub use detect::{uses_pytest, uses_rspec};
-pub use process::{DetachedProcessKills, ProcessManager, StartOptions};
+pub use process::{DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
@@ -287,7 +289,7 @@ pub struct RunAttach {
     pub buffered: Vec<OutputChunk>,
 }
 
-pub use external::{EXTERNAL_PREFIX, ExternalDetection, set_external_detection};
+pub use external::{EXTERNAL_PREFIX, ExternalDetection, is_plugin_owned, set_external_detection};
 
 /// Kinds whose command is a Python interpreter (or a runner of one): they get the project
 /// interpreter, `PYTHONUNBUFFERED` and the interpreter paths on `PYTHONPATH`.
@@ -329,6 +331,18 @@ pub fn detect_with_cmake(
     toolchains: &[ide_core::settings::Toolchain],
 ) -> Vec<RunConfig> {
     detect::detect_with_cmake(root, excluded_poms, cmake, toolchains)
+}
+
+/// Like [`detect_with_cmake`], skipping subdirectories for which `skip_dir` returns `true`
+/// (user-excluded folders, Project Structure excludes, and detected linked worktrees).
+pub fn detect_with_cmake_skipping(
+    root: &Path,
+    excluded_poms: &[PathBuf],
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    detect::detect_with_cmake_skipping(root, excluded_poms, cmake, toolchains, skip_dir)
 }
 
 /// Saved configurations (and removed ids) of the active CMake profile that still carry the ids

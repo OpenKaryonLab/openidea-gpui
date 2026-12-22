@@ -19,7 +19,6 @@ use ide_jsonrpc::{Handler, Peer};
 use ide_plugin::Limits;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -91,15 +90,13 @@ fn fixture(name: &str) -> PathBuf {
 /// A `checkstyle` that reports a tab on line 2 of the file it is given.
 fn fake_checkstyle(bin: &Path) {
     std::fs::create_dir_all(bin).unwrap();
-    std::fs::write(
-        bin.join("checkstyle"),
+    ide_core::script::write_executable_script(
+        &bin.join("checkstyle"),
         "#!/bin/sh\nfor a; do file=\"$a\"; done\ngrep -q '\t' \"$file\" || { echo '<checkstyle/>'; exit 0; }\n\
          echo '<?xml version=\"1.0\"?><checkstyle><file name=\"'\"$file\"'\">'\n\
          echo '<error line=\"2\" column=\"1\" severity=\"warning\" message=\"Line contains a tab character.\" source=\"com.puppycrawl.tools.checkstyle.checks.whitespace.FileTabCharacterCheck\"/>'\n\
          echo '</file></checkstyle>'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(bin.join("checkstyle"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 }
 
 async fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
@@ -232,8 +229,7 @@ async fn remote_projects_get_plugin_views_and_custom_editors() {
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("jobs"), "#!/bin/sh\n[ \"$1\" = list ] && echo remote-job\n").unwrap();
-    std::fs::set_permissions(bin.join("jobs"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("jobs"), "#!/bin/sh\n[ \"$1\" = list ] && echo remote-job\n");
     let path_var = {
         let bin = bin.clone();
         Arc::new(move || Some(bin.clone().into_os_string()))
@@ -562,8 +558,10 @@ async fn api14_stage3_remote_terminal_pins_and_exit_events_stay_on_the_execution
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let executable = bin.join("execution-tool");
-    std::fs::write(&executable, "#!/bin/sh\nif [ \"$1\" = wrapped ]; then printf '<%s>\\n' \"$@\" > \"$PWD/wrapped.txt\"; exit; fi\nif [ \"$1\" = composer ]; then printf '<%s>\\n' \"$@\" > \"$PWD/composer.txt\"; exit; fi\nread line\nprintf '%s\\n' \"$line\"\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &executable,
+        "#!/bin/sh\nif [ \"$1\" = wrapped ]; then printf '<%s>\\n' \"$@\" > \"$PWD/wrapped.txt\"; exit; fi\nif [ \"$1\" = composer ]; then printf '<%s>\\n' \"$@\" > \"$PWD/composer.txt\"; exit; fi\nread line\nprintf '%s\\n' \"$line\"\n",
+    );
     let path_var = {
         let bin = bin.clone();
         Arc::new(move || Some(bin.clone().into_os_string()))
@@ -1091,7 +1089,7 @@ async fn remote_focus_preserves_the_editor_for_following_plugin_events() {
         let events: Value = serde_json::from_str(received.as_str().unwrap()).unwrap();
         let event = events.as_array().unwrap().iter().rev().find(|e| e["kind"] == "input-mode-changed").unwrap();
         if focused {
-            assert_eq!(event["editor"], json!([path, [[4, 2, 4, 5]]]));
+            assert_eq!(event["editor"], json!([path, [[4, 2, 4, 5]], null]));
         } else {
             assert!(event["editor"].is_null(), "lost focus must clear the previous editor: {event}");
         }

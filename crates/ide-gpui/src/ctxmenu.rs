@@ -2,7 +2,10 @@
 //! menu (`onContextMenu`, editor/core/controller.ts) that have a native action, in the web order, with the shortcut of each;
 //! Cut and Copy only with a selection, as there. The gutter menu is `gutterMenu.ts`.
 
-use crate::actions::{FoldAll, ToggleColumnMode, UnfoldAll};
+use crate::actions::{
+    CopyAbsolutePathWithLineNumber, CopyPathWithLineNumber, CopyReference, FoldAll, PasteFromHistory, ToggleColumnMode,
+    UnfoldAll,
+};
 use crate::ctxpop::{self, Row};
 use crate::editor::DocView;
 use crate::jsonstructs::PasteJsonAsStructs;
@@ -13,7 +16,8 @@ use crate::lsp::{
     RefactorSuperclass, RefactorThis, RefactorTypeAlias, RefactorVariable, RenameSymbol,
 };
 use crate::menus::{
-    DebugContext, GitShowHistory, GitShowHistoryForSelection, LocalHistoryPutLabel, LocalHistoryShow, RunContext,
+    DebugContext, GitCompareWithRevision, GitShowHistory, GitShowHistoryForSelection, LocalHistoryPutLabel,
+    LocalHistoryShow, LocalHistoryShowForSelection, RunContext,
 };
 use crate::search::FindInFiles;
 use crate::workspace::SplitRight;
@@ -44,6 +48,15 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         v.push(item("Copy", Box::new(Copy)));
     }
     v.push(Entry::Item("Paste".into(), Box::new(Paste), read_only));
+    v.push(Entry::Sub(
+        "Copy / Paste Special".into(),
+        vec![
+            item("Copy Reference", Box::new(CopyReference)),
+            item("Copy Path with Line Number", Box::new(CopyPathWithLineNumber)),
+            item("Copy Absolute Path with Line Number", Box::new(CopyAbsolutePathWithLineNumber)),
+            Entry::Item("Paste from History\u{2026}".into(), Box::new(PasteFromHistory), read_only),
+        ],
+    ));
     v.push(item("Column Selection Mode", Box::new(ToggleColumnMode)));
     v.push(Entry::Sep);
     if selection {
@@ -59,6 +72,10 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
             item("Super Method", Box::new(GotoSuperMethod)),
             item("Test", Box::new(crate::gototest::GotoTest)),
             item("Related Symbol\u{2026}", Box::new(GotoRelated)),
+            Entry::Sep,
+            item("Type Hierarchy", Box::new(crate::hierarchy::TypeHierarchy)),
+            item("Method Hierarchy", Box::new(crate::hierarchy::MethodHierarchy)),
+            item("Call Hierarchy", Box::new(crate::hierarchy::CallHierarchy)),
         ],
     ));
     v.push(Entry::Sep);
@@ -98,6 +115,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         "Local History".into(),
         vec![
             item("Show History", Box::new(LocalHistoryShow)),
+            item("Show History for Selection", Box::new(LocalHistoryShowForSelection)),
             item("Put Label\u{2026}", Box::new(LocalHistoryPutLabel)),
         ],
     ));
@@ -106,6 +124,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         vec![
             item("Show History", Box::new(GitShowHistory)),
             item("Show History for Selection", Box::new(GitShowHistoryForSelection)),
+            item("Compare with Branch or Revision\u{2026}", Box::new(GitCompareWithRevision)),
         ],
     ));
     if python {
@@ -169,6 +188,14 @@ pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
 pub fn with_go_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
     v.insert(at, Entry::Item("JSON to Go Struct\u{2026}".into(), Box::new(crate::gojson::JsonToGoStruct), read_only));
+    v
+}
+
+/// The menu of an `.http` file also copies the request at the caret as a cURL command, after Paste.
+pub fn with_http_items(mut v: Vec<Entry>) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Paste")).map_or(v.len(), |i| i + 1);
+    let curl = Entry::Item("Convert to cURL and Copy".into(), Box::new(crate::httpclient::ConvertToCurl), false);
+    v.insert(at, Entry::Sub("Copy / Paste Special".into(), vec![curl]));
     v
 }
 
@@ -315,6 +342,25 @@ fn rows(entries: Vec<Entry>, window: &Window, focus: &FocusHandle, actions: &mut
         .collect()
 }
 
+/// The plugins' entries of the editor menu, each running with the focused editor, and their Open In entries.
+fn plugin_rows(view: &DocView, selection: bool, actions: &mut Vec<Box<dyn Action>>, cx: &App) -> Vec<Row> {
+    use crate::plugins::ui;
+    if !ui::declares("menus", cx) {
+        return Vec::new();
+    }
+    let mut facts = ui::facts(&view.backend, cx);
+    facts.extend(ui::editor_facts(&view.path, &view.language, view.read_only, selection));
+    let paths = [view.path.clone()];
+    let list = ui::menu("editor.context", &facts, &[], cx);
+    let open_in = ui::menu("openIn", &facts, &[ui::resource_facts(&paths, false)], cx);
+    let mut rows = Vec::new();
+    ui::extend_file_menu(&mut rows, &list, &open_in, actions.len());
+    actions.extend(list.iter().map(|e| Box::new(e.action(None, &[])) as Box<dyn Action>));
+    let arg = ui::path_arg(&view.path, None);
+    actions.extend(open_in.iter().map(|e| Box::new(e.action(Some(arg.clone()), &paths)) as Box<dyn Action>));
+    rows
+}
+
 pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> Option<AnyElement> {
     let me = cx.entity();
     let mut actions: Vec<Box<dyn Action>> = Vec::new();
@@ -353,6 +399,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             if view.language == "go" {
                 list = with_go_items(list, view.read_only);
             }
+            if view.path.extension().is_some_and(|e| e == "http" || e == "rest") {
+                list = with_http_items(list);
+            }
             if let Some(target) = view.context_target(cx) {
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
                 list = with_run_items(list, &crate::targets::label(&target), debug);
@@ -380,7 +429,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 ));
             }
             list.extend(tool_entries(&view.backend.effective().external_tools));
-            (at, rows(list, window, &focus, &mut actions), "editor-menu")
+            let mut list = rows(list, window, &focus, &mut actions);
+            list.extend(plugin_rows(view, selection, &mut actions, cx));
+            (at, list, "editor-menu")
         }
         Menu::Imports(at) => {
             let list = crate::importpaste::titles(view).into_iter().enumerate().map(|(i, t)| Row::item(i, t)).collect();

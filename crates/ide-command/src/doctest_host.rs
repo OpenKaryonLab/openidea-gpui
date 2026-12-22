@@ -18,6 +18,34 @@ impl Host {
     pub fn plugin_host(&self) -> Option<std::sync::Arc<plugins::PluginHost>> {
         None
     }
+
+    pub fn remote_link(&self) -> Option<&RemoteLink> {
+        None
+    }
+}
+
+pub struct RemoteLink;
+
+impl RemoteLink {
+    pub fn call(&self, _name: &'static str) -> RemoteCall {
+        RemoteCall
+    }
+}
+
+pub struct RemoteCall;
+
+impl RemoteCall {
+    pub fn arg<T: serde::Serialize + ?Sized>(&mut self, _key: &str, _value: &T) {}
+    pub fn channel<T>(&mut self, _key: &str, _channel: ops::Channel<T>) {}
+    pub async fn send<T>(self) -> IdeResult<T> {
+        Err(IdeError::unavailable("no server"))
+    }
+    pub fn wait<T>(self) -> IdeResult<T> {
+        Err(IdeError::unavailable("no server"))
+    }
+    pub fn queue(self) -> IdeResult<()> {
+        Ok(())
+    }
 }
 
 pub mod plugins {

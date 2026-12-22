@@ -91,12 +91,13 @@ impl TrustStore {
     /// OpenIDEA process (e.g. desktop revoking trust while `--scheduler` or `--daemon` runs)
     /// take effect immediately before scheduled execution.
     pub fn reload(&self) -> IdeResult<()> {
+        // Held while reading: a decision recorded between the read and the store would be lost to the older file.
+        let mut state = self.state.lock();
         let loaded = match std::fs::read(&self.file) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| IdeError::invalid(e.to_string())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrustDecisions::default()),
             Err(e) => Err(e.into()),
         };
-        let mut state = self.state.lock();
         let res = loaded.as_ref().map(|_| ()).map_err(Clone::clone);
         *state = loaded;
         res
@@ -109,6 +110,28 @@ impl TrustStore {
             && (decisions.projects.contains(&root)
                 || decisions.locations.iter().any(|p| root.starts_with(p))
                 || self.inherited.lock().contains(&root)))
+    }
+
+    /// Nearest trusted root enclosing `path` (`projects`, `inherited`, then `locations`),
+    /// returning `None` if `path` or any intermediate ancestor is explicitly restricted.
+    /// For a `locations` match, returns `canon` itself so workspace tool lookups stay inside
+    /// `path` instead of walking into a broad trusted folder like `~/`.
+    pub(crate) fn trusted_enclosing_root(&self, path: &Path) -> IdeResult<Option<PathBuf>> {
+        let canon = dunce::canonicalize(path)?;
+        let decisions = self.decisions()?;
+        let inherited = self.inherited.lock();
+        for ancestor in canon.ancestors() {
+            if decisions.restricted.iter().any(|r| r == ancestor) {
+                return Ok(None);
+            }
+            if decisions.projects.iter().any(|p| p == ancestor) || inherited.iter().any(|p| p == ancestor) {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+            if decisions.locations.iter().any(|p| p == ancestor) {
+                return Ok(Some(canon));
+            }
+        }
+        Ok(None)
     }
 
     pub fn window_trusted(&self, root: &Path) -> IdeResult<bool> {
@@ -300,6 +323,7 @@ impl crate::Host {
             let previous = project.trusted.swap(trusted, std::sync::atomic::Ordering::AcqRel);
             // Notify workspace windows when an attached-only member's trust changes, even if the
             // container window's own `window_trusted` boolean did not flip.
+            let mut member_trust_changed = false;
             if let Ok(Some(workspace)) = ide_workspace::workspace::Workspace::load(&project.root) {
                 let mut known = project.member_trust.write();
                 let current_members: std::collections::BTreeSet<PathBuf> =
@@ -308,6 +332,7 @@ impl crate::Host {
                 for member in current_members {
                     let member_trusted = self.trust.trusted(&member).unwrap_or(false);
                     if known.insert(member.clone(), member_trusted) != Some(member_trusted) {
+                        member_trust_changed = true;
                         project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged {
                             root: member.into(),
                             trusted: member_trusted,
@@ -316,6 +341,11 @@ impl crate::Host {
                 }
             }
             if previous == trusted {
+                // Reconfigure running LSP servers when an attached member or external content
+                // root's trust may have flipped so servers switch between project and bundled SDKs.
+                if member_trust_changed || roots.iter().any(|r| r != &project.root) {
+                    project.lsp.reconfigure().await;
+                }
                 continue;
             }
             // Maven reactor modules outside the project are content roots of a trusted project only.
@@ -433,6 +463,34 @@ impl TrustStore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reload_never_brings_back_the_decision_before_the_last_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = super::TrustStore::load(&tmp.path().join("config"), &tmp.path().join("data"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        store.reload().unwrap();
+                    }
+                });
+            }
+            let lost = (0..300)
+                .filter(|i| {
+                    let trusted = i % 2 == 0;
+                    store.decide(&project, trusted, false).unwrap();
+                    (0..20).any(|_| store.trusted(&project).unwrap() != trusted)
+                })
+                .count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            lost
+        });
+        assert_eq!(lost, 0, "decisions undone by a reload");
+    }
 
     #[test]
     fn remote_project_decisions_are_kept_on_this_machine() {

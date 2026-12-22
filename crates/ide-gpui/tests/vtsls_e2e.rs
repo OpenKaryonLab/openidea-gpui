@@ -578,7 +578,8 @@ fn type_hierarchy_lists_the_implementing_classes_and_the_supertypes(cx: &mut Tes
     let names: Vec<_> = supers.iter().map(|i| (i.name.as_str(), i.kind)).collect();
     assert_eq!(names, [("Base", ide_core::SymbolKind::Class), ("Shape", ide_core::SymbolKind::Interface)]);
     let shape_item = &supers[1];
-    let (_, _, area) = ide_gpui::hints::method_in(shape_item, "area").expect("area() in Shape's body");
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    let (_, _, area) = ide_gpui::hints::method_in(&host, shape_item, "area").expect("area() in Shape's body");
     assert_eq!(area, ide_core::Pos::new(1, 2));
 }
 

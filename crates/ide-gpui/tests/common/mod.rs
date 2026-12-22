@@ -25,7 +25,12 @@ impl Rig {
     pub fn until(&mut self, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
         let end = Instant::now() + Duration::from_secs(120);
         while !done(&mut self.cx) {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
+            if Instant::now() >= end {
+                let log = self.ws.read_with(&self.cx, |w, cx| {
+                    w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>()
+                });
+                panic!("timed out waiting for {what}; the IDE said {log:?}");
+            }
             self.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -122,6 +127,7 @@ pub fn rig_opened(
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
     keep_git_line_endings();
+    ignore_users_git_config();
     stand_in_for_adb();
     cx.executor().allow_parking();
     // Not under a `.tmpXYZ` folder: yaml-language-server's file globs skip dot segments.
@@ -168,6 +174,7 @@ pub fn rig_opened(
         })
         .unwrap()
     });
+    dismiss_slow_sync(&ws, cx);
     let mut rig = Rig { dir, ws, cx: VisualTestContext::from_window(handle, cx) };
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
@@ -186,7 +193,10 @@ fn stand_in_for_adb() {
         }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb");
         let hash = fnv(&std::fs::read(&source).unwrap());
+        // Cargo makes the folder when it builds the tests; a CI job that runs downloaded test binaries has none.
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        // Cargo makes it when it builds; the binary may run on another machine (e2e.yml).
+        std::fs::create_dir_all(root).unwrap();
         let dir = root.join(format!("no-adb-{hash:016x}"));
         if !dir.is_dir() {
             let build = tempfile::Builder::new().prefix("no-adb-build-").tempdir_in(root).unwrap().keep();
@@ -205,13 +215,48 @@ fn stand_in_for_adb() {
     });
 }
 
+/// The other tests can use up the machine's inotify instances. The balloon that says so covers part of the window,
+/// and with the clock standing still it would stay: it goes as soon as it shows and keeps its log entry.
+fn dismiss_slow_sync(ws: &Entity<Workspace>, cx: &mut TestAppContext) {
+    let overlay = ws.read_with(cx, |w, _| w.overlay().clone());
+    cx.update(|cx| {
+        cx.observe(&overlay, |overlay, cx| {
+            let slow =
+                |text: &str| text.starts_with("External file changes sync may be slow") && text.contains("inotify");
+            overlay.update(cx, |o, cx| {
+                let ids: Vec<_> = o.balloons().iter().filter(|b| slow(&b.text)).map(|b| b.id).collect();
+                ids.into_iter().for_each(|id| o.dismiss_balloon(id, cx));
+            });
+        })
+        .detach();
+    });
+}
+
 /// Runs git in `dir`, as a user would in a terminal next to the IDE, and returns its output; panics if it fails.
-///
+pub fn git_cli(dir: &Path, args: &[&str]) -> String {
+    git_cli_env(dir, args, &[])
+}
+
+/// `git_cli` with `env` set for the command.
+pub fn git_cli_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = git_output(dir, args, env);
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Runs a merge, rebase or the like that has to stop at conflicts.
+pub fn git_conflict(dir: &Path, args: &[&str]) {
+    let out = git_output(dir, args, &[]);
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && said.contains("CONFLICT"), "git {args:?} did not stop at a conflict: {said}");
+}
+
 /// The IDE writes the stat data its status refreshed back to the index, as `git status` does, and holds
 /// `index.lock` meanwhile. git refuses to start then; the commands run here take the lock before they change
 /// anything, so the command runs again once the lock is gone. The IDE holds it for moments: a lock held longer
-/// than the IDE's own index writes wait for it (2 s) fails the test, and a wait is reported with its length.
-pub fn git_cli(dir: &Path, args: &[&str]) -> String {
+/// than the IDE's own index writes wait for it (2 s) is an error like any other, and a wait is reported with its
+/// length.
+fn git_output(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let (start, mut retried) = (Instant::now(), false);
     loop {
         let out = std::process::Command::new("git")
@@ -220,6 +265,7 @@ pub fn git_cli(dir: &Path, args: &[&str]) -> String {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("LC_ALL", "C")
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -228,11 +274,10 @@ pub fn git_cli(dir: &Path, args: &[&str]) -> String {
         });
         let waited = start.elapsed();
         if out.status.success() || !locked || waited >= Duration::from_secs(2) {
-            assert!(out.status.success(), "git {args:?} after waiting {waited:?} for the index lock: {stderr}");
             if retried {
                 eprintln!("git {args:?} waited {waited:?} for the index lock");
             }
-            return String::from_utf8_lossy(&out.stdout).into_owned();
+            return out;
         }
         retried = true;
         std::thread::sleep(Duration::from_millis(20));
@@ -244,6 +289,21 @@ pub fn git_cli(dir: &Path, args: &[&str]) -> String {
 pub fn keep_git_line_endings() {
     #[cfg(windows)]
     add_git_config("core.autocrlf", "false");
+}
+
+/// The git of the tests and the backend reads no user's `~/.gitconfig`: signing turned on there needs a key, and
+/// changes what the signing settings show. A `GIT_CONFIG_GLOBAL` given to the test run is kept.
+pub fn ignore_users_git_config() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("GIT_CONFIG_GLOBAL").is_none() {
+                // SAFETY: set once, before this process starts its first git.
+                unsafe { std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null") };
+            }
+        });
+    }
 }
 
 /// Adds `key = value` to the configuration of every git this process starts (`GIT_CONFIG_COUNT` and its pairs),
@@ -334,6 +394,7 @@ fn launcher() -> &'static Path {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/launcher.rs");
         let hash = fnv(&std::fs::read(&source).unwrap());
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(dir).unwrap();
         let exe = dir.join(format!("launcher-{hash:016x}{}", std::env::consts::EXE_SUFFIX));
         if !exe.is_file() {
             let build = tempfile::Builder::new().prefix("launcher-").tempdir_in(dir).unwrap();

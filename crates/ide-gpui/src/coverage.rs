@@ -53,9 +53,12 @@ fn program_name(command: &str) -> String {
 }
 
 /// Whether a coverage runner is known for `config` (cheap; the host decides for real): cargo test / run / nextest,
-/// go test, Maven / Gradle tests, package.json test scripts, Node.js programs, Python and Ruby.
+/// go test, dotnet test, Maven / Gradle tests, package.json test scripts, Node.js programs, Python and Ruby.
 pub fn supports(config: &RunConfig) -> bool {
     if config.kind == "xcode-test" {
+        return true;
+    }
+    if ide_coverage::is_php_test(config) {
         return true;
     }
     let args = &config.args;
@@ -75,6 +78,7 @@ pub fn supports(config: &RunConfig) -> bool {
             args.iter().find(|a| !a.starts_with('+')).is_some_and(|s| matches!(s.as_str(), "test" | "run" | "nextest"))
         }
         "go" => args.first().is_some_and(|a| a == "test"),
+        "dotnet" => config.kind == "dotnet-test" || args.first().is_some_and(|a| a == "test"),
         "mvn" | "mvnw" | "gradle" | "gradlew" => jvm_tests(),
         "npm" | "pnpm" | "yarn" | "bun" | "bundle" | "rake" | "rails" => config.is_test,
         "node" | "npx" | "tsx" | "ts-node" | "ruby" | "rspec" | "jest" | "vitest" | "bunx" => true,
@@ -376,7 +380,7 @@ impl CoveragePanel {
     }
 
     fn root(&self) -> PathBuf {
-        self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default()
+        self.backend.host.project_root(&self.backend.window).unwrap_or_default()
     }
 
     /// The shown suite's tree, sorted.
@@ -1127,6 +1131,12 @@ mod tests {
         assert!(supports(&config("python3.12", &["main.py"])));
         assert!(supports(&config("mvnw.cmd", &["verify"])));
         assert!(!supports(&config("make", &["all"])));
+        assert!(supports(&config("dotnet", &["test", "a.csproj"])));
+        assert!(!supports(&config("dotnet", &["run"])));
+        let phpunit = |command: &str, args: &[&str]| RunConfig { kind: "phpunit".into(), ..config(command, args) };
+        assert!(supports(&phpunit("vendor/bin/pest", &[])));
+        assert!(supports(&phpunit("php", &["vendor/bin/phpunit", "tests/ATest.php"])));
+        assert!(!supports(&phpunit("composer", &["test"])));
     }
 
     #[test]

@@ -1,10 +1,13 @@
 //! Applying the selected interpreters / toolchains (`languages.*` settings) to
 //! language servers, run configurations and terminals.
 
+mod terminal;
+pub use terminal::apply_terminal_sdks;
+
 use crate::discover::{project_venv_python, workspace_tsdk};
 use crate::exec::{path_with, search_path, which};
 use crate::npm::{has_ts_api, native_typescript, own_typescript};
-use crate::{angular, astro, godot, pinned, vue};
+use crate::{angular, astro, godot, pinned, svelte, vue};
 use crate::{bin_dir, exe, venv_of};
 use ide_core::settings::{InspectionLevel, InspectionSettings, LanguageServerSettings, Settings, TsServerLog};
 use ide_core::version_managers::Tool;
@@ -88,7 +91,7 @@ pub fn absolute_setting_path(s: &str) -> Option<PathBuf> {
 }
 
 /// Why a folder added to an interpreter's paths stays off the import path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub enum UserPathProblem {
     /// Not an existing folder.
@@ -294,6 +297,17 @@ pub fn jdtls_jdk(root: &Path, s: &Settings) -> Result<Option<crate::java::Jdk>, 
     }
 }
 
+/// JDKs to try for a custom JDBC driver process, best first: the project JDK, the one the
+/// Java language server runs on, then every discovered one. The caller applies its minimum.
+pub fn jdbc_jdks(root: &Path, s: &Settings, data_dir: &Path) -> Vec<crate::java::Jdk> {
+    let found = crate::java::jdtls_jdks(crate::java::JDTLS_MIN_JAVA, data_dir);
+    let server = jdtls_jdk(root, s)
+        .ok()
+        .flatten()
+        .or_else(|| crate::java::jdtls_runtime(&found, crate::java::JDTLS_MIN_JAVA).cloned());
+    project_jdk(root, s).into_iter().chain(server).chain(found.iter().cloned()).collect()
+}
+
 /// Why the configured JDK path `p` is not used: gone (e.g. a version manager removed
 /// it on upgrade) or not a JDK.
 fn not_a_jdk(p: &Path) -> String {
@@ -339,18 +353,23 @@ pub fn maven_command(root: &Path, s: &Settings) -> Option<PathBuf> {
             None => tracing::warn!("Maven daemon is enabled but mvnd was not found; building with mvn"),
         }
     }
-    let name = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
     let Some(p) = setting_path(root, &s.languages.java.maven.home) else {
         if root.join("mvnw").is_file() || root.join("mvnw.cmd").is_file() {
             return None;
         }
         let (dir, _) = pinned::pinned_install(root, Tool::Maven)?;
         let homes = std::iter::once(dir.clone()).chain(std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()));
-        return homes.map(|h| h.join("bin").join(name)).find(|c| c.is_file());
+        return homes.map(|h| h.join("bin").join(MVN)).find(|c| c.is_file());
     };
-    let found = [p.clone(), p.join("bin").join(name), p.join(name)].into_iter().find(|c| c.is_file());
+    configured_maven(p)
+}
+
+const MVN: &str = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+
+fn configured_maven(p: PathBuf) -> Option<PathBuf> {
+    let found = [p.clone(), p.join("bin").join(MVN), p.join(MVN)].into_iter().find(|c| c.is_file());
     if found.is_none() {
-        tracing::warn!("Maven home {} has no {name}", p.display());
+        tracing::warn!("Maven home {} has no {MVN}", p.display());
     }
     found
 }
@@ -1077,13 +1096,101 @@ pub fn maven_global_settings(root: &Path, s: &Settings) -> Option<PathBuf> {
     file.is_file().then_some(file)
 }
 
-/// TypeScript `lib` directory for the selected version; `None` = the server's bundled one.
+/// Trust policy for loading repository-supplied TypeScript (`node_modules/typescript`)
+/// when configuring language servers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceTrust<'a> {
+    /// Untrusted: never load repository-supplied TypeScript or project server binaries.
+    Untrusted,
+    /// Trusted project rooted at the `root` argument passed to [`configure_server_with_trust`].
+    Trusted,
+    /// Trusted external directory whose workspace TypeScript lookup is bounded by `Path`
+    /// instead of falling back to the window project's `node_modules`.
+    TrustedExternal(&'a Path),
+}
+
+impl<'a> WorkspaceTrust<'a> {
+    fn is_trusted(self) -> bool {
+        !matches!(self, Self::Untrusted)
+    }
+
+    fn ts_root(self, default_root: &'a Path) -> &'a Path {
+        match self {
+            Self::TrustedExternal(ext) => ext,
+            Self::Trusted | Self::Untrusted => default_root,
+        }
+    }
+}
+
+enum WorkspaceTs {
+    TsServer(PathBuf),
+    Native(PathBuf),
+}
+
+/// Walks `server_root` upward up to `boundary` (inclusive), handling symlinked paths on macOS.
+pub(crate) fn walk_up_to<T>(
+    boundary: &Path,
+    server_root: &Path,
+    mut probe: impl FnMut(&Path) -> Option<T>,
+) -> Option<T> {
+    if server_root.starts_with(boundary) {
+        return server_root.ancestors().take_while(|dir| dir.starts_with(boundary)).find_map(probe);
+    }
+    if let (Ok(canon_boundary), Ok(canon_server)) = (dunce::canonicalize(boundary), dunce::canonicalize(server_root))
+        && canon_server.starts_with(&canon_boundary)
+    {
+        return canon_server.ancestors().take_while(|dir| dir.starts_with(&canon_boundary)).find_map(probe);
+    }
+    probe(server_root).or_else(|| probe(boundary))
+}
+
+/// Nearest usable `node_modules/typescript` walking from `server_root` up to `boundary`.
+/// Stops at the first directory with either `lib/tsserver.js` or a native TypeScript 7 binary
+/// so a sub-package's local TypeScript wins over a different major version hoisted at the root.
+fn nearest_workspace_ts(boundary: &Path, server_root: &Path) -> Option<WorkspaceTs> {
+    walk_up_to(boundary, server_root, |dir| {
+        if let Some(lib) = workspace_tsdk(dir) {
+            return Some(WorkspaceTs::TsServer(lib));
+        }
+        native_typescript(&dir.join("node_modules/typescript")).map(WorkspaceTs::Native)
+    })
+}
+
+/// Nearest `node_modules/typescript/lib` (with `tsserver.js`) walking from `server_root` up to `boundary`.
+pub(crate) fn workspace_tsdk_in(boundary: &Path, server_root: &Path) -> Option<PathBuf> {
+    walk_up_to(boundary, server_root, workspace_tsdk)
+}
+
+/// TypeScript `lib` directory for the selected version in a trusted project;
+/// `None` = the server's bundled one.
 pub fn tsdk(root: &Path, s: &Settings) -> Option<PathBuf> {
+    tsdk_with_trust(root, s, true)
+}
+
+/// Like [`tsdk`], returning `None` (bundled) when the project is not trusted so untrusted
+/// projects never load repository-supplied TypeScript code.
+pub fn tsdk_with_trust(root: &Path, s: &Settings, trusted: bool) -> Option<PathBuf> {
+    tsdk_in(root, root, root, s, trusted)
+}
+
+pub(crate) fn tsdk_in(
+    settings_root: &Path,
+    ts_root: &Path,
+    server_root: &Path,
+    s: &Settings,
+    trusted: bool,
+) -> Option<PathBuf> {
+    if !trusted {
+        return None;
+    }
     match s.languages.typescript.version.trim() {
-        "" | "bundled" => None,
-        "workspace" => workspace_tsdk(root),
+        "bundled" => None,
+        "" | "auto" | "workspace" => match nearest_workspace_ts(ts_root, server_root) {
+            Some(WorkspaceTs::TsServer(lib)) => Some(lib),
+            Some(WorkspaceTs::Native(_)) | None => None,
+        },
         custom => {
-            let p = setting_path(root, custom)?;
+            let p = setting_path(settings_root, custom)?;
             Some(if p.extension().is_some_and(|e| e == "js") { p.parent()?.to_path_buf() } else { p })
         }
     }
@@ -1092,10 +1199,31 @@ pub fn tsdk(root: &Path, s: &Settings) -> Option<PathBuf> {
 /// TypeScript 7's native executable when the selected TypeScript is one (see
 /// [`native_typescript`]); `None` for the bundled one and TypeScript 6 and older.
 pub fn native_tsdk(root: &Path, s: &Settings) -> Option<PathBuf> {
+    native_tsdk_with_trust(root, s, true)
+}
+
+/// Like [`native_tsdk`], returning `None` when the project is not trusted.
+pub fn native_tsdk_with_trust(root: &Path, s: &Settings, trusted: bool) -> Option<PathBuf> {
+    native_tsdk_in(root, root, root, s, trusted)
+}
+
+pub(crate) fn native_tsdk_in(
+    settings_root: &Path,
+    ts_root: &Path,
+    server_root: &Path,
+    s: &Settings,
+    trusted: bool,
+) -> Option<PathBuf> {
+    if !trusted {
+        return None;
+    }
     match s.languages.typescript.version.trim() {
-        "" | "bundled" => None,
-        "workspace" => native_typescript(&root.join("node_modules/typescript")),
-        custom => native_typescript(&setting_path(root, custom)?),
+        "bundled" => None,
+        "" | "auto" | "workspace" => match nearest_workspace_ts(ts_root, server_root) {
+            Some(WorkspaceTs::Native(bin)) => Some(bin),
+            Some(WorkspaceTs::TsServer(_)) | None => None,
+        },
+        custom => native_typescript(&setting_path(settings_root, custom)?),
     }
 }
 
@@ -1437,6 +1565,18 @@ fn environment_of(python: &Path) -> Option<PathBuf> {
 }
 
 pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root: &Path, s: &Settings) {
+    configure_server_with_trust(cfg, root, server_root, s, WorkspaceTrust::Trusted);
+}
+
+pub fn configure_server_with_trust(
+    cfg: &mut LanguageServerConfig,
+    root: &Path,
+    server_root: &Path,
+    s: &Settings,
+    trust: WorkspaceTrust<'_>,
+) {
+    let trusted = trust.is_trusted();
+    let ts_root = trust.ts_root(root);
     let mut path_dirs: Vec<PathBuf> = Vec::new();
     if let Some(custom) = tool_command(root, s, &cfg.command) {
         // An executable chosen from a Node.js installation (`~/.nvm/versions/node/v26/bin/tsc`,
@@ -1646,6 +1786,17 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         }
     }
 
+    // `gleam lsp` runs on the Gleam the project pins for mise / asdf, as `gleam` in the
+    // project's terminal does; an explicit executable still wins. A `path:` pin can name any
+    // folder, so an untrusted project keeps the `gleam` on `PATH`.
+    if name == "gleam"
+        && trusted
+        && let Some(dir) =
+            pinned::pinned_install(server_root, Tool::Gleam).and_then(|(dir, _)| pinned::gleam_dir_in_install(&dir))
+    {
+        path_dirs.push(dir);
+    }
+
     if name == "jdtls" {
         // The jdtls launcher forwards `--jvm-arg=` values to the JVM it starts.
         let args = s.languages.java.jdtls_vm_args.split_whitespace().map(|a| format!("--jvm-arg={a}"));
@@ -1702,7 +1853,7 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         }
     }
 
-    if let Some(lib) = tsdk(server_root, s).or_else(|| tsdk(root, s)) {
+    if let Some(lib) = tsdk_in(root, ts_root, server_root, s, trusted) {
         let lib_s = lib.to_string_lossy().into_owned();
         match name {
             // vtsls runs the bundled TypeScript unless it is told to take the one `typescript.tsdk` names.
@@ -1722,10 +1873,11 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
     // TypeScript 7 serves LSP itself: it replaces the tsserver-based server, whose plugin
     // host goes away with it. The Vue language server's `@vue/typescript-plugin` loads into
     // that host, so a Vue project that has the server keeps the vtsls route and its `.vue`
-    // support; elsewhere the native server still wins.
+    // support; elsewhere the native server still wins. Svelte's `typescript-svelte-plugin`
+    // doesn't: `.svelte` files work without it, so the TypeScript 7 the user chose stays.
     if matches!(name, "vtsls" | "typescript-language-server")
-        && !(name == "vtsls" && vue_pkg.is_some() && (vue::vue_project(server_root) || vue::vue_project(root)))
-        && let Some(native) = native_tsdk(server_root, s).or_else(|| native_tsdk(root, s))
+        && !(name == "vtsls" && vue_pkg.is_some() && (vue::vue_project(server_root) || vue::vue_project(ts_root)))
+        && let Some(native) = native_tsdk_in(root, ts_root, server_root, s, trusted)
     {
         cfg.command = native.to_string_lossy().into_owned();
         cfg.args = vec!["--lsp".into(), "--stdio".into()];
@@ -1751,6 +1903,20 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
             cfg,
             json!({ "typescript": { "tsserver": { "useSyntaxServer": "never", "maxTsServerMemory": 8192 } } }),
         );
+    }
+    // Walks the project, so only for vtsls.
+    let svelte_plugin = if name == "vtsls" {
+        let command = s.tool_path(svelte::COMMAND).and_then(|p| setting_path(root, p));
+        let command = command.as_deref().map_or(svelte::COMMAND.into(), Path::to_string_lossy);
+        svelte::plugin_location(&command, &search_path()).filter(|_| svelte::used(server_root, ts_root))
+    } else {
+        None
+    };
+    if let Some(location) = svelte_plugin {
+        push_global_plugin(cfg, svelte::tsserver_plugin(&location));
+        cfg.tsserver_project_extras.extensions.push(svelte::EXTENSION.into());
+    }
+    if name == "vtsls" {
         // A configured project resolves its own types; the typings installer only
         // serves inferred projects and keeps scanning npm in the background.
         if server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file()) {
@@ -1773,14 +1939,18 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         && cfg.tsserver_project
         && !server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file())
     {
-        let node = node_dir(root, s).map(|d| d.join(exe("node"))).filter(|p| p.is_file()).or_else(|| which("node"));
-        let mut paths = vue::cli_paths(server_root, node.as_deref());
+        let mut paths = if trusted {
+            let node = node_dir(root, s).map(|d| d.join(exe("node"))).filter(|p| p.is_file()).or_else(|| which("node"));
+            vue::cli_paths(server_root, node.as_deref())
+        } else {
+            Default::default()
+        };
         // The project's own Vite / Rollup / esbuild aliases replace the Vue template's `@`.
         paths.extend(crate::path_aliases::paths(server_root));
         cfg.tsserver_project_extras.paths = paths;
     }
     if name == vue::SERVER {
-        configure_vue_typescript(cfg, root, server_root, s);
+        configure_vue_typescript(cfg, root, ts_root, server_root, s, trusted);
     }
 
     // Intelephense reads it as `intelephense.environment.phpVersion` (`workspace/configuration`).
@@ -1797,6 +1967,10 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         if !include_paths.is_empty() {
             merge_init_options(cfg, json!({ "environment": { "includePaths": include_paths } }));
         }
+    }
+
+    if name == "phoxite" {
+        crate::php::configure_phoxite(cfg, root, s);
     }
 
     // Node-based servers (`#!/usr/bin/env node`) run on the selected Node.js.
@@ -1822,21 +1996,22 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
 
     // Last: it finds the server on the `PATH` set above.
     if name == angular::SERVER {
-        configure_angular(cfg, root, server_root, s);
+        configure_angular(cfg, root, ts_root, server_root, s, trusted);
     }
     if name == astro::SERVER {
-        astro::configure(cfg, root, server_root, s);
+        astro::configure(cfg, root, ts_root, server_root, s, trusted);
     }
     // Biome lints with the project's own version (its configuration follows that version's
     // schema); an explicit executable setting still wins.
-    if name == "biome"
+    if trusted
+        && name == "biome"
         && cfg.command == "biome"
-        && let Some(bin) = crate::npm::project_bin("biome", root, server_root)
+        && let Some(bin) = crate::npm::project_bin("biome", ts_root, server_root)
     {
         cfg.command = bin.to_string_lossy().into_owned();
     }
     if name == crate::mdx::SERVER {
-        crate::mdx::configure(cfg, root, server_root, s);
+        crate::mdx::configure(cfg, root, ts_root, server_root, s, trusted);
     }
     if name == crate::arduino::SERVER {
         crate::arduino::configure(cfg, root, server_root, s);
@@ -2058,6 +2233,9 @@ fn custom_server(name: &str, ls: &LanguageServerSettings) -> LanguageServerConfi
         fallback: false,
         replaces: Vec::new(),
         dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -2103,11 +2281,11 @@ pub fn server_protocol_overrides(cfg: &mut LanguageServerConfig, s: &Settings) {
         cfg.code_action_kinds = kinds.clone();
     }
     if let Some(options) = &ls.initialization_options {
-        let astro_tsdk = (cfg.name == astro::SERVER)
+        let resolved_tsdk = matches!(cfg.name.as_str(), astro::SERVER | crate::mdx::SERVER)
             .then(|| cfg.initialization_options.as_ref()?.get("typescript")?.get("tsdk")?.as_str().map(str::to_owned))
             .flatten();
         merge_init_options(cfg, options.clone());
-        if let Some(tsdk) = astro_tsdk {
+        if let Some(tsdk) = resolved_tsdk {
             merge_init_options(cfg, json!({ "typescript": { "tsdk": tsdk } }));
         }
     }
@@ -2121,11 +2299,18 @@ pub fn server_protocol_overrides(cfg: &mut LanguageServerConfig, s: &Settings) {
 /// vue-language-server loads TypeScript as a library (`--tsdk`, else its own
 /// `require('typescript')`): the selected version, else its own, else the
 /// project's — whichever still has the language-service API.
-fn configure_vue_typescript(cfg: &mut LanguageServerConfig, root: &Path, server_root: &Path, s: &Settings) {
-    let selected = tsdk(server_root, s).or_else(|| tsdk(root, s)).filter(|l| has_ts_api(l));
+fn configure_vue_typescript(
+    cfg: &mut LanguageServerConfig,
+    root: &Path,
+    ts_root: &Path,
+    server_root: &Path,
+    s: &Settings,
+    trusted: bool,
+) {
+    let selected = tsdk_in(root, ts_root, server_root, s, trusted).filter(|l| has_ts_api(l));
     let package = vue::server_package(&cfg.command, &search_path());
     let own = package.as_deref().and_then(own_typescript);
-    let workspace = || workspace_tsdk(server_root).or_else(|| workspace_tsdk(root)).filter(|l| has_ts_api(l));
+    let workspace = || trusted.then(|| workspace_tsdk_in(ts_root, server_root)).flatten().filter(|l| has_ts_api(l));
     let lib = match selected {
         Some(lib) => Some(lib),
         None if own.is_some() => None,
@@ -2142,7 +2327,14 @@ fn configure_vue_typescript(cfg: &mut LanguageServerConfig, root: &Path, server_
 /// locations: its own package (it depends on both), then the project. A selected
 /// TypeScript version goes first (`--tsdk`); the project's Angular version decides
 /// the template syntax. Without its package the server can't start.
-fn configure_angular(cfg: &mut LanguageServerConfig, root: &Path, server_root: &Path, s: &Settings) {
+fn configure_angular(
+    cfg: &mut LanguageServerConfig,
+    root: &Path,
+    ts_root: &Path,
+    server_root: &Path,
+    s: &Settings,
+    trusted: bool,
+) {
     // Found as the launcher finds it; missing, it asks to be installed.
     let path = cfg.env.get("PATH").map_or_else(search_path, OsString::from);
     let Some(bin) = ide_core::tool_path::find_command(&cfg.command, &path, server_root) else { return };
@@ -2159,9 +2351,9 @@ fn configure_angular(cfg: &mut LanguageServerConfig, root: &Path, server_root: &
     // Launch the server whose package is probed, not another one on the path.
     cfg.command = bin.to_string_lossy().into_owned();
     let project = server_root.to_string_lossy();
-    let probes = if project.contains(',') { package } else { format!("{package},{project}") };
+    let probes = if !trusted || project.contains(',') { package } else { format!("{package},{project}") };
     cfg.args.extend(["--ngProbeLocations".into(), probes.clone(), "--tsProbeLocations".into(), probes]);
-    if let Some(lib) = tsdk(server_root, s).or_else(|| tsdk(root, s)) {
+    if let Some(lib) = tsdk_in(root, ts_root, server_root, s, trusted) {
         cfg.args.extend(["--tsdk".into(), lib.to_string_lossy().into_owned()]);
     }
     // The project root is an ancestor of the server's.
@@ -2448,7 +2640,7 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
             }
             "php" | "phpunit" | "composer" => {
                 if let Some(php) = &php {
-                    if c.kind == "php" && c.detected && c.command == "php" {
+                    if (c.kind == "php" && c.detected || c.kind == "phpunit") && c.command == "php" {
                         c.command = php.to_string_lossy().into_owned();
                     }
                     path_dirs.extend(php.parent().map(Path::to_path_buf));
@@ -3191,6 +3383,26 @@ mod maven_linkage_tests {
             .insert(vue::SERVER.into(), ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() });
         // A Vue project whose TypeScript is 7: the native executable would take over.
         std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3.0.0"}}"#).unwrap();
+        let native = workspace_typescript_7(root, &mut s);
+
+        // vtsls hosts the Vue plugin's tsserver; the native server cannot, so it loses.
+        let mut cfg = crate::tests::server("vtsls");
+        configure_server(&mut cfg, root, root, &s);
+        assert_eq!(cfg.command, "vtsls");
+        assert_eq!(
+            serde_json::to_value(cfg.initialization_options).unwrap().pointer("/vtsls/tsserver/globalPlugins/0/name"),
+            Some(&json!("@vue/typescript-plugin"))
+        );
+        assert_eq!(cfg.tsserver_project_extras.extensions, [vue::EXTENSION.to_string()]);
+
+        // typescript-language-server gets no plugin route: the native server still applies.
+        let mut cfg = crate::tests::server("typescript-language-server");
+        configure_server(&mut cfg, root, root, &s);
+        assert_eq!(Path::new(&cfg.command), native);
+    }
+
+    /// TypeScript 7 installed in `root`'s `node_modules` and selected; its native executable.
+    fn workspace_typescript_7(root: &Path, s: &mut Settings) -> PathBuf {
         let modules = root.join("node_modules");
         let os = match std::env::consts::OS {
             "macos" => "darwin",
@@ -3208,21 +3420,112 @@ mod maven_linkage_tests {
         std::fs::create_dir_all(native.parent().unwrap()).unwrap();
         std::fs::write(&native, "").unwrap();
         s.languages.typescript.version = "workspace".into();
+        native
+    }
 
-        // vtsls hosts the Vue plugin's tsserver; the native server cannot, so it loses.
-        let mut cfg = crate::tests::server("vtsls");
-        configure_server(&mut cfg, root, root, &s);
-        assert_eq!(cfg.command, "vtsls");
-        assert_eq!(
-            serde_json::to_value(cfg.initialization_options).unwrap().pointer("/vtsls/tsserver/globalPlugins/0/name"),
-            Some(&json!("@vue/typescript-plugin"))
+    /// The Svelte server tool under `root/tools`, with `typescript-svelte-plugin` when `plugin`.
+    fn svelte_tool(root: &Path, plugin: bool) -> Settings {
+        let bin = root.join("tools/node_modules/.bin/svelteserver");
+        for file in [&bin, &root.join("tools/node_modules/svelte-language-server/package.json")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+        if plugin {
+            let manifest = root.join("tools/node_modules").join(svelte::PLUGIN).join("package.json");
+            std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            std::fs::write(manifest, "{}").unwrap();
+        }
+        let mut s = Settings::default();
+        s.tools.insert(
+            svelte::COMMAND.into(),
+            ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() },
         );
-        assert_eq!(cfg.tsserver_project_extras.extensions, [vue::EXTENSION.to_string()]);
+        s
+    }
 
-        // typescript-language-server gets no plugin route: the native server still applies.
-        let mut cfg = crate::tests::server("typescript-language-server");
+    fn global_plugins(cfg: &LanguageServerConfig) -> Option<Value> {
+        serde_json::to_value(&cfg.initialization_options).unwrap().pointer("/vtsls/tsserver/globalPlugins").cloned()
+    }
+
+    #[test]
+    fn typescript_7_wins_over_the_svelte_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut s = svelte_tool(root, true);
+        std::fs::write(root.join("package.json"), r#"{"devDependencies":{"svelte":"^5.0.0"}}"#).unwrap();
+        let native = workspace_typescript_7(root, &mut s);
+
+        // The TypeScript 7 the user chose serves the project; it has no plugin host, and
+        // `.svelte` files keep the Svelte language server.
+        for name in ["vtsls", "typescript-language-server"] {
+            let mut cfg = crate::tests::server(name);
+            configure_server(&mut cfg, root, root, &s);
+            assert_eq!(Path::new(&cfg.command), native, "{name}");
+            assert_eq!(global_plugins(&cfg), None, "{name}");
+            assert!(cfg.tsserver_project_extras.extensions.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_svelte_plugin_loads_in_svelte_projects_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let s = svelte_tool(root, true);
+        let vtsls = || {
+            let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
+            configure_server(&mut cfg, root, root, &s);
+            cfg
+        };
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"react":"^19.0.0"}}"#).unwrap();
+        let cfg = vtsls();
+        assert_eq!(global_plugins(&cfg), None);
+        assert!(cfg.tsserver_project_extras.extensions.is_empty());
+
+        std::fs::write(root.join("package.json"), r#"{"devDependencies":{"@sveltejs/kit":"^2.0.0"}}"#).unwrap();
+        let cfg = vtsls();
+        let plugins = global_plugins(&cfg).unwrap();
+        assert_eq!(plugins.as_array().unwrap().len(), 1);
+        assert_eq!(plugins[0]["name"], svelte::PLUGIN);
+        assert_eq!(plugins[0]["location"], root.join("tools").to_string_lossy().as_ref());
+        assert_eq!(plugins[0]["enableForWorkspaceTypeScriptVersions"], true);
+        assert_eq!(cfg.tsserver_project_extras.extensions, [svelte::EXTENSION.to_string()]);
+        // Unlike Vue's hybrid mode, the syntax server and the heap stay as they are.
+        let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+        assert!(options.pointer("/typescript/tsserver/useSyntaxServer").is_none());
+        assert!(options.pointer("/typescript/tsserver/maxTsServerMemory").is_none());
+
+        // Other servers of the language get nothing.
+        let mut other = crate::tests::server("typescript-language-server");
+        configure_server(&mut other, root, root, &s);
+        assert_eq!(global_plugins(&other), None);
+
+        // An existing install of the server without the plugin: no plugin, no error.
+        let s = svelte_tool(&root.join("old"), false);
+        let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
         configure_server(&mut cfg, root, root, &s);
-        assert_eq!(Path::new(&cfg.command), native);
+        assert_eq!(global_plugins(&cfg), None);
+        assert!(cfg.launch_error.is_none());
+    }
+
+    #[test]
+    fn a_project_using_vue_and_svelte_gets_both_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut s = svelte_tool(root, true);
+        let bin = root.join("tools/node_modules/.bin/vue-language-server");
+        let pkg = root.join("tools/node_modules/@vue/language-server/package.json");
+        std::fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(&pkg, "{}").unwrap();
+        s.tools
+            .insert(vue::SERVER.into(), ide_core::settings::ToolSettings { path: bin.to_string_lossy().into_owned() });
+        std::fs::write(root.join("package.json"), r#"{"dependencies":{"vue":"^3.5.0","svelte":"^5.0.0"}}"#).unwrap();
+        let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
+        configure_server(&mut cfg, root, root, &s);
+        let plugins = global_plugins(&cfg).unwrap();
+        let names: Vec<_> = plugins.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, [vue::PLUGIN, svelte::PLUGIN]);
+        assert_eq!(cfg.tsserver_project_extras.extensions, [vue::EXTENSION, svelte::EXTENSION]);
     }
 
     #[test]
@@ -3382,6 +3685,29 @@ mod maven_linkage_tests {
         std::fs::write(dir.join("gradle/wrapper/gradle-wrapper.jar"), "").unwrap();
         let url = format!("distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip\n");
         std::fs::write(dir.join("gradle/wrapper/gradle-wrapper.properties"), url).unwrap();
+    }
+
+    #[test]
+    fn jdbc_drivers_try_the_project_jdk_then_the_server_jdk_then_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let home = |name: &str, major: u32| {
+            let home = root.join(name);
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            std::fs::write(home.join("bin").join(crate::exe("javac")), "").unwrap();
+            crate::java::write_test_java(&home);
+            std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{major}\"\nMODULES=\"java.base java.compiler jdk.compiler jdk.jdi jdk.unsupported\"\n")).unwrap();
+            home.to_string_lossy().into_owned()
+        };
+        let mut settings = Settings::default();
+        settings.languages.java.jdk = home("project", 11);
+        settings.languages.java.jdtls_jdk = home("server", 25);
+        let jdks = jdbc_jdks(root, &settings, &root.join("data"));
+        let name = |i: usize| jdks[i].home.file_name().unwrap().to_string_lossy().into_owned();
+        // The project's 11 stays first in the list; the bridge's minimum of 17 passes over it.
+        assert_eq!((name(0), name(1)), ("project".into(), "server".into()));
+        assert!(jdks.len() >= 2 + crate::java::installed_jdks().len());
+        assert_eq!(crate::java::java_runtime(&jdks, 17), Some(&jdks[1]));
     }
 
     #[test]
