@@ -31,6 +31,7 @@ pub mod security;
 mod shell;
 pub mod skill_installer;
 pub mod skills;
+pub mod statusline;
 mod timeline;
 mod tool_diff;
 mod worktree;

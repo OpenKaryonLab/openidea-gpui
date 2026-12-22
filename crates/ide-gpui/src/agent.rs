@@ -26,6 +26,7 @@ pub mod strip;
 pub mod tab;
 mod tasklist;
 pub mod timeline;
+pub mod view;
 
 use crate::backend::{Backend, BackendEvent};
 use crate::theme::{self, metrics};
@@ -338,6 +339,12 @@ pub struct AgentPanel {
     pub strip: Vec<ide_agent::AgentChange>,
     pub strip_open: bool,
     strip_asked: u64,
+    /// The agent display settings in effect, and where their menu is open.
+    pub display: ide_core::settings::AgentSettings,
+    pub view_menu: Option<Point<Pixels>>,
+    /// Thoughts folded while they stream, when the setting keeps those open.
+    folded_live: HashSet<(String, usize)>,
+    statusline: view::Statusline,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -461,9 +468,13 @@ impl AgentPanel {
                 if let BackendEvent::Ide(ide_core::event::IdeEvent::AutomationsChanged) = event {
                     this.load_automations(cx);
                 }
+                if let BackendEvent::Ide(ide_core::event::IdeEvent::SettingsChanged { .. }) = event {
+                    this.load_display(cx);
+                }
             });
         let (links, mut clicked) = unbounded::<String>();
         let mut this = Self {
+            display: view::display(&backend),
             backend,
             tasks: Vec::new(),
             providers: Vec::new(),
@@ -528,6 +539,9 @@ impl AgentPanel {
             strip: Vec::new(),
             strip_open: false,
             strip_asked: 0,
+            view_menu: None,
+            folded_live: HashSet::new(),
+            statusline: view::Statusline::default(),
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -679,6 +693,7 @@ impl AgentPanel {
         self.expanded.clear();
         self.previews.clear();
         self.previews_open.clear();
+        self.folded_live.clear();
         self.files_seen.clear();
         self.marked_unread.clear();
         self.branches = None;
@@ -747,6 +762,8 @@ impl AgentPanel {
                     // A turn can create the files an earlier reply named: look for those again.
                     self.files_seen.retain(|_, file| *file);
                 }
+                let statusline = self.selected.as_deref() == Some(&task.id)
+                    && self.task(&task.id).is_some_and(|before| Self::statusline_due(before, &task));
                 let ended = was_busy && !busy(&task) && self.selected.as_deref() == Some(&task.id);
                 match self.tasks.iter_mut().find(|t| t.id == task.id) {
                     Some(have) => *have = task,
@@ -755,6 +772,9 @@ impl AgentPanel {
                 self.tasks.sort_by(|a, b| b.updated_ms.total_cmp(&a.updated_ms));
                 if ended {
                     self.load_strip(cx);
+                }
+                if statusline {
+                    self.refresh_statusline(cx);
                 }
             }
             AgentEvent::Removed { id } => {
@@ -894,6 +914,7 @@ impl AgentPanel {
             self.context = None;
             self.message_menu = None;
             self.file_menu = None;
+            self.view_menu = None;
             self.background_open = false;
             self.changes = None;
             self.recovery_menu = None;
@@ -921,6 +942,7 @@ impl AgentPanel {
             self.strip = Vec::new();
             self.strip_open = false;
             self.load_strip(cx);
+            self.refresh_statusline(cx);
         }
         self.rows.0 = None;
         self.update_counts(cx);
@@ -1747,6 +1769,9 @@ impl AgentPanel {
                     .into_any_element()
             }
             AgentEntry::Thought { text, .. } => {
+                let last = self.entries.get(task).is_some_and(|e| e.len() == index + 1);
+                let live = last && self.task(task).is_some_and(busy);
+                let expanded = self.thought_open(task, index, live);
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_owned();
                 let more = text.trim().lines().count() > 1;
                 let toggle = format!("agent-thought-{index}");
@@ -1770,7 +1795,7 @@ impl AgentPanel {
                                 .map(|d| if expanded { d.child(text.clone()) } else { d.truncate().child(first) }),
                         )
                         .when(more, |d| d.child(div().flex_none().child(if expanded { "Less" } else { "More" })))
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(index, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_thought(index, live, cx))),
                 )
                 .into_any_element()
             }
@@ -1787,6 +1812,7 @@ impl AgentPanel {
                     AgentToolStatus::Failed => ("\u{2715}", p.danger),
                 };
                 let took = started_ms.map(|s| timeline::elapsed(ended_ms.unwrap_or(now) - s));
+                let expanded = expanded != self.display.expand_tool_output;
                 let output = output.as_deref().filter(|o| !o.trim().is_empty()).map(|o| {
                     let cut = o.char_indices().nth(MAX_TOOL_OUTPUT).map_or(o.len(), |(i, _)| i);
                     (o[..cut].to_owned(), o.lines().count())
@@ -2122,6 +2148,7 @@ impl Render for AgentPanel {
                                     .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
                             )
                         })
+                        .child(self.view_button(cx))
                         .child(
                             Button::new("agent-changes-toggle")
                                 .debug_selector(|| "agent-changes-toggle".into())
@@ -2220,6 +2247,7 @@ impl Render for AgentPanel {
                     .children(self.find_bar(cx))
                     .children(self.message_menu(cx))
                     .children(self.file_menu(cx))
+                    .children(self.view_menu(cx))
                     .child(if loaded {
                         MessageScroller::new("agent-rows", self.scroller.clone(), move |i, _, cx| {
                             weak.update(cx, |this, cx| this.row(i, cx)).unwrap_or_else(|_| div().into_any_element())

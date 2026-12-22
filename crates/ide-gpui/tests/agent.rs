@@ -2798,3 +2798,40 @@ fn an_agents_notice_is_a_row(cx: &mut TestAppContext) {
     assert!(rig::shown(a.cx(), &format!("agent-notice-{row}")));
     assert!(a.replies().is_empty(), "{:?}", a.replies());
 }
+
+/// View Options turns the meters and Claude Code's status line on and off; the line shows under the composer.
+#[gpui_kit::test]
+fn view_options_turn_meters_and_the_status_line_on_and_off(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[(".claude/settings.local.json", settings)], false);
+    a.new_task("usage 50000 200000");
+    assert!(rig::shown(a.cx(), "agent-context"));
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-0");
+    a.wait("the setting", |p| !p.display.show_context_usage);
+    assert!(!rig::shown(a.cx(), "agent-context"), "the meter is off");
+
+    let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let call = a.update(|_, _, cx| {
+        backend.call_trusted(cx, |host, w| async move {
+            let agents = host.project(&w)?.agents.clone();
+            let prompt = ide_agent::AgentPrompt { text: "status".into(), ..Default::default() };
+            let new = ide_agent::NewAgentTask { prompt, provider: "claude".into(), idle: true, ..Default::default() };
+            agents.create(new).await
+        })
+    });
+    let created = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = created.clone();
+    a.cx().update(|_, cx| cx.spawn(async move |_| *slot.borrow_mut() = Some(call.await)).detach());
+    until(a.cx(), "the Claude Code task", |_| created.borrow().is_some());
+    let task = created.take().unwrap().unwrap().id;
+    a.wait("the task listed", |p| p.task(&task).is_some());
+    a.update(|p, _, cx| p.select(Some(task.clone()), cx));
+    assert!(!rig::shown(a.cx(), "agent-statusline"), "off by default");
+    a.update(|p, _, cx| p.view_command(3, cx));
+    a.wait("the status line", |p| p.statusline_text().is_some());
+    assert_eq!(a.read(|p, _| p.statusline_text()).as_deref(), Some("ready now"));
+    assert!(rig::shown(a.cx(), "agent-statusline"));
+    a.update(|p, _, cx| p.view_command(3, cx));
+    a.wait("the setting", |p| !p.display.show_claude_status_line);
+    assert!(!rig::shown(a.cx(), "agent-statusline"));
+}

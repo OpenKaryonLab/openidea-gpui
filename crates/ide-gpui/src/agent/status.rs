@@ -381,7 +381,7 @@ impl AgentPanel {
         let mut items: Vec<AnyElement> = Vec::new();
         if let Some(usage) = &task.usage {
             let (label, percent) = usage_label(usage);
-            items.push(
+            let meter = self.display.show_context_usage.then(|| {
                 div()
                     .id("agent-context")
                     .debug_selector(|| "agent-context".into())
@@ -393,8 +393,9 @@ impl AgentPanel {
                     .child(label)
                     .tooltip(theme::tooltip(format!("Context window: {} / {} tokens", usage.used, usage.size)))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_context(cx)))
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            });
+            items.extend(meter);
             if let Some(cost) = &usage.cost {
                 items.push(
                     div()
@@ -405,7 +406,9 @@ impl AgentPanel {
                 );
             }
         }
-        for limit in self.limits.get(&task.provider).into_iter().flat_map(|l| current_limits(l, now)) {
+        items.extend(self.work_time_item(task, cx));
+        let limits = self.limits.get(&task.provider).filter(|_| self.display.show_usage_limits);
+        for limit in limits.into_iter().flat_map(|l| current_limits(l, now)) {
             let (short, percent, detail) = limit_label(limit, now);
             let selector = format!("agent-limit-{}", limit.window);
             items.push(
