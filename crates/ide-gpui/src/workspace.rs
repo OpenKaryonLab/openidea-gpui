@@ -3661,6 +3661,7 @@ impl Workspace {
                 crate::settingsync::changed(&self.backend, cx);
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
+                self.backend.apply_recent_limit();
                 self.apply_settings(window, cx);
             }
             BackendEvent::Ide(IdeEvent::Askpass { id, prompt, kind, remember }) => {

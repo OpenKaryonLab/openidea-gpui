@@ -1097,6 +1097,8 @@ pub struct GeneralSettings {
     pub power_save_mode: bool,
     /// File › Rename Project… (project layer): the name shown for the project; empty = its folder name.
     pub project_name: String,
+    /// Keep at most this many recent projects (grouped ones stay); 0 uses the default of 30.
+    pub recent_projects_limit: u32,
     /// Where updates come from: `auto` (the CNB mirror for the Chinese UI, else GitHub) | `github` | `cnb`.
     pub update_source: String,
     pub auto_check_updates: bool,
@@ -1120,6 +1122,7 @@ impl Default for GeneralSettings {
             date_format: DateFormatSettings::default(),
             power_save_mode: false,
             project_name: String::new(),
+            recent_projects_limit: 0,
             update_source: "auto".into(),
             auto_check_updates: true,
             show_whats_new_after_update: true,

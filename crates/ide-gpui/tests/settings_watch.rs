@@ -224,3 +224,24 @@ fn schema_mappings_and_server_settings_reconfigure_the_servers_other_keys_do_not
     assert!(!follow(&|s| s.editor.show_whitespace = true));
     assert!(!follow(&|_| {}));
 }
+
+#[gpui_kit::test]
+fn the_recent_projects_limit_trims_the_list_and_zero_keeps_the_default(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    let recent = rig.ws.read_with(&rig.cx, |w, _| w.backend().recent.clone());
+    for i in 0..8 {
+        recent.touch(&rig.dir.path().join(format!("p{i}")), None).unwrap();
+    }
+    assert!(recent.list().len() >= 8);
+    let config = rig.dir.path().join("config/settings.toml");
+    std::fs::write(&config, "[general]\nrecentProjectsLimit = 3\n").unwrap();
+    rig.until("the shorter list", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        recent.list().len() == 3
+    });
+    std::fs::write(&config, "[general]\nrecentProjectsLimit = 0\n").unwrap();
+    rig.until("the default", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        recent.max() == 30
+    });
+}

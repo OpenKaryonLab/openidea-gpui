@@ -464,7 +464,9 @@ impl Backend {
             labels.insert(label.clone());
         }
         core.runtime.spawn(watch_settings(core.clone(), label.clone(), tx.clone()));
-        Backend { host: core.host.clone(), recent, dirs, window: label, events, core, store, tx }
+        let backend = Backend { host: core.host.clone(), recent, dirs, window: label, events, core, store, tx };
+        backend.apply_recent_limit();
+        backend
     }
 
     /// The plugin host every window shares; `None` when it could not start.
@@ -478,6 +480,17 @@ impl Backend {
 
     pub fn core(cx: &App) -> Arc<Core> {
         cx.global::<Shared>().core.clone()
+    }
+
+    /// Applies Settings › System Settings › Keep recent projects to the list every window shares.
+    pub fn apply_recent_limit(&self) {
+        let limit = ide_host::ops::project::settings_get_global(&self.host).general.recent_projects_limit as usize;
+        let max = if limit == 0 { ide_workspace::recent::MAX_RECENT_PROJECTS } else { limit };
+        if self.recent.max() != max
+            && let Err(e) = self.recent.set_max(max)
+        {
+            tracing::warn!("recent projects: {e}");
+        }
     }
 
     /// The global appearance settings, or `None` before [`Backend::init`].
