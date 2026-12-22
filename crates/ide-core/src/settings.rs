@@ -158,6 +158,7 @@ pub struct AgentSettings {
     /// Minutes an idle resumable agent stays alive after its turn before being stopped (at most
     /// 1440); 0 disables automatic idle release (the agent still stops on archive, window close,
     /// or quit). User settings only.
+    #[serde(deserialize_with = "agent_idle_release_minutes")]
     pub idle_release_minutes: u32,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
@@ -486,6 +487,14 @@ where
     T: serde::de::DeserializeOwned + Default,
 {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// A value that is not a number of minutes reads as the default, never as 0 (idle release off).
+fn agent_idle_release_minutes<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(DEFAULT_AGENT_IDLE_RELEASE_MINUTES))
 }
 
 /// The built-in themes that were removed (#2981; the One Dark Pro plugin
