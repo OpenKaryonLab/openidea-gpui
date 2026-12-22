@@ -472,8 +472,12 @@ mod tests {
         let file = root.join("b/inner/x.go");
         let dirs = |active: Option<&Path>| module_dirs(&root, active).0;
         assert_eq!(dirs(Some(&file)), [root.join("b/inner")], "the module of the active file");
-        assert_eq!(dirs(Some(&root.join("README.md"))), [root.join("a"), root.join("b"), root.join("c")]);
-        assert_eq!(dirs(Some(Path::new("/elsewhere/x.go"))).len(), 3, "a file outside the project");
+        assert_eq!(
+            dirs(Some(&root.join("README.md"))),
+            [root.join("a"), root.join("b"), root.join("b/inner"), root.join("c")],
+            "a module inside another one is on its own"
+        );
+        assert_eq!(dirs(Some(Path::new("/elsewhere/x.go"))).len(), 4, "a file outside the project");
         assert_eq!(module_dirs(&root, None).1, None);
         std::fs::write(root.join("go.work"), "use (\n\t./a\n\ta\n\t./b/../a\n\t./c\n)\n").unwrap();
         assert_eq!(dirs(Some(&file)), [root.join("a"), root.join("c")], "go.work wins, each once");
