@@ -1553,9 +1553,9 @@ fn the_menu_opens_the_selected_files_in_their_application(cx: &mut TestAppContex
     let at = bounds(&mut rig, "commit-menu-14").center();
     rig.cx.simulate_click(at, Modifiers::default());
     if cfg!(windows) {
-        // The shell opens it there, which no stand-in can take the place of.
+        // The shell opens it there.
         rig.cx.run_until_parked();
-        return assert_eq!(notice(&rig), None);
+        return assert_eq!(rig.cx.opened_path(), Some(dir.join("a.txt")));
     }
     rig.until("the opener", |_| std::fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')));
     assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), dir.join("a.txt").display().to_string());

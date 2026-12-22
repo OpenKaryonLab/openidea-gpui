@@ -72,6 +72,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/interactive.rs` | `PlatformInput::unzoom`, called in the platform `on_input` callback (OS events only; events GPUI synthesizes are not divided): mouse, scroll (pixel deltas), pinch, touch, long press, drag and file drop positions are divided by the zoom | pointer input in the zoomed space |
 | `src/platform.rs` | `PlatformInputHandler`: `bounds_for_range` / `selection_bounds_for_range` are multiplied, `character_index_for_point` divided by the zoom | IME candidate window and text services use OS points |
 | `src/platform/test/platform.rs`, `src/app/test_context.rs` | `TestAppContext::set_can_select_mixed_files_and_dirs`: the test platform can answer `can_select_mixed_files_and_dirs` with false | tests cover the separate Folder… chooser of Linux and Windows |
+| `src/platform/test/platform.rs`, `src/app/test_context.rs` | `open_with_system` keeps the path, `TestAppContext::opened_path` returns it | tests of Open in Associated Application on Windows |
 
 ## gpui-component 0.12.0 (zoom)
 
