@@ -230,7 +230,7 @@ fn typing_sends_nothing_and_add_changes_only_the_chosen_go_mod(cx: &mut TestAppC
     assert!(d.read_with(&rig.cx, |d, _| d.versions().is_empty()), "no target, no question to `go list`");
     assert!(d.read_with(&rig.cx, |d, cx| d.command(cx).is_none()), "Add waits for a target");
 
-    let (a, b) = (project.join("a/go.mod"), project.join("b/go.mod"));
+    let (a, b) = (project.join("a").join("go.mod"), project.join("b").join("go.mod"));
     pick_target(&mut rig, &d, &b);
     idle(&mut rig, &d);
     assert_eq!(d.read_with(&rig.cx, |d, _| d.versions().to_vec()), ["v1.2.0-rc.1", "v1.1.0", "v1.0.0"]);
