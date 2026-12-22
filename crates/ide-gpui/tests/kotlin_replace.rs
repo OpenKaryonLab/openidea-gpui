@@ -89,8 +89,9 @@ fn one_usage_is_unchecked_the_rest_are_replaced_with_their_imports_and_one_undo_
     });
 
     rig.cx.simulate_keystrokes(common::UNDO);
-    rig.until("the undo of the second file", |_| std::fs::read_to_string(&b).unwrap() == B);
-    rig.until("the undo of the first file", |_| std::fs::read_to_string(&a).unwrap() == A);
+    // The undo removes each file before it writes the old one back.
+    rig.until("the undo of the second file", |_| std::fs::read_to_string(&b).is_ok_and(|t| t == B));
+    rig.until("the undo of the first file", |_| std::fs::read_to_string(&a).is_ok_and(|t| t == A));
     // The typing is still there, and a second Undo takes it away.
     rig.until("the host undo to finish", |cx| view.read_with(cx, |v, _| !v.refactoring()));
     assert_eq!(active_text(&ws, &rig.cx).as_deref(), Some(typed.as_str()));
