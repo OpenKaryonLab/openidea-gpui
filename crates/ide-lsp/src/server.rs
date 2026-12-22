@@ -154,6 +154,9 @@ pub struct Server {
     pub id: ServerId,
     pub name: String,
     pub root: PathBuf,
+    /// The Maven workspace folders of a shared java-analyzer route. An ordinary
+    /// analyzer at the same root has no override.
+    pub(crate) java_workspace_folders: Option<Vec<PathBuf>>,
     /// Configuration from the language definition.
     pub config: LanguageServerConfig,
     pub trace: Arc<crate::trace::Trace>,
@@ -239,6 +242,7 @@ impl Server {
             id: ServerId::next(),
             name: config.name.clone(),
             root,
+            java_workspace_folders: None,
             config,
             trace: Default::default(),
             trace_ready: Mutex::new(false),
