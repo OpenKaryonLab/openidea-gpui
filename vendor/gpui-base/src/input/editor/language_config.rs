@@ -83,6 +83,10 @@ pub struct LanguageConfig {
     /// Automatic insertion is allowed before these characters, whitespace, or EOF.
     pub auto_close_before: SharedString,
     pub indentation_rules: Option<IndentationRules>,
+    /// OpenIDEA: a line matching this ends a block: Enter after it goes back one level.
+    pub dedent_after: Option<Arc<Regex>>,
+    /// OpenIDEA: words that may stand right before a quote that is closed automatically (`r`, `b`).
+    pub quote_prefixes: Vec<SharedString>,
 }
 
 impl Default for LanguageConfig {
@@ -112,6 +116,8 @@ impl Default for LanguageConfig {
             auto_closing_pairs: Some(pairs),
             auto_close_before: ";:.,=}])>".into(),
             indentation_rules: None,
+            dedent_after: None,
+            quote_prefixes: Vec::new(),
         }
     }
 }
@@ -131,6 +137,19 @@ impl LanguageConfig {
     }
     pub fn indentation_rules(mut self, rules: IndentationRules) -> Self {
         self.indentation_rules = Some(rules);
+        self
+    }
+    /// OpenIDEA: see [`Self::dedent_after`].
+    pub fn dedent_after(mut self, line: Regex) -> Self {
+        self.dedent_after = Some(Arc::new(line));
+        self
+    }
+    /// OpenIDEA: see [`Self::quote_prefixes`].
+    pub fn quote_prefixes(
+        mut self,
+        prefixes: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.quote_prefixes = prefixes.into_iter().map(Into::into).collect();
         self
     }
 

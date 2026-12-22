@@ -11,6 +11,61 @@ pub fn install_rules(cx: &mut gpui_kit::App) {
     gpui_kit::component::input::set_language_config("yaml", LanguageConfig::default().indentation_rules(rules), cx);
 }
 
+/// The typing rules of a language definition's `[editing]` table. The editor keeps them by grammar name, so a
+/// language that borrows another one's grammar keeps the rules of that grammar.
+pub fn install_editing(host: &ide_host::Host, language: &str, grammar: &str, cx: &mut gpui_kit::App) {
+    let Some(config) = host.languages.get(&ide_core::LanguageId::new(language)) else { return };
+    let borrowed = grammar != language && host.languages.get(&ide_core::LanguageId::new(grammar)).is_some();
+    if borrowed || config.editing == Default::default() {
+        return;
+    }
+    gpui_kit::component::input::set_language_config(grammar, editing_rules(&config), cx);
+}
+
+fn editing_rules(config: &ide_language::LanguageConfig) -> gpui_kit::base::input::LanguageConfig {
+    use gpui_kit::base::input::{AutoClosingPair, IndentationRules, LanguageConfig, SyntaxContext};
+    let any = |list: &[String]| list.iter().map(|s| regex::escape(s)).collect::<Vec<_>>().join("|");
+    let editing = &config.editing;
+    let mut rules = LanguageConfig::default().quote_prefixes(editing.string_prefixes.clone());
+
+    // The longest first: the third quote of `"""` completes that pair rather than opening another `"`.
+    let mut pairs = editing.pairs.clone();
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    let code = [SyntaxContext::String, SyntaxContext::Comment];
+    let quotes = pairs.into_iter().map(|p| AutoClosingPair::new(p.clone(), p).not_in(code));
+    let own = rules.auto_closing_pairs.take().unwrap_or_default();
+    let quotes: Vec<_> = quotes.filter(|q| !own.contains(q)).collect();
+    rules = rules.auto_closing_pairs(quotes.into_iter().chain(own));
+
+    if config.ui_mode.is_some() {
+        return rules;
+    }
+    if !editing.indent_after.is_empty() {
+        // Strings are stepped over whole, and a line comment may follow the end of the code.
+        let comment = config.line_comment.as_deref().filter(|c| !c.is_empty());
+        let (other, tail) = match comment {
+            Some(c) => {
+                let first = regex::escape(&c[..c.chars().next().map_or(0, char::len_utf8)]);
+                let second = c.chars().nth(1).map(|s| regex::escape(&s.to_string()));
+                let alone = second.map_or(String::new(), |s| format!("|{first}[^\"'{s}]"));
+                (format!("[^\"'{first}]{alone}"), format!("(?:{}.*)?", regex::escape(c)))
+            }
+            None => ("[^\"']".to_owned(), String::new()),
+        };
+        let string = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"#;
+        let opens = format!(r"[({{\[]\s*$|^(?:{string}|{other})*?(?:{})\s*{tail}$", any(&editing.indent_after));
+        if let (Ok(opens), Ok(closes)) = (regex::Regex::new(&opens), regex::Regex::new(r"^\s*[})\]]")) {
+            rules = rules.indentation_rules(IndentationRules::new(opens, closes));
+        }
+    }
+    if !editing.dedent_after.is_empty()
+        && let Ok(ends) = regex::Regex::new(&format!(r"^\s*(?:{})\b(?:.*[^,\\\s])?\s*$", any(&editing.dedent_after)))
+    {
+        rules = rules.dedent_after(ends);
+    }
+    rules
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indent {
     pub tab_size: usize,

@@ -2281,7 +2281,11 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                 } else {
                     let line_after = self.text.slice(offset..next_line_start_pos).to_string();
-                    if rules.closes_indent(&line_after) {
+                    let ends_block = rules
+                        .dedent_after
+                        .as_ref()
+                        .is_some_and(|r| r.is_match(line_before.trim_end()));
+                    if ends_block || rules.closes_indent(&line_after) {
                         let tab = self.mode.tab_size();
                         if current_indent.ends_with('\t') {
                             current_indent.pop();
@@ -2389,12 +2393,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let start = range.start - prefix.len();
             if open == close
                 && (self.is_escaped_at(start)
-                    || self
-                        .text
-                        .chars_at(start)
-                        .reversed()
-                        .next()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '_'))
+                    || self.word_blocks_quote(start, &rules.quote_prefixes))
             {
                 continue;
             }
@@ -2404,6 +2403,20 @@ impl<M: InputModeKind> InputBaseState<M> {
             return Some((open.len(), close.into()));
         }
         None
+    }
+
+    /// OpenIDEA: a quote right after a word is an apostrophe or a closer, unless the word is a string prefix.
+    fn word_blocks_quote(&self, offset: usize, prefixes: &[SharedString]) -> bool {
+        let word: Vec<char> = self
+            .text
+            .chars_at(offset)
+            .reversed()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        !word.is_empty()
+            && !prefixes
+                .iter()
+                .any(|p| p.chars().rev().eq(word.iter().copied()))
     }
 
     fn text_before_matches(&self, offset: usize, text: &str) -> bool {

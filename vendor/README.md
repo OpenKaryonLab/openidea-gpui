@@ -43,6 +43,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/input/base/element.rs` | fold column 16 px (was 18), chevrons only on gutter hover or when folded, not on the current line | web fold gutter (B4) |
 | `src/input/base/state.rs`, `src/input/editor/lsp/overlay.rs` | `InputEvent::CompletionAccepted(data)` after an item is inserted | kotlin-lsp items carry no text: the host runs their command (B30) |
 | `src/input/base/state.rs` | `InputEvent::Typed(text)` after typed (not replayed) text, also when a typed closer only moves the caret | the host formats a statement as it is typed (#476) |
+| `src/input/editor/language_config.rs`, `src/input/base/state.rs` | `LanguageConfig::{dedent_after, quote_prefixes}`: a line that ends a block, words that may stand before an automatically closed quote | the `[editing]` rules of language definitions |
 | `src/input/mod.rs` | `LanguageConfig` is `pub` | `set_language_config` could not be called from outside the kit: YAML indent rule (B24) |
 | `src/input/base/{state,element}.rs` | `set_overview_lane_width` / `overview_lane_width`; overview mark minimum height 3 px (was 6) | 12 px lane with the web's own 6 px thumb and 3 px marks (B9) |
 | `gpui-base/src/input/editor/highlighting.rs`, `gpui-component/src/highlighter/input_adapter.rs`, `src/input/base/state.rs` | `InputHighlighter::{is_string_or_comment, tag_names_at}` (default no), `EditorState::{in_string_or_comment, tag_names_at}` read from the syntax tree | brackets in strings and comments do not pair, HTML / JSX tag names pair (B16) |

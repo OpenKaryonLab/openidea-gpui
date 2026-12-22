@@ -366,6 +366,8 @@ impl DocView {
         let language = info.language.0.clone();
         let language_id = language.clone();
         let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+        let grammar = crate::syntax::grammar_of(&backend.host, &language);
+        crate::indent::install_editing(&backend.host, &language, &grammar, cx);
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .line_number(true)
@@ -374,7 +376,7 @@ impl DocView {
                 .searchable(false)
                 .default_value(info.text.clone());
             if !plain {
-                state = state.language(crate::syntax::grammar_of(&backend.host, &language));
+                state = state.language(grammar);
                 if language == crate::helm::LANGUAGE {
                     state.set_highlighter_factory(crate::helm::highlighter_factory(), cx);
                 }
@@ -3110,6 +3112,7 @@ impl DocView {
         // A large file opened without highlighting stays without it.
         if !self.state.read(cx).language_name().is_empty() {
             let grammar = crate::syntax::grammar_of(&self.backend.host, &language);
+            crate::indent::install_editing(&self.backend.host, &language, &grammar, cx);
             self.state.update(cx, |s, cx| s.set_highlighter(grammar, cx));
         }
         self.format_inputs.0 = crate::indent::convention(&self.backend.host, &language);
