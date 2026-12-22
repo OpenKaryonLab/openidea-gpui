@@ -89,21 +89,20 @@ pub fn gradle_script(options: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "// Profile launch of a Gradle build: the run / bootRun JVM and the test workers start with the profiler.
+        "{}
+// Profile launch of a Gradle build: the run / bootRun JVM and the test workers start with the profiler.
 def options = [{list}]
-def each = {{ tasks, Closure action -> tasks.configureEach(action) }}
-gradle.projectsEvaluated {{
-    allprojects {{
-        each(tasks.withType(Test)) {{ Test task ->
-            task.outputs.upToDateWhen {{ false }}
-            task.doFirst {{ task.jvmArgs(options) }}
-        }}
-        each(tasks.matching {{ it.name == 'run' || it.name == 'bootRun' }}) {{ task ->
-            if (task instanceof JavaExec) task.doFirst {{ task.jvmArgs(options) }}
-        }}
+afterProjects {{ p ->
+    each(p.tasks.withType(Test)) {{ Test task ->
+        task.outputs.upToDateWhen {{ false }}
+        task.doFirst {{ task.jvmArgs(options) }}
+    }}
+    each(p.tasks.matching {{ it.name == 'run' || it.name == 'bootRun' }}) {{ task ->
+        if (task instanceof JavaExec) task.doFirst {{ task.jvmArgs(options) }}
     }}
 }}
-"
+",
+        crate::jvmagent::GRADLE_PROJECTS
     )
 }
 
