@@ -510,6 +510,8 @@ pub struct Workspace {
     window_place: Option<[f32; 4]>,
     /// The project whose editor session is kept up to date; none while it loads.
     session_root: Option<PathBuf>,
+    /// The project (its claim) this window opened beside the window that has it: that one keeps the saved tabs.
+    sharing: Option<PathBuf>,
     contexts: contexts::Tracker,
     python_project: Option<Entity<crate::newpyproject::NewPythonProjectDialog>>,
     new_crate: Option<Entity<crate::newcrate::NewCrateDialog>>,
@@ -1403,6 +1405,7 @@ impl Workspace {
             window_place: None,
             bottom: None,
             session_root: None,
+            sharing: None,
             contexts: contexts::Tracker::default(),
             new_project: None,
             session_task: None,
@@ -3812,7 +3815,13 @@ impl Workspace {
             self.pinned.extend(shown.copied());
             self.pinned.retain(|t| !self.hidden_tools.contains(t.name()));
         }
-        self.editors.update(cx, |a, cx| a.restore(&session, window, cx));
+        if !self.is_sharing() {
+            self.editors.update(cx, |a, cx| a.restore(&session, window, cx));
+        }
+    }
+
+    fn is_sharing(&self) -> bool {
+        self.sharing.is_some() && self.sharing == self.claim
     }
 
     fn note_shown(&mut self, tool: ToolId) {
@@ -4741,14 +4750,17 @@ impl Workspace {
             None => Bounds::new(point(px(60.) + step, px(60.) + step), size(px(1200.), px(800.))),
         };
         let options = crate::titlebar::window_options(bounds);
+        let beside = share
+            && start.as_ref().is_some_and(|s| Workspace::find_window(&resolve_start(s.clone()).0, None, cx).is_some());
         gpui_kit::open_window(options, cx, |window, cx| {
             window.on_next_frame(|_, _| {
                 crate::startup::painted();
             });
             cx.new(|cx| {
                 let Some(shared) = start.clone().filter(|_| share) else { return Workspace::new(start, window, cx) };
-                let this = Workspace::new(None, window, cx);
+                let mut this = Workspace::new(None, window, cx);
                 let (root, file) = resolve_start(shared);
+                this.sharing = beside.then(|| canonical(&root));
                 let workspace = cx.entity();
                 window.defer(cx, move |window, cx| {
                     workspace.update(cx, |w, cx| w.load_project(root, file, window, cx));
@@ -5228,7 +5240,7 @@ impl Workspace {
                         }
                         this.publish_order = None;
                         this.publish_restore = None;
-                        this.session_root = Some(root);
+                        this.session_root = (!this.is_sharing()).then_some(root);
                         for file in file.into_iter().chain(std::mem::take(&mut this.pending)) {
                             this.open_file(file, None, window, cx);
                         }
@@ -5250,7 +5262,8 @@ impl Workspace {
                     }
                     Err(e) => {
                         this.claim = this.project.as_ref().map(|p| this.claim_of(&p.root, cx));
-                        this.session_root = this.project.as_ref().map(|p| p.root.clone());
+                        let own = this.project.as_ref().filter(|_| !this.is_sharing());
+                        this.session_root = own.map(|p| p.root.clone());
                         this.pending.clear();
                         let text = format!("Cannot open {}: {}", root.display(), e.message);
                         this.notify(Level::Error, text, cx);
