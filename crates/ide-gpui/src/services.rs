@@ -16,6 +16,7 @@ use ide_host::ops::{self, Channel};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+pub mod limits;
 mod usage;
 
 actions!(services, [ViewServices]);
@@ -48,6 +49,7 @@ pub enum ServicesEvent {
     /// Push Image\u{2026}: asks for the name to push the image under.
     Push(String),
     Notify(Level, String),
+    ChangeLimits(limits::DevContainer),
 }
 
 /// The log pane shows the output of a push under this id.
@@ -111,6 +113,12 @@ pub struct ServicesPanel {
 impl EventEmitter<ServicesEvent> for ServicesPanel {}
 
 impl ServicesPanel {
+    /// The selected running dev container.
+    fn dev_container(&self) -> Option<limits::DevContainer> {
+        let Some(Node::Container(id)) = &self.selected else { return None };
+        self.container(id).and_then(limits::DevContainer::of)
+    }
+
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
             usage: Default::default(),
@@ -423,10 +431,14 @@ impl ServicesPanel {
         let rows = match &node {
             Node::Container(id) => {
                 let running = self.container(id).is_some_and(DockerContainer::running);
-                vec![
+                let mut rows = vec![
                     MenuRow::item(0, "Create Terminal").when(running),
                     MenuRow::item(1, "Create Terminal as Root").when(running),
-                ]
+                ];
+                if self.container(id).and_then(limits::DevContainer::of).is_some() {
+                    rows.push(MenuRow::item(3, "Change Limits\u{2026}"));
+                }
+                rows
             }
             Node::Image(name) => {
                 let named = self.images().iter().any(|i| i.reference() == *name && i.repository != "<none>");
@@ -442,6 +454,11 @@ impl ServicesPanel {
                     this.menu = None;
                     cx.notify();
                     match &node {
+                        Node::Container(id) if which == 3 => {
+                            if let Some(container) = this.container(id).and_then(limits::DevContainer::of) {
+                                cx.emit(ServicesEvent::ChangeLimits(container));
+                            }
+                        }
                         Node::Container(id) => this.terminal(id, which == 1, cx),
                         Node::Image(name) => cx.emit(ServicesEvent::Push(name.clone())),
                         _ => {}
@@ -606,36 +623,42 @@ impl Render for ServicesPanel {
             };
         let can =
             |want_running: bool| !self.busy && selected_running.is_some_and(|r| r == want_running || !want_running);
-        let toolbar = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .py_1()
-            .border_r_1()
-            .border_color(p.border)
-            .child(
-                tool("svc-refresh", "refresh", "Refresh", true, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
-            .child(
-                tool("svc-start", "run", "Start", can(false), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Start, cx))),
-            )
-            .child(
-                tool("svc-stop", "stop", "Stop", can(true), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Stop, cx))),
-            )
-            .child(
-                tool("svc-restart", "rerun", "Restart", can(true), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Restart, cx))),
-            )
-            .child(
-                tool("svc-scroll-end", "scroll-to-end", "Scroll to End", true, cx)
-                    .when(self.follow_end, |d| d.bg(p.selected))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_end(cx))),
-            );
+        let toolbar =
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .py_1()
+                .border_r_1()
+                .border_color(p.border)
+                .child(
+                    tool("svc-refresh", "refresh", "Refresh", true, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                )
+                .child(
+                    tool("svc-start", "run", "Start", can(false), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Start, cx))),
+                )
+                .child(
+                    tool("svc-stop", "stop", "Stop", can(true), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Stop, cx))),
+                )
+                .child(
+                    tool("svc-restart", "rerun", "Restart", can(true), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Restart, cx))),
+                )
+                .child(
+                    tool("svc-scroll-end", "scroll-to-end", "Scroll to End", true, cx)
+                        .when(self.follow_end, |d| d.bg(p.selected))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_end(cx))),
+                )
+                .when_some(self.dev_container(), |d, container| {
+                    d.child(tool("svc-limits", "settings", "Change Limits\u{2026}", true, cx).on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(ServicesEvent::ChangeLimits(container.clone()))),
+                    ))
+                });
         let menu = self.context_menu(cx);
         let rows = self.rows();
         let tree = rows.into_iter().enumerate().map(|(i, row)| {
@@ -793,6 +816,16 @@ mod tests {
         assert_eq!(usage::members(&Node::Container("id-api".into()), &all), ["id-api"]);
         all.pop();
         assert_eq!(usage::members(&project, &all), ["id-web"]);
+    }
+
+    #[test]
+    fn only_a_running_dev_container_has_limits_to_change() {
+        let mut dev = container("dev", None, None, "running");
+        assert_eq!(limits::DevContainer::of(&dev), None);
+        dev.labels.insert("devcontainer.local_folder".into(), "/work".into());
+        assert_eq!(limits::DevContainer::of(&dev).unwrap().name, "dev");
+        dev.state = "exited".into();
+        assert_eq!(limits::DevContainer::of(&dev), None);
     }
 
     #[test]

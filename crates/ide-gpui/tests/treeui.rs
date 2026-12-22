@@ -643,7 +643,7 @@ fn single_child_folders_show_as_one_row_that_opens_and_closes_as_one(cx: &mut Te
     rig.until("the source chain", |r| r.visible().contains(&"src/main/kotlin".to_owned()));
     let row = rig.visible().iter().position(|n| n == "pkg/a/b").unwrap();
     rig.click(Box::leak(format!("tree-row-{row}").into_boxed_str()));
-    assert!(rig.visible().contains(&"d.txt".to_owned()));
+    rig.until("the file of the opened chain", |r| r.visible().contains(&"d.txt".to_owned()));
     rig.click(Box::leak(format!("tree-row-{row}").into_boxed_str()));
     assert!(!rig.visible().contains(&"d.txt".to_owned()));
 

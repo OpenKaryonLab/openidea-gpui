@@ -4,6 +4,103 @@ Each release's section here becomes its notes on the GitHub Releases page (`.git
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+PHP, .NET and Unity support, remote development in a full window, the Agent window rebuilt around conversations, plugins that can extend most of the IDE, and a Russian interface.
+
+### Languages
+
+- .NET: run, watch, debug and test C#, F# and Visual Basic projects, a Unit Tests window, coverage, profiling, publishing, EF Core migrations, user secrets, T4 templates, CSharpier and `dotnet format`; .NET assemblies open as decompiled C# or IL.
+- Unity: attach to and control the Unity Editor, ShaderLab and HLSL completion, USS and UXML, assembly definitions, YAML assets and warnings about missing `.meta` files.
+- PHP: PHPUnit and Pest with coverage, PHPStan, PHP-CS-Fixer and Laravel Pint, also with the interpreter of a container; Blade and Twig.
+- New languages: Odin, WGSL, Assembly, ArkTS, Gleam, CFML, Protocol Buffers text format, ShaderLab and HLSL. Tree-sitter grammars for Scala and F#. Optional JSP server; shuck and markdown-oxide as fallback servers.
+- Java: Maven tool window with profiles, lifecycle, plugins and dependencies; Method Hierarchy; navigation to packages, property keys, Spring XML and `web.xml`; SQL colours in MyBatis annotations; javac heap size and arguments in Settings.
+- Gradle and sbt: tasks of the whole build, builds linked in IntelliJ IDEA, version catalog hover, Isolated Projects; Build Project and test results for sbt.
+- Python: Change Signature with a project-wide preview, move symbols to another module, module to package and back, Pydantic field validators, `requirements.txt` from the imports, install the package of an unresolved import, memray and yappi.
+- Rust: a console on evcxr, paste JSON as serde structs, run a standalone file with rustc, create a member crate, publishing order of a workspace.
+- Go: check the project with `go vet`, structs from JSON, debugging on SSH, Docker and Compose targets, add a module from a dialog, inlay hint categories, inputs of gopls refactorings asked in the editor.
+- TypeScript and JavaScript: an npm Scripts window, version mismatch explanations, JSX tags that close and rename together, Rearrange Code, Move to File, suites and tests in Structure. Svelte components are known to TypeScript.
+- Ruby: Go to Test, Create Test, and new gems and apps on the chosen Ruby.
+- Flutter: devices, hot reload, the widget inspector and one configuration on several devices.
+
+### Editor
+
+- Notebooks: run cells from the keyboard, see how long each took, with completion, hover, diagnostics and definitions in Python cells.
+- Vim: window commands, `:split`, `:vsplit`, `:only`, `:close` and IntelliJ action ids.
+- Colour schemes for single languages, theme plugins that colour the editor, background images and project colours.
+- CSV and TSV files as a grid, named macros, Reformat only changed text, custom postfix templates, Override File Type.
+- Extend Selection by statement groups, Inheritors in Code Vision, colours of CSS and Tailwind classes, occurrences of the selection on the scrollbar.
+- Structural search, and Show Diff for duplicates.
+
+### Git and version control
+
+- Commit window: a staging area with drag and drop, reformatting, and messages written by the coding agent.
+- Git Log: branch colours, containing branches, comparing branches, Compare with Branch or Revision.
+- Diff: word highlights, zoom, a file counter, Local History for a selection; Compare Directories also reads archives.
+- Merge: Java import conflicts are resolved automatically.
+- GitHub Issues, with a branch from an issue. Changelists, confirmations and issue links have their settings.
+- Subversion: a menu of its own and checkout from Get from Version Control.
+- SSH, Git and Subversion ask for passwords in a dialog, and SSH key passphrases can be remembered.
+
+### Remote development
+
+- Open a folder on another machine over SSH, or a project in its dev container, in a full IDE window. The connection comes back after a drop and unsaved text is kept.
+- Ports lists what programs on the remote machine listen on and forwards it.
+- Closing a remote window asks whether to keep its backend running.
+- Remote Host browses SSH hosts as well as deployment servers, groups servers, and compares and syncs files.
+
+### AI agents
+
+- Conversations show edit previews, a summary of what each turn changed, plans, background tasks and notices; the changed files are listed above the composer.
+- Agent Setup installs and updates agent CLIs, also on remote hosts. New built-in agents: Google Antigravity, Jcode and CodeBuddy Code.
+- Fork a running task, import earlier sessions, run attempts in separate worktrees, and drop files, pictures and PDFs into the composer.
+- Automations have a group of their own and can set effort and context window. Commands can be blocked per project.
+- MCP: find implementations, type hierarchy, test run points, Git Log filters and permissions for single tools.
+- While an agent tab is in front, agents can read the last editor selection.
+
+### Plugins
+
+- Plugins can add tool windows, settings pages, run configuration types, editor decorations, hover cards, panes in the Project view, Git branch commands, database menus, clone sources and rename providers.
+- Linked plugins reload when their files change.
+
+### Tools
+
+- Database: columns in the tree, table sizes, WHERE and ORDER BY in tables, diagrams of foreign keys, table colours, a Record, Value and Aggregates panel, column lists for `SELECT *`, SQL scripts on several data sources, Windows sign-in for SQL Server.
+- HTTP client: pre-request and response scripts, `import` and `run`, Copy as cURL and JSON checks. An Endpoints window lists the project's HTTP endpoints.
+- Docker: container terminals, Push Image, live charts, and CPU and memory limits of dev containers.
+- Run and debug: a Run Targets page, import of JetBrains run configurations, environment files, exception filters before the first session, marked objects, heap and thread inspection, Java Flight Recorder.
+- Android and Xcode: Android debugging on the active device and Xcode test schemes.
+- Terminal: inline images, detachable panels, and new tabs that find the project's SDKs.
+
+### Workbench and settings
+
+- The interface is available in Russian.
+- Linux and Windows: Ctrl shortcuts for the actions that needed Super, and keymaps of other editors.
+- Switch between project windows, hide or maximize tool windows, Quick Lists, context menus that filter as you type, and contexts restored with the branch.
+- Find in Files: scopes, recent masks, import filter and export.
+- Settings import from JetBrains IDEs and sync through WebDAV or a folder of a repository.
+
+### Changed
+
+- The Build tool window opens only when a build has errors.
+- The preview tab is off by default.
+- Trusted projects use their own TypeScript.
+
+### Performance
+
+- Faster indexing, file watching, search, Git status, blame, Git Log refresh and terminal output, with less memory.
+- Java modules compile in parallel.
+- Language servers of front-end projects use less memory.
+
+### Fixed
+
+- Git: case-only renames, decomposed file names on macOS, commit message encodings, partial clones, LFS images, and nested or symlinked repositories.
+- Files: saving keeps links, permissions and extended attributes; copy, paste and undo no longer lose or alter files.
+- Settings: an invalid value is dropped with a warning instead of the whole file.
+- A debugger stop in a background tab is no longer hidden behind a tool window.
+- The Gradle and Maven windows no longer stay empty after a project is trusted.
+- Agents: imported sessions open with their history, and a hanging version check no longer stops the agents from loading.
+
 ## [0.2.0] - 2026-12-08
 
 Language support, Git and GitLab, Settings, mobile and C/C++ tooling for the native app. This release also removes the old Tauri app and web frontend from the repository.
@@ -123,7 +220,8 @@ Tracked in a matrix of 171 rows, each one a visible element or behaviour of the 
 
 Based on OpenIDEA by l0ng-ai (Apache-2.0), built on GPUI from Zed and gpui-component by Longbridge (both Apache-2.0). Not affiliated with or endorsed by the OpenIDEA authors. See NOTICE and THIRD_PARTY_LICENSES.md.
 
-[Unreleased]: https://github.com/Pecnikas/openidea-gpui/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Pecnikas/openidea-gpui/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Pecnikas/openidea-gpui/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Pecnikas/openidea-gpui/releases/tag/v0.2.0
 [0.1.1]: https://github.com/Pecnikas/openidea-gpui/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Pecnikas/openidea-gpui/releases/tag/v0.1.0

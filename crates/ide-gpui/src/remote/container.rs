@@ -19,6 +19,8 @@ use tokio::process::Command;
 
 pub struct Container {
     docker: PathBuf,
+    /// Where this machine keeps the limits set for its dev containers.
+    local_data: PathBuf,
     folder: PathBuf,
     exec: Arc<Exec>,
     _attached: ide_host::devcontainer::AttachedContainer,
@@ -42,7 +44,8 @@ impl Container {
     }
 
     pub fn oom(&self) -> Option<String> {
-        checks::inspect_container_oom(&ide_docker::DockerEndpoint::Default, &self.folder, "", self.exec.container())
+        let endpoint = ide_docker::DockerEndpoint::Default;
+        checks::inspect_container_oom(&self.local_data, &endpoint, &self.folder, "", self.exec.container())
             .map(|report| report.message)
     }
 }
@@ -175,6 +178,9 @@ pub async fn connect(
         let cli = ide_host::devcontainer::cli(&tools)?;
         let target = devcontainer::Target::new(local, None);
         let up = devcontainer::up(&cli, &docker, &target, &[], Duration::from_secs(1200), &mut |_| {}, &cancel)?;
+        if let Err(e) = checks::apply_saved_override(&tools, &endpoint, target.folder(), "", &up.container) {
+            tracing::warn!("Cannot apply the saved limits of the dev container: {}", e.message);
+        }
         Ok((docker, up, config))
     })
     .await
@@ -189,7 +195,13 @@ pub async fn connect(
     .await?;
     let root = up.folder.clone();
     let exec = Arc::new(Exec::new(docker.clone(), up, bin));
-    let session = Transport::Container(Arc::new(Container { docker, folder, exec, _attached: attached }));
+    let session = Transport::Container(Arc::new(Container {
+        docker,
+        local_data: host.local_data_dir.clone(),
+        folder,
+        exec,
+        _attached: attached,
+    }));
     let mut tunnels = BTreeMap::new();
     for port in config
         .forward_ports
@@ -215,6 +227,7 @@ impl Container {
         let up = Up { container: "test".into(), user: "dev".into(), folder: "/work".into() };
         Self {
             docker: "docker".into(),
+            local_data: host.local_data_dir.clone(),
             folder: PathBuf::new(),
             exec: Arc::new(Exec::new("docker".into(), up, "/bin/true".into())),
             _attached: host.dev_containers_attached.hold("test"),

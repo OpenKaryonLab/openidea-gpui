@@ -271,6 +271,49 @@ fn select_filters_the_log_by_several_users(cx: &mut TestAppContext) {
     click(&mut rig, "git-choose-2", Modifiers::none());
     rig.cx.simulate_keystrokes("enter");
     wait(&mut rig, &git, "two users", |g| g.filter.authors().len() == 2 && g.log.len() == 2);
+    // Both of the picked people stand for all their identities.
+    let dir = rig.project();
+    git_cli(&dir, &["config", "user.name", "Cidney Roe"]);
+    commit(&dir, "again.txt", "Cid again");
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            g.refresh(cx);
+            g.load_users(cx)
+        })
+    });
+    wait(&mut rig, &git, "the new identity", |g| g.users.len() == 4);
+    let two = git.read_with(&rig.cx, |g, _| g.filter.clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.set_filter(two, cx)));
+    wait(&mut rig, &git, "the second person's other identity", |g| g.log.len() == 3);
+}
+
+#[gpui_kit::test]
+fn several_users_of_the_log_filter_each_stand_for_all_their_identities(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _, _) = log(&mut rig, |dir| {
+        for (name, email) in [
+            ("Ann Lee", "ann@old.example"),
+            ("Ann Lee", "ann@new.example"),
+            ("Bob", "bob@example.com"),
+            ("Cid Roe", "cid@old.example"),
+            ("Cid Roe", "cid@new.example"),
+        ] {
+            git_cli(dir, &["config", "user.name", name]);
+            git_cli(dir, &["config", "user.email", email]);
+            commit(dir, "a.txt", email);
+        }
+    });
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.want_users(cx)));
+    wait(&mut rig, &git, "the users", |g| g.users.len() == 5);
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            let mut filter = g.filter.clone();
+            filter.set_authors(g.people().into_iter().filter(|p| !p.starts_with("Bob")).collect());
+            assert_eq!(filter.authors().len(), 2);
+            g.set_filter(filter, cx)
+        })
+    });
+    wait(&mut rig, &git, "every commit of both", |g| g.log.len() == 4 && g.log.iter().all(|c| c.author != "Bob"));
 }
 
 #[gpui_kit::test]
