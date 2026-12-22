@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, git_cli, rig_with};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{Position, RopeExt as _};
+use gpui_kit::component::input::{FoldRange, Position, RopeExt as _};
 use gpui_kit::{Entity, EntityInputHandler as _, TestAppContext};
 use ide_core::{Diagnostic, IdeEvent, Pos, Range, Severity};
 use ide_gpui::backend::BackendEvent;
@@ -13,18 +13,6 @@ use ide_gpui::decor;
 use ide_gpui::editor::DocView;
 use ide_gpui::theme::Palette;
 use std::path::Path;
-use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
 
 fn open(rig: &mut Rig, name: &str) -> Entity<DocView> {
     let file = rig.project().join(name);
@@ -306,7 +294,8 @@ fn a_play_icon_opens_a_menu_and_the_breakpoint_beside_it_stays_clickable(cx: &mu
     rig.cx.run_until_parked();
     rig.cx.simulate_click(point(ib.origin.x + px(40.), rb.origin.y + lh + px(16.)), Modifiers::none());
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
-    rig.until("the run tab", |cx| run.read_with(cx, |r, _| r.tab_count() == 1));
+    // The compile step has a tab of its own, and the program's can join it before the next look.
+    rig.until("the run tab", |cx| run.read_with(cx, |r, _| r.tab_count() > 0));
 }
 
 #[gpui_kit::test]
@@ -429,6 +418,8 @@ fn the_hunk_popup_opens_the_diff_of_the_file(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
+    let words = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.decor.popup_word_ranges(cx));
+    assert_eq!(words(&rig), Vec::<std::ops::Range<usize>>::new(), "the whole line is another word");
     let at = rig.cx.debug_bounds("hunk-diff").expect("the Show Diff button").center();
     rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
     rig.cx.run_until_parked();
@@ -524,4 +515,115 @@ fn a_pinned_line_number_of_three_digits_stays_on_one_line_in_the_gutter(cx: &mut
     });
     assert!(number.size.height < gpui_kit::px(22.) * 1.5, "one line, not wrapped: {number:?}");
     assert!(number.size.width <= width + gpui_kit::px(1.), "{number:?} in a column of {width:?}");
+}
+
+#[gpui_kit::test]
+fn the_hunk_popup_marks_the_changed_words_until_it_closes(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"let total = 1;\nend\n")]);
+    let dir = rig.project();
+    git_cli(&dir, &["init", "-q"]);
+    git_cli(&dir, &["add", "-A"]);
+    git_cli(&dir, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "first"]);
+    let view = open(&mut rig, "a.txt");
+    edit(&mut rig, &view, Position::new(0, 4), "sub");
+    wait(&mut rig, "a hunk", |cx| view.read_with(cx, |v, _| v.decor.hunks.len() == 1));
+    let words = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.decor.popup_word_ranges(cx));
+    assert!(words(&rig).is_empty());
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| decor::goto_hunk(v, 0, window, cx)));
+    assert_eq!(words(&rig), std::slice::from_ref(&(4..12)));
+    edit(&mut rig, &view, Position::new(1, 0), "x");
+    assert!(words(&rig).is_empty(), "an edit closes the popup and takes the marks away");
+}
+
+#[gpui_kit::test]
+fn a_style_sheet_shows_its_colours_and_paints_them_behind_the_text_on_request(cx: &mut TestAppContext) {
+    use ide_gpui::decor::MarkKind;
+    let css = "a {\n  color: #ff0000;\n  background: var(--brand);\n}\n";
+    let mut rig =
+        common::rig_with(cx, &[("a.css", css.as_bytes()), ("vars.css", b":root {\n  --brand: #336699;\n}\n")]);
+    let file = rig.project().join("a.css");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    // The other file's variable is known once the project is indexed.
+    let v = view.clone();
+    rig.until("both swatches", |cx| {
+        v.update(cx, ide_gpui::decor::open);
+        v.read_with(cx, |v, _| v.decor.marks.nth(1, 0).is_some() && v.decor.marks.nth(2, 0).is_some())
+    });
+    let mark = |rig: &Rig, row| view.read_with(&rig.cx, |v, _| v.decor.marks.nth(row, 0)).unwrap().kind;
+    assert!(matches!(mark(&rig, 1), MarkKind::Color(_, None)));
+    let MarkKind::Color(_, Some((path, at))) = mark(&rig, 2) else { panic!("a resolved variable") };
+    assert!(path.ends_with("vars.css") && at.line == 1, "{path:?} {at:?}");
+    assert!(view.read_with(&rig.cx, |v, cx| v.decor.swatch_ranges(cx)).is_empty());
+
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::settings::SettingsScope::Global,
+        "editor.appearance.colorPreviewBackground".into(),
+        "true".into(),
+    )
+    .unwrap();
+    let v = view.clone();
+    rig.until("the painted colours", |cx| {
+        v.update(cx, ide_gpui::decor::open);
+        v.read_with(cx, |v, cx| v.decor.swatch_ranges(cx).len() == 2)
+    });
+}
+
+#[gpui_kit::test]
+fn a_fold_that_hides_a_usage_takes_the_usage_colour(cx: &mut TestAppContext) {
+    let text = "let abc = 1;\nfn f() {\n    abc;\n}\nfn g() {\n    other;\n}\n";
+    let (mut rig, _) = common::rig_fake(cx, &[("a.fk", text.as_bytes())]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let folds = vec![FoldRange::new(1, 4), FoldRange::new(4, 7)];
+    rig.cx.update(|_, cx| {
+        state.update(cx, |s, cx| {
+            s.set_selected_range(5..5, cx);
+            s.apply_highlighter_fold_candidates(folds, cx);
+        })
+    });
+    let v = view.clone();
+    wait(&mut rig, "the occurrences", |cx| v.read_with(cx, |v, cx| v.decor.occurrence_ranges(cx).len() == 2));
+    let tints = |rig: &mut Rig, folded| {
+        rig.cx.update(|_, cx| {
+            state.update(cx, |s, cx| {
+                assert!(s.set_folded(1, folded, cx) && s.set_folded(4, folded, cx));
+            })
+        });
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        view.read_with(&rig.cx, |v, _| v.decor.fold_tints.borrow().clone())
+    };
+    let folded = tints(&mut rig, true);
+    let colour = rig.cx.read(|cx| ide_gpui::theme::palette(cx).identifier_read);
+    assert_eq!(folded.into_iter().collect::<Vec<_>>(), [(1, colour)], "only the block that hides `abc`");
+    assert!(tints(&mut rig, false).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_colour_of_the_language_server_is_a_swatch_before_its_class(cx: &mut TestAppContext) {
+    let (mut rig, _) = common::rig_fake(cx, &[("a.fk", b"class tw_red x\nplain\ntw_red\n")]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let swatches = move |cx: &mut gpui_kit::VisualTestContext| {
+        let red = gpui_kit::rgb(0xff0000).into();
+        let of = |s: &gpui_kit::component::input::EditorState| {
+            s.inlay_hints().iter().filter(|h| h.color == Some(red)).map(|h| h.offset).collect::<Vec<_>>()
+        };
+        state.read_with(cx, |s, _| of(s))
+    };
+    wait(&mut rig, "the swatches", |cx| swatches(cx) == [6, 21]);
 }

@@ -1,8 +1,8 @@
 use crate::{StateStyle, StyledExt as _, TestSupportExt as _, a11y_disabled::A11yDisabledExt as _};
 use gpui::{
-    AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, IntoElement, ParentElement,
-    Refineable as _, RenderOnce, Role, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, Div, ElementId, InteractiveElement, Interactivity, IntoElement, ParentElement, Refineable as _,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
+    prelude::FluentBuilder as _,
 };
 
 /// What the input can offer to its context menu, at the moment it is opened.
@@ -178,10 +178,7 @@ impl InputBase {
         #[cfg(feature = "test-support")]
         {
             Self {
-                base: self.base.semantic_owner([
-                    ElementId::View(editor),
-                    super::state::EDITOR_ELEMENT_ID.into(),
-                ]),
+                base: self.base.semantic_owner([ElementId::View(editor), super::state::EDITOR_ELEMENT_ID.into()]),
                 ..self
             }
         }
@@ -223,14 +220,12 @@ pub struct InputStyles {
 
 impl InputStyles {
     pub fn focused(mut self, build: impl FnOnce(StateStyle) -> StateStyle) -> Self {
-        self.focused
-            .refine(&build(StateStyle::default()).into_refinement());
+        self.focused.refine(&build(StateStyle::default()).into_refinement());
         self
     }
 
     pub fn disabled(mut self, build: impl FnOnce(StateStyle) -> StateStyle) -> Self {
-        self.disabled
-            .refine(&build(StateStyle::default()).into_refinement());
+        self.disabled.refine(&build(StateStyle::default()).into_refinement());
         self
     }
 }
@@ -264,9 +259,7 @@ impl RenderOnce for InputBase {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let style = self.resolved_style();
         self.base
-            .when_some(self.role.resolve(|| Role::TextInput), |this, role| {
-                this.role(role)
-            })
+            .when_some(self.role.resolve(|| Role::TextInput), |this, role| this.role(role))
             .children(self.children)
             .refine_style(&style)
             .a11y_disabled(self.disabled)
@@ -282,11 +275,7 @@ mod tests {
         let _ = InputBase::new("input")
             .focused(true)
             .disabled(false)
-            .styles(|styles| {
-                styles
-                    .focused(|style| style.border_1())
-                    .disabled(|style| style.opacity(0.5))
-            })
+            .styles(|styles| styles.focused(|style| style.border_1()).disabled(|style| style.opacity(0.5)))
             .child("value")
             .opacity(0.8);
     }
@@ -303,11 +292,7 @@ mod tests {
             .focused(true)
             .disabled(true)
             .opacity(1.)
-            .styles(|styles| {
-                styles
-                    .focused(|style| style.opacity(0.8))
-                    .disabled(|style| style.opacity(0.5))
-            });
+            .styles(|styles| styles.focused(|style| style.opacity(0.8)).disabled(|style| style.opacity(0.5)));
         assert_eq!(disabled.resolved_style().opacity, Some(0.5));
     }
 }

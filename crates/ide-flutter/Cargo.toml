@@ -12,4 +12,5 @@ parking_lot.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+ide-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

@@ -74,6 +74,19 @@ impl Row {
     }
 }
 
+/// What the context menu of a row runs: an installed package upgrades (when a newer release is known) and
+/// uninstalls, a PyPI project installs.
+fn row_ops(row: &Row) -> Vec<(Op, String)> {
+    match row {
+        Row::Installed { latest, .. } => {
+            let upgrade =
+                latest.as_ref().map(|l| (Op::Upgrade, crate::locale::message("Upgrade to {version}", "version", l)));
+            upgrade.into_iter().chain([(Op::Uninstall, crate::locale::text("Uninstall").to_string())]).collect()
+        }
+        Row::Pypi { .. } => vec![(Op::Install, crate::locale::text("Install").to_string())],
+    }
+}
+
 /// The installed packages matching `query`, then the PyPI projects that are not installed: `found`,
 /// the project the query names exactly, and `names`, the search results. `newer` maps a package to
 /// its newer release.
@@ -204,6 +217,8 @@ pub struct PackagesPanel {
     /// The version chosen for the selected package; `None`: the preset.
     pub choice: Option<String>,
     pub job: Option<Job>,
+    /// The context menu of a row, and where it opened.
+    menu: Option<(Point<Pixels>, Row)>,
     pub log: Vec<String>,
     pub job_error: Option<String>,
     generation: u64,
@@ -273,6 +288,7 @@ impl PackagesPanel {
             details_of: None,
             choice: None,
             job: None,
+            menu: None,
             log: Vec::new(),
             job_error: None,
             generation: 0,
@@ -298,7 +314,7 @@ impl PackagesPanel {
     }
 
     fn setting(&self) -> String {
-        let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
+        let settings = self.backend.effective();
         settings.languages.python.interpreter.clone()
     }
 
@@ -790,6 +806,17 @@ impl PackagesPanel {
                     let shown = if installed { format!("\u{2191} {l}") } else { l };
                     div().flex_none().text_color(if installed { p.accent } else { p.fg_muted }).child(shown)
                 }))
+                .when(!self.container, |d| {
+                    let name = name.clone();
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.select(&name, cx);
+                            this.menu = Some((e.position, r.clone()));
+                            cx.notify();
+                        }),
+                    )
+                })
                 .on_click(cx.listener(move |this, _, _, cx| this.select(&name, cx)))
                 .into_any_element()
         };
@@ -916,7 +943,7 @@ impl PackagesPanel {
                         }),
                 )
             });
-        let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
+        let root = self.backend.host.project_root(&self.backend.window).ok();
         let interpreter = self.python.as_ref().map(|python| {
             let shown = root.as_deref().and_then(|r| python.strip_prefix(r).ok()).unwrap_or(python);
             note(shown.display().to_string(), cx).truncate()
@@ -1188,7 +1215,40 @@ impl Render for PackagesPanel {
         }
         let list = self.render_list(cx);
         let details = self.render_details(cx);
-        base.flex().flex_row().child(list).child(details)
+        let menu = self.menu.clone().map(|(at, row)| {
+            let busy = self.python.is_none() || self.job.is_some() || self.loading();
+            let ops = row_ops(&row);
+            let items: Vec<_> = ops
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| crate::ctxpop::Row::data(i, label.clone()).when(!busy))
+                .collect();
+            let (pick, close) = (cx.entity(), cx.entity());
+            crate::ctxpop::menu(
+                "package-menu",
+                at,
+                &items,
+                move |i| {
+                    let (panel, op, name) = (pick.clone(), ops[i].0, row.name().to_owned());
+                    Box::new(move |_, _, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.menu = None;
+                            this.run(op, name.clone(), false, cx);
+                            cx.notify()
+                        })
+                    })
+                },
+                move |_, cx| {
+                    close.update(cx, |this, cx| {
+                        this.menu = None;
+                        cx.notify()
+                    })
+                },
+                cx,
+            )
+            .into_any_element()
+        });
+        base.flex().flex_row().child(list).child(details).children(menu)
     }
 }
 
@@ -1223,6 +1283,22 @@ mod tests {
         let names = ["typing-extensions".to_owned(), "typing-inspect".to_owned()];
         let (_, pypi) = list_rows(&installed, None, None, &names, "typing");
         assert_eq!(pypi, vec![Row::Pypi { name: "typing-inspect".into(), latest: None }]);
+    }
+
+    #[test]
+    fn the_menu_of_a_package_offers_what_its_row_can_do() {
+        let ops = |row: Row| row_ops(&row).into_iter().collect::<Vec<_>>();
+        let mine = |latest: Option<&str>| Row::Installed {
+            name: "Django".into(),
+            version: "5.1.3".into(),
+            latest: latest.map(str::to_owned),
+        };
+        assert_eq!(
+            ops(mine(Some("5.2"))),
+            [(Op::Upgrade, "Upgrade to 5.2".to_owned()), (Op::Uninstall, "Uninstall".to_owned())]
+        );
+        assert_eq!(ops(mine(None)), [(Op::Uninstall, "Uninstall".to_owned())]);
+        assert_eq!(ops(Row::Pypi { name: "flask".into(), latest: None }), [(Op::Install, "Install".to_owned())]);
     }
 
     #[test]

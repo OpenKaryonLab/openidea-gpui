@@ -161,7 +161,7 @@ pub fn reply_of(entries: &[AgentEntry]) -> String {
 }
 
 /// What a permission mode lets the agent do, by its id (ids differ per agent: Claude `acceptEdits`, Gemini
-/// `auto_edit`, Codex `full-access`…). Unknown modes ask.
+/// `auto_edit`, Codex `full-access`…). Unknown modes ask; Codex's `auto-review` has an agent approve instead.
 fn mode_kind(mode: &str) -> &'static str {
     let last = mode.to_lowercase();
     let last = last.rsplit(['#', '/']).next().unwrap_or_default();
@@ -174,7 +174,7 @@ fn mode_kind(mode: &str) -> &'static str {
         "read"
     } else if m.contains("edit") || m == "code" {
         "edit"
-    } else if m == "auto" || m == "agent" || m.contains("autopilot") {
+    } else if matches!(m.as_str(), "auto" | "autoreview" | "agent") || m.contains("autopilot") {
         "run"
     } else {
         "ask"
@@ -345,7 +345,7 @@ pub async fn generate(
     if patch.trim().is_empty() {
         return Err(IdeError::invalid("No changes to describe: include changes in the commit first."));
     }
-    let settings = ops::project::settings_get(&host, &window).vcs.commit;
+    let settings = crate::backend::effective_settings(&host, &window).vcs.commit;
     let providers = ops::agent::agent_providers(&host, &window).await?;
     let (tx, mut events) = futures::channel::mpsc::unbounded::<AgentEvent>();
     let subscriber = format!("{window}#commit-message");
@@ -375,7 +375,7 @@ pub async fn generate(
             &host,
             &window,
             NewAgentTask {
-                prompt: AgentPrompt { text, files: Vec::new(), images: Vec::new() },
+                prompt: AgentPrompt { text, ..Default::default() },
                 provider: agent.provider,
                 config: agent.config,
                 isolation: Isolation::Local,
@@ -428,7 +428,7 @@ pub async fn generate(
         if outcome.is_err() {
             ops::agent::agent_cancel(&host, &window, id.clone(), None).ok();
         }
-        ops::agent::agent_delete(&host, &window, id, None).await.ok();
+        ops::agent::agent_delete(&host, &window, id, None, false).await.ok();
         outcome
     }
     .await;
@@ -503,6 +503,8 @@ mod tests {
         assert_eq!(asking_choices(&claude), [AgentConfigChoice { id: "mode".into(), value: "default".into() }]);
         let codex = [option("mode", "mode", "full-access", &["auto", "read-only", "full-access"])];
         assert_eq!(asking_choices(&codex)[0].value, "read-only");
+        let codex = [option("mode", "mode", "full-access", &["auto", "auto-review", "full-access"])];
+        assert!(asking_choices(&codex).is_empty(), "a reviewer agent approves instead of asking");
         let other =
             [option("perm", "permissions", "on", &["on", "off"]), option("ap", "approval", "never", &["never", "ask"])];
         let got: Vec<_> = asking_choices(&other).into_iter().map(|c| c.value).collect();

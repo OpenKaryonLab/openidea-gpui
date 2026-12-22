@@ -67,13 +67,7 @@ pub(super) struct CursorSelection {
 
 impl CursorSelection {
     pub(super) fn new(id: CursorId, start: usize, end: usize) -> Self {
-        Self {
-            id,
-            start,
-            end,
-            reversed: false,
-            column_anchor: None,
-        }
+        Self { id, start, end, reversed: false, column_anchor: None }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -138,24 +132,17 @@ pub(super) struct Selections {
 
 impl Selections {
     pub(super) fn new() -> Self {
-        Self {
-            selections: vec![CursorSelection::new(CursorId::new(0), 0, 0)],
-            next_id: 1,
-        }
+        Self { selections: vec![CursorSelection::new(CursorId::new(0), 0, 0)], next_id: 1 }
     }
 
     /// Returns the active selection.
     pub(super) fn active(&self) -> &CursorSelection {
-        self.selections
-            .first()
-            .expect("Selections always has at least one selection")
+        self.selections.first().expect("Selections always has at least one selection")
     }
 
     /// Returns a mutable reference to the active selection.
     pub(super) fn active_mut(&mut self) -> &mut CursorSelection {
-        self.selections
-            .first_mut()
-            .expect("Selections always has at least one selection")
+        self.selections.first_mut().expect("Selections always has at least one selection")
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &CursorSelection> {
@@ -272,13 +259,7 @@ mod tests {
 
     #[test]
     fn test_line_column_from_to() {
-        assert_eq!(
-            Position::new(1, 2),
-            Position {
-                line: 1,
-                character: 2
-            }
-        );
+        assert_eq!(Position::new(1, 2), Position { line: 1, character: 2 });
     }
 
     #[test]
@@ -329,7 +310,7 @@ mod tests {
         // id1 is the active selection (index 0).
         selections.replace_all(vec![
             CursorSelection::new(id1, 0, 10),
-            CursorSelection::new(id2, 5, 15), // Overlaps with the first.
+            CursorSelection::new(id2, 5, 15),  // Overlaps with the first.
             CursorSelection::new(id3, 20, 30), // Non-overlapping.
         ]);
 
@@ -339,10 +320,7 @@ mod tests {
         assert_eq!(selections.len(), 2);
         // The active selection stays at index 0 and carries its id.
         assert_eq!(selections.active().id, id1);
-        assert_eq!(
-            (selections.active().start, selections.active().end),
-            (0, 15)
-        );
+        assert_eq!((selections.active().start, selections.active().end), (0, 15));
 
         let ranges: Vec<_> = selections.iter().map(|s| (s.start, s.end)).collect();
         assert!(ranges.contains(&(0, 15)));

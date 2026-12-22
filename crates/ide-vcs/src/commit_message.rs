@@ -2,7 +2,7 @@ use crate::{Repo, cherry_pick_plan, cli, ops};
 use ide_core::workflow_settings::EmptyCherryPickAction;
 use ide_core::{CancellationToken, IdeError, IdeResult, IpcPath};
 use notify::event::{MetadataKind, ModifyKind};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{PollWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const MESSAGE_LIMIT: usize = 1 << 20;
 const PREPARED_MESSAGE_FILES: [&str; 2] = ["SQUASH_MSG", "MERGE_MSG"];
@@ -83,19 +84,22 @@ impl Default for ApplyCommitOptions {
     }
 }
 
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Watches Git-prepared messages and the effective template, including files outside the worktree.
 pub struct CommitMessageWatch {
-    watcher: RecommendedWatcher,
+    watcher: Box<dyn Watcher + Send>,
     base_files: BTreeSet<PathBuf>,
     files: Arc<Mutex<BTreeSet<PathBuf>>>,
     dirs: BTreeSet<PathBuf>,
 }
 
 impl CommitMessageWatch {
-    fn new(base_files: BTreeSet<PathBuf>, changed: impl Fn() + Send + 'static) -> IdeResult<Self> {
+    /// `native`: with the system's file events, or by polling when it refuses them (Linux: `max_user_instances`).
+    fn new(base_files: BTreeSet<PathBuf>, native: bool, changed: impl Fn() + Send + Sync + 'static) -> IdeResult<Self> {
         let files = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
         let watched = files.clone();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let handler = Arc::new(move |event: notify::Result<notify::Event>| {
             if let Ok(event) = event
                 && (event.need_rescan()
                     || (!event.kind.is_access()
@@ -106,8 +110,22 @@ impl CommitMessageWatch {
             {
                 changed();
             }
-        })
-        .map_err(|e| IdeError::internal(format!("Git commit message watcher: {e}")))?;
+        });
+        let events = {
+            let handler = handler.clone();
+            native.then(|| notify::recommended_watcher(move |event| handler(event)))
+        };
+        let watcher: Box<dyn Watcher + Send> = match events {
+            Some(Ok(watcher)) => Box::new(watcher),
+            refused => {
+                if let Some(Err(e)) = refused {
+                    tracing::warn!("Git commit message watcher polls: {e}");
+                }
+                let config = notify::Config::default().with_poll_interval(POLL_INTERVAL);
+                let watcher = PollWatcher::new(move |event| handler(event), config);
+                Box::new(watcher.map_err(|e| IdeError::internal(format!("Git commit message watcher: {e}")))?)
+            }
+        };
         let mut watch = Self { watcher, base_files, files, dirs: BTreeSet::new() };
         watch.replace_files(BTreeSet::new());
         Ok(watch)
@@ -208,8 +226,13 @@ impl Repo {
     pub fn watch_commit_messages(
         &self,
         cancel: &CancellationToken,
-        changed: impl Fn() + Send + 'static,
+        changed: impl Fn() + Send + Sync + 'static,
     ) -> IdeResult<CommitMessageWatch> {
+        CommitMessageWatch::new(self.message_files(cancel)?, true, changed)
+    }
+
+    /// The files whose changes can change the messages, besides the template and its configuration.
+    fn message_files(&self, cancel: &CancellationToken) -> IdeResult<BTreeSet<PathBuf>> {
         let _scope = self.execution_scope();
         let [git_dir, common_dir] = self.metadata_dirs()?;
         let mut files =
@@ -221,7 +244,7 @@ impl Repo {
                 files.extend(out.stdout_str().lines().filter(|line| !line.is_empty()).map(PathBuf::from));
             }
         }
-        CommitMessageWatch::new(files, changed)
+        Ok(files)
     }
 
     pub fn commit_messages(
@@ -255,7 +278,11 @@ impl Repo {
         let (author, author_date) = self.apply_author(kind, &commit, cancel);
         let index = cli::run_bounded(
             self.root(),
-            &["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative", &base, "--"],
+            &[
+                &cli::NO_RELATIVE_DIFF[..],
+                &["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", &base, "--"],
+            ]
+            .concat(),
             cancel,
             4 << 20,
         )
@@ -312,18 +339,21 @@ impl Repo {
         let raw = cli::run_bounded_env(
             self.root(),
             &[
-                "diff",
-                "--cached",
-                "--raw",
-                "-z",
-                "--no-abbrev",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-relative",
-                "--ignore-submodules=none",
-                &head,
-                "--",
-            ],
+                &cli::NO_RELATIVE_DIFF[..],
+                &[
+                    "diff",
+                    "--cached",
+                    "--raw",
+                    "-z",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--ignore-submodules=none",
+                    &head,
+                    "--",
+                ],
+            ]
+            .concat(),
             cancel,
             16 << 20,
             env,
@@ -406,9 +436,10 @@ impl Repo {
     }
 
     fn commit_author(&self, commit: &str, cancel: &CancellationToken) -> Option<(String, String)> {
+        let [c, utf8] = cli::UTF8_LOG_OUTPUT;
         let raw = cli::run_bounded(
             self.root(),
-            &["show", "-s", "--no-show-signature", "--format=%an%x00%ae%x00%aI", commit, "--"],
+            &[c, utf8, "show", "-s", "--no-show-signature", "--format=%an%x00%ae%x00%aI", commit, "--"],
             cancel,
             64 << 10,
         )
@@ -555,6 +586,27 @@ mod tests {
         expect_update(None);
         git(&root, &["config", "--file", include_arg, "commit.template", "local template"]);
         expect_update(Some("Local template"));
+    }
+
+    #[test]
+    fn follows_prepared_messages_without_the_systems_file_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        for (key, value) in [("user.name", "Fixture"), ("user.email", "fixture@example.invalid")] {
+            git(root, &["config", key, value]);
+        }
+        let repo = Repo::discover(root).unwrap().unwrap();
+        let token = CancellationToken::new();
+        let (tx, rx) = mpsc::channel();
+        let files = repo.message_files(&token).unwrap();
+        let mut watch = CommitMessageWatch::new(files, false, move || tx.send(()).unwrap_or_default()).unwrap();
+        assert_eq!(repo.commit_messages(&mut watch, &token).unwrap().prepared, None);
+
+        fs::write(root.join(".git/MERGE_MSG"), "Merge branch 'side'\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).expect("the new message is noticed");
+        let prepared = repo.commit_messages(&mut watch, &token).unwrap().prepared;
+        assert_eq!(prepared.as_deref(), Some("Merge branch 'side'"));
     }
 
     #[test]

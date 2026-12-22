@@ -2,12 +2,11 @@
 
 mod common;
 
-use common::{Rig, git_cli, rig};
+use common::{Rig, git_cli, git_conflict, rig};
 use gpui_kit::{Entity, Modifiers, TestAppContext};
 use ide_gpui::difftab::DiffTab;
 use ide_gpui::git::{Git, RepoState};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();
@@ -122,6 +121,8 @@ fn a_commit_opens_as_one_diff_with_its_file_list_and_next_and_previous_file(cx: 
         );
     }
     assert!(rig.cx.debug_bounds("diff-previous-file").is_some());
+    assert_eq!(tab.read_with(&rig.cx, |t, _| t.file_counter()), "1/3 files");
+    assert!(rig.cx.debug_bounds("diff-file-counter").is_some());
     click(&mut rig, "diff-next-file");
     rig.until("the second file", |cx| {
         tab.read_with(cx, |t, cx| t.file_index() == 1 && !t.is_loading() && !t.state().read(cx).files().is_empty())
@@ -278,8 +279,7 @@ fn conflicted(rig: &mut Rig) -> (Entity<Git>, PathBuf) {
     git_cli(&dir, &["checkout", "-q", &base]);
     edit("from main");
     git_cli(&dir, &["commit", "-qam", "main edit"]);
-    let merged = Command::new("git").args(["merge", "side"]).current_dir(&dir).output().unwrap();
-    assert!(!merged.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     git_cli(&dir, &["checkout", "--ours", "a.txt"]);
     git_cli(&dir, &["add", "a.txt"]);
     refresh(rig, &git);
@@ -834,4 +834,43 @@ fn a_side_by_side_diff_paints_its_text_on_the_first_frames_after_the_load(cx: &m
         .read_with(&rig.cx, |t, cx| (t.state().read(cx).mode(), t.state().read(cx).painted_lines(DiffSide::Modified)));
     assert_eq!(mode, DiffMode::Split);
     assert_eq!(painted, ["package money", "func Add(a, b int) int { return a + b }"]);
+}
+
+#[gpui_kit::test]
+#[allow(clippy::single_range_in_vec_init)]
+fn the_side_by_side_editors_mark_changed_words_and_braces_and_follow_the_font_size(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("a.txt"), "f(a, b) {\nlet total = 1;\n}\n").unwrap();
+    git_cli(&dir, &["commit", "-qam", "code"]);
+    std::fs::write(dir.join("a.txt"), "f(a, b) {\nlet sum = 1;\n}\n").unwrap();
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "a change", |g| g.unstaged().len() == 1);
+    let a = git.read_with(&rig.cx, |g, _| g.changes[0].path.0.clone());
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_diff(a, cx)));
+    let tab = diff_tab(&rig);
+    rig.until("the editors", |cx| tab.read_with(cx, |t, _| t.doc().is_some() && !t.is_loading()));
+    let fills = |rig: &Rig| tab.read_with(&rig.cx, |t, cx| t.fills(cx).unwrap());
+    assert_eq!(fills(&rig), [vec![10..25, 14..19], vec![10..23, 14..17]], "the line, then the word in it");
+    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.set_words(false, cx)));
+    assert_eq!(fills(&rig), [vec![10..25], vec![10..23]], "Highlight words off");
+
+    let left = tab.read_with(&rig.cx, |t, _| t.left().unwrap().clone());
+    left.update_in(&mut rig.cx, |s, _, cx| s.set_selected_range(8..8, cx));
+    rig.cx.run_until_parked();
+    assert_eq!(tab.read_with(&rig.cx, |t, cx| t.left_braces(cx)), [8..9, 25..26]);
+
+    let rows = |rig: &mut Rig| {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let right = tab.read_with(&rig.cx, |t, cx| t.doc().unwrap().read(cx).state.clone());
+        [&left, &right].map(|s| s.read_with(&rig.cx, |s, _| s.row_bounds(2).expect("laid out").size.height))
+    };
+    let before = rows(&mut rig);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.zoom_editors(6, cx)));
+    let after = rows(&mut rig);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.zoom_editors(0, cx)));
+    assert!(before[0] == before[1] && after[0] == after[1], "both sides keep level: {before:?} {after:?}");
+    assert!(after[0] > before[0], "{before:?} {after:?}");
 }

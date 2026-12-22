@@ -304,7 +304,7 @@ impl CargoPanel {
 
     /// Reload Project: reads `cargo metadata` and the Rust settings again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let rust = ops::project::settings_get(&self.backend.host, &self.backend.window).languages.rust;
+        let rust = self.backend.effective().languages.rust;
         (self.features, self.profile) = (rust.features, rust.profile);
         // A reload while one runs keeps the workspace loaded before both.
         if let Load::Loaded(w) = std::mem::replace(&mut self.load, Load::Loading) {
@@ -584,7 +584,7 @@ impl CargoPanel {
         let root = self
             .workspace()
             .map(|w| w.root.clone())
-            .or_else(|| self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone()));
+            .or_else(|| self.backend.host.project_root(&self.backend.window).ok());
         let Some(config) = root.as_deref().and_then(|r| command_config(r, &line)) else { return };
         remember(&mut self.history, &line);
         self.recalled = None;

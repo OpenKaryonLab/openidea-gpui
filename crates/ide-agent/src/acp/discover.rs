@@ -10,7 +10,7 @@ use crate::provider::ProviderSpec;
 use crate::{Shared, client_info};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ pub(crate) async fn run(shared: &Arc<Shared>, spec: &ProviderSpec, model: Option
     match run_once(shared, spec, prefer_stored, model).await {
         Err(err)
             if !prefer_stored
-                && crate::provider::is_copilot_provider(&spec.id)
+                && crate::provider::is_copilot_provider(spec.base_id())
                 && crate::provider::has_unconfigured_copilot_ambient_token(&spec.env, &shared.paths.project_root)
                 && super::auth_required(0, &err) =>
         {
@@ -48,28 +48,46 @@ async fn run_once(
     let launch = spec.clone();
     let launch = tokio::task::spawn_blocking({
         let root = root.clone();
-        move || launch.resolve_for_launch_with_copilot_env(&root, strip_ambient)
+        move || {
+            launch
+                .resolve_for_launch_with_copilot_env(&root, strip_ambient)?
+                .prepare_node(&root)
+                .map_err(|error| error.message)
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
     let cwd = dunce::canonicalize(&root).unwrap_or(root);
-    let updates = Arc::new(DiscoveryUpdates { provider: spec.id.clone(), ..Default::default() });
+    let updates = Arc::new(DiscoveryUpdates { provider: spec.base_id().to_owned(), ..Default::default() });
     let client = Dialect::wrap(updates.clone());
     let on_stderr: Box<dyn Fn(String) + Send + Sync> = Box::new(|_| {});
     let peer = (shared.connector)(&launch, &cwd, client.clone(), on_stderr)
         .map_err(|e| format!("Couldn't start {} for model discovery: {e}", launch.name))?;
     let _stop = crate::catalogs::KillPeer(peer.clone());
     let conn = Conn::new(peer.clone(), client);
+    let mut session_to_close = None;
     let work = async {
-        conn.initialize(&client_info()).await.map_err(discovery_error)?;
+        let negotiated = conn.initialize(&client_info()).await.map_err(discovery_error)?;
         let cwd_s = cwd.to_string_lossy().into_owned();
         // No project MCP during discovery: Cursor can spend a long time spawning servers.
-        let new: Value = conn
-            .request("session/new", json!({ "cwd": cwd_s, "mcpServers": [] }), None)
-            .await
-            .map_err(discovery_error)?;
+        let mut params = json!({ "cwd": cwd_s, "mcpServers": [] });
+        crate::mark_ephemeral(&mut params);
+        let mut new: Value = conn.request("session/new", params, None).await.map_err(discovery_error)?;
+        let session_owned = new.get("sessionId").and_then(Value::as_str).map(str::to_owned);
+        // Some agents (Junie) answer before their model provider is ready and publish the
+        // models in a later `config_option_update`.
+        if !has_model(&new)
+            && let Some(id) = session_owned.as_deref()
+            && let Some(update) = late_model_options(&updates, id).await
+        {
+            new["configOptions"] = update["configOptions"].clone();
+        }
+        let session_id = session_owned.as_deref();
+        if negotiated.session("close") {
+            session_to_close = session_id.map(str::to_owned);
+        }
         let mut options = config::options_of(&new);
-        config::add_client_options(&launch.id, &mut options);
+        config::add_client_options(spec, &mut options);
         let model_option = options.iter().find(|o| o.category.as_deref() == Some("model"));
         let mut levels = BTreeMap::new();
         let has_config = new.get("configOptions").is_some_and(Value::is_array);
@@ -80,8 +98,7 @@ async fn run_once(
             && let Some(option) = model_option.filter(|o| o.values.iter().any(|v| v.value == selected))
             && !levels.contains_key(selected)
         {
-            let session =
-                new.get("sessionId").and_then(Value::as_str).ok_or("The agent did not return a session ID")?;
+            let session = session_id.ok_or("The agent did not return a session ID")?;
             let (method, mut params) = config::set_request(option, selected);
             params["sessionId"] = json!(session);
             updates.config.lock().session = Some(session.to_owned());
@@ -119,10 +136,15 @@ async fn run_once(
             .commands
             .lock()
             .clone()
-            .or_else(|| new.get("availableCommands").map(|_| config::commands_of(&new, &launch.id)));
+            .or_else(|| new.get("availableCommands").map(|_| config::commands_of(&new, launch.base_id())));
         Ok::<_, String>(Discovered { config: options, commands, levels })
     };
     let result = tokio::time::timeout(DISCOVER_TIMEOUT, work).await;
+    // Close frees the resources of the active session. The ephemeral hint above controls persistence.
+    if let Some(session_id) = session_to_close {
+        let close = conn.request::<_, Value>("session/close", json!({ "sessionId": session_id }), None);
+        let _ = tokio::time::timeout(CONFIG_UPDATE_TIMEOUT, close).await;
+    }
     peer.kill();
     match result {
         Ok(result) => result,
@@ -142,6 +164,27 @@ struct DiscoveryUpdates {
 struct DiscoveryConfig {
     session: Option<String>,
     options: Option<Value>,
+    /// The newest `config_option_update` of each session, whether or not it was awaited yet.
+    latest: HashMap<String, Value>,
+}
+
+fn has_model(response: &Value) -> bool {
+    config::options_of(response).iter().any(|o| o.category.as_deref() == Some("model"))
+}
+
+/// Waits briefly for a `config_option_update` of `session` that offers models.
+async fn late_model_options(updates: &DiscoveryUpdates, session: &str) -> Option<Value> {
+    tokio::time::timeout(CONFIG_UPDATE_TIMEOUT, async {
+        loop {
+            let notified = updates.changed.notified();
+            if let Some(update) = updates.config.lock().latest.get(session).filter(|u| has_model(u)).cloned() {
+                return update;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .ok()
 }
 
 impl ide_jsonrpc::Handler for DiscoveryUpdates {
@@ -157,6 +200,12 @@ impl ide_jsonrpc::Handler for DiscoveryUpdates {
             }
             Some("config_option_update") => {
                 let mut config = self.config.lock();
+                if let Some(session) = params.get("sessionId").and_then(Value::as_str)
+                    && update.get("configOptions").is_some_and(Value::is_array)
+                {
+                    config.latest.insert(session.to_owned(), update.clone());
+                    self.changed.notify_one();
+                }
                 if config.session.as_deref() == params.get("sessionId").and_then(Value::as_str)
                     && config.session.is_some()
                     && update.get("configOptions").is_some_and(Value::is_array)

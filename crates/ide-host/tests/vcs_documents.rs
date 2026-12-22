@@ -74,6 +74,110 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_editor_files_use_target_history_and_unsaved_text() {
+    use ide_workspace::settings::SettingsScope;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(temp.path()).unwrap();
+    let target = base.join("target");
+    let root = base.join("workspace");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let target_file = target.join("notes.txt");
+    let original = "first\nsecond\n";
+    std::fs::write(&target_file, original).unwrap();
+    git(&target, &["init", "-b", "main"]);
+    git(&target, &["add", "notes.txt"]);
+    git(
+        &target,
+        &[
+            "-c",
+            "user.name=Target",
+            "-c",
+            "user.email=target@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Add notes",
+        ],
+    );
+    symlink("../target", root.join("linked")).unwrap();
+    let directory_link_file = root.join("linked/notes.txt");
+    let file_link = root.join("notes.txt");
+    symlink("../target/notes.txt", &file_link).unwrap();
+    let new_file = target.join("new.txt");
+    std::fs::write(&new_file, "not committed\n").unwrap();
+    git(&target, &["add", "new.txt"]);
+    symlink("../target/new.txt", root.join("new.txt")).unwrap();
+    std::fs::write(root.join("plain.txt"), "not a link\n").unwrap();
+
+    let host = Host::new(common::host_config(&base));
+    let project = host.open_project("main", &root).unwrap();
+    for path in [root.join("plain.txt"), root.join("new.txt"), new_file] {
+        assert!(!vcs::vcs_linked_file_has_history(&host, "main", path).await.unwrap());
+    }
+    for path in [&directory_link_file, &file_link] {
+        assert!(vcs::vcs_linked_file_has_history(&host, "main", path.clone()).await.unwrap());
+        let blame = vcs::vcs_blame(&host, "main", path.clone(), None, None).await.unwrap();
+        assert_eq!(blame.len(), 2);
+        assert!(blame.iter().all(|line| line.author == "Target"));
+        assert!(vcs::vcs_line_hunks(&host, "main", path.clone()).await.unwrap().is_empty());
+        let doc = project.documents.open(path).unwrap().id;
+        project.documents.replace_all(doc, "first\nupdated\n").unwrap();
+        let hunks = vcs::vcs_line_hunks(&host, "main", path.clone()).await.unwrap();
+        assert_eq!(hunks.len(), 1);
+        assert_eq!((hunks[0].start, hunks[0].lines, hunks[0].old_text.as_str()), (1, 1, "second\n"));
+        let blame = vcs::vcs_blame(&host, "main", path.clone(), None, None).await.unwrap();
+        assert_eq!(blame[0].author, "Target");
+        assert!(blame[1].commit.chars().all(|character| character == '0'));
+        assert!(vcs::vcs_staging_line_hunks(&host, "main", path.clone(), None).await.unwrap().is_none());
+        project.documents.close(doc);
+    }
+    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), original);
+    assert!(project.repos().is_empty());
+    assert!(vcs::vcs_line_hunks(&host, "main", target_file).await.is_err());
+
+    // The workspace's Git history can contain the link itself, but the editor reads its target.
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["add", "linked", "notes.txt"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "user.name=Workspace",
+            "-c",
+            "user.email=workspace@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Add links",
+        ],
+    );
+    project.refresh_repositories();
+    assert_eq!(project.repos().roots(), vec![root.clone()]);
+    let blame = vcs::vcs_blame(&host, "main", file_link.clone(), None, None).await.unwrap();
+    assert_eq!(blame[0].author, "Target");
+    assert!(vcs::vcs_staging_line_hunks(&host, "main", file_link, None).await.unwrap().is_none());
+
+    for excluded in ["linked".to_owned(), target.to_string_lossy().into_owned()] {
+        project.settings.set(SettingsScope::Project, "vcs.mappings.excluded", serde_json::json!([excluded])).unwrap();
+        assert!(vcs::vcs_linked_file_has_history(&host, "main", directory_link_file.clone()).await.is_err());
+        assert!(vcs::vcs_line_hunks(&host, "main", directory_link_file.clone()).await.is_err());
+        assert!(vcs::vcs_blame(&host, "main", directory_link_file.clone(), None, None).await.is_err());
+    }
+    project.settings.set(SettingsScope::Project, "vcs.mappings.excluded", serde_json::json!([])).unwrap();
+    project.settings.set(SettingsScope::Project, "vcs.git.enabled", serde_json::json!(false)).unwrap();
+    assert!(!vcs::vcs_linked_file_has_history(&host, "main", directory_link_file.clone()).await.unwrap());
+    assert!(vcs::vcs_line_hunks(&host, "main", directory_link_file.clone()).await.is_err());
+    assert!(vcs::vcs_blame(&host, "main", directory_link_file, None, None).await.is_err());
+    host.close_project("main");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_reloads_clean_open_documents_before_returning() {
     let f = Fixture::new().await;
@@ -237,19 +341,18 @@ async fn adding_local_exclude_reloads_open_ignore_document() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_hook_reloads_clean_open_documents() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new().await;
     f.saved_edit(&format!("{ORIGINAL}\n"));
     git(&f.project.root, &["add", "-u"]);
     let hook = f.project.root.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\nprintf 'SELECT hook;' > node_modules/query.sql\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&hook, "#!/bin/sh\nprintf 'SELECT hook;' > node_modules/query.sql\n");
     vcs::vcs_commit(
         &f.host,
         "main",
         None,
         "commit with hook".into(),
         ide_vcs::CommitOptions { run_hooks: true, ..Default::default() },
+        ide_core::RequestId::next(),
     )
     .await
     .unwrap();
@@ -259,12 +362,32 @@ async fn commit_hook_reloads_clean_open_documents() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_checkout_hook_reloads_clean_open_documents() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new().await;
     let hook = f.project.root.join(".git/hooks/post-checkout");
-    std::fs::write(&hook, "#!/bin/sh\nprintf 'SELECT hook;' > ../project/node_modules/query.sql\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &hook,
+        "#!/bin/sh\nprintf 'SELECT hook;' > ../project/node_modules/query.sql\n",
+    );
     let linked = f.project.root.parent().unwrap().join("linked");
     vcs::vcs_add_worktree(&f.host, "main", None, linked, "other".into(), None, None, None).await.unwrap();
     f.assert_clean("SELECT hook;");
+}
+
+/// The merge resolver opens a file for a moment while another request asks for its encoding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_closing_meanwhile_still_has_an_encoding() {
+    let f = Fixture::new().await;
+    f.project.documents.close(f.doc);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let doc = f.project.documents.open(&f.path).unwrap().id;
+                f.project.documents.close(doc);
+            }
+        });
+        let failed = (0..5000).find_map(|_| f.project.vcs_encoding(&f.path, None).err());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
 }

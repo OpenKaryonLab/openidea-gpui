@@ -64,16 +64,21 @@ pub fn go_work_uses(work: &str) -> Vec<String> {
 }
 
 /// Every module folder the host knows for `root`: attached projects, Gradle and Maven modules, Cargo and Go workspace members.
-pub fn module_dirs(root: &Path, build: Option<&ide_build::BuildModel>, attached: Vec<PathBuf>) -> Vec<PathBuf> {
+pub fn module_dirs(
+    host: &ide_host::Host,
+    root: &Path,
+    build: Option<&ide_build::BuildModel>,
+    attached: Vec<PathBuf>,
+) -> Vec<PathBuf> {
     let mut dirs = attached;
     if let Some(build) = build {
         dirs.extend(build.gradle.iter().flat_map(|g| g.projects.iter().map(|p| join_clean(root, &p.dir))));
         dirs.extend(build.maven.iter().flat_map(|m| m.projects.iter().map(|p| join_clean(root, &p.dir))));
     }
-    if let Ok(manifest) = std::fs::read_to_string(root.join("Cargo.toml")) {
+    if let Ok(manifest) = crate::backend::read_text(host, &root.join("Cargo.toml")) {
         dirs.extend(cargo_members(&manifest).iter().map(|m| join_clean(root, m)));
     }
-    if let Ok(work) = std::fs::read_to_string(root.join("go.work")) {
+    if let Ok(work) = crate::backend::read_text(host, &root.join("go.work")) {
         dirs.extend(go_work_uses(&work).iter().map(|m| join_clean(root, m)));
     }
     outside_roots(root, dirs)
@@ -370,6 +375,8 @@ pub struct Caches {
     pub gradle_home: Option<PathBuf>,
     /// The `PATH` the project's tools see; the host's when unset.
     pub path: Option<std::ffi::OsString>,
+    /// Where the project's last Gradle dependency reports are kept.
+    pub build_cache: Option<PathBuf>,
 }
 
 impl Caches {
@@ -383,6 +390,7 @@ impl Caches {
                 .or_else(|| dirs::home_dir().map(|h| h.join("go/pkg/mod"))),
             gradle_home: env_dir("GRADLE_USER_HOME", ".gradle"),
             path: None,
+            build_cache: None,
         }
     }
 }
@@ -424,7 +432,8 @@ pub fn libraries(
         libs.extend(caches.go_mod_cache.iter().flat_map(|c| go_module_dirs(c, &sum)));
     }
     if let Some(build) = build {
-        let deps = ide_build::dependency_coordinates(root, build);
+        let deps =
+            ide_build::dependency_coordinates(root, build, caches.build_cache.as_deref().unwrap_or(Path::new("")));
         let maven = ide_build::maven::local_repository_for(&[]);
         libs.extend(dependency_jars(
             &deps,

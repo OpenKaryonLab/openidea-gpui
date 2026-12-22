@@ -158,3 +158,71 @@ fn hovering_a_gear_row_swaps_the_open_submenu(cx: &mut TestAppContext) {
     assert!(rig.cx.debug_bounds("gear-menu-0-0").is_none(), "Theme closed");
     assert!(rig.cx.debug_bounds("gear-menu-1-10").is_some(), "Customize Main Toolbar opened");
 }
+
+/// A project whose Build Project fails while `fail` stands beside it, and else succeeds.
+fn script_project(cx: &mut TestAppContext) -> common::Rig {
+    let script = r#"{"name":"p","scripts":{"build":"node -e \"process.exit(require('fs').existsSync('fail')?1:0)\""}}"#;
+    let mut rig = common::rig_with(cx, &[("package.json", script.as_bytes())]);
+    rig.trust();
+    rig
+}
+
+fn build_project(rig: &mut common::Rig) {
+    let build = rig.ws.read_with(&rig.cx, |w, _| w.build().clone());
+    rig.cx.dispatch_action(ide_gpui::menus::BuildProject);
+    rig.until("the build", |cx| build.read_with(cx, |b, _| !b.is_running() && b.outcome().is_some()));
+    rig.cx.run_until_parked();
+}
+
+fn build_shown(rig: &common::Rig) -> bool {
+    rig.ws.read_with(&rig.cx, |w, _| w.tool_shown(ide_gpui::workspace::ToolId::Build))
+}
+
+fn set_build(rig: &common::Rig, key: &str, value: &str) {
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let scope = ide_workspace::settings::SettingsScope::Global;
+    let value = format!("{value:?}");
+    ide_host::ops::project::settings_set(&backend.host, &backend.window, scope, key.into(), value).unwrap();
+}
+
+#[gpui_kit::test]
+fn a_build_opens_its_window_only_when_it_fails_and_offers_its_output(cx: &mut TestAppContext) {
+    let mut rig = script_project(cx);
+    build_project(&mut rig);
+    let build = rig.ws.read_with(&rig.cx, |w, _| w.build().clone());
+    let outcome = build.read_with(&rig.cx, |b, _| b.outcome());
+    assert_eq!(
+        outcome.as_deref(),
+        Some("Finished"),
+        "{:?}",
+        build.read_with(&rig.cx, |b, _| b.status().map(str::to_owned))
+    );
+    assert!(!build_shown(&rig), "a build that succeeds stays in the background");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let show = overlay.read_with(&rig.cx, |o, _| {
+        let entry = o.log().last().expect("the notification");
+        entry.actions.iter().find(|(label, _)| *label == "Show Build").expect("Show Build").1.clone()
+    });
+    rig.cx.update(|window, cx| show(window, cx));
+    rig.cx.run_until_parked();
+    assert!(build_shown(&rig));
+
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_tool(ide_gpui::workspace::ToolId::Build, cx)));
+    std::fs::write(rig.project().join("fail"), "").unwrap();
+    build_project(&mut rig);
+    assert!(build_shown(&rig), "a failure opens the window");
+}
+
+#[gpui_kit::test]
+fn the_saved_choice_of_when_the_build_window_opens_wins(cx: &mut TestAppContext) {
+    let mut rig = script_project(cx);
+    set_build(&rig, "build.openToolWindow", "always");
+    build_project(&mut rig);
+    assert!(build_shown(&rig), "always: opened by a build that succeeds");
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_tool(ide_gpui::workspace::ToolId::Build, cx)));
+
+    set_build(&rig, "build.openToolWindow", "never");
+    std::fs::write(rig.project().join("fail"), "").unwrap();
+    build_project(&mut rig);
+    assert!(!build_shown(&rig), "never: closed even after a failure");
+}

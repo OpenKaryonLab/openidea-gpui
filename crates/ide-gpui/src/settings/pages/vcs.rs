@@ -1,8 +1,15 @@
 //! Version Control (web: `pages/vcs/*.tsx`): Directory Mappings, Commit, Confirmation, Issue
 //! Navigation and Git, with the options the native Git integration reads when it runs.
 
+use crate::locale::text as tr;
 use crate::settings::rows::rows;
 use crate::settings::{Opt, PageSpec, Section, groups};
+use crate::theme::{self, metrics};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ide_ssh::git_creds::{self, SSH_KEY};
 
 pub(super) fn pages() -> Vec<PageSpec> {
     vec![
@@ -124,10 +131,76 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     .hint("Update of the branch menu pulls the current branch with it."),
                 Opt::text("vcs.git.protectedBranches", "Protected branches")
                     .hint("Branch name globs, separated by ; — force push to them is prohibited."),
+                Opt::toggle(
+                    "vcs.git.showBranchInProjectView",
+                    "Show the current branch beside repository roots in the Project view",
+                )
+                .hint("Only applies to projects with several Git repositories."),
+                Opt::toggle(
+                    "vcs.git.showSyncDetailsInProjectView",
+                    "Also show incoming/outgoing commits and local changes in the Project view",
+                )
+                .hint("Only applies to projects with several Git repositories and when the branch is shown."),
                 Opt::toggle("vcs.git.inlineBlame", "Show inline blame for the current line"),
                 Opt::toggle("vcs.git.stagingArea", "Enable staging area"),
                 Opt::toggle("vcs.restoreBranchContext", "Restore editor context on branch switch")
                     .hint("Save tabs and carets per branch. Undo changes only the editor layout."),
+                passwords(),
             ])),
     ]
+}
+
+/// The logins and SSH key passphrases git's prompts are answered with, each with Forget (at once, not on Apply).
+fn passwords() -> Opt {
+    let words = ["git passwords", "credentials", "ssh key passphrase", "forget password"];
+    Opt::custom("Passwords", &words, |_, _, _, cx| {
+        let p = *theme::palette(cx);
+        let saved = git_creds::get().map(|store| store.list()).unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(tr(
+                "Credentials the IDE answers git's HTTPS prompts and SSH key passphrase prompts with. A rejected one is forgotten automatically.",
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded(metrics::control_radius())
+                    .when(saved.is_empty(), |d| {
+                        d.child(div().px_2().py_1().text_color(p.fg_muted).child(tr("No saved passwords")))
+                    })
+                    .children(saved.into_iter().enumerate().map(|(i, key)| {
+                        let label = match key.strip_prefix(SSH_KEY) {
+                            Some(file) => format!("{} {file}", tr("SSH Key Passphrase")),
+                            None => key.clone(),
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(
+                                Button::new(("git-password-forget", i))
+                                    .debug_selector(move || format!("git-password-forget-{i}"))
+                                    .xsmall()
+                                    .label(tr("Forget"))
+                                    .on_click(move |_, window, _| {
+                                        if let Some(store) = git_creds::get() {
+                                            store.forget(&key);
+                                        }
+                                        window.refresh();
+                                    }),
+                            )
+                    })),
+            )
+            .into_any_element()
+    })
 }

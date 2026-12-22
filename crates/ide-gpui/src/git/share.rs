@@ -124,6 +124,9 @@ async fn list_files(
     form: &ShareForm,
     made: &Mutex<MadeRepository>,
 ) -> IdeResult<Vec<String>> {
+    if host.remote_link().is_some() {
+        return Err(IdeError::unavailable("Sharing is not available for a project on another machine"));
+    }
     let full = form.full_name();
     let account = form.account.clone();
     let exists = ide_host::ops::blocking(move || forge.repo_exists(&account, &full)).await?;
@@ -214,7 +217,7 @@ async fn share_steps(
             .map(|f| f.path.clone())
             .collect();
         let options = CommitOptions { run_hooks: true, stage, ..Default::default() };
-        vcs::vcs_commit(host, w, None, form.message.trim().to_owned(), options).await?;
+        vcs::vcs_commit(host, w, None, form.message.trim().to_owned(), options, ide_core::RequestId::next()).await?;
     }
     let repo = match created.clone() {
         Some(repo) => repo,

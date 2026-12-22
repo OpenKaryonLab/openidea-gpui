@@ -3,6 +3,8 @@
 
 use crate::backend::Backend;
 use crate::icons;
+use crate::locale;
+use crate::prompt::{Choice, Level, Overlay, Prompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -12,15 +14,46 @@ use gpui_kit::*;
 use ide_core::RequestId;
 use ide_db::split::SqlStatement;
 use ide_db::unsafe_sql::unsafe_statement;
-use ide_db::{CellValue, DataSource, DbDriver, DbRowEdit, QueryResult, TableInfo, TablePage};
+use ide_db::{CellValue, ColumnInfo, DataSource, DbDriver, DbRowEdit, QueryResult, TableInfo, TablePage};
 use ide_host::ops::{self, db::StatementOutcome};
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+mod assist;
+mod details;
+mod filter;
+mod grid;
+mod heatmap;
+mod import;
+mod menu;
 mod network;
 mod relations;
+mod script;
+mod tree;
 
-actions!(database, [ViewDatabase, ExecuteQuery, AddSqliteSource]);
+pub use filter::Field;
+pub use grid::{Grid, GridEvent};
+pub use heatmap::Heat;
+pub use tree::ColumnDrag;
+
+actions!(
+    database,
+    [
+        ViewDatabase,
+        ExecuteQuery,
+        AddSqliteSource,
+        DeleteRows,
+        EditFilterCriteria,
+        EditOrdering,
+        GoToRelatedRows,
+        DropObjects,
+        RunSqlScript,
+        ShowTableSizes,
+        ExpandColumnList
+    ]
+);
 
 /// Rows fetched per query or table page.
 pub const PAGE: u32 = 500;
@@ -101,213 +134,20 @@ fn utf16(text: &str, byte: usize) -> u32 {
     text[..b].encode_utf16().count() as u32
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// The results grid
+const EXPORT_KEY: &str = "db-export-folder";
 
-pub enum GridEvent {
-    /// A cell was edited: row, column and the new value (`None` is NULL).
-    Commit(usize, usize, Option<String>),
-}
-
-pub struct Grid {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Option<String>>>,
-    pub selected: Option<(usize, usize)>,
-    editing: Option<(usize, usize, Entity<InputState>)>,
-    pub editable: bool,
-    focus: FocusHandle,
-}
-
-impl EventEmitter<GridEvent> for Grid {}
-
-impl Grid {
-    pub fn new(editable: bool, cx: &mut Context<Self>) -> Self {
-        Self {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            selected: None,
-            editing: None,
-            editable,
-            focus: cx.focus_handle(),
-        }
-    }
-
-    pub fn set(&mut self, result: Option<&QueryResult>, cx: &mut Context<Self>) {
-        self.columns = result.map(|r| r.columns.iter().map(|c| c.name.clone()).collect()).unwrap_or_default();
-        self.rows = result.map(|r| r.rows.clone()).unwrap_or_default();
-        self.editing = None;
-        self.selected = self.selected.filter(|(r, c)| *r < self.rows.len() && *c < self.columns.len());
-        cx.notify();
-    }
-
-    pub fn is_editing(&self) -> bool {
-        self.editing.is_some()
-    }
-
-    /// Starts editing cell (`row`, `col`): a text field over the cell with its value.
-    pub fn edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable || row >= self.rows.len() || col >= self.columns.len() {
-            return;
-        }
-        let value = self.rows[row][col].clone().unwrap_or_default();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
-        cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
-            InputEvent::PressEnter { .. } => {
-                let value = input.read(cx).value().to_string();
-                this.commit(Some(value), window, cx);
-            }
-            InputEvent::Blur if this.editing.as_ref().is_some_and(|(_, _, i)| i == input) => {
-                this.editing = None;
-                cx.notify();
-            }
-            _ => {}
-        })
-        .detach();
-        input.update(cx, |i, cx| i.focus(window, cx));
-        self.selected = Some((row, col));
-        self.editing = Some((row, col, input));
-        cx.notify();
-    }
-
-    /// Ends editing with `value`: the cell shows it at once and the owner writes it to the database.
-    pub fn commit(&mut self, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((row, col, _)) = self.editing.take() else { return };
-        window.focus(&self.focus, cx);
-        if self.rows[row][col] != value {
-            self.rows[row][col] = value.clone();
-            cx.emit(GridEvent::Commit(row, col, value));
-        }
-        cx.notify();
-    }
-
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
-            window.focus(&self.focus, cx);
-            cx.notify();
-        }
-    }
-
-    fn widths(&self) -> Vec<Pixels> {
-        (0..self.columns.len())
-            .map(|c| {
-                let longest = self
-                    .rows
-                    .iter()
-                    .take(100)
-                    .map(|r| r[c].as_deref().map_or(4, |v| v.chars().count().min(60)))
-                    .chain([self.columns[c].chars().count() + 2])
-                    .max()
-                    .unwrap_or(4);
-                px((longest as f32 * 7.5 + 16.).clamp(56., 420.))
-            })
-            .collect()
-    }
-}
-
-impl Render for Grid {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = *theme::palette(cx);
-        let widths = self.widths();
-        let cell = |w: Pixels| {
-            div().w(w).flex_none().h(px(24.)).px_2().flex().items_center().overflow_hidden().whitespace_nowrap()
-        };
-        let header = div()
-            .flex()
-            .flex_row()
-            .border_b_1()
-            .border_color(p.border)
-            .bg(p.tab_selected)
-            .child(cell(px(40.)).text_color(p.fg_muted))
-            .children(self.columns.iter().zip(&widths).map(|(name, w)| {
-                cell(*w).border_l_1().border_color(p.border).font_weight(FontWeight::SEMIBOLD).child(name.clone())
-            }));
-        let rows = self.rows.iter().enumerate().map(|(r, row)| {
-            div()
-                .flex()
-                .flex_row()
-                .border_b_1()
-                .border_color(p.border)
-                .child(cell(px(40.)).text_color(p.fg_muted).child((r + 1).to_string()))
-                .children(row.iter().zip(&widths).enumerate().map(|(c, (value, w))| {
-                    let selected = self.selected == Some((r, c));
-                    let editing = self.editing.as_ref().filter(|(er, ec, _)| (*er, *ec) == (r, c));
-                    let base = cell(*w)
-                        .id(("db-cell", r * 10_000 + c))
-                        .debug_selector(move || format!("db-cell-{r}-{c}"))
-                        .border_l_1()
-                        .border_color(p.border)
-                        .when(selected, |d| d.bg(p.selected));
-                    match editing {
-                        Some((_, _, input)) => base
-                            .px_0()
-                            .debug_selector(|| "db-cell-editor".into())
-                            .child(Input::new(input).small().w_full())
-                            .into_any_element(),
-                        None => base
-                            .when_some(value.as_ref(), |d, v| d.child(v.lines().next().unwrap_or_default().to_owned()))
-                            .when(value.is_none(), |d| d.text_color(p.fg_muted).child("<null>"))
-                            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                                this.selected = Some((r, c));
-                                window.focus(&this.focus, cx);
-                                if e.click_count() >= 2 {
-                                    this.edit(r, c, window, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    }
-                }))
-        });
-        div()
-            .id("db-grid")
-            .key_context("DbGrid")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let key = e.keystroke.key.as_str();
-                if this.editing.is_some() {
-                    if key == "escape" {
-                        this.cancel(window, cx);
-                        cx.stop_propagation();
-                    }
-                    return;
-                }
-                let Some((r, c)) = this.selected else { return };
-                let (rows, cols) = (this.rows.len(), this.columns.len());
-                let next = match key {
-                    "up" => (r.saturating_sub(1), c),
-                    "down" => ((r + 1).min(rows.saturating_sub(1)), c),
-                    "left" => (r, c.saturating_sub(1)),
-                    "right" => (r, (c + 1).min(cols.saturating_sub(1))),
-                    "enter" | "f2" => {
-                        this.edit(r, c, window, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                    _ => return,
-                };
-                this.selected = Some(next);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .size_full()
-            .overflow_scroll()
-            .font_family(theme::CODE_FONT)
-            .text_size(metrics::fs_ui())
-            .text_color(p.fg)
-            .child(div().flex().flex_col().min_w_full().child(header).children(rows))
-    }
-}
-
-/// The save dialog of Export to CSV, then the file write; `Err` tells what went wrong.
-fn export(csv: String, name: String, window: &mut Window, cx: &mut App) {
-    let dir = dirs_home();
-    let asked = cx.prompt_for_new_path(&dir, Some(&name));
+/// The save dialog of Export to CSV, then the file write. The dialog starts in the folder of the last export.
+fn export(csv: String, name: String, backend: &Backend, window: &mut Window, cx: &mut App) {
+    let data = backend.dirs.data.clone();
+    let last = crate::session::ui_load::<PathBuf>(&data, EXPORT_KEY).filter(|d| d.is_dir());
+    let asked = cx.prompt_for_new_path(&last.unwrap_or_else(dirs_home), Some(&name));
     window
         .spawn(cx, async move |_| {
-            if let Ok(Ok(Some(path))) = asked.await
-                && let Err(e) = std::fs::write(&path, csv)
-            {
-                tracing::warn!("export to {}: {e}", path.display());
+            if let Ok(Ok(Some(path))) = asked.await {
+                match std::fs::write(&path, csv) {
+                    Ok(()) => crate::session::ui_store(&data, EXPORT_KEY, &path.parent()),
+                    Err(e) => tracing::warn!("export to {}: {e}", path.display()),
+                }
             }
         })
         .detach();
@@ -335,20 +175,33 @@ pub struct Console {
     focus: FocusHandle,
     /// Statements held back until the user confirms the unsafe one, and why it is unsafe.
     pending: Option<(Vec<SqlStatement>, String)>,
+    /// The tables and columns of the source, once read.
+    model: Option<ide_db::CompletionModel>,
 }
 
 impl Console {
     pub fn new(backend: Backend, source: DataSource, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("SQL: Ctrl+Enter runs the statement at the caret"));
-        let grid = cx.new(|cx| Grid::new(false, cx));
-        cx.subscribe(&editor, |this, _, event: &InputEvent, cx| {
-            if let InputEvent::PressEnter { secondary: true, .. } = event {
-                this.execute(cx);
-            }
+        let grid = cx.new(|cx| Grid::new(backend.clone(), source.driver, false, cx));
+        cx.subscribe(&editor, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { secondary: true, .. } => this.execute(cx),
+            InputEvent::Change => this.update_hints(cx),
+            _ => {}
         })
         .detach();
-        Self {
+        // A transaction, temporary table or setting keeps a connection of its own for the console: let go of it.
+        cx.on_release(|this, cx| {
+            let id = this.source.id.clone();
+            let console = console_key(&id);
+            this.backend
+                .call_trusted(cx, move |host, w| async move {
+                    ops::db::db_release_console(&host, &w, console, Some(id)).await
+                })
+                .detach();
+        })
+        .detach();
+        let mut this = Self {
             backend,
             source,
             editor,
@@ -360,7 +213,10 @@ impl Console {
             result_statement: None,
             focus: cx.focus_handle(),
             pending: None,
-        }
+            model: None,
+        };
+        this.load_model(cx);
+        this
     }
 
     pub fn editor(&self) -> &Entity<TextareaState> {
@@ -382,6 +238,7 @@ impl Console {
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| e.set_value(text.to_owned(), window, cx));
+        self.update_hints(cx);
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
@@ -402,19 +259,21 @@ impl Console {
         self.running = true;
         (self.error, self.pending) = (None, None);
         cx.notify();
-        let task = self
-            .backend
-            .call_trusted(cx, move |host, w| async move { ops::db::db_statements(&host, &w, id, text, from, to) });
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            ops::db::db_statements(&host, &w, id, text, from, to, None).await
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = false;
                 match result {
                     Ok(statements) if statements.is_empty() => {}
-                    Ok(statements) => match statements.iter().find_map(|s| unsafe_statement(&s.text)) {
-                        Some(why) => this.pending = Some((statements, why)),
-                        None => this.run(statements, cx),
-                    },
+                    Ok(statements) => {
+                        match statements.iter().find_map(|s| unsafe_statement(&s.text, this.source.driver)) {
+                            Some(why) => this.pending = Some((statements, why)),
+                            None => this.run(statements, cx),
+                        }
+                    }
                     Err(e) => this.error = Some(e.message),
                 }
                 cx.notify();
@@ -475,6 +334,7 @@ impl Console {
                             (this.result, this.result_statement) = (Some(r.clone()), Some(statement.clone()));
                             this.grid.update(cx, |g, cx| g.set(Some(r), cx));
                         }
+                        this.model_after(&outcomes, cx);
                         this.outcomes = outcomes;
                     }
                     Err(e) => this.error = Some(e.message),
@@ -501,7 +361,7 @@ impl Console {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(r) => {
                     let columns: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
-                    export(to_csv(&columns, &r.rows), name, window, cx)
+                    export(to_csv(&columns, &r.rows), name, &this.backend, window, cx)
                 }
                 Err(e) => {
                     this.error = Some(format!("Export failed: {}", e.message));
@@ -601,6 +461,8 @@ impl Render for Console {
             )
             .child(div().text_color(p.fg_muted).child(self.source.name.clone()))
             .child(div().flex_1())
+            .child(Grid::coloring_button(&self.grid, "db-console-coloring", cx))
+            .child(Grid::details_button(&self.grid, "db-console-details", cx))
             .child(
                 Button::new("db-console-export")
                     .debug_selector(|| "db-console-export".into())
@@ -655,13 +517,25 @@ impl Render for Console {
             .key_context("DbConsole")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ExecuteQuery, _, cx| this.execute(cx)))
+            .on_action(cx.listener(|this, _: &ExpandColumnList, window, cx| this.expand_columns(window, cx)))
             .size_full()
             .flex()
             .flex_col()
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
-            .child(div().h(px(160.)).flex_none().p_2().child(Textarea::new(&self.editor).h_full()))
+            .child(
+                div()
+                    .debug_selector(|| "db-console-editor".into())
+                    .h(px(160.))
+                    .flex_none()
+                    .p_2()
+                    .drag_over::<ColumnDrag>(|d, _, _, _| d.opacity(0.8))
+                    .on_drop(cx.listener(|this, columns: &ColumnDrag, window, cx| {
+                        this.drop_columns(columns, window.mouse_position(), window, cx)
+                    }))
+                    .child(Textarea::new(&self.editor).h_full()),
+            )
             .child(div().border_t_1().border_color(p.border).child(messages))
             .child(div().flex_1().min_h_0().border_t_1().border_color(p.border).child(self.grid.clone()))
     }
@@ -681,16 +555,36 @@ pub struct TableView {
     pub error: Option<String>,
     pub loading: bool,
     grid: Entity<Grid>,
+    /// The rows Delete Rows asks about.
+    deleting: Option<RangeInclusive<usize>>,
+    confirm: FocusHandle,
+    filter: filter::Filter,
+    /// The column to show once the rows are there.
+    column: Option<String>,
 }
 
 impl TableView {
-    pub fn new(backend: Backend, source: DataSource, schema: String, table: String, cx: &mut Context<Self>) -> Self {
-        let grid = cx.new(|cx| Grid::new(!source.read_only, cx));
-        cx.subscribe(&grid, |this, _, event: &GridEvent, cx| match event {
+    pub fn new(
+        backend: Backend,
+        source: DataSource,
+        schema: String,
+        table: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let grid = cx.new(|cx| Grid::new(backend.clone(), source.driver, !source.read_only, cx));
+        cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| match event {
             GridEvent::Commit(row, col, value) => this.update_cell(*row, *col, value.clone(), cx),
+            GridEvent::DeleteRows => this.ask_delete(window, cx),
         })
         .detach();
+        cx.observe(&grid, |_, _, cx| cx.notify()).detach();
+        let root = backend.host.project(&backend.window).map(|p| p.root.display().to_string()).unwrap_or_default();
+        let name = format!("{root} {}", table_key(&source.id, &schema, &table));
+        let filter = filter::Filter::new(&backend, name, window, cx);
         let mut this = Self {
+            filter,
+            column: None,
             nav: Default::default(),
             refresh: 0,
             backend,
@@ -701,6 +595,8 @@ impl TableView {
             error: None,
             loading: false,
             grid,
+            deleting: None,
+            confirm: cx.focus_handle(),
         };
         this.reload(cx);
         this
@@ -710,20 +606,32 @@ impl TableView {
         &self.grid
     }
 
+    /// Selects `column` and scrolls to it, now or when the rows arrive.
+    pub fn show_column(&mut self, column: String, cx: &mut Context<Self>) {
+        if self.page.is_some() && !self.loading {
+            self.grid.update(cx, |g, cx| g.reveal_column(&column, cx));
+        } else {
+            self.column = Some(column);
+        }
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let id = self.source.id.clone();
         let relations::Destination { name: (schema, table), key } = self.target();
         self.loading = true;
+        self.deleting = None;
         self.refresh += 1;
         let refresh = self.refresh;
         self.metadata(false, cx);
         self.error = None;
+        let (filter, sort) = if self.nav.current.is_none() { self.filter.applied.clone() } else { Default::default() };
+        let filter = Some(filter).filter(|f| !f.is_empty());
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if !key.is_empty() {
                 let db = host.project(&w)?.db.clone();
                 return db.related_page(&id, &schema, &table, &key, PAGE).await;
             }
-            ops::db::db_table_page(&host, &w, RequestId::next(), id, schema, table, None, Vec::new(), 0, PAGE).await
+            ops::db::db_table_page(&host, &w, RequestId::next(), id, schema, table, filter, sort, 0, PAGE).await
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -737,6 +645,10 @@ impl TableView {
                         this.grid.update(cx, |g, cx| g.set(Some(&page.result), cx));
                         this.page = Some(page);
                         this.error = None;
+                        this.remember_filter(cx);
+                        if let Some(column) = this.column.take() {
+                            this.grid.update(cx, |g, cx| g.reveal_column(&column, cx));
+                        }
                     }
                     Err(e) => this.error = Some(e.message),
                 }
@@ -758,6 +670,104 @@ impl TableView {
             .filter(|(_, c)| pk.is_empty() || pk.contains(c.name.as_str()))
             .map(|(i, c)| CellValue { column: c.name.clone(), value: page.result.rows[row][i].clone() })
             .collect()
+    }
+
+    /// The rows Delete Rows would delete: the selected ones of the table's own page.
+    fn deletable(&self, cx: &App) -> Option<RangeInclusive<usize>> {
+        let rows = self.page.as_ref()?.result.rows.len();
+        let writable = self.nav.current.is_none() && !self.nav.diagram && !self.source.read_only && !self.loading;
+        self.grid.read(cx).selected_rows().filter(|r| writable && *r.end() < rows)
+    }
+
+    /// Delete Rows: asks first, as the rows leave the database at once.
+    pub fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deleting = self.deletable(cx);
+        if self.deleting.is_some() {
+            window.focus(&self.confirm, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deleting = None;
+        self.grid.update(cx, |g, cx| g.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rows) = self.deleting.take() else { return };
+        self.grid.update(cx, |g, cx| g.focus(window, cx));
+        let edits = rows.map(|r| DbRowEdit::Delete { key: self.key(r) }).collect();
+        let (id, schema, table) = (self.source.id.clone(), self.schema.clone(), self.table.clone());
+        self.loading = true;
+        cx.notify();
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            ops::db::db_apply_edits(&host, &w, id, schema, table, edits).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(_) => this.reload(cx),
+                    Err(e) => this.error = Some(e.message),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The question above the grid before rows are deleted: Enter deletes, Escape keeps them.
+    fn delete_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = *theme::palette(cx);
+        let count = self.deleting.clone()?.count();
+        let text = if count == 1 {
+            locale::message("Delete 1 row from {name}?", "name", &self.table)
+        } else {
+            locale::messages(
+                "Delete {count} rows from {name}?",
+                &[("count", &count.to_string()), ("name", &self.table)],
+            )
+        };
+        Some(
+            div()
+                .debug_selector(|| "db-delete-question".into())
+                .track_focus(&self.confirm)
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    match e.keystroke.key.as_str() {
+                        "enter" => this.confirm_delete(window, cx),
+                        "escape" => this.cancel_delete(window, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(p.border)
+                .child(div().flex_1().min_w_0().text_color(p.warning).child(text))
+                .child(
+                    Button::new("db-delete-confirm")
+                        .debug_selector(|| "db-delete-confirm".into())
+                        .small()
+                        .danger()
+                        .label(locale::text("Delete"))
+                        .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx))),
+                )
+                .child(
+                    Button::new("db-delete-cancel")
+                        .debug_selector(|| "db-delete-cancel".into())
+                        .small()
+                        .label(locale::text("Cancel"))
+                        .on_click(cx.listener(|this, _, window, cx| this.cancel_delete(window, cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     fn update_cell(&mut self, row: usize, col: usize, value: Option<String>, cx: &mut Context<Self>) {
@@ -822,6 +832,11 @@ impl Render for TableView {
                         this.reload(cx)
                     })),
             )
+            .child(
+                grid::tool_button("db-delete-rows", "minus", "Delete Rows", cx)
+                    .when(self.deletable(cx).is_none(), |d| d.opacity(0.4).cursor_default())
+                    .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
+            )
             .when_some(count, |d, c| d.child(div().text_color(p.fg_muted).child(c)))
             .child(div().text_color(p.fg_muted).child(if self.nav.current.is_some() || self.source.read_only {
                 "Read only"
@@ -829,6 +844,8 @@ impl Render for TableView {
                 "Double-click a cell to edit it; Enter saves"
             }))
             .child(div().flex_1())
+            .child(Grid::coloring_button(&self.grid, "db-table-coloring", cx))
+            .child(Grid::details_button(&self.grid, "db-table-details", cx))
             .child(
                 Button::new("db-table-export")
                     .debug_selector(|| "db-table-export".into())
@@ -838,18 +855,27 @@ impl Render for TableView {
                     .disabled(self.page.is_none())
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(csv) = this.csv() {
-                            export(csv, format!("{}.csv", this.table), window, cx);
+                            export(csv, format!("{}.csv", this.table), &this.backend, window, cx);
                         }
                     })),
             );
+        let own = self.nav.current.is_none() && !self.nav.diagram;
         div()
             .size_full()
+            .key_context("DbTable")
+            .on_action(
+                cx.listener(|this, _: &EditFilterCriteria, window, cx| this.edit_field(Field::Where, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &EditOrdering, window, cx| this.edit_field(Field::OrderBy, window, cx)))
+            .on_action(cx.listener(|this, _: &GoToRelatedRows, _, cx| this.related_rows(cx)))
             .flex()
             .flex_col()
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
             .child(self.links(cx))
+            .when(own, |d| d.child(self.filter_bar(cx)))
+            .children(self.delete_question(cx))
             .when(self.nav.current.is_some() && self.page.as_ref().is_some_and(|p| p.result.rows.is_empty()), |d| {
                 d.child(div().p_2().child("No matching rows"))
             })
@@ -861,6 +887,8 @@ impl Render for TableView {
             } else {
                 self.grid.clone().into_any_element()
             }))
+            .children(self.history_menu(cx))
+            .children(self.related_menu(cx))
     }
 }
 
@@ -872,27 +900,28 @@ pub enum Node {
     Source(String),
     Schema(String, String),
     Table(String, String, String),
+    Column(String, String, String, String),
+}
+
+impl Node {
+    /// The data source the node belongs to.
+    pub fn source(&self) -> &str {
+        match self {
+            Node::Source(id) | Node::Schema(id, _) | Node::Table(id, ..) | Node::Column(id, ..) => id,
+        }
+    }
 }
 
 pub enum DatabaseEvent {
     OpenConsole(DataSource),
-    OpenTable(DataSource, String, String),
+    /// Schema and table, and the column to show.
+    OpenTable(DataSource, String, String, Option<String>),
 }
 
 impl EventEmitter<DatabaseEvent> for DatabasePanel {}
 
-struct Row {
-    depth: usize,
-    node: Node,
-    label: String,
-    detail: Option<String>,
-    icon: &'static str,
-    /// `None`: a leaf.
-    expanded: Option<bool>,
-    selector: String,
-}
-
 pub struct DatabasePanel {
+    overlay: Entity<Overlay>,
     form: Option<network::Form>,
     form_id: u64,
     backend: Backend,
@@ -900,8 +929,13 @@ pub struct DatabasePanel {
     expanded: HashSet<Node>,
     schemas: HashMap<String, Vec<String>>,
     tables: HashMap<(String, String), Vec<TableInfo>>,
+    /// The tables unfolded so far, with their columns.
+    columns: HashMap<Node, ide_db::TableDetails>,
     pub connected: HashSet<String>,
+    /// The current node.
     pub selected: Option<Node>,
+    tree: tree::Tree,
+    script: Option<script::Run>,
     pub error: Option<String>,
     loaded: bool,
     /// Bumped by [`Self::reset`]: an answer to a request of the previous project is dropped.
@@ -910,15 +944,19 @@ pub struct DatabasePanel {
 }
 
 impl DatabasePanel {
-    pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Backend, overlay: Entity<Overlay>, cx: &mut Context<Self>) -> Self {
         Self {
+            tree: tree::Tree::load(&backend),
+            script: None,
             backend,
+            overlay,
             form: None,
             form_id: 0,
             sources: Vec::new(),
             expanded: HashSet::new(),
             schemas: HashMap::new(),
             tables: HashMap::new(),
+            columns: HashMap::new(),
             connected: HashSet::new(),
             selected: None,
             error: None,
@@ -934,8 +972,9 @@ impl DatabasePanel {
 
     /// A new project: nothing of the previous one stays, the sources are read again.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.stop_script(cx);
         let (focus, generation) = (self.focus.clone(), self.generation + 1);
-        *self = Self { focus, generation, ..Self::new(self.backend.clone(), cx) };
+        *self = Self { focus, generation, ..Self::new(self.backend.clone(), self.overlay.clone(), cx) };
         cx.notify();
     }
 
@@ -1039,7 +1078,9 @@ impl DatabasePanel {
         self.connected.remove(&id);
         self.schemas.remove(&id);
         self.tables.retain(|(s, _), _| *s != id);
-        self.expanded.retain(|n| !matches!(n, Node::Source(s) | Node::Schema(s, _) | Node::Table(s, _, _) if *s == id));
+        self.columns.retain(|n, _| n.source() != id);
+        self.tree.forget_sizes(&id);
+        self.expanded.retain(|n| n.source() != id);
         let task = self
             .backend
             .call_trusted(cx, move |host, w| async move { ops::db::db_disconnect(&host, &w, id, Some(true)).await });
@@ -1048,9 +1089,7 @@ impl DatabasePanel {
     }
 
     pub fn selected_source(&self) -> Option<String> {
-        match self.selected.as_ref()? {
-            Node::Source(id) | Node::Schema(id, _) | Node::Table(id, _, _) => Some(id.clone()),
-        }
+        self.selected.as_ref().map(|n| n.source().to_owned())
     }
 
     /// Expands or folds `node`, connecting and reading the schema on the first expansion.
@@ -1058,17 +1097,27 @@ impl DatabasePanel {
         if !self.expanded.remove(&node) {
             self.expanded.insert(node.clone());
             match &node {
-                Node::Source(id) if !self.schemas.contains_key(id) => self.load_schemas(id.clone(), cx),
+                Node::Source(id) if !self.schemas.contains_key(id) => self.load_schemas(id.clone(), cx).detach(),
                 Node::Schema(id, schema) if !self.tables.contains_key(&(id.clone(), schema.clone())) => {
                     self.load_tables(id.clone(), schema.clone(), cx)
                 }
+                Node::Table(..) if !self.columns.contains_key(&node) => self.load_columns(node.clone(), cx),
                 _ => {}
             }
         }
         cx.notify();
     }
 
-    fn load_schemas(&mut self, id: String, cx: &mut Context<Self>) {
+    /// Connects `id` and shows its schemas; the caller hears whether that worked.
+    pub fn connect(&mut self, id: String, cx: &mut Context<Self>) -> Task<ide_core::IdeResult<()>> {
+        if !self.loaded {
+            self.load(cx);
+        }
+        self.expanded.insert(Node::Source(id.clone()));
+        self.load_schemas(id, cx)
+    }
+
+    fn load_schemas(&mut self, id: String, cx: &mut Context<Self>) -> Task<ide_core::IdeResult<()>> {
         let key = id.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             ops::db::db_connect(&host, &w, key.clone()).await?;
@@ -1077,6 +1126,7 @@ impl DatabasePanel {
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            let answer = result.as_ref().map(|_| ()).map_err(Clone::clone);
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -1099,8 +1149,8 @@ impl DatabasePanel {
                 cx.notify();
             })
             .ok();
+            answer
         })
-        .detach();
     }
 
     fn load_tables(&mut self, id: String, schema: String, cx: &mut Context<Self>) {
@@ -1115,7 +1165,10 @@ impl DatabasePanel {
                     return;
                 }
                 match result {
+                    // Disconnected meanwhile: the tree of the source is folded.
+                    Ok(_) if !this.connected.contains(&id) => {}
                     Ok(tables) => {
+                        this.load_sizes(id.clone(), schema.clone(), cx);
                         this.tables.insert((id, schema), tables);
                     }
                     Err(e) => this.error = Some(e.message),
@@ -1140,9 +1193,10 @@ impl DatabasePanel {
                     cx.emit(DatabaseEvent::OpenConsole(source));
                 }
             }
-            Node::Table(id, schema, table) => {
+            Node::Table(id, schema, table) | Node::Column(id, schema, table, _) => {
+                let column = if let Node::Column(.., column) = node { Some(column.clone()) } else { None };
                 if let Some(source) = self.source(id).cloned() {
-                    cx.emit(DatabaseEvent::OpenTable(source, schema.clone(), table.clone()));
+                    cx.emit(DatabaseEvent::OpenTable(source, schema.clone(), table.clone(), column));
                 }
             }
             Node::Schema(..) => self.toggle(node.clone(), cx),
@@ -1156,216 +1210,11 @@ impl DatabasePanel {
             cx.emit(DatabaseEvent::OpenConsole(source));
         }
     }
-
-    fn rows(&self) -> Vec<Row> {
-        let mut rows = Vec::new();
-        for s in &self.sources {
-            let node = Node::Source(s.id.clone());
-            let open = self.expanded.contains(&node);
-            rows.push(Row {
-                depth: 0,
-                label: s.name.clone(),
-                detail: s.file.as_ref().map(|f| f.0.display().to_string()),
-                icon: match s.driver {
-                    DbDriver::Sqlite => "db-sqlite",
-                    DbDriver::Postgres => "db-postgres",
-                    DbDriver::Mysql => "db-mysql",
-                    _ => "db-database",
-                },
-                expanded: Some(open),
-                selector: format!("db-node-{}", s.name),
-                node,
-            });
-            if !open {
-                continue;
-            }
-            for schema in self.schemas.get(&s.id).into_iter().flatten() {
-                let node = Node::Schema(s.id.clone(), schema.clone());
-                let open = self.expanded.contains(&node);
-                rows.push(Row {
-                    depth: 1,
-                    label: schema.clone(),
-                    detail: None,
-                    icon: "db-schema",
-                    expanded: Some(open),
-                    selector: format!("db-node-{}/{schema}", s.name),
-                    node,
-                });
-                if !open {
-                    continue;
-                }
-                for t in self.tables.get(&(s.id.clone(), schema.clone())).into_iter().flatten() {
-                    rows.push(Row {
-                        depth: 2,
-                        label: t.name.clone(),
-                        detail: t.comment.clone(),
-                        icon: if t.kind == ide_db::DbTableKind::Table { "db-table" } else { "db-view" },
-                        expanded: None,
-                        selector: format!("db-node-{}/{schema}/{}", s.name, t.name),
-                        node: Node::Table(s.id.clone(), schema.clone(), t.name.clone()),
-                    });
-                }
-            }
-        }
-        rows
-    }
 }
 
 impl Focusable for DatabasePanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-impl Render for DatabasePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.loaded {
-            self.load(cx);
-        }
-        let p = *theme::palette(cx);
-        if let Some(form) = &self.form {
-            return self.network_form(form, cx);
-        }
-        let editable = self.selected_source().and_then(|id| self.source(&id)).is_some_and(|s| {
-            matches!(s.driver, DbDriver::Postgres | DbDriver::Mysql) && !s.url_only && s.plugin_owner.is_none()
-        });
-        let tool = |id: &'static str, icon: &'static str, label: &'static str, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(metrics::control_radius())
-                .hover(|d| d.bg(p.toolbar_hover))
-                .tooltip(theme::tooltip(label))
-                .child(icons::icon(icon, px(16.), cx))
-        };
-        let source_selected = matches!(self.selected, Some(Node::Source(_)));
-        let toolbar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .child(
-                tool("db-add-sqlite", "plus", "Add SQLite Data Source\u{2026}", cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.ask_sqlite(window, cx))),
-            )
-            .child(
-                Button::new("db-network")
-                    .small()
-                    .ghost()
-                    .label("+ Network")
-                    .on_click(cx.listener(|this, _, window, cx| this.show_network(false, window, cx))),
-            )
-            .when(editable, |d| {
-                d.child(
-                    Button::new("db-edit-source")
-                        .small()
-                        .ghost()
-                        .label("Edit")
-                        .on_click(cx.listener(|this, _, window, cx| this.show_network(true, window, cx))),
-                )
-            })
-            .when(source_selected, |d| {
-                d.child(
-                    tool("db-remove", "minus", "Remove Data Source", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_selected(cx))),
-                )
-            })
-            .child(tool("db-refresh", "refresh", "Refresh", cx).on_click(cx.listener(|this, _, _, cx| {
-                this.schemas.clear();
-                this.tables.clear();
-                this.expanded.clear();
-                this.load(cx);
-            })))
-            .child(
-                tool("db-console", "db-console", "Open Query Console", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_console_for_selected(cx))),
-            )
-            .when(self.selected_source().is_some_and(|id| self.connected.contains(&id)), |d| {
-                d.child(
-                    tool("db-disconnect", "db-disconnect", "Disconnect", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.disconnect_selected(cx))),
-                )
-            });
-        let rows = self.rows();
-        let empty = rows.is_empty();
-        let list = rows.into_iter().enumerate().map(|(i, row)| {
-            let selected = self.selected.as_ref() == Some(&row.node);
-            let node = row.node.clone();
-            let toggle = row.node.clone();
-            let selector = row.selector.clone();
-            div()
-                .id(("db-row", i))
-                .debug_selector(move || selector)
-                .h(px(24.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .pl(px(8. + row.depth as f32 * 16.))
-                .pr_2()
-                .when(selected, |d| d.bg(p.selected))
-                .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-                .child(match row.expanded {
-                    Some(open) => div()
-                        .id(("db-twisty", i))
-                        .child(icons::icon(if open { "chevron-down" } else { "chevron-right" }, px(16.), cx))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle(toggle.clone(), cx)
-                        }))
-                        .into_any_element(),
-                    None => div().w(px(16.)).into_any_element(),
-                })
-                .child(icons::icon(row.icon, px(16.), cx))
-                .child(div().whitespace_nowrap().child(row.label))
-                .when_some(row.detail, |d, detail| {
-                    d.child(div().text_color(p.fg_muted).whitespace_nowrap().overflow_hidden().child(detail))
-                })
-                .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                    this.selected = Some(node.clone());
-                    window.focus(&this.focus, cx);
-                    if e.click_count() >= 2 {
-                        this.open(&node, cx);
-                    }
-                    cx.notify();
-                }))
-        });
-        div()
-            .id("database-panel")
-            .key_context("DatabasePanel")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "enter"
-                    && let Some(node) = this.selected.clone()
-                {
-                    this.open(&node, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .size_full()
-            .flex()
-            .flex_col()
-            .text_size(metrics::fs_ui())
-            .text_color(p.fg)
-            .child(toolbar)
-            .when_some(self.error.clone(), |d, e| {
-                d.child(div().debug_selector(|| "db-error".into()).px_3().py_1().text_color(p.danger).child(e))
-            })
-            .child(div().id("db-tree").flex_1().min_h_0().overflow_y_scroll().children(list).when(empty, |d| {
-                d.child(
-                    div()
-                        .p_3()
-                        .text_color(p.fg_muted)
-                        .child("Add a SQLite file with + or use Network for PostgreSQL and MySQL."),
-                )
-            }))
-            .into_any_element()
     }
 }
 

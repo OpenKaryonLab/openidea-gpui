@@ -458,7 +458,7 @@ impl Language {
             Self::Java => (
                 tree_sitter_java::LANGUAGE,
                 tree_sitter_java::HIGHLIGHTS_QUERY,
-                "",
+                include_str!("languages/java/injections.scm"),
                 "",
             ),
             #[cfg(feature = "tree-sitter-python")]

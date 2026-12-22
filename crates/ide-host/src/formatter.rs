@@ -2,7 +2,9 @@
 
 use crate::Host;
 use ide_core::event::NotifyLevel;
-use ide_core::settings::{BIOME_LANGUAGES, ExternalFormatter, LanguagesSettings, Settings};
+use ide_core::settings::{
+    BIOME_LANGUAGES, ExternalFormatter, LanguagesSettings, PhpFormatterChoice, PhpSettings, Settings,
+};
 use ide_core::{
     CancellationToken, ChangeSet, DocId, IdeError, IdeEvent, IdeResult, IpcPath, LanguageId, Pos, Range, TextEdit,
 };
@@ -18,6 +20,54 @@ const BIOME_MARKERS: [&str; 3] = ["biome.json", "biome.jsonc", "node_modules/@bi
 /// dprint's configuration files, and dprint installed as a project dependency.
 const DPRINT_MARKERS: [&str; 5] =
     ["dprint.json", ".dprint.json", "dprint.jsonc", ".dprint.jsonc", "node_modules/dprint/package.json"];
+
+/// CSharpier's configuration and ignore files.
+const CSHARPIER_CONFIGS: [&str; 5] =
+    [".csharpierrc", ".csharpierrc.json", ".csharpierrc.yaml", ".csharpierrc.yml", ".csharpierignore"];
+
+/// The version of CSharpier in the `dotnet` tool manifest that applies to `file`: the nearest one
+/// in the project that lists it, up to a manifest marked `isRoot` (as `dotnet` searches).
+fn local_csharpier(file: &Path, root: &Path) -> Option<String> {
+    for dir in file.parent()?.ancestors().take_while(|dir| dir.starts_with(root)) {
+        let mut is_root = false;
+        // .NET 10's `dotnet new tool-manifest` writes the second location.
+        for manifest in [dir.join(".config").join("dotnet-tools.json"), dir.join("dotnet-tools.json")] {
+            let Some(json) = std::fs::read_to_string(manifest).ok().and_then(|text| {
+                let text = text.trim_start_matches('\u{feff}');
+                serde_json::from_str::<serde_json::Value>(&ide_core::jsonc::strip(text)).ok()
+            }) else {
+                continue;
+            };
+            let tool = json["tools"].as_object().and_then(|tools| {
+                tools.iter().find(|(name, _)| name.eq_ignore_ascii_case("csharpier")).map(|(_, tool)| tool)
+            });
+            if let Some(tool) = tool {
+                return Some(tool["version"].as_str().unwrap_or_default().to_owned());
+            }
+            is_root |= json["isRoot"] == serde_json::Value::Bool(true);
+        }
+        if is_root {
+            break;
+        }
+    }
+    None
+}
+
+/// CSharpier for a `.cs` file of a project that uses it. `None` keeps the language server: another
+/// language, a project without CSharpier, or only its configuration with no CSharpier installed.
+fn csharpier_for(tools: &Tools, file: &Path, root: &Path) -> Option<IdeResult<formatter::CSharpierCommand>> {
+    if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("cs")) {
+        return None;
+    }
+    let local = local_csharpier(file, root);
+    if local.is_none() && find_in_project(file, root, &CSHARPIER_CONFIGS).is_none() {
+        return None;
+    }
+    match tools.csharpier_command(file, local.as_deref()) {
+        Err(_) if local.is_none() => None,
+        command => Some(command),
+    }
+}
 
 /// The nearest of `names` in `file`'s folder or above, up to the project `root` (none outside it).
 fn find_in_project(file: &Path, root: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -360,8 +410,87 @@ fn format_range(text: &ide_text::Document, range: Range) -> formatter::FormatRan
     }
 }
 
-/// The edits PHP-CS-Fixer makes to the unsaved text: it fixes a temporary copy with the file's
-/// name (from stdin it doesn't fix anything), so the file on disk stays as it is.
+/// The PHP formatter Reformat Code runs instead of the language server.
+#[derive(Debug)]
+enum PhpFormatter {
+    CsFixer(formatter::PhpCsFixer),
+    Pint(formatter::Pint),
+}
+
+impl PhpFormatter {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::CsFixer(_) => "PHP-CS-Fixer",
+            Self::Pint(_) => "Laravel Pint",
+        }
+    }
+}
+
+/// The PHP formatter Settings › PHP chooses for `path`. PHP-CS-Fixer takes `.php` files (Blade
+/// templates too) of a project with its configuration and `vendor/bin/php-cs-fixer`, Laravel Pint
+/// PHP files of one with `vendor/bin/pint` and its configuration; `Auto` prefers PHP-CS-Fixer.
+/// `Auto` takes Pint only when the configuration it would use is a file: the one set in the
+/// settings, else `pint.json` beside `vendor`. A configured file that does not exist leaves Pint
+/// not set up, with no fallback to `pint.json`; chosen explicitly, Pint names the missing file
+/// when it runs. `None` leaves the file to the next formatter; an error when the chosen tool takes
+/// the file but the project does not set it up.
+fn php_formatter(
+    path: &Path,
+    language: &LanguageId,
+    root: &Path,
+    php: &PhpSettings,
+) -> IdeResult<Option<PhpFormatter>> {
+    let takes_cs_fixer = path.extension().is_some_and(|e| e == "php");
+    let takes_pint = language.as_str() == "php";
+    let cs_fixer = || takes_cs_fixer.then(|| formatter::php_cs_fixer(path)).flatten().map(PhpFormatter::CsFixer);
+    let pint = || {
+        let configured = || ide_sdk::apply::setting_path(root, &php.pint_config);
+        takes_pint.then(|| formatter::pint(path, configured())).flatten()
+    };
+    let not_set_up = |name: &str, binary: &str, configuration: &str| {
+        IdeError::invalid(format!(
+            "{name} is selected to reformat PHP files, but the project has no {binary} or no {configuration}"
+        ))
+    };
+    Ok(match php.formatter {
+        PhpFormatterChoice::Auto => {
+            cs_fixer().or_else(|| pint().filter(|pint| pint.config_argument().is_ok()).map(PhpFormatter::Pint))
+        }
+        PhpFormatterChoice::PhpCsFixer if takes_cs_fixer => Some(
+            cs_fixer()
+                .ok_or_else(|| not_set_up("PHP-CS-Fixer", "vendor/bin/php-cs-fixer", ".php-cs-fixer(.dist).php"))?,
+        ),
+        PhpFormatterChoice::Pint if takes_pint => Some(PhpFormatter::Pint(pint().ok_or_else(|| {
+            let configuration = match php.pint_config.trim() {
+                "" => "pint.json",
+                configured => configured,
+            };
+            not_set_up("Laravel Pint", "vendor/bin/pint", configuration)
+        })?)),
+        PhpFormatterChoice::PhpCsFixer | PhpFormatterChoice::Pint | PhpFormatterChoice::LanguageServer => None,
+    })
+}
+
+/// The edits a PHP formatter makes to the unsaved text: it fixes a temporary copy with the file's
+/// name (from stdin it doesn't fix anything), so the file on disk stays as it is. `fix` runs the
+/// formatter on the copy, given the copy's folder and name.
+fn copy_edits(
+    tool: &str,
+    path: &Path,
+    unsaved: &str,
+    fix: impl FnOnce(&Path, &std::ffi::OsStr) -> IdeResult<()>,
+) -> IdeResult<Vec<TextEdit>> {
+    let name = path.file_name().ok_or_else(|| IdeError::invalid(format!("{tool}: file has no name")))?;
+    let dir = tempfile::tempdir()?;
+    // The tools name the copy by its real path (on macOS `/var/…` is `/private/var/…`).
+    let folder = dunce::canonicalize(dir.path())?;
+    let copy = folder.join(name);
+    std::fs::write(&copy, unsaved)?;
+    fix(&folder, name)?;
+    fixed_edits(unsaved, &std::fs::read_to_string(&copy)?)
+}
+
+/// The edits PHP-CS-Fixer makes to the unsaved text, through [`copy_edits`].
 fn php_cs_fixer_edits(
     tools: &Tools,
     php: Option<&Path>,
@@ -369,15 +498,126 @@ fn php_cs_fixer_edits(
     path: &Path,
     unsaved: &str,
 ) -> IdeResult<Vec<TextEdit>> {
-    let name = path.file_name().ok_or_else(|| IdeError::invalid("PHP-CS-Fixer: file has no name"))?;
-    let dir = tempfile::tempdir()?;
-    let copy = dir.path().join(name);
-    std::fs::write(&copy, unsaved)?;
-    formatter::run_php_cs_fixer(tools.php_cs_fixer_command(php, fixer, &copy)?, &Default::default())?;
-    let formatted = std::fs::read_to_string(&copy)?;
+    copy_edits("PHP-CS-Fixer", path, unsaved, |dir, name| {
+        formatter::run_php_cs_fixer(tools.php_cs_fixer_command(php, fixer, &dir.join(name))?, &Default::default())
+            .map(drop)
+    })
+}
+
+/// Where a container finds the copy PHP-CS-Fixer fixes.
+const PHP_CS_FIXER_COPY: &str = "/openidea-php-cs-fixer";
+
+/// [`php_cs_fixer_edits`] with the PHP of `target`, the container run target PHP runs in: the
+/// folder of the copy is mounted for this run, the configuration and `vendor` are in the project.
+fn php_cs_fixer_container_edits(
+    data_dir: &Path,
+    root: &Path,
+    target: &ide_core::remote_settings::RunTarget,
+    fixer: &formatter::PhpCsFixer,
+    path: &Path,
+    unsaved: &str,
+) -> IdeResult<Vec<TextEdit>> {
+    copy_edits("PHP-CS-Fixer", path, unsaved, |dir, name| {
+        let php = crate::ops::run::container::PhpContainer::open(data_dir, root, target)?;
+        let args = [
+            php.path(&fixer.bin)?,
+            "fix".into(),
+            "--config".into(),
+            php.path(&fixer.config)?,
+            "--using-cache=no".into(),
+            "--no-interaction".into(),
+            "--show-progress=none".into(),
+            format!("{PHP_CS_FIXER_COPY}/{}", name.to_string_lossy()),
+        ];
+        let cwd = php.path(fixer.config.parent().unwrap_or(root))?;
+        let volumes = [(dir.to_path_buf(), PHP_CS_FIXER_COPY.to_owned())];
+        let (command, container) = php.command(&cwd, &volumes, &args)?;
+        formatter::run_php_cs_fixer(command, &Default::default()).map(drop).inspect_err(|_| {
+            // A run that timed out left its container behind.
+            php.remove(&container);
+        })
+    })
+}
+
+/// Pint's cache, beside the copy: by default Pint leaves one in the system's temporary folder for
+/// every path it formats.
+const PINT_CACHE: &str = "pint.cache";
+
+/// The edits Laravel Pint makes to the unsaved text, through [`copy_edits`].
+fn pint_edits(
+    tools: &Tools,
+    php: Option<&Path>,
+    pint: &formatter::Pint,
+    path: &Path,
+    unsaved: &str,
+) -> IdeResult<Vec<TextEdit>> {
+    copy_edits("Laravel Pint", path, unsaved, |dir, name| {
+        let copy = dir.join(name);
+        let command = tools.pint_command(php, pint, &copy, &dir.join(PINT_CACHE))?;
+        formatter::run_pint(command, &copy.to_string_lossy(), &Default::default())
+    })
+}
+
+/// Where a container finds the copy Laravel Pint fixes.
+const PINT_COPY: &str = "/openidea-pint";
+
+/// [`pint_edits`] with the PHP of `target`, the container run target PHP runs in: the folder of
+/// the copy is mounted for this run; `vendor` and the configuration are in folders it mounts.
+fn pint_container_edits(
+    data_dir: &Path,
+    root: &Path,
+    target: &ide_core::remote_settings::RunTarget,
+    pint: &formatter::Pint,
+    path: &Path,
+    unsaved: &str,
+) -> IdeResult<Vec<TextEdit>> {
+    copy_edits("Laravel Pint", path, unsaved, |dir, name| {
+        let php = crate::ops::run::container::PhpContainer::open(data_dir, root, target)?;
+        let config = pint_container_config(pint, &|file| php.path(file))?;
+        let copy = format!("{PINT_COPY}/{}", name.to_string_lossy());
+        let args = [
+            php.path(&pint.bin)?,
+            format!("--config={config}"),
+            "--no-interaction".into(),
+            format!("--cache-file={PINT_COPY}/{PINT_CACHE}"),
+            copy.clone(),
+        ];
+        let cwd = php.path(&pint.root)?;
+        let volumes = [(dir.to_path_buf(), PINT_COPY.to_owned())];
+        let (command, container) = php.command(&cwd, &volumes, &args)?;
+        formatter::run_pint(command, &copy, &Default::default()).inspect_err(|_| {
+            // A run that timed out left its container behind.
+            php.remove(&container);
+        })
+    })
+}
+
+/// Pint's configuration as a container gets it: relative to the folder Pint runs from when it is
+/// a plain path inside it, else the container's path of the file (`path`) with `.` and `..`
+/// resolved, as the container's path mapping keeps only plain names.
+fn pint_container_config(pint: &formatter::Pint, path: &dyn Fn(&Path) -> IdeResult<String>) -> IdeResult<String> {
+    let relative = pint.config_argument()?;
+    if relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Ok(ide_remote::mapping::posix(relative));
+    }
+    let mut config = PathBuf::new();
+    for part in pint.config.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                config.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => config.push(part),
+        }
+    }
+    path(&config)
+}
+
+/// The edits that turn `unsaved` into `formatted`.
+fn fixed_edits(unsaved: &str, formatted: &str) -> IdeResult<Vec<TextEdit>> {
     let text = ide_text::Document::new(unsaved);
     Ok(text
-        .diff(&formatted)
+        .diff(formatted)
         .changes
         .into_iter()
         .map(|c| TextEdit {
@@ -863,46 +1103,83 @@ async fn provider_edits(
     let doc = snap.doc;
     let language = project.languages.get(&snap.language);
     if options.tool.is_none()
-        && let Some(id) = settings.languages.plugin_formatters.get(snap.language.as_str()).filter(|s| !s.is_empty())
+        && let Some(plugins) = crate::plugins::editor_plugin_host()
     {
-        if options.on_save && !settings.editor.format_on_save {
-            return Ok(None);
+        // Only the formatter chosen in Settings: an installed plugin doesn't take over formatting by itself.
+        let candidates: Vec<String> = settings
+            .languages
+            .plugin_formatters
+            .get(snap.language.as_str())
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .into_iter()
+            .collect();
+        if !candidates.is_empty() {
+            if options.on_save && !settings.editor.format_on_save {
+                return Ok(None);
+            }
+            if snap.read_only {
+                return Err(IdeError::invalid("The file is read-only"));
+            }
+            for id in candidates {
+                let d = ide_plugin::ProviderDocument {
+                    path: snap.path.0.clone(),
+                    language: snap.language.0.clone(),
+                    version: u64::from(snap.version),
+                    text: snap.text.clone(),
+                };
+                let plugin_id = id.clone();
+                let project_root = project.root.clone();
+                let text = snap.text.clone();
+                let plugins = plugins.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let edits = plugins.language_format(
+                        &plugin_id,
+                        Some(&project_root),
+                        &d,
+                        range,
+                        ide_plugin::language_features::FormatOptions {
+                            tab_size: options.tab_size,
+                            insert_spaces: options.insert_spaces,
+                        },
+                    )?;
+                    let edits = minimal_edits(&text, edits);
+                    Ok::<_, IdeError>(match range {
+                        Some(range) => within_lines(&text, edits, range),
+                        None => edits,
+                    })
+                })
+                .await
+                .map_err(|e| IdeError::internal(e.to_string()))?;
+                match result {
+                    Ok(edits) => return Ok(Some(edits)),
+                    Err(e)
+                        if matches!(
+                            e.kind,
+                            ide_core::error::ErrorKind::NotFound | ide_core::error::ErrorKind::Unavailable
+                        ) =>
+                    {
+                        tracing::debug!(
+                            plugin = %id,
+                            reason = %e.message,
+                            "plugin formatter declined; falling back to next or default formatter"
+                        );
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
-        if snap.read_only {
-            return Err(IdeError::invalid("The file is read-only"));
-        }
-        let plugins = crate::plugins::editor_plugin_host()
-            .ok_or_else(|| IdeError::not_found("The selected plugin formatter is unavailable"))?;
-        let d = ide_plugin::ProviderDocument {
-            path: snap.path.0,
-            language: snap.language.0,
-            version: u64::from(snap.version),
-            text: snap.text,
-        };
-        let id = id.clone();
-        return tokio::task::spawn_blocking(move || {
-            plugins.language_format(
-                &id,
-                &d,
-                range,
-                ide_plugin::language_features::FormatOptions {
-                    tab_size: options.tab_size,
-                    insert_spaces: options.insert_spaces,
-                },
-            )
-        })
-        .await
-        .map_err(|e| IdeError::internal(e.to_string()))?
-        .map(Some);
     }
-    // A committed PHP-CS-Fixer configuration takes over Reformat Code for `.php` files.
+    // A committed PHP-CS-Fixer or Laravel Pint configuration takes over Reformat Code for PHP
+    // files, as Settings › PHP chooses.
     if options.tool.is_none()
-        && snap.path.extension().is_some_and(|e| e == "php")
-        && let Some(fixer) = formatter::php_cs_fixer(&snap.path)
+        && let Some(php_tool) =
+            php_formatter(&snap.path, &snap.language, &project.root, &settings.languages.php).transpose()
     {
         if options.on_save && !settings.editor.format_on_save {
             return Ok(None);
         }
+        let php_tool = php_tool?;
         host.require_trust(window)?;
         if snap.read_only {
             return Err(IdeError::invalid("The file is read-only"));
@@ -912,16 +1189,61 @@ async fn provider_edits(
         }
         let php = ide_sdk::apply::setting_path(&project.root, &settings.languages.php.interpreter);
         let tools = Tools::new(&host.local_data_dir);
-        let edits = tokio::task::spawn_blocking(move || {
-            php_cs_fixer_edits(&tools, php.as_deref(), &fixer, &snap.path, &snap.text)
+        let container = crate::ops::run::container::php_target(&settings);
+        let (data_dir, root) = (host.data_dir.clone(), project.root.clone());
+        let title = php_tool.name();
+        let edits = tokio::task::spawn_blocking(move || match (php_tool, container) {
+            (PhpFormatter::CsFixer(fixer), Some(target)) => {
+                php_cs_fixer_container_edits(&data_dir, &root, &target, &fixer, &snap.path, &snap.text)
+            }
+            (PhpFormatter::CsFixer(fixer), None) => {
+                php_cs_fixer_edits(&tools, php.as_deref(), &fixer, &snap.path, &snap.text)
+            }
+            (PhpFormatter::Pint(pint), Some(target)) => {
+                pint_container_edits(&data_dir, &root, &target, &pint, &snap.path, &snap.text)
+            }
+            (PhpFormatter::Pint(pint), None) => pint_edits(&tools, php.as_deref(), &pint, &snap.path, &snap.text),
         })
         .await
         .map_err(|e| IdeError::internal(e.to_string()))??;
         if range.is_some() {
             project.sink.emit(IdeEvent::Notify {
                 level: NotifyLevel::Info,
-                title: "PHP-CS-Fixer".into(),
-                body: Some("PHP-CS-Fixer does not support selection formatting; formatted the whole file".into()),
+                title: title.into(),
+                body: Some(format!("{title} does not support selection formatting; formatted the whole file")),
+            });
+        }
+        return Ok(Some(edits));
+    }
+    // CSharpier takes over Reformat Code for C# in projects that use it. It formats whole files
+    // only, so ranges (a selection, generated code) stay with the language server, as in Rider.
+    // It runs the project's tool, so Restricted Mode keeps the server too.
+    if options.tool.is_none()
+        && range.is_none()
+        && project.require_trust().is_ok()
+        && let Some(command) = csharpier_for(&Tools::new(&host.local_data_dir), &snap.path, &project.root)
+    {
+        if options.on_save && !settings.editor.format_on_save {
+            return Ok(None);
+        }
+        if snap.read_only {
+            return Err(IdeError::invalid("The file is read-only"));
+        }
+        let command = command?;
+        let (edits, excluded) = tokio::task::spawn_blocking(move || {
+            let formatted = formatter::run_csharpier(command, &snap.text, &Default::default())?;
+            if excluded_output(&snap.text, &formatted) {
+                return Ok((Vec::new(), true));
+            }
+            Ok::<_, IdeError>((diff_edits(&ide_text::Document::new(&snap.text), &formatted), false))
+        })
+        .await
+        .map_err(|e| IdeError::internal(e.to_string()))??;
+        if excluded && !options.on_save {
+            project.sink.emit(IdeEvent::Notify {
+                level: NotifyLevel::Info,
+                title: "CSharpier".into(),
+                body: Some("CSharpier left the file unchanged: its configuration excludes it".into()),
             });
         }
         return Ok(Some(edits));
@@ -1253,6 +1575,54 @@ mod tests {
             assert_eq!(selected, configured, "{}", lang.id);
         }
         assert_eq!(external_tool(None, None, file, &settings).unwrap(), None);
+    }
+
+    #[test]
+    fn csharpier_is_found_in_the_projects_tool_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let file = root.join("src/App/A.cs");
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let manifest = |name: &str, version: &str, is_root: bool| {
+            format!(r#"{{"isRoot":{is_root},"tools":{{"{name}":{{"version":"{version}"}}}}}}"#)
+        };
+        // Outside the project it is not the project's.
+        write("dotnet-tools.json", &manifest("csharpier", "1.0.0", true));
+        assert_eq!(local_csharpier(&file, &root), None);
+        // .NET 10 writes the manifest at the root; names are case-insensitive, a BOM is fine.
+        write("repo/dotnet-tools.json", &format!("\u{feff}{}", manifest("CSharpier", "1.4.2", true)));
+        assert_eq!(local_csharpier(&file, &root).as_deref(), Some("1.4.2"));
+        // A nearer manifest without it passes the search on, unless it is the root one.
+        write("repo/src/.config/dotnet-tools.json", &manifest("dotnet-ef", "10.0.0", false));
+        assert_eq!(local_csharpier(&file, &root).as_deref(), Some("1.4.2"));
+        write("repo/src/.config/dotnet-tools.json", &manifest("dotnet-ef", "10.0.0", true));
+        assert_eq!(local_csharpier(&file, &root), None);
+        write("repo/src/.config/dotnet-tools.json", "not json");
+        assert_eq!(local_csharpier(&file, &root).as_deref(), Some("1.4.2"));
+    }
+
+    #[test]
+    fn only_csharp_files_of_csharpier_projects_leave_the_language_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tools = Tools::new(&root.join("data"));
+        let uses = |file: &str| csharpier_for(&tools, &root.join(file), root).is_some();
+        assert!(!uses("A.cs"));
+        // A configuration alone takes over only with a CSharpier installed (none on CI), else the
+        // language server keeps formatting.
+        std::fs::write(root.join(".csharpierrc"), "").unwrap();
+        assert_eq!(uses("A.cs"), tools.formatter_command("csharpier", &root.join("A.cs"), None).is_ok());
+        std::fs::write(root.join("dotnet-tools.json"), r#"{"tools":{"csharpier":{"version":"1.4.2"}}}"#).unwrap();
+        // `.csx`, project files and other languages keep their formatter.
+        for other in ["A.csx", "App.csproj", "a.fs"] {
+            assert!(!uses(other), "{other}");
+        }
+        // Without `dotnet` this is the "SDK is not installed" error, still CSharpier's.
+        assert!(uses("A.cs") && uses("B.CS"));
     }
 
     #[test]
@@ -1747,6 +2117,51 @@ mod tests {
         assert_eq!(formatter::php_cs_fixer(&file).unwrap().config, root.join("src/.php-cs-fixer.dist.php"));
     }
 
+    /// With a real Docker daemon:
+    /// `cargo test -p ide-host --lib formatter::tests::php_cs_fixer_fixes_the_copy_in -- --ignored`.
+    #[test]
+    #[ignore = "requires a Docker daemon and the php:8.3-cli image"]
+    fn php_cs_fixer_fixes_the_copy_in_a_container_run_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("vendor/bin")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join(".php-cs-fixer.dist.php"), "<?php").unwrap();
+        // Stands in for PHP-CS-Fixer: it needs the configuration, runs beside it, and indents
+        // the file it is given.
+        let stand_in = r#"<?php
+$file = end($argv);
+if ($argv[1] !== 'fix' || !is_file($argv[3]) || getcwd() !== dirname($argv[3]) || getenv('XDEBUG_MODE') !== 'off') {
+    fwrite(STDERR, 'unexpected run: ' . getcwd() . ' ' . implode(' ', $argv));
+    exit(16);
+}
+file_put_contents($file, str_replace('  echo', '    echo', file_get_contents($file)));
+"#;
+        std::fs::write(root.join("vendor/bin/php-cs-fixer"), stand_in).unwrap();
+        let file = root.join("src").join("Kernel.php");
+        let fixer = formatter::php_cs_fixer(&file).unwrap();
+        let target = ide_core::remote_settings::RunTarget {
+            kind: ide_core::remote_settings::RunTargetKind::Docker,
+            id: "php".into(),
+            name: "PHP".into(),
+            image: "php:8.3-cli".into(),
+            ..Default::default()
+        };
+        let data = root.join("data");
+        let edits = php_cs_fixer_container_edits(&data, &root, &target, &fixer, &file, "<?php\n  echo 1;\n").unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "  ");
+        assert!(!file.exists(), "the file on disk is left alone");
+
+        std::fs::write(
+            root.join("vendor/bin/php-cs-fixer"),
+            "<?php fwrite(STDERR, 'Configuration file is invalid'); exit(16);",
+        )
+        .unwrap();
+        let err = php_cs_fixer_container_edits(&data, &root, &target, &fixer, &file, "<?php\n").unwrap_err();
+        assert!(err.message.contains("Configuration file is invalid"), "{}", err.message);
+    }
+
     #[cfg(unix)]
     #[test]
     fn php_cs_fixer_fixes_a_copy_of_the_unsaved_text() {
@@ -1775,6 +2190,230 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    /// A project with PHP-CS-Fixer and/or Laravel Pint set up (binary and configuration).
+    fn php_project(root: &Path, cs_fixer: bool, pint: bool) {
+        std::fs::create_dir_all(root.join("vendor/bin")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        if cs_fixer {
+            std::fs::write(root.join("vendor/bin/php-cs-fixer"), "").unwrap();
+            std::fs::write(root.join(".php-cs-fixer.dist.php"), "<?php").unwrap();
+        }
+        if pint {
+            std::fs::write(root.join("vendor/bin/pint"), "").unwrap();
+            std::fs::write(root.join("pint.json"), "{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn the_php_formatter_follows_the_choice_and_what_the_project_sets_up() {
+        use ide_core::settings::{PhpFormatterChoice as Choice, PhpSettings};
+        #[derive(Debug, PartialEq)]
+        enum Expected {
+            CsFixer,
+            Pint,
+            Server,
+            NotSetUp,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (both, cs_fixer, pint, neither) =
+            (dir.path().join("both"), dir.path().join("cs-fixer"), dir.path().join("pint"), dir.path().join("neither"));
+        php_project(&both, true, true);
+        php_project(&cs_fixer, true, false);
+        php_project(&pint, false, true);
+        php_project(&neither, false, false);
+        let php = ("src/Invoice.php", "php");
+        let blade = ("resources/views/invoice.blade.php", "blade");
+        let script = ("src/app.js", "javascript");
+        for (root, choice, (file, language), expected) in [
+            (&cs_fixer, Choice::Auto, php, Expected::CsFixer),
+            (&pint, Choice::Auto, php, Expected::Pint),
+            (&both, Choice::Auto, php, Expected::CsFixer),
+            (&neither, Choice::Auto, php, Expected::Server),
+            (&both, Choice::PhpCsFixer, php, Expected::CsFixer),
+            (&pint, Choice::PhpCsFixer, php, Expected::NotSetUp),
+            (&both, Choice::Pint, php, Expected::Pint),
+            (&cs_fixer, Choice::Pint, php, Expected::NotSetUp),
+            (&neither, Choice::Pint, php, Expected::NotSetUp),
+            (&both, Choice::LanguageServer, php, Expected::Server),
+            // PHP-CS-Fixer takes `.php` files, Blade templates too; Pint only PHP.
+            (&both, Choice::Auto, blade, Expected::CsFixer),
+            (&cs_fixer, Choice::PhpCsFixer, blade, Expected::CsFixer),
+            (&pint, Choice::Auto, blade, Expected::Server),
+            (&both, Choice::Pint, blade, Expected::Server),
+            (&neither, Choice::PhpCsFixer, script, Expected::Server),
+            (&neither, Choice::Pint, script, Expected::Server),
+        ] {
+            let settings = PhpSettings { formatter: choice, ..Default::default() };
+            let found = php_formatter(&root.join(file), &LanguageId::new(language), root, &settings);
+            let got = match found {
+                Ok(Some(PhpFormatter::CsFixer(_))) => Expected::CsFixer,
+                Ok(Some(PhpFormatter::Pint(_))) => Expected::Pint,
+                Ok(None) => Expected::Server,
+                Err(e) => {
+                    assert_eq!(e.kind, ide_core::error::ErrorKind::InvalidInput);
+                    assert!(e.message.contains(" is selected to reformat PHP files, but "), "{}", e.message);
+                    Expected::NotSetUp
+                }
+            };
+            assert_eq!(got, expected, "{choice:?} for {file} in {}", root.display());
+        }
+
+        let err = php_formatter(
+            &pint.join("src/Invoice.php"),
+            &LanguageId::new("php"),
+            &pint,
+            &PhpSettings { formatter: Choice::PhpCsFixer, ..Default::default() },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            err.message,
+            "PHP-CS-Fixer is selected to reformat PHP files, but the project has no vendor/bin/php-cs-fixer or no .php-cs-fixer(.dist).php"
+        );
+        // The configuration file of the settings, relative to the project, replaces pint.json.
+        let file = pint.join("src/Invoice.php");
+        let php = LanguageId::new("php");
+        let settings = PhpSettings { pint_config: "build/pint.json".into(), ..Default::default() };
+        // Auto takes Pint only with a configuration file that exists: a missing one is not set
+        // up, and pint.json does not stand in for it.
+        assert!(matches!(php_formatter(&file, &php, &pint, &settings), Ok(None)), "missing, pint.json beside");
+        std::fs::remove_file(pint.join("pint.json")).unwrap();
+        assert!(matches!(php_formatter(&file, &php, &pint, &settings), Ok(None)), "missing, no pint.json");
+        // Chosen explicitly, Pint names the missing file when it runs.
+        let explicit = PhpSettings { formatter: Choice::Pint, ..settings.clone() };
+        let Ok(Some(PhpFormatter::Pint(found))) = php_formatter(&file, &php, &pint, &explicit) else {
+            panic!("Pint chosen with a missing configuration file");
+        };
+        assert_eq!(
+            found.config_argument().unwrap_err().message,
+            format!("Laravel Pint: configuration file {} does not exist", pint.join("build/pint.json").display())
+        );
+        std::fs::create_dir_all(pint.join("build")).unwrap();
+        std::fs::write(pint.join("build/pint.json"), "{}").unwrap();
+        let Ok(Some(PhpFormatter::Pint(found))) = php_formatter(&file, &php, &pint, &settings) else {
+            panic!("Pint with a configured file");
+        };
+        assert_eq!(found.config, pint.join("build/pint.json"));
+        let settings = PhpSettings { formatter: Choice::Pint, ..settings };
+        let err = php_formatter(&neither.join("src/Invoice.php"), &LanguageId::new("php"), &neither, &settings)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.message,
+            "Laravel Pint is selected to reformat PHP files, but the project has no vendor/bin/pint or no build/pint.json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pint_formats_a_copy_of_the_unsaved_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        php_project(&root, false, true);
+        let pint = formatter::pint(&root.join("src/Invoice.php"), None).unwrap();
+        let php = root.join("php");
+        // Stands in for `php vendor/bin/pint --config=pint.json --no-interaction --cache-file=… <file>`:
+        // checks where it runs and what it is given (the copy by its real path, as Pint names it),
+        // then rewrites the last argument.
+        std::fs::write(
+            &php,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in */Invoice.php) ;; *) exit 3 ;; esac\n\
+                 [ \"$2 $3\" = '--config=pint.json --no-interaction' ] || exit 4\n\
+                 [ \"$4\" = \"--cache-file=$(dirname \"$last\")/pint.cache\" ] || exit 5\n\
+                 [ \"$(pwd -P)\" = '{}' ] && [ \"$XDEBUG_MODE\" = off ] || exit 6\n\
+                 [ \"$(cd \"$(dirname \"$last\")\" && pwd -P)\" = \"$(dirname \"$last\")\" ] || exit 7\n\
+                 sed 's/  echo/    echo/' \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = root.join("src/Invoice.php");
+        let tools = Tools::new(&root.join("tools"));
+        let edits = pint_edits(&tools, Some(&php), &pint, &file, "<?php\n  echo 1;\n").unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "  ");
+        assert!(!file.exists(), "the file on disk is left alone");
+
+        // Pint names the copy by its real path (`/private/var/…` for `/var/…` on macOS).
+        std::fs::write(
+            &php,
+            "#!/bin/sh\nfor last; do :; done\nreal=\"$(cd \"$(dirname \"$last\")\" && pwd -P)/$(basename \"$last\")\"\n\
+             printf '\\n  !\\n\\n  FAIL   ... 1 file, 1 error\\n  ! %s Parse error: unexpected end of file on line 2.\\n' \"$real\"\nexit 1\n",
+        )
+        .unwrap();
+        let err = pint_edits(&tools, Some(&php), &pint, &file, "<?php\n").unwrap_err();
+        assert_eq!(err.message, "Laravel Pint: Parse error: unexpected end of file on line 2.");
+    }
+
+    #[test]
+    fn a_container_gets_the_pint_configuration_as_it_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shop");
+        php_project(&root, false, true);
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/pint.json"), "{}").unwrap();
+        let inside = |file: &Path| -> IdeResult<String> {
+            let relative = file.strip_prefix(&root).map_err(|_| IdeError::invalid("not mounted"))?;
+            Ok(format!("/app/{}", ide_remote::mapping::posix(relative)))
+        };
+        let pint = |config: PathBuf| formatter::Pint { bin: root.join("vendor/bin/pint"), root: root.clone(), config };
+        assert_eq!(pint_container_config(&pint(root.join("pint.json")), &inside).unwrap(), "pint.json");
+        assert_eq!(pint_container_config(&pint(root.join("build/pint.json")), &inside).unwrap(), "build/pint.json");
+        // The container's path mapping keeps only plain names: `..` is resolved first.
+        let up = root.join("build").join("..").join("pint.json");
+        assert_eq!(pint_container_config(&pint(up), &inside).unwrap(), "/app/pint.json");
+        let shared = dir.path().join("pint.json");
+        std::fs::write(&shared, "{}").unwrap();
+        assert_eq!(pint_container_config(&pint(shared), &inside).unwrap_err().message, "not mounted");
+    }
+
+    /// With a real Docker daemon:
+    /// `cargo test -p ide-host --lib formatter::tests::pint_fixes_the_copy_in -- --ignored`.
+    #[test]
+    #[ignore = "requires a Docker daemon and the php:8.3-cli image"]
+    fn pint_fixes_the_copy_in_a_container_run_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        php_project(&root, false, true);
+        // Stands in for Pint: it reads the configuration beside `vendor`, keeps its cache beside
+        // the copy, runs without Xdebug, and indents the file it is given.
+        let stand_in = r#"<?php
+$file = end($argv);
+if ($argv[1] !== '--config=pint.json' || !is_file('pint.json') || !is_file('vendor/bin/pint')
+    || $argv[3] !== '--cache-file=' . dirname($file) . '/pint.cache' || getenv('XDEBUG_MODE') !== 'off') {
+    fwrite(STDERR, 'unexpected run: ' . getcwd() . ' ' . implode(' ', $argv));
+    exit(16);
+}
+file_put_contents($file, str_replace('  echo', '    echo', file_get_contents($file)));
+"#;
+        std::fs::write(root.join("vendor/bin/pint"), stand_in).unwrap();
+        let file = root.join("src").join("Invoice.php");
+        let pint = formatter::pint(&file, None).unwrap();
+        let target = ide_core::remote_settings::RunTarget {
+            kind: ide_core::remote_settings::RunTargetKind::Docker,
+            id: "php".into(),
+            name: "PHP".into(),
+            image: "php:8.3-cli".into(),
+            ..Default::default()
+        };
+        let data = root.join("data");
+        let edits = pint_container_edits(&data, &root, &target, &pint, &file, "<?php\n  echo 1;\n").unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "  ");
+        assert!(!file.exists(), "the file on disk is left alone");
+
+        std::fs::write(
+            root.join("vendor/bin/pint"),
+            "<?php echo \"\\n  The configuration file [pint.json] is not valid JSON.  \\n\"; exit(1);",
+        )
+        .unwrap();
+        let err = pint_container_edits(&data, &root, &target, &pint, &file, "<?php\n").unwrap_err();
+        assert_eq!(err.message, "Laravel Pint: The configuration file [pint.json] is not valid JSON.");
     }
 
     fn after(text: &str, edits: &[TextEdit]) -> String {

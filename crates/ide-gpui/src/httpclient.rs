@@ -1,19 +1,25 @@
 //! HTTP Client (`features/http-client`): a play icon on each request of an `.http` file sends it; the response
 //! opens in an editor tab with its status, headers and body. The environment (`http-client.env.json`) chosen in
-//! the tab or with Select HTTP Environment fills the `{{variables}}`; the history keeps every exchange.
+//! the tab or with Select HTTP Environment fills the `{{variables}}`; the history keeps every exchange that ran no
+//! script. The play icon of a `run` line sends the requests it names, one after the other.
 
 use crate::backend::Backend;
+use crate::prompt::Level;
+use crate::syntax::LineStyles;
 use crate::theme::{self, metrics};
+use crate::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::RequestId;
+use ide_core::error::ErrorKind;
+use ide_core::{IdeResult, RequestId};
 use ide_host::ops;
-use ide_http::HttpExchange;
+use ide_http::{HttpEnvironmentSource, HttpExchange};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
-actions!(http_client, [SelectHttpEnvironment, ShowHttpHistory]);
+actions!(http_client, [SelectHttpEnvironment, ShowHttpHistory, ConvertToCurl]);
 
 pub const TAB_KEY: &str = "http-response";
 
@@ -23,6 +29,23 @@ pub struct Source {
     pub path: PathBuf,
     pub text: String,
     pub index: u32,
+}
+
+/// Larger bodies are shown without colours.
+const MAX_COLOURED: usize = 200_000;
+
+/// What the window keeps for the HTTP client.
+#[derive(Default)]
+pub struct State {
+    /// The environment of the requests (`None`: no environment).
+    env: Option<String>,
+    /// The folder whose environment files a request file uses, where it is not the closest one.
+    env_dirs: HashMap<PathBuf, PathBuf>,
+    /// The response tab whose events this window follows.
+    subscribed: Option<EntityId>,
+    /// Run Again / Environment asked for by the response tab, handled on the next render with a window.
+    pub(crate) pending: Option<Source>,
+    choose_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +60,8 @@ pub enum ResponseEvent {
     Rerun,
     /// Pick the environment.
     ChooseEnvironment,
+    /// Stop the request on its way.
+    Stop(RequestId),
 }
 
 impl EventEmitter<ResponseEvent> for ResponseView {}
@@ -69,9 +94,50 @@ pub fn body_text(exchange: &HttpExchange) -> String {
     body
 }
 
+/// The grammar a body of `content_type` is coloured with.
+pub fn body_language(content_type: &str) -> Option<&'static str> {
+    let media = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    match media.as_str() {
+        "text/html" | "application/xhtml+xml" => Some("html"),
+        m if m.ends_with("/json") || m.ends_with("+json") => Some("json"),
+        m if m.ends_with("/xml") || m.ends_with("+xml") => Some("xml"),
+        _ => None,
+    }
+}
+
+/// What the scripts of the request printed: pre-request logs, then the tests, logs and error of the handlers.
+/// `true` marks a failure.
+pub fn script_lines(exchange: &HttpExchange) -> Vec<(bool, String)> {
+    let mut lines: Vec<(bool, String)> =
+        exchange.pre_script.iter().flat_map(|s| &s.logs).map(|l| (false, l.clone())).collect();
+    if let Some(script) = &exchange.script {
+        lines.extend(script.tests.iter().map(|t| match (&t.message, t.passed) {
+            (_, true) => (false, format!("PASS  {}", t.name)),
+            (Some(m), false) => (true, format!("FAIL  {} \u{b7} {m}", t.name)),
+            (None, false) => (true, format!("FAIL  {}", t.name)),
+        }));
+        lines.extend(script.logs.iter().map(|l| (false, l.clone())));
+        lines.extend(script.error.iter().map(|e| (true, format!("Error \u{b7} {e}"))));
+    }
+    lines
+}
+
+/// The body of an exchange as lines with their colours, kept until another one is shown.
+struct Body {
+    exchange: String,
+    lines: Vec<String>,
+    styles: Vec<LineStyles>,
+}
+
 pub struct ResponseView {
     pub source: Option<Source>,
+    /// The exchange shown.
     pub exchange: Option<HttpExchange>,
+    /// Every exchange of a `run`, in the order sent; empty for a single request.
+    pub steps: Vec<HttpExchange>,
+    /// The request on its way, for Stop.
+    pub request: Option<RequestId>,
+    body: Option<Body>,
     pub error: Option<String>,
     pub running: bool,
     pub env: Option<String>,
@@ -81,7 +147,50 @@ pub struct ResponseView {
 
 impl ResponseView {
     pub fn new() -> Self {
-        Self { source: None, exchange: None, error: None, running: false, env: None, pane: Pane::Body, sends: 0 }
+        Self {
+            source: None,
+            exchange: None,
+            steps: Vec::new(),
+            request: None,
+            body: None,
+            error: None,
+            running: false,
+            env: None,
+            pane: Pane::Body,
+            sends: 0,
+        }
+    }
+
+    /// Shows what came back: the last exchange, and the list of them when a `run` sent several.
+    fn show(&mut self, result: IdeResult<Sent>) {
+        (self.running, self.request) = (false, None);
+        (self.exchange, self.error, self.steps) = match result {
+            Ok(mut sent) => {
+                let steps = if sent.exchanges.len() > 1 { sent.exchanges.clone() } else { Vec::new() };
+                (sent.exchanges.pop(), sent.error, steps)
+            }
+            Err(e) if e.kind == ErrorKind::Cancelled => (None, Some("The request was stopped".into()), Vec::new()),
+            Err(e) => (None, Some(e.message), Vec::new()),
+        };
+    }
+
+    /// The lines of the shown body and their colours.
+    pub fn body(&mut self, cx: &App) -> (&[String], &[LineStyles]) {
+        let id = self.exchange.as_ref().map(|e| e.entry.id.clone()).unwrap_or_default();
+        if self.body.as_ref().is_none_or(|b| b.exchange != id) {
+            let text = self.exchange.as_ref().map(body_text).unwrap_or_default();
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            let language = self
+                .exchange
+                .as_ref()
+                .and_then(|e| e.response.as_ref()?.content_type.as_deref())
+                .and_then(body_language)
+                .filter(|_| text.len() <= MAX_COLOURED);
+            let styles = language.map(|l| crate::syntax::line_styles(l, &lines, cx)).unwrap_or_default();
+            self.body = Some(Body { exchange: id, lines, styles });
+        }
+        let body = self.body.as_ref().expect("made above");
+        (&body.lines, &body.styles)
     }
 
     pub fn title(&self) -> String {
@@ -102,6 +211,19 @@ impl Render for ResponseView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
         let env = self.env.clone().unwrap_or_else(|| "No Environment".into());
+        let run = match self.request.filter(|_| self.running) {
+            Some(request) => Button::new("http-stop")
+                .debug_selector(|| "http-stop".into())
+                .small()
+                .label(crate::locale::text("Stop"))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ResponseEvent::Stop(request)))),
+            None => Button::new("http-rerun")
+                .debug_selector(|| "http-rerun".into())
+                .small()
+                .label(crate::locale::text("Run Again"))
+                .disabled(self.source.is_none())
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::Rerun))),
+        };
         let toolbar = div()
             .flex()
             .flex_row()
@@ -111,14 +233,7 @@ impl Render for ResponseView {
             .py_1()
             .border_b_1()
             .border_color(p.border)
-            .child(
-                Button::new("http-rerun")
-                    .debug_selector(|| "http-rerun".into())
-                    .small()
-                    .label(if self.running { "Sending\u{2026}" } else { "Run Again" })
-                    .disabled(self.running || self.source.is_none())
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::Rerun))),
-            )
+            .child(run)
             .child(
                 Button::new("http-env")
                     .debug_selector(|| "http-env".into())
@@ -147,14 +262,61 @@ impl Render for ResponseView {
                         cx.notify();
                     }))
             }));
+        let shown = self.exchange.as_ref().map(|e| e.entry.id.clone());
+        let steps: Vec<AnyElement> =
+            self.steps
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let failed =
+                        e.response.as_ref().is_none_or(|r| r.status >= 400) || script_lines(e).iter().any(|l| l.0);
+                    div()
+                        .id(("http-step", i))
+                        .debug_selector(move || format!("http-step-{i}"))
+                        .h(px(24.))
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .rounded(metrics::control_radius())
+                        .when(shown.as_ref() == Some(&e.entry.id), |d| d.bg(p.selected))
+                        .hover(|d| d.bg(p.hover))
+                        .child(div().flex_1().min_w_0().truncate().child(
+                            e.entry.name.clone().unwrap_or_else(|| format!("{} {}", e.entry.method, e.entry.url)),
+                        ))
+                        .child(div().text_color(if failed { p.danger } else { p.success }).child(status_line(e)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.exchange = this.steps.get(i).cloned();
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+        let error = self.error.clone();
+        let pane = self.pane;
+        let body: Vec<AnyElement> = if pane == Pane::Body && self.exchange.is_some() {
+            let (lines, styles) = self.body(cx);
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| match styles.get(i) {
+                    Some(own) => div().child(StyledText::new(l.clone()).with_highlights(own.clone())),
+                    None => div().child(l.clone()),
+                })
+                .map(IntoElement::into_any_element)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let content: AnyElement = match (&self.exchange, &self.error) {
-            (_, Some(error)) => div().p_3().text_color(p.danger).child(error.clone()).into_any_element(),
+            (None, Some(_)) => div().into_any_element(),
             (None, None) => div()
                 .p_3()
                 .text_color(p.fg_muted)
                 .child(if self.running { "Sending the request\u{2026}" } else { "No response yet" })
                 .into_any_element(),
-            (Some(exchange), None) => {
+            (Some(exchange), _) => {
                 let ok = exchange.response.as_ref().is_some_and(|r| r.status < 400);
                 let head = div()
                     .flex()
@@ -180,13 +342,13 @@ impl Render for ResponseView {
                             )
                             .child(div().text_color(p.fg_muted).child(summary(exchange))),
                     );
-                let pane: AnyElement = match self.pane {
+                let pane: AnyElement = match pane {
                     Pane::Body => div()
                         .debug_selector(|| "http-body".into())
                         .font_family(theme::CODE_FONT)
                         .text_size(metrics::fs_ui())
                         .whitespace_normal()
-                        .children(body_text(exchange).lines().map(|l| div().child(l.to_owned())).collect::<Vec<_>>())
+                        .children(body)
                         .into_any_element(),
                     Pane::Headers => div()
                         .debug_selector(|| "http-headers".into())
@@ -210,20 +372,14 @@ impl Render for ResponseView {
                     .flex_col()
                     .gap_3()
                     .child(head)
-                    .when_some(exchange.handler.as_ref(), |d, lines| {
+                    .when(exchange.script.is_some() || exchange.pre_script.is_some(), |d| {
                         d.child(
                             div()
                                 .debug_selector(|| "http-handler-results".into())
                                 .text_color(p.fg_muted)
-                                .child("Session only · excluded from history")
-                                .children(lines.iter().map(|s| {
-                                    div()
-                                        .text_color(if s.starts_with("FAIL") || s.starts_with("Error") {
-                                            p.danger
-                                        } else {
-                                            p.fg
-                                        })
-                                        .child(s.clone())
+                                .child(crate::locale::text("Session only \u{b7} excluded from history"))
+                                .children(script_lines(exchange).into_iter().map(|(failed, s)| {
+                                    div().text_color(if failed { p.danger } else { p.fg }).child(s)
                                 })),
                         )
                     })
@@ -238,28 +394,387 @@ impl Render for ResponseView {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .when(!steps.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("http-steps")
+                        .debug_selector(|| "http-steps".into())
+                        .max_h(px(168.))
+                        .flex_none()
+                        .overflow_y_scroll()
+                        .p_1()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .children(steps),
+                )
+            })
+            .when_some(error, |d, e| {
+                d.child(div().debug_selector(|| "http-error".into()).p_3().text_color(p.danger).child(e))
+            })
             .child(div().id("http-response-scroll").flex_1().min_h_0().overflow_y_scroll().child(content))
     }
 }
 
-/// Sends request `index` of `text` with `env`; the exchange is kept in the history of the project.
+/// What a send brought back: one exchange, or those of a `run` up to the one that could not be sent.
+pub struct Sent {
+    pub exchanges: Vec<HttpExchange>,
+    pub error: Option<String>,
+}
+
+/// Sends request `index` of `text` with `env`, or the requests its `run` line names; `request` cancels it.
 pub fn send(
     backend: &Backend,
     source: Source,
+    request: RequestId,
     env: Option<String>,
+    env_dir: Option<PathBuf>,
     cx: &App,
-) -> Task<ide_core::IdeResult<HttpExchange>> {
+) -> Task<IdeResult<Sent>> {
     backend.call_trusted(cx, move |host, w| async move {
-        let request = RequestId::next();
-        ops::http::http_execute(&host, &w, request, Some(source.path.into()), source.text, source.index, env).await
+        let env_dir = env_dir.map(Into::into);
+        let path = Some(source.path.clone().into());
+        let run = ide_http::parse::requests(&source.text)?.get(source.index as usize).is_some_and(|r| r.kind == "run");
+        if !run {
+            let sent = ops::http::http_execute(
+                &host,
+                &w,
+                request,
+                path,
+                source.text,
+                source.index,
+                env,
+                None,
+                Vec::new(),
+                env_dir,
+            );
+            return Ok(Sent { exchanges: vec![sent.await?], error: None });
+        }
+        let steps = ops::http::http_run_steps(&host, &w, request, path.clone(), source.text, source.index).await?;
+        let mut exchanges = Vec::new();
+        for step in steps {
+            let sent = ops::http::http_execute(
+                &host,
+                &w,
+                request,
+                Some(step.file),
+                step.text,
+                step.index,
+                env.clone(),
+                path.clone(),
+                step.overrides,
+                env_dir.clone(),
+            );
+            match sent.await {
+                Ok(exchange) => exchanges.push(exchange),
+                Err(e) if exchanges.is_empty() => return Err(e),
+                Err(e) if e.kind == ErrorKind::Cancelled => {
+                    return Ok(Sent { exchanges, error: Some("The run was stopped".into()) });
+                }
+                Err(e) => return Ok(Sent { exchanges, error: Some(e.message) }),
+            }
+        }
+        Ok(Sent { exchanges, error: None })
     })
 }
 
-/// The environment names that apply to the request file `path`.
-pub fn environments(backend: &Backend, path: Option<PathBuf>, cx: &App) -> Task<ide_core::IdeResult<Vec<String>>> {
-    backend.call_trusted(cx, move |host, w| async move {
-        ops::http::http_environments(&host, &w, path.map(Into::into)).await
-    })
+/// An environment to pick: its name, the file it comes from, and the folder to remember when that is not the closest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvChoice {
+    pub env: String,
+    pub file: String,
+    pub dir: Option<PathBuf>,
+}
+
+pub fn env_choices(sources: &[HttpEnvironmentSource]) -> Vec<EnvChoice> {
+    let choice = |n: usize, s: &HttpEnvironmentSource, env: &String| EnvChoice {
+        env: env.clone(),
+        file: s.label.clone(),
+        dir: (n > 0).then(|| s.dir.clone().into_path_buf()),
+    };
+    sources.iter().enumerate().flat_map(|(n, s)| s.environments.iter().map(move |env| choice(n, s, env))).collect()
+}
+
+/// The request on `line` of `text`.
+fn request_at(text: &str, line: u32) -> IdeResult<Option<u32>> {
+    let found = ide_http::parse::requests(text)?
+        .into_iter()
+        .find(|r| r.kind != "run" && (r.start_line..=r.end_line).contains(&line));
+    Ok(found.map(|r| r.index))
+}
+
+impl Workspace {
+    /// Does what the response tab or a play icon asked for since the last frame.
+    pub(crate) fn http_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        if let Some(source) = self.http.pending.take() {
+            let me = me.clone();
+            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_send(source, window, cx)));
+        }
+        if std::mem::take(&mut self.http.choose_pending) {
+            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_choose_environment(window, cx)));
+        }
+    }
+
+    /// The response tab of the HTTP client, opened (and brought to the front) on first use.
+    fn http_view(&mut self, cx: &mut Context<Self>) -> Entity<ResponseView> {
+        let env = self.http.env.clone();
+        let make = |cx: &mut Context<crate::editor::EditorArea>| {
+            cx.new(|_| {
+                let mut v = ResponseView::new();
+                v.env = env;
+                v
+            })
+            .into()
+        };
+        let view = self.editors().clone().update(cx, |a, cx| a.open_extra(TAB_KEY, "Response", "file-http", make, cx));
+        let view: Entity<ResponseView> = view.downcast().expect("the response view");
+        if self.http.subscribed.as_ref() != Some(&view.entity_id()) {
+            self.http.subscribed = Some(view.entity_id());
+            cx.subscribe(&view, |this, view, event: &ResponseEvent, cx| match event {
+                ResponseEvent::ClearGlobals => {
+                    this.backend()
+                        .call_trusted(cx, |host, w| async move {
+                            host.project(&w)?.http_globals.lock().clear();
+                            Ok(())
+                        })
+                        .detach();
+                }
+                ResponseEvent::Rerun => {
+                    if let Some(source) = view.read(cx).source.clone() {
+                        this.http.pending = Some(source);
+                        cx.notify();
+                    }
+                }
+                ResponseEvent::ChooseEnvironment => {
+                    this.http.choose_pending = true;
+                    cx.notify();
+                }
+                ResponseEvent::Stop(request) => this.backend().host.cancel_request(*request),
+            })
+            .detach();
+        }
+        view
+    }
+
+    /// Sends a request of an `.http` file with the chosen environment and shows the response.
+    pub fn http_send(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.http_view(cx);
+        let env = self.http.env.clone();
+        let env_dir = self.http.env_dirs.get(&source.path).cloned();
+        let request = RequestId::next();
+        let previous = view.update(cx, |v, cx| {
+            (v.source, v.running, v.error, v.env) = (Some(source.clone()), true, None, env.clone());
+            v.steps.clear();
+            v.sends += 1;
+            cx.notify();
+            v.request.replace(request)
+        });
+        // Its answer would be ignored: a newer request replaces it.
+        if let Some(previous) = previous {
+            self.backend().host.cancel_request(previous);
+        }
+        let sent = view.read(cx).sends;
+        let task = send(self.backend(), source, request, env, env_dir, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let title = view.update(cx, |v, cx| {
+                if v.sends != sent {
+                    return None;
+                }
+                v.show(result);
+                cx.notify();
+                Some(v.title())
+            });
+            let Some(title) = title else { return };
+            this.update(cx, |this, cx| {
+                this.editors().clone().update(cx, |a, cx| a.set_extra_title(TAB_KEY, title, cx))
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The request file the HTTP client's actions are about: the one in front, else the one of the response tab.
+    fn http_file(&self, cx: &App) -> Option<PathBuf> {
+        let editors = self.editors().read(cx);
+        editors
+            .active()
+            .map(|v| v.read(cx).path.clone())
+            .filter(|p| p.extension().is_some_and(|e| e == "http" || e == "rest"))
+            .or_else(|| {
+                let view = editors.extra(TAB_KEY)?.downcast::<ResponseView>().ok()?;
+                view.read(cx).source.as_ref().map(|s| s.path.clone())
+            })
+    }
+
+    /// Select HTTP Environment: the environments of the request file in front (or of the project), those of the
+    /// closest environment file first. Picking one of another file uses that file for this request file.
+    pub fn http_choose_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.http_file(cx);
+        let ask = path.clone();
+        let task = self.backend().call_trusted(cx, move |host, w| async move {
+            ops::http::http_environment_sources(&host, &w, ask.map(Into::into)).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let sources = match task.await {
+                Ok(sources) => sources,
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        this.notify(Level::Error, format!("HTTP environments: {}", e.message), cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                for (s, e) in sources.iter().filter_map(|s| Some((s, s.error.as_ref()?))) {
+                    this.notify(Level::Warning, format!("{}: {e}", s.label), cx);
+                }
+                let choices = env_choices(&sources);
+                let mut items = vec![crate::chooser::Item::new("No Environment")];
+                items.extend(choices.iter().map(|c| crate::chooser::Item::new(c.env.clone()).detail(c.file.clone())));
+                let me = cx.weak_entity();
+                this.chooser().clone().update(cx, |c, cx| {
+                    c.show(
+                        "HTTP Environment",
+                        "Environment",
+                        items,
+                        false,
+                        move |picked, _, cx| {
+                            let crate::chooser::Picked::Item(i) = picked else { return };
+                            let choice = i.checked_sub(1).and_then(|i| choices.get(i).cloned());
+                            me.update(cx, |this, cx| {
+                                if let Some(path) = &path {
+                                    match choice.as_ref().and_then(|c| c.dir.clone()) {
+                                        Some(dir) => this.http.env_dirs.insert(path.clone(), dir),
+                                        None => this.http.env_dirs.remove(path),
+                                    };
+                                }
+                                this.set_http_env(choice.map(|c| c.env), cx)
+                            })
+                            .ok();
+                        },
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn set_http_env(&mut self, env: Option<String>, cx: &mut Context<Self>) {
+        self.http.env = env.clone();
+        if let Some(view) = self.editors().read(cx).extra(TAB_KEY)
+            && let Ok(view) = view.downcast::<ResponseView>()
+        {
+            view.update(cx, |v, cx| {
+                v.env = env;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn http_env(&self) -> Option<&str> {
+        self.http.env.as_deref()
+    }
+
+    /// Convert to cURL and Copy: the request at the caret, with its variables filled in.
+    pub fn http_copy_curl(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.editors().read(cx).active() else { return };
+        let (path, text, line) = {
+            let v = view.read(cx);
+            (v.path.clone(), v.text(cx), v.cursor(cx).line)
+        };
+        let index = match request_at(&text, line) {
+            Ok(Some(index)) => index,
+            Ok(None) => return self.notify(Level::Info, crate::locale::text("No HTTP request at the caret"), cx),
+            Err(e) => return self.notify(Level::Error, e.message, cx),
+        };
+        let env = self.http.env.clone();
+        let env_dir = self.http.env_dirs.get(&path).cloned().map(Into::into);
+        let task = self.backend().call_trusted(cx, move |host, w| async move {
+            ops::http::http_curl(&host, &w, Some(path.into()), text, index, env, env_dir).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(command) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(command));
+                    this.notify(Level::Info, crate::locale::text("The cURL command is in the clipboard"), cx);
+                }
+                Err(e) => this.notify(Level::Error, e.message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show HTTP Requests History: a past exchange opens in the response tab.
+    pub fn http_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend().call_trusted(cx, |host, w| async move { ops::http::http_history(&host, &w).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(entries) = task.await else { return };
+            this.update_in(cx, |this, window, cx| {
+                let items = entries
+                    .iter()
+                    .map(|e| {
+                        let status = e.status.map(|s| s.to_string()).or_else(|| e.error.clone()).unwrap_or_default();
+                        crate::chooser::Item::new(format!("{} {}", e.method, e.url)).detail(status)
+                    })
+                    .collect();
+                let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+                let me = cx.weak_entity();
+                this.chooser().clone().update(cx, |c, cx| {
+                    c.show(
+                        "HTTP Requests History",
+                        "Request",
+                        items,
+                        false,
+                        move |picked, window, cx| {
+                            if let crate::chooser::Picked::Item(i) = picked {
+                                let id = ids[i].clone();
+                                me.update(cx, |this, cx| this.http_show_history(id, window, cx)).ok();
+                            }
+                        },
+                        window,
+                        cx,
+                    )
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn http_show_history(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.http_view(cx);
+        let fetch = view.update(cx, |v, _| {
+            v.sends += 1;
+            v.sends
+        });
+        let task = self
+            .backend()
+            .call_trusted(cx, move |host, w| async move { ops::http::http_history_get(&host, &w, id).await });
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            view.update(cx, |v, cx| {
+                if v.sends != fetch {
+                    return;
+                }
+                match result {
+                    Ok(exchange) => (v.exchange, v.source, v.error) = (Some(exchange), None, None),
+                    Err(e) => v.error = Some(e.message),
+                }
+                v.steps.clear();
+                (v.running, v.request) = (false, None);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]
@@ -270,7 +785,6 @@ mod tests {
 
     fn exchange(body: &str, content_type: &str) -> HttpExchange {
         HttpExchange {
-            handler: None,
             entry: HistoryEntry {
                 id: "1".into(),
                 time_ms: 0.0,
@@ -302,7 +816,63 @@ mod tests {
                 ttfb_ms: 5.0,
                 total_ms: 12.4,
             }),
+            script: None,
+            pre_script: None,
         }
+    }
+
+    #[test]
+    fn script_results_list_logs_then_tests_and_mark_failures() {
+        let mut e = exchange("", "text/plain");
+        e.pre_script = Some(ide_http::HttpPreScriptResult { logs: vec!["signed".into()] });
+        let test = |name: &str, passed, message: Option<&str>| ide_http::HttpScriptTest {
+            name: name.into(),
+            passed,
+            message: message.map(Into::into),
+        };
+        e.script = Some(ide_http::HttpScriptResult {
+            tests: vec![test("ok", true, None), test("bad", false, Some("oops"))],
+            logs: vec!["done".into()],
+            error: None,
+        });
+        let lines = script_lines(&e);
+        assert_eq!(
+            lines,
+            [
+                (false, "signed".to_owned()),
+                (false, "PASS  ok".into()),
+                (true, "FAIL  bad \u{b7} oops".into()),
+                (false, "done".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn json_xml_and_html_bodies_are_coloured() {
+        assert_eq!(body_language("application/problem+json; charset=utf-8"), Some("json"));
+        assert_eq!(body_language("text/html;charset=utf-8"), Some("html"));
+        assert_eq!(body_language("application/soap+xml"), Some("xml"));
+        assert_eq!(body_language("text/plain"), None);
+    }
+
+    #[test]
+    fn only_an_environment_of_a_farther_file_remembers_its_folder() {
+        let source = |dir: &str, envs: &[&str]| HttpEnvironmentSource {
+            dir: PathBuf::from(dir).into(),
+            label: format!("{dir}/http-client.env.json"),
+            environments: envs.iter().map(|e| (*e).to_owned()).collect(),
+            error: None,
+        };
+        let found = env_choices(&[source("a/b", &["dev", "prod"]), source("a", &["dev"])]);
+        let got: Vec<_> = found.iter().map(|c| (c.env.as_str(), c.dir.is_some())).collect();
+        assert_eq!(got, [("dev", false), ("prod", false), ("dev", true)]);
+    }
+
+    #[test]
+    fn the_caret_picks_the_request_around_it() {
+        let text = "### a\nGET http://x/a\nAccept: */*\n\n### b\nPOST http://x/b\n\n{}\n";
+        assert_eq!(request_at(text, 2).unwrap(), Some(0));
+        assert_eq!(request_at(text, 7).unwrap(), Some(1));
     }
 
     #[test]

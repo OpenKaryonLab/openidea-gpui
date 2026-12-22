@@ -135,8 +135,23 @@ impl RemoteFs {
     }
 
     pub async fn upload(&self, local: &Path, remote: &str, preserve_time: bool) -> IdeResult<()> {
+        self.upload_cancellable(local, remote, preserve_time, &CancellationToken::new()).await
+    }
+
+    /// SFTP streams into a temporary name and replaces `remote` only after the file is closed.
+    /// FTP and local uploads keep their existing copy.
+    pub async fn upload_cancellable(
+        &self,
+        local: &Path,
+        remote: &str,
+        preserve_time: bool,
+        cancel: &CancellationToken,
+    ) -> IdeResult<()> {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
         match self {
-            Self::Sftp(fs) => fs.upload(local, remote, preserve_time).await,
+            Self::Sftp(fs) => fs.upload_cancellable(local, remote, preserve_time, cancel).await,
             Self::Ftp(fs) => fs.upload(local, remote, preserve_time).await,
             Self::Local => {
                 reject_same_file(local, Path::new(remote)).await?;
@@ -203,6 +218,43 @@ impl RemoteFs {
             Self::Local => {
                 reject_same_file(Path::new(remote), local).await?;
                 copy_file(Path::new(remote), local).await
+            }
+        }
+    }
+
+    /// [`Self::download`] that stops when `cancel` fires.
+    pub async fn download_cancellable(&self, remote: &str, local: &Path, cancel: &CancellationToken) -> IdeResult<()> {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        match self {
+            Self::Sftp(fs) => fs.download_cancellable(remote, local, cancel).await,
+            Self::Ftp(fs) => {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(IdeError::cancelled()),
+                    r = fs.download(remote, local) => r,
+                };
+                if result.is_err() {
+                    let _ = tokio::fs::remove_file(local).await;
+                }
+                result
+            }
+            Self::Local => {
+                reject_same_file(Path::new(remote), local).await?;
+                if let Some(parent) = local.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let mut input = tokio::fs::File::open(remote).await?;
+                let mut output = tokio::fs::File::create(local).await?;
+                let copied = copy_stream(&mut input, &mut output, cancel).await;
+                let closed = tokio::io::AsyncWriteExt::shutdown(&mut output).await.map_err(IdeError::from);
+                drop(output);
+                let result = copied.and(closed);
+                if result.is_err() {
+                    let _ = tokio::fs::remove_file(local).await;
+                }
+                result
             }
         }
     }

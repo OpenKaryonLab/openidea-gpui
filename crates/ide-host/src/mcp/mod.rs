@@ -1,4 +1,5 @@
 //! Built-in IDE tools. Transport and discovery live in `ide-mcp`.
+mod automations;
 mod background;
 pub mod catalog;
 mod check;
@@ -14,6 +15,7 @@ pub use requests::Requests;
 mod files;
 mod http;
 mod page;
+mod plugins;
 pub mod reports;
 mod search;
 pub mod service;
@@ -42,6 +44,9 @@ impl Registry {
     }
 }
 
+const HTTP: &str = "HTTP";
+const DEV_CONTAINERS: &str = "Dev containers";
+
 fn areas(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
     let mut areas = vec![
         ("Files", files::tools()),
@@ -49,15 +54,26 @@ fn areas(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
         ("Editors", editors::tools()),
         ("Diagnostics", vec![check::check_files()]),
         ("Debug", debug::tools()),
-        ("Symbols", vec![symbols::get_symbol_info(), symbols::find_references(), symbols::get_call_hierarchy()]),
+        (
+            "Symbols",
+            vec![
+                symbols::get_symbol_info(),
+                symbols::find_references(),
+                symbols::find_implementations(),
+                symbols::get_call_hierarchy(),
+                symbols::get_type_hierarchy(),
+            ],
+        ),
         ("Editing", edit::tools()),
         ("Run", run::tools()),
         ("Version control", vcs::tools()),
-        ("HTTP", http::tools()),
+        (HTTP, http::tools()),
+        ("Automations", automations::tools()),
     ];
     if local_desktop {
-        areas.push(("Dev containers", devcontainer::tools()));
+        areas.push((DEV_CONTAINERS, devcontainer::tools()));
     }
+    areas.push(("Plugins", plugins::tools()));
     areas
 }
 
@@ -79,13 +95,72 @@ fn allowed(tool: &ide_mcp::Tool, trusted: bool) -> bool {
     trusted || tool.read_only
 }
 
+/// Built-in IDE tools that duplicate native agent CLI file, text-search, shell, and Git tools.
+/// Omitted from `tools/list` when `mcpServer.toolProfile == "ideOnly"`.
+const CLI_OVERLAPPING_TOOLS: &[&str] = &[
+    "read_file",
+    "list_directory_tree",
+    "search_text",
+    "search_regex",
+    "search_file",
+    "create_new_file",
+    "apply_patch",
+    "run_command",
+    "wait_for_run",
+    "send_run_input",
+    "stop_run",
+    "get_run_status",
+    "read_run_output",
+    "list_runs",
+    "get_repositories",
+    "git_status",
+    "git_diff",
+];
+
+/// The areas `mcpServer.contextualTools` leaves out because `root` has nothing for them to work
+/// on. Opens no project.
+fn unused_areas(host: &Host, root: &Path) -> Vec<&'static str> {
+    if root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let mut unused = Vec::new();
+    if devcontainer::config_files(root).is_empty() {
+        unused.push(DEV_CONTAINERS);
+    }
+    let window = {
+        let projects = host.projects.read();
+        projects
+            .iter()
+            .find(|(w, p)| !p.light && !BackgroundProjects::is_key(w) && p.root == root)
+            .map(|(_, p)| p.clone())
+    };
+    // Only an index that finished its scan can tell that there are no requests.
+    if window.or_else(|| host.mcp_background.project(host, root)).is_some_and(|project| {
+        let status = project.index.status();
+        !status.indexing
+            && status.files > 0
+            && project.index.files_with_extensions(&["http".into(), "rest".into()], 1).is_empty()
+    }) {
+        unused.push(HTTP);
+    }
+    unused
+}
+
 fn tools_for(host: &Host, root: &Path, trusted: bool) -> Vec<ide_mcp::Tool> {
-    let mut all: Vec<_> = tools(host.local_desktop).into_iter().map(|t| t.metadata).collect();
+    let settings = host.global_settings.effective().mcp_server;
+    let ide_only = settings.tool_profile == ide_core::settings::McpToolProfile::IdeOnly;
+    let unused = if settings.contextual_tools { unused_areas(host, root) } else { Vec::new() };
+    let mut all: Vec<_> = areas(host.local_desktop)
+        .into_iter()
+        .filter(|(area, _)| !unused.contains(area))
+        .flat_map(|(_, tools)| tools)
+        .map(|t| t.metadata)
+        .filter(|t| !ide_only || !CLI_OVERLAPPING_TOOLS.contains(&t.name.as_str()))
+        .collect();
     if let Some(plugins) = host.plugin_host() {
         all.extend(plugins.mcp_tools(root).into_iter().map(|(_, _, tool)| with_project_path(tool)));
     }
-    let disabled = host.global_settings.effective().mcp_server.disabled_tools;
-    all.into_iter().filter(|t| allowed(t, trusted) && !disabled.contains(&t.name)).collect()
+    all.into_iter().filter(|t| allowed(t, trusted) && !settings.disabled_tools.contains(&t.name)).collect()
 }
 
 /// A plugin's tool as clients see it: it takes `projectPath` like every other tool, which the
@@ -138,10 +213,13 @@ impl Registry {
                 .collect();
         }
         drop(projects);
-        let focused = self.0.mcp_reports.focused_window();
-        windows.sort_by(|a, b| {
-            (Some(&b.0) == focused.as_ref()).cmp(&(Some(&a.0) == focused.as_ref())).then(a.0.cmp(&b.0))
-        });
+        // The window of this project the user worked in last, also while another project's
+        // window or another application has the focus now. A closed window drops out of the
+        // order, so the next most recent one answers.
+        let mut names: Vec<String> = windows.iter().map(|(w, _)| w.clone()).collect();
+        names.sort();
+        self.0.mcp_reports.most_recently_focused_first(&mut names);
+        windows.sort_by_key(|(w, _)| names.iter().position(|n| n == w));
         Ok(windows.into_iter().next())
     }
 
@@ -184,6 +262,20 @@ impl Registry {
         Err("project is no longer open".into())
     }
 }
+/// Whether `caller` is in a scheduled turn of an [`AgentAutomation`] whose `allow_agent_schedule`
+/// flag is enabled (falls back to `task_automation_id` while `session/new` is still connecting).
+fn can_self_schedule(host: &Host, caller: &ide_agent::McpCallerSession) -> bool {
+    if !caller.is_automation_session || !caller.in_scheduled_turn {
+        return false;
+    }
+    caller
+        .active_automation_id
+        .as_deref()
+        .or(caller.task_automation_id.as_deref())
+        .and_then(|id| host.automations.get(id))
+        .is_some_and(|auto| auto.allow_agent_schedule)
+}
+
 impl ToolRegistry for Registry {
     fn projects(&self) -> Vec<PathBuf> {
         // Window projects only: a background project is reached through `resolve`, so a
@@ -209,8 +301,81 @@ impl ToolRegistry for Registry {
         let trusted = self.lists_as_trusted(root)?;
         Ok(tools_for(&self.0, root, trusted))
     }
+    fn has_attached_projects(&self, root: &Path) -> bool {
+        !tool::trusted_attachments(&self.0.trust, root).is_empty()
+    }
+    fn tools_for_session(&self, root: &Path, session_nonce: Option<&str>) -> Result<Vec<ide_mcp::Tool>, String> {
+        let mut tools = self.tools(root)?;
+        let caller = session_nonce.and_then(|n| self.0.automations.resolve_mcp_caller(&self.0, n));
+        if !caller.as_ref().is_some_and(|c| can_self_schedule(&self.0, c)) {
+            tools.retain(|t| t.name != "schedule_next_run");
+        }
+        if caller.as_ref().is_some_and(|c| c.in_scheduled_turn) {
+            tools.retain(|t| t.name != "save_automation" && t.name != "control_automation");
+        }
+        Ok(tools)
+    }
     fn tools_without_project(&self) -> Vec<ide_mcp::Tool> {
-        tools_for(&self.0, Path::new(""), true)
+        let mut tools = tools_for(&self.0, Path::new(""), true);
+        tools.retain(|t| t.name != "schedule_next_run");
+        tools
+    }
+    fn tools_for_session_nonce(&self, session_nonce: &str) -> Option<Vec<ide_mcp::Tool>> {
+        let caller = self.0.automations.resolve_mcp_caller(&self.0, session_nonce)?;
+        Some(if caller.is_automation_session {
+            automations::standalone_task_tools(can_self_schedule(&self.0, &caller))
+        } else {
+            self.tools_without_project()
+        })
+    }
+    fn call_for_session_nonce(
+        &self,
+        session_nonce: &str,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+        _client: &str,
+    ) -> Option<Result<String, ToolCallError>> {
+        let Some(caller) = self.0.automations.resolve_mcp_caller(&self.0, session_nonce) else {
+            return Some(Err(ToolCallError::Failed("invalid or expired MCP session nonce".into())));
+        };
+        match name {
+            "schedule_next_run" => {
+                if cancel.is_cancelled() {
+                    return Some(Err(ToolCallError::Failed(IdeError::cancelled().message)));
+                }
+                let args: serde_json::Value = match serde_json::from_str(arguments) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(ToolCallError::Failed(e.to_string()))),
+                };
+                Some(
+                    automations::run_schedule_next_run_sync(&self.0, Some(&caller), &args)
+                        .map(|o| o.0)
+                        .map_err(|e| ToolCallError::Failed(e.message)),
+                )
+            }
+            "preview_automation_schedule" if caller.active_automation_id.is_some() => {
+                if cancel.is_cancelled() {
+                    return Some(Err(ToolCallError::Failed(IdeError::cancelled().message)));
+                }
+                let args: serde_json::Value = match serde_json::from_str(arguments) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(ToolCallError::Failed(e.to_string()))),
+                };
+                Some(
+                    automations::run_preview_schedule_sync(&self.0, &args)
+                        .map(|o| o.0)
+                        .map_err(|e| ToolCallError::Failed(e.message)),
+                )
+            }
+            "save_automation" | "control_automation" if caller.in_scheduled_turn => {
+                Some(Err(ToolCallError::Failed(
+                    "Unattended scheduled runs cannot create, modify, enable, delete, or trigger automations; use schedule_next_run if self-scheduling is enabled on this automation"
+                        .into(),
+                )))
+            }
+            _ => None,
+        }
     }
     fn call(
         &self,
@@ -229,6 +394,26 @@ impl ToolRegistry for Registry {
         cancel: CancellationToken,
         client: &str,
     ) -> Result<String, ToolCallError> {
+        self.call_from(root, name, arguments, cancel, client, None)
+    }
+    fn call_from(
+        &self,
+        root: &Path,
+        name: &str,
+        arguments: &str,
+        cancel: CancellationToken,
+        client: &str,
+        session_nonce: Option<&str>,
+    ) -> Result<String, ToolCallError> {
+        let caller_session = match session_nonce {
+            Some(nonce) => Some(
+                self.0
+                    .automations
+                    .resolve_mcp_caller(&self.0, nonce)
+                    .ok_or_else(|| ToolCallError::Failed("invalid or expired MCP session nonce".into()))?,
+            ),
+            None => None,
+        };
         let unknown = || ToolCallError::UnknownTool(format!("unknown tool: {name}"));
         // Before the project loads, so the refusal neither loads a background project nor
         // unloads an idle one at the limit to make room.
@@ -258,6 +443,7 @@ impl ToolRegistry for Registry {
             args,
             cancel: cancel.clone(),
             client: client.to_owned(),
+            caller_session,
             tool: name.to_owned(),
         };
         if cancel.is_cancelled() {
@@ -303,6 +489,7 @@ impl Registry {
                 args,
                 cancel: cancel.clone(),
                 client: client.into(),
+                caller_session: None,
                 tool: metadata.name,
             };
             if cancel.is_cancelled() {
@@ -315,7 +502,7 @@ impl Registry {
                 project.require_trust()?;
             }
             let invocation = ide_plugin::Invocation {
-                client: Some(window),
+                client: (!BackgroundProjects::is_key(&window)).then_some(window),
                 workspace_root: Some(project.root.clone()),
                 ..Default::default()
             };

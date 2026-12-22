@@ -30,7 +30,7 @@ pub struct Edges {
 }
 
 /// The resolved gutter markers of one file.
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FileMarkers {
     pub path: PathBuf,
@@ -38,7 +38,7 @@ pub struct FileMarkers {
     pub markers: Vec<IndexedMarker>,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexedMarker {
     pub range: Range,

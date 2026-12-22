@@ -104,12 +104,34 @@ impl TrustStore {
     }
 
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
-        let root = dunce::canonicalize(path)?;
+        let root = project_folder(path)?;
         let decisions = self.decisions()?;
         Ok(!decisions.restricted.contains(&root)
             && (decisions.projects.contains(&root)
                 || decisions.locations.iter().any(|p| root.starts_with(p))
                 || self.inherited.lock().contains(&root)))
+    }
+
+    /// Nearest trusted root enclosing `path` (`projects`, `inherited`, then `locations`),
+    /// returning `None` if `path` or any intermediate ancestor is explicitly restricted.
+    /// For a `locations` match, returns `canon` itself so workspace tool lookups stay inside
+    /// `path` instead of walking into a broad trusted folder like `~/`.
+    pub(crate) fn trusted_enclosing_root(&self, path: &Path) -> IdeResult<Option<PathBuf>> {
+        let canon = dunce::canonicalize(path)?;
+        let decisions = self.decisions()?;
+        let inherited = self.inherited.lock();
+        for ancestor in canon.ancestors() {
+            if decisions.restricted.iter().any(|r| r == ancestor) {
+                return Ok(None);
+            }
+            if decisions.projects.iter().any(|p| p == ancestor) || inherited.iter().any(|p| p == ancestor) {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+            if decisions.locations.iter().any(|p| p == ancestor) {
+                return Ok(Some(canon));
+            }
+        }
+        Ok(None)
     }
 
     pub fn window_trusted(&self, root: &Path) -> IdeResult<bool> {
@@ -187,6 +209,16 @@ impl TrustStore {
         *state = Ok(next);
         Ok(())
     }
+}
+
+/// `path` without symlinks. The error for a missing folder names it.
+fn project_folder(path: &Path) -> IdeResult<PathBuf> {
+    dunce::canonicalize(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            IdeError::not_found(format!("Project folder does not exist: {}", path.display()))
+        }
+        _ => e.into(),
+    })
 }
 
 fn persist<T: Serialize>(file: &Path, state: &T) -> IdeResult<()> {
@@ -301,7 +333,8 @@ impl crate::Host {
             let previous = project.trusted.swap(trusted, std::sync::atomic::Ordering::AcqRel);
             // Notify workspace windows when an attached-only member's trust changes, even if the
             // container window's own `window_trusted` boolean did not flip.
-            if let Ok(Some(workspace)) = ide_workspace::workspace::Workspace::load(&project.root) {
+            let mut member_trust_changed = false;
+            if let Ok(Some(workspace)) = Self::in_place(|| ide_workspace::workspace::Workspace::load(&project.root)) {
                 let mut known = project.member_trust.write();
                 let current_members: std::collections::BTreeSet<PathBuf> =
                     workspace.projects.into_iter().filter(|m| m != &project.root).collect();
@@ -309,6 +342,7 @@ impl crate::Host {
                 for member in current_members {
                     let member_trusted = self.trust.trusted(&member).unwrap_or(false);
                     if known.insert(member.clone(), member_trusted) != Some(member_trusted) {
+                        member_trust_changed = true;
                         project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged {
                             root: member.into(),
                             trusted: member_trusted,
@@ -317,6 +351,11 @@ impl crate::Host {
                 }
             }
             if previous == trusted {
+                // Reconfigure running LSP servers when an attached member or external content
+                // root's trust may have flipped so servers switch between project and bundled SDKs.
+                if member_trust_changed || roots.iter().any(|r| r != &project.root) {
+                    project.lsp.reconfigure().await;
+                }
                 continue;
             }
             // Maven reactor modules outside the project are content roots of a trusted project only.
@@ -351,7 +390,14 @@ impl crate::Host {
             }
             // Before anything runs `git` (a `/usr/bin` shim that follows `DEVELOPER_DIR`): set or cleared.
             crate::xcode_env::apply(&project);
-            project.repos();
+            // Restricted Mode decides which mailmaps the Log and the Git metadata watch follow.
+            let repos = project.repos();
+            if let Some(watch) = &project.git_metadata {
+                watch.set_repos(repos.all(), &project.root);
+            }
+            for repo in repos.all() {
+                project.sink.emit(ide_core::IdeEvent::MailmapChanged { root: repo.root().to_path_buf().into() });
+            }
             if trusted {
                 if let Some(cmd) = self.environment.project_opened(&project.root, &project.sink) {
                     self.environment.spawn_post_start(cmd, project.root.clone(), project.sink.clone());
@@ -425,7 +471,7 @@ pub struct TrustStatus {
 }
 impl TrustStore {
     pub fn status(&self, path: &Path) -> IdeResult<TrustStatus> {
-        let root = dunce::canonicalize(path)?;
+        let root = project_folder(path)?;
         let trusted = self.trusted(&root)?;
         let state = self.decisions()?;
         Ok(TrustStatus { decided: trusted || state.restricted.contains(&root), root: root.into(), trusted })

@@ -187,7 +187,7 @@ fn upload_sync_and_a_wrong_password_against_a_real_sftp_server(cx: &mut TestAppC
     let ssh = rig.ws.read_with(&rig.cx, |w, _| w.deployment_settings().servers[0].ssh_config.clone());
     let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
     ide_host::ops::ssh::ssh_disconnect(&host, ssh.clone());
-    ide_host::ops::ssh::ssh_set_secret(&host, "main", ssh, Some("wrong".into()), false);
+    host.ssh.set_secret(&ssh, Some("wrong".into()), false).unwrap();
     std::fs::write(rig.project().join("new.txt"), "new\n").unwrap();
     open(&mut rig, "new.txt");
     rig.cx.dispatch_action(ide_gpui::deploy::UploadToDefaultServer);
@@ -201,4 +201,106 @@ fn upload_sync_and_a_wrong_password_against_a_real_sftp_server(cx: &mut TestAppC
         ws.read_with(cx, |w, cx| w.overlay().read(cx).log().iter().any(|e| e.text.starts_with("Upload to web failed")))
     });
     assert_eq!(remote("/config/site/new.txt"), None, "nothing was uploaded");
+}
+
+/// The password of an added server is known by the time the server is listed, so connecting does not ask for it.
+#[gpui_kit::test]
+fn an_added_server_keeps_the_password_of_its_form(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("index.html", b"<h1>hi</h1>\n")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.deployment_configuration(window, cx)));
+    let config: Entity<ConfigDialog> = rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog()).expect("the dialog");
+    let form = ServerForm {
+        name: "web".into(),
+        host: "127.0.0.1".into(),
+        port: Some(9),
+        user: "deploy".into(),
+        password: "secret".into(),
+        save_password: false,
+        root: "/site".into(),
+    };
+    rig.cx.update(|window, cx| config.update(cx, |c, cx| c.fill(&form, window, cx)));
+    click(&mut rig, "deploy-add");
+    rig.until("the server", |cx| config.read_with(cx, |c, _| c.servers.len() == 1));
+    let ssh = rig.ws.read_with(&rig.cx, |w, _| w.deployment_settings().servers[0].ssh_config.clone());
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    let known = host.ssh.config(&ssh).unwrap();
+    assert!(!host.ssh.needs_secret(&known));
+}
+
+/// Remote Host shows a host of Tools › SSH Configurations without a deployment server: its home, another folder,
+/// the one above, and a file in the editor.
+#[gpui_kit::test]
+fn remote_host_browses_an_ssh_configuration(cx: &mut TestAppContext) {
+    let machine = tempfile::tempdir().unwrap();
+    for (path, text) in [("home/dev/notes.txt", "at home\n"), ("srv/app/main.conf", "port = 1\n")] {
+        let path = machine.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let exec: ide_ssh::testing::ExecFn = std::sync::Arc::new(|_| (String::new(), 1));
+    let port = runtime.block_on(ide_ssh::testing::sshd(machine.path().to_owned(), exec));
+
+    let mut rig = rig_with(cx, &[("a.txt", b"a\n")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    let host = ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    let configs = serde_json::json!([
+        { "id": "box", "name": "Box", "host": "127.0.0.1", "port": port, "user": "dev", "auth": "password" }
+    ]);
+    ide_host::ops::project::settings_set(
+        &host,
+        "main",
+        ide_workspace::SettingsScope::Global,
+        "ssh.configs".into(),
+        configs.to_string(),
+    )
+    .unwrap();
+    runtime.block_on(ide_host::ops::ssh::ssh_set_secret(&host, "main", "box".into(), Some("secret".into()), false));
+
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::RemoteHost, window, cx)));
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the host key question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Trust and Connect", window, cx)));
+    let panel: Entity<RemoteHostPanel> = ws.read_with(&rig.cx, |w, _| w.remote_host_panel());
+    let listed = |rig: &mut common::Rig, path: &str| {
+        rig.until(path, |cx| panel.read_with(cx, |p, _| p.entry(path).is_some()));
+    };
+    listed(&mut rig, "/home/dev/notes.txt");
+    assert!(on_screen(&mut rig, "rh-server-ssh:box"));
+
+    click(&mut rig, "rh-path");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+    rig.cx.simulate_input("/srv/app");
+    rig.cx.simulate_keystrokes("enter");
+    listed(&mut rig, "/srv/app/main.conf");
+    let at = rig.cx.debug_bounds("rh-/srv/app/main.conf").unwrap().center();
+    rig.cx.simulate_event(gpui_kit::MouseDownEvent {
+        position: at,
+        modifiers: Modifiers::default(),
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    rig.cx.simulate_event(gpui_kit::MouseUpEvent {
+        position: at,
+        modifiers: Modifiers::default(),
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+    });
+    rig.until("the file", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).text(cx) == "port = 1\n"))
+    });
+
+    click(&mut rig, "rh-parent");
+    listed(&mut rig, "/srv/app");
+    click(&mut rig, "rh-home");
+    listed(&mut rig, "/home/dev/notes.txt");
+
+    // A folder that does not exist says so and leaves the field to correct it.
+    panel.update(&mut rig.cx, |p, cx| p.go("/missing".into(), cx));
+    rig.until("the error", |cx| panel.read_with(cx, |p, _| p.error.is_some()));
+    assert!(on_screen(&mut rig, "rh-path"));
 }

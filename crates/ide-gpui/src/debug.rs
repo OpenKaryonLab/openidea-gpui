@@ -14,7 +14,7 @@ use crate::exprfield::{ExprEvent, ExprField};
 use crate::goroutines;
 use crate::icons;
 use crate::launch;
-use crate::links::{self, Link};
+use crate::links::Link;
 use crate::lsp::Intel;
 use crate::prompt::Level;
 use crate::run::Run;
@@ -38,12 +38,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod coroutines;
+mod dotnettests;
 mod edit;
 mod gotarget;
 mod jvm;
+mod marks;
 mod memory;
 mod snapshot;
 mod streams;
+mod typesource;
 mod xcode;
 pub use memory::{Dump, DumpThread, Memory, StackLine, find_source, parse_dump, size, stack_line};
 
@@ -90,6 +93,9 @@ actions!(
         ViewBreakpoints,
         ShowExecutionPoint,
         EvaluateDialog,
+        MoveWatchUp,
+        MoveWatchDown,
+        MarkObject,
         ReloadChangedClasses
     ]
 );
@@ -225,6 +231,12 @@ fn node_at<'a>(nodes: &'a mut [Node], path: &[usize]) -> Option<&'a mut Node> {
     if rest.is_empty() { Some(node) } else { node_at(node.children.as_deref_mut()?, rest) }
 }
 
+fn node_in<'a>(nodes: &'a [Node], path: &[usize]) -> Option<&'a Node> {
+    let (first, rest) = path.split_first()?;
+    let node = nodes.get(*first)?;
+    if rest.is_empty() { Some(node) } else { node_in(node.children.as_deref()?, rest) }
+}
+
 /// The visible rows of a lazy tree: path, depth and node.
 pub fn flatten(nodes: &[Node]) -> Vec<(Vec<usize>, usize, &Node)> {
     fn walk<'a>(nodes: &'a [Node], path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, usize, &'a Node)>) {
@@ -268,6 +280,8 @@ struct Session {
     /// The run configuration this session was started from, as it was when it started: Rerun starts that again.
     config: Option<ide_run::RunConfig>,
     stop_run: Option<crate::run::StopAndroidRun>,
+    /// Stop ends the test run too; a test host that is done leaves it running, to write its results.
+    stop_tests: Option<dotnettests::StopTests>,
     /// The folder a Rust Single File session compiled into: removed with the session.
     rundir: Option<crate::runtypes::RunDir>,
     /// The Java module whose jdtls built the program: HotSwap compiles it again.
@@ -281,6 +295,8 @@ struct Session {
     threads_stop: u64,
     current_stop: std::sync::Arc<std::sync::atomic::AtomicU64>,
     edit_pending: bool,
+    /// Labels of JVM objects, by object id.
+    marks: BTreeMap<String, String>,
 }
 
 impl Session {
@@ -302,6 +318,7 @@ impl Session {
             exit: None,
             config: None,
             stop_run: None,
+            stop_tests: None,
             rundir: None,
             flutter_ready: false,
             flutter_service: None,
@@ -312,6 +329,7 @@ impl Session {
             threads_stop: 0,
             current_stop: Default::default(),
             edit_pending: false,
+            marks: BTreeMap::new(),
         }
     }
 
@@ -352,7 +370,7 @@ impl Session {
 /// What is left of a session that ended: its console and how it exited.
 pub struct Finished {
     pub name: String,
-    config: Option<ide_run::RunConfig>,
+    pub(crate) config: Option<ide_run::RunConfig>,
     pub code: Option<i32>,
     pub console: Vec<Line>,
 }
@@ -388,8 +406,6 @@ pub struct Debugger {
     breakpoints: Entity<Breakpoints>,
     intel: Entity<Intel>,
     sessions: Vec<Session>,
-    /// Exception filter choices (filter id to enabled), sent whole: the host replaces its map.
-    exception_choices: BTreeMap<String, bool>,
     exception_error: Option<String>,
     exception_task: Option<Task<()>>,
     /// Sessions that ended, newest last: a late result or output of one must not bring it back.
@@ -410,6 +426,8 @@ pub struct Debugger {
     steps_running: bool,
     /// The folder of the Rust Single File start under way, which its session takes.
     pending_rundir: Option<crate::runtypes::RunDir>,
+    /// The plugin's device the session about to start runs on, once it is ready.
+    device: Option<crate::run::devices::Chosen>,
     /// A tab of the Debug window somebody asked for; the panel takes it on its next frame.
     tab_request: Option<DebugTab>,
     /// The result tree of the Evaluate dialog.
@@ -424,6 +442,10 @@ pub struct Debugger {
     test_caps: Option<DebugCapabilities>,
     /// The row of Variables last clicked: the Memory tab follows it.
     selected_var: Option<Vec<usize>>,
+    /// The watch clicked last: Move Watch Up and Down take it.
+    selected_watch: Option<usize>,
+    /// The focus of the Debug window, set when it is built.
+    panel_focus: Option<FocusHandle>,
     pub memory: crate::memview::MemoryView,
     /// Counts what the Memory tab was asked to show, so the answer of an older lookup does not replace a newer one.
     memory_lookup: u64,
@@ -443,6 +465,8 @@ pub enum DbgMenu {
     Frame(usize),
     /// A row of Variables, by its path in the tree.
     Variable(Vec<usize>),
+    /// A watch, by its place in the list.
+    Watch(usize),
     Targets(Vec<StepInTarget>),
     Workers(DebugSessionId, Vec<(i64, String, bool)>),
     Receivers {
@@ -477,6 +501,14 @@ const CLEAR_FILTER: usize = 20;
 const OPEN_HEAP: usize = 21;
 const CAPTURE_HEAP: usize = 22;
 const TRACE_CHAIN: usize = 23;
+const TYPE_SOURCE: usize = 24;
+const ADD_WATCH: usize = 25;
+const WATCH_UP: usize = 26;
+const WATCH_DOWN: usize = 27;
+const REMOVE_WATCH: usize = 28;
+const DOTNET_COUNTERS: usize = 29;
+const DOTNET_HEAP: usize = 30;
+const MARK_OBJECT: usize = 31;
 const TARGET: usize = 100;
 
 /// How many of the first scopes hold the frame's own variables, opened at a stop and shown at the line ends: the
@@ -530,6 +562,14 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             ]);
             rows
         }
+        DbgMenu::Watch(_) => vec![
+            on(EVALUATE, "Evaluate Expression\u{2026}"),
+            Row::Sep,
+            Row::item(WATCH_UP, "Move Watch Up"),
+            Row::item(WATCH_DOWN, "Move Watch Down"),
+            Row::Sep,
+            Row::item(REMOVE_WATCH, "Remove Watch"),
+        ],
         DbgMenu::Workers(_, threads) => threads
             .iter()
             .enumerate()
@@ -579,7 +619,6 @@ impl Debugger {
             breakpoints,
             intel,
             sessions: Vec::new(),
-            exception_choices: BTreeMap::new(),
             exception_error: None,
             exception_task: None,
             ended: Vec::new(),
@@ -595,6 +634,7 @@ impl Debugger {
             go_target: Default::default(),
             steps_running: false,
             pending_rundir: None,
+            device: None,
             report: None,
             tab_request: None,
             eval: None,
@@ -606,6 +646,8 @@ impl Debugger {
             dump: None,
             test_caps: None,
             selected_var: None,
+            selected_watch: None,
+            panel_focus: None,
             memory: crate::memview::MemoryView { follow: true, ..Default::default() },
             memory_lookup: 0,
             disassembly: Default::default(),
@@ -640,6 +682,9 @@ impl Debugger {
             self.saved = self.key.as_ref().map(|k| dbgdata::load(&self.store, &k.0)).unwrap_or_default();
         }
         let (root, trusted) = key.map_or((None, false), |(r, t)| (Some(r), t));
+        if trusted {
+            self.send_exception_choices(cx);
+        }
         self.breakpoints.update(cx, |b, cx| b.set_project(root, trusted, cx));
     }
 
@@ -671,7 +716,7 @@ impl Debugger {
     }
 
     pub fn exception_choices(&self) -> &BTreeMap<String, bool> {
-        &self.exception_choices
+        &self.saved.exceptions
     }
 
     pub fn exception_error(&self) -> Option<&str> {
@@ -680,8 +725,14 @@ impl Debugger {
 
     /// Records one filter choice and sends every choice to the host; sends follow each other in order.
     pub fn set_exception_choice(&mut self, filter: &str, on: bool, cx: &mut Context<Self>) {
-        self.exception_choices.insert(filter.to_owned(), on);
-        let choices = self.exception_choices.clone();
+        self.saved.exceptions.insert(filter.to_owned(), on);
+        self.persist();
+        self.send_exception_choices(cx);
+        cx.notify();
+    }
+
+    fn send_exception_choices(&mut self, cx: &mut Context<Self>) {
+        let choices = self.saved.exceptions.clone();
         let before = self.exception_task.take();
         self.exception_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
@@ -701,7 +752,6 @@ impl Debugger {
             })
             .ok();
         }));
-        cx.notify();
     }
 
     pub fn sessions(&self) -> Vec<(DebugSessionId, String)> {
@@ -710,6 +760,13 @@ impl Debugger {
 
     pub fn active(&self) -> Option<DebugSessionId> {
         self.active
+    }
+
+    /// The active session when it debugs a .NET program on this machine, and its name.
+    pub fn dotnet_session(&self) -> Option<(DebugSessionId, String)> {
+        let s = self.current().filter(|s| s.adapter == "netcoredbg" && s.exit.is_none())?;
+        self.backend.host.debugger.debuggee_pid(s.id).ok().flatten()?;
+        Some((s.id, s.name.clone()))
     }
 
     fn current(&self) -> Option<&Session> {
@@ -744,6 +801,7 @@ impl Debugger {
             column: 0,
             presentation_hint: None,
             instruction_pointer_reference: None,
+            adapter_source: false,
         }];
         self.activate(Some(id));
         cx.notify();
@@ -777,14 +835,16 @@ impl Debugger {
     /// The variables tree as `(depth, name, value)` rows.
     pub fn variable_rows(&self) -> Vec<(usize, String, String)> {
         self.current().map_or_else(Vec::new, |s| {
-            flatten(&s.scopes).into_iter().map(|(_, d, n)| (d, n.name.clone(), n.value.clone())).collect()
+            flatten(&s.scopes).into_iter().map(|(_, d, n)| (d, n.name.clone(), s.labelled(n))).collect()
         })
     }
 
     pub fn watch_rows(&self) -> Vec<(String, String)> {
-        let nodes = self.current().map_or(&[][..], |s| s.watches.as_slice());
-        let value = |e: &String| nodes.iter().find(|n| &n.name == e).map(|n| n.value.clone()).unwrap_or_default();
-        self.saved.watches.iter().map(|e| (e.clone(), value(e))).collect()
+        let value = |e: &String| {
+            let s = self.current()?;
+            s.watches.iter().find(|n| &n.name == e).map(|n| s.labelled(n))
+        };
+        self.saved.watches.iter().map(|e| (e.clone(), value(e).unwrap_or_default())).collect()
     }
 
     pub fn console(&self) -> Vec<Line> {
@@ -793,6 +853,17 @@ impl Debugger {
             (None, Some(f)) => f.console.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// Empties the console of the selected session, or of the one that ended last.
+    pub fn clear_console(&mut self, cx: &mut Context<Self>) {
+        let active = self.active;
+        match (self.sessions.iter_mut().find(|s| Some(s.id) == active), &mut self.finished) {
+            (Some(s), _) => s.console.clear(),
+            (None, Some(f)) => f.console.clear(),
+            _ => return,
+        }
+        cx.notify();
     }
 
     pub fn console_text(&self) -> String {
@@ -889,10 +960,10 @@ impl Debugger {
                 let path = path.to_path_buf();
                 self.breakpoints.update(cx, |b, cx| b.refresh_states(path, cx));
             }
-            E::Exited { code } => {
+            E::Exited { code, signal } => {
                 let s = self.session_mut(id);
                 s.exit = Some(*code);
-                s.say(Kind::Info, &format!("Process finished with exit code {code}\n"));
+                s.say(Kind::Info, &exit_line(*code, *signal));
             }
             E::Terminated => self.end(id, cx),
             _ => return,
@@ -999,7 +1070,11 @@ impl Debugger {
         self.selected_var = None;
         self.refresh_low_level(cx);
         if let Some(path) = &frame.path {
-            self.intel.update(cx, |i, cx| i.open(path.to_path_buf(), Some(Pos::new(frame.line, 0)), cx));
+            let (path, at) = (path.to_path_buf(), Some(Pos::new(frame.line, 0)));
+            self.intel.update(cx, |i, cx| match frame.adapter_source {
+                true => i.open_read_only(path, at, cx),
+                false => i.open(path, at, cx),
+            });
         }
         let scopes = self
             .backend
@@ -1285,7 +1360,10 @@ impl Debugger {
         self.eval.as_ref().map_or_else(Vec::new, |n| {
             flatten(std::slice::from_ref(n))
                 .into_iter()
-                .map(|(p, d, n)| (p, d, n.name.clone(), n.value.clone(), n.reference > 0, n.open))
+                .map(|(p, d, n)| {
+                    let value = self.current().map_or_else(|| n.value.clone(), |s| s.labelled(n));
+                    (p, d, n.name.clone(), value, n.reference > 0, n.open)
+                })
                 .collect()
         })
     }
@@ -1333,8 +1411,49 @@ impl Debugger {
     pub fn remove_watch(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.saved.watches.len() {
             self.saved.watches.remove(index);
+            self.selected_watch = None;
             self.persist();
             self.refresh_frame(cx);
+        }
+    }
+
+    /// Move Watch Up (-1) and Down (1): the watch changes places with its neighbour and stays selected. Values are not
+    /// evaluated again, a watch can have side effects.
+    pub fn move_watch(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(to) = index.checked_add_signed(delta).filter(|to| *to < self.saved.watches.len()) else { return };
+        if index >= self.saved.watches.len() {
+            return;
+        }
+        self.saved.watches.swap(index, to);
+        self.selected_watch = Some(to);
+        self.persist();
+        cx.notify();
+    }
+
+    /// [`Self::move_watch`] on the selected watch.
+    pub fn move_selected_watch(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_watch {
+            self.move_watch(index, delta, cx);
+        }
+    }
+
+    pub fn select_watch(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_watch = Some(index);
+        self.selected_var = None;
+        cx.notify();
+    }
+
+    /// The expression whose value the row a menu was opened on shows.
+    fn menu_expression(&self, menu: &DbgMenu) -> Option<String> {
+        match menu {
+            DbgMenu::Watch(i) => self.saved.watches.get(*i).cloned(),
+            DbgMenu::Variable(path) if path.len() > 1 => {
+                let node = node_in(&self.current()?.scopes, path)?;
+                let local = path.len() == 2 && path[0] < local_scopes(&self.current()?.scopes);
+                let own = || (local && node.variable.is_none()).then(|| node.name.clone());
+                node.evaluate_name.clone().filter(|e| !e.is_empty()).or_else(own)
+            }
+            _ => None,
         }
     }
 
@@ -1396,7 +1515,7 @@ impl Debugger {
             .iter()
             .filter_map(|scope| scope.children.as_ref())
             .flatten()
-            .map(|n| (n.name.clone(), n.value.clone()))
+            .filter_map(|n| Some((n.name.clone(), self.current()?.labelled(n))))
             .collect();
         let Ok(tabs) = workspace.read_with(cx, |w, cx| w.editors().read(cx).tabs().to_vec()) else { return };
         for view in tabs {
@@ -1474,7 +1593,11 @@ impl Debugger {
         let task = self.backend.call_trusted(cx, move |host, _| async move {
             ops::debug::debug_evaluate_in(&host, id, frame, expr.clone(), context).await
         });
-        Some(cx.spawn(async move |_, _| task.await.ok().map(|v| v.value)))
+        Some(cx.spawn(async move |this, cx| {
+            let node = Node::from(task.await.ok()?);
+            let labelled = this.read_with(cx, |d, _| d.current().map(|s| s.labelled(&node)));
+            Some(labelled.ok().flatten().unwrap_or(node.value))
+        }))
     }
 
     // --- control ----------------------------------------------------------------------------
@@ -1584,6 +1707,10 @@ impl Debugger {
     }
 
     fn stop_session(&mut self, id: DebugSessionId, cx: &mut Context<Self>) {
+        let tests = self.sessions.iter_mut().find(|s| s.id == id).and_then(|s| s.stop_tests.take());
+        if let Some(stop) = tests.and_then(|t| t.take()) {
+            stop(cx);
+        }
         // An adapter may never report `terminated` (kotlin-lsp's): a session the host no longer lists is over.
         let gone = self.backend.call(cx, move |host, w| async move {
             let stopped = ops::debug::debug_stop(&host, id).await;
@@ -1780,6 +1907,7 @@ impl Debugger {
     /// A row of Variables was clicked: the Memory tab follows it while no address was typed.
     pub fn select_var(&mut self, path: Vec<usize>, cx: &mut Context<Self>) {
         self.selected_var = Some(path.clone());
+        self.selected_watch = None;
         if self.memory.follow && self.caps().read_memory {
             self.show_memory_of(path, cx);
         }
@@ -2023,6 +2151,7 @@ impl Debugger {
     /// Runs a row of the More, frame or targets menu. Evaluate needs a window and is run by the panel.
     pub fn menu_pick(&mut self, id: usize, cx: &mut Context<Self>) {
         let menu = self.menu.take();
+        let expression = menu.as_ref().and_then(|(_, m)| self.menu_expression(m));
         if let Some((_, receivers @ DbgMenu::Receivers { .. })) = menu {
             return self.receiver_pick(receivers, id, cx);
         }
@@ -2059,6 +2188,28 @@ impl Debugger {
             WATCH_WRITE | WATCH_READ => {
                 if let Some((_, DbgMenu::Variable(path))) = menu {
                     self.add_watchpoint(path, if id == WATCH_READ { "read" } else { "write" }, cx);
+                }
+            }
+            TYPE_SOURCE => {
+                if let Some((_, DbgMenu::Variable(path))) = menu
+                    && let Some(text) = self.type_source_of(&path)
+                {
+                    self.jump_to_type_source(text, cx);
+                }
+            }
+            MARK_OBJECT => {
+                if let Some((_, menu)) = &menu {
+                    self.mark_object(menu, cx);
+                }
+            }
+            ADD_WATCH => self.add_watch(expression.unwrap_or_default(), cx),
+            WATCH_UP | WATCH_DOWN | REMOVE_WATCH => {
+                if let Some((_, DbgMenu::Watch(i))) = menu {
+                    match id {
+                        WATCH_UP => self.move_watch(i, -1, cx),
+                        WATCH_DOWN => self.move_watch(i, 1, cx),
+                        _ => self.remove_watch(i, cx),
+                    }
                 }
             }
             JUMP_SOURCE => self.show_execution_point(cx),
@@ -2271,7 +2422,7 @@ impl Debugger {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let launch = if launch.adapter == crate::javadebug::JAVA_ADAPTER {
                 let root = root.unwrap_or_default();
-                if ops::java::java_debug_adapter(&host, &w, PathBuf::new())? == crate::javadebug::JAVA_ANALYZER {
+                if ops::java::java_debug_adapter(&host, &w, PathBuf::new()).await? == crate::javadebug::JAVA_ANALYZER {
                     crate::attachdlg::with_analyzer(launch, &root)
                 } else {
                     let server = ops::java::java_debug_server(&host, &w, PathBuf::new()).await?;
@@ -2410,8 +2561,19 @@ impl Debugger {
             });
             return run.update(cx, |r, cx| r.debug_after_steps(rerun, done, cx));
         }
+        let asks_first = check
+            && config.kind != "xcode"
+            && matches!(config.debug_adapter.as_deref(), Some("codelldb" | "lldb-dap" | "gdb"));
+        if let Some(device) = self.device.take() {
+            crate::run::devices::on_device(&mut config, &device, true);
+        } else if let Some(chosen) = run.read(cx).chosen_device(&config).filter(|_| !asks_first) {
+            return self.start_on_device(rerun, chosen, run, cx);
+        }
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
+        }
+        if crate::dotnettests::is_test_run(&config) && config.debug_adapter.as_deref() == Some("netcoredbg") {
+            return self.start_dotnet_tests(config, root, run, cx);
         }
         if crate::godebugtarget::target_of(&config).is_some() {
             return self.start_go_target(config, root, run, cx);
@@ -2419,7 +2581,7 @@ impl Debugger {
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);
         }
-        if check && matches!(config.debug_adapter.as_deref(), Some("codelldb" | "lldb-dap" | "gdb")) {
+        if asks_first {
             return self.check_running(config, &root, cx);
         }
         let files = self.breakpoints.read(cx).for_host();
@@ -2440,6 +2602,9 @@ impl Debugger {
                 let mut env = ops::run::run_env_files(&host, &w, config.clone()).await?;
                 env.extend(std::mem::take(&mut config.env));
                 config.env = env;
+            }
+            if crate::run::is_local_dotnet(&config) && config.debug_adapter.as_deref() == Some("netcoredbg") {
+                config = ops::run::run_dotnet_resolve(&host, &w, config, true).await?;
             }
             let root = root.to_string_lossy();
             let jvm = crate::javarun::needs_resolve(&config)
@@ -2511,6 +2676,35 @@ impl Debugger {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| this.started(result, Some(launched), cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Gets the device ready and then starts the session of `config`, whose steps have run.
+    fn start_on_device(
+        &mut self,
+        config: ide_run::RunConfig,
+        chosen: crate::run::devices::Chosen,
+        run: Entity<crate::run::Run>,
+        cx: &mut Context<Self>,
+    ) {
+        self.starting = true;
+        let task = run.update(cx, |r, cx| r.prepare_device(chosen, cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.starting = false;
+                match result {
+                    Ok(device) => {
+                        this.device = Some(device);
+                        this.start_checked(Some(config), false, true, cx);
+                        this.device = None;
+                    }
+                    Err(e) => this.fail(crate::run::devices::prepare_failed(&config.name, &e), cx),
+                }
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -2697,7 +2891,7 @@ impl Debugger {
                 true => Some(
                     ops::run::run_gradle_init_script(
                         crate::jvmagent::GRADLE_SCRIPT_NAME.into(),
-                        crate::jvmagent::GRADLE_SCRIPT.into(),
+                        crate::jvmagent::gradle_script(),
                     )
                     .await?,
                 ),
@@ -2874,7 +3068,7 @@ impl Debugger {
                 let tool = missing.tool.clone();
                 self.missing = None;
                 if let Some(retry) = retry
-                    && self.backend.host.project(&self.backend.window).is_ok_and(|p| p.root == retry.0)
+                    && self.backend.host.project_root(&self.backend.window).is_ok_and(|p| p == retry.0)
                 {
                     // Before-launch tasks ran on the first attempt.
                     self.start_after_steps(retry.1.clone(), None, cx);
@@ -3040,7 +3234,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         let debugger = debugger.clone();
         root = root.on_action(cx.listener(move |_, _: &EvaluateDialog, window, cx| {
             let debugger = debugger.clone();
-            window.defer(cx, move |window, cx| open_evaluate(debugger, window, cx));
+            window.defer(cx, move |window, cx| open_evaluate(debugger, None, window, cx));
         }));
     }
     on!(stopped, ShowExecutionPoint, |d, cx| d.show_execution_point(cx));
@@ -3116,10 +3310,20 @@ pub fn open_breakpoints(debugger: Entity<Debugger>, window: &mut Window, cx: &mu
     });
 }
 
-/// Alt-F8: an expression field with history and completion, and the result as a tree.
-pub fn open_evaluate(debugger: Entity<Debugger>, window: &mut Window, cx: &mut App) {
+/// Alt-F8: an expression field with history and completion, and the result as a tree. It opens with `seed`, else with
+/// the expression of the selected variable or watch when the Debug window has the focus.
+pub fn open_evaluate(debugger: Entity<Debugger>, seed: Option<String>, window: &mut Window, cx: &mut App) {
+    let seed = seed.or_else(|| {
+        let d = debugger.read(cx);
+        d.panel_focus.as_ref().filter(|f| f.contains_focused(window, cx))?;
+        let watch = d.selected_watch.map(DbgMenu::Watch);
+        d.menu_expression(&watch.or_else(|| d.selected_var.clone().map(DbgMenu::Variable))?)
+    });
     debugger.update(cx, |d, _| d.eval = None);
     let field = cx.new(|cx| ExprField::new("Expression", false, false, debugger.clone(), window, cx));
+    if let Some(seed) = seed {
+        field.update(cx, |f, cx| f.set_text(&seed, window, cx));
+    }
     let target = debugger.clone();
     cx.subscribe(&field, move |_, event: &ExprEvent, cx| {
         if let ExprEvent::Submit(text) = event {
@@ -3173,6 +3377,21 @@ struct Gutter {
     has_bookmarks: std::cell::Cell<bool>,
     debugger: Entity<Debugger>,
     marks: Rc<crate::decor::Marks>,
+    /// The execution point has an arrow in the gutter, over a breakpoint there.
+    arrow: bool,
+}
+
+/// The languages whose gutter shows the next statement's arrow, as CLion, RustRover and Rider do.
+fn draws_arrow(language: &str) -> bool {
+    matches!(language, "c" | "cpp" | "objective-c" | "objective-cpp" | "rust" | "csharp" | "fsharp" | "vb")
+}
+
+fn execution_point(line: usize, arrow: bool, slot: usize, look: &theme::Palette) -> LineDecoration {
+    let point = LineDecoration::new(line).with_background(look.debug_line);
+    if !arrow {
+        return point;
+    }
+    point.with_gutter_icon(crate::icons::GUTTER_NEXT_STATEMENT, look.wave_warning).with_slot(slot)
 }
 
 impl Gutter {
@@ -3200,11 +3419,14 @@ impl LineDecorationProvider for Gutter {
         };
         self.marks.for_rows(rows.clone(), |m| {
             let (icon, color) = match m.kind {
+                crate::decor::MarkKind::Color(color, _) => (crate::icons::GUTTER_COLOR, color),
                 crate::decor::MarkKind::Run(_) => self.marks.run_look(m.row, cx),
                 crate::decor::MarkKind::Implemented(_) => {
                     (crate::icons::GUTTER_IMPLEMENTED, theme::palette(cx).fg_icon)
                 }
                 crate::decor::MarkKind::Overrides(_) => (crate::icons::GUTTER_OVERRIDING, theme::palette(cx).fg_icon),
+                crate::decor::MarkKind::Endpoint(_) => (crate::icons::GUTTER_ENDPOINT, theme::palette(cx).accent),
+                crate::decor::MarkKind::Recursive => (crate::icons::GUTTER_RECURSIVE, theme::palette(cx).fg_icon),
                 crate::decor::MarkKind::Stub { .. } => (crate::icons::GUTTER_STUB, theme::palette(cx).fg_icon),
             };
             put(&mut out, m.row as usize, icon, color);
@@ -3233,7 +3455,7 @@ impl LineDecorationProvider for Gutter {
             );
         }
         if let Some(line) = stopped.filter(|line| rows.contains(line)) {
-            out.push(LineDecoration::new(line).with_background(look.debug_line));
+            out.push(execution_point(line, self.arrow, area, &look));
         }
         out
     }
@@ -3248,6 +3470,7 @@ impl LineDecorationProvider for Gutter {
 }
 
 /// Paints breakpoints and the current-line band in `state`'s gutter.
+#[allow(clippy::too_many_arguments)]
 pub fn install_gutter(
     state: &mut EditorState,
     path: PathBuf,
@@ -3255,9 +3478,12 @@ pub fn install_gutter(
     bookmarks: Entity<crate::bookmarks::Bookmarks>,
     debugger: Entity<Debugger>,
     marks: Rc<crate::decor::Marks>,
+    language: &str,
     cx: &mut Context<EditorState>,
 ) {
-    let provider = Rc::new(Gutter { path, breakpoints, bookmarks, has_bookmarks: Default::default(), debugger, marks });
+    let arrow = draws_arrow(language);
+    let provider =
+        Rc::new(Gutter { path, breakpoints, bookmarks, has_bookmarks: Default::default(), debugger, marks, arrow });
     state.create_line_decorations_collection(provider, cx);
 }
 
@@ -3440,8 +3666,10 @@ impl DebugPanel {
                 }
             }),
         ];
+        let focus = cx.focus_handle();
+        debugger.update(cx, |d, _| d.panel_focus = Some(focus.clone()));
         Self {
-            focus: cx.focus_handle(),
+            focus,
             workspace,
             debugger,
             breakpoints,
@@ -3897,6 +4125,30 @@ impl Render for DebugPanel {
                 caps.set_value &= d.variable_edit(path).is_some();
             }
             let mut rows = menu_rows(&which, stopped, has_path, &caps);
+            if let DbgMenu::Variable(path) = &which {
+                if d.type_source_of(path).is_some() {
+                    rows.extend([Row::Sep, Row::item(TYPE_SOURCE, "Jump to Type Source")]);
+                }
+                if stopped && d.menu_expression(&which).is_some() {
+                    rows.extend([
+                        Row::Sep,
+                        Row::item(EVALUATE, "Evaluate Expression\u{2026}"),
+                        Row::item(ADD_WATCH, "Add to Watches"),
+                    ]);
+                }
+            }
+            if let DbgMenu::Watch(at) = &which {
+                let last = d.saved.watches.len().saturating_sub(1);
+                rows = rows
+                    .into_iter()
+                    .map(|r| match &r {
+                        Row::Item { id, .. } if *id == WATCH_UP => r.when(*at > 0),
+                        Row::Item { id, .. } if *id == WATCH_DOWN => r.when(*at < last),
+                        _ => r,
+                    })
+                    .collect();
+            }
+            rows.extend(d.mark_rows(&which).into_iter().flatten());
             if matches!(which, DbgMenu::More | DbgMenu::Frame(_)) && caps.stream_trace {
                 rows.push(Row::item(TRACE_CHAIN, "Trace Current Stream Chain…").when(d.can_trace()));
             }
@@ -3910,17 +4162,37 @@ impl Render for DebugPanel {
             {
                 rows.extend([Row::Sep, Row::item(RAW_VIEW, "Show Raw Rust Values").active(raw)]);
             }
+            let dotnet = matches!(which, DbgMenu::More).then(|| d.dotnet_session()).flatten();
+            if dotnet.is_some() {
+                rows.extend([
+                    Row::Sep,
+                    Row::item(DOTNET_COUNTERS, "Show .NET Counters"),
+                    Row::item(DOTNET_HEAP, "Capture .NET Heap Snapshot"),
+                ]);
+            }
+            let workspace = d.workspace.clone();
             let (pick, close) = (self.debugger.clone(), self.debugger.clone());
             ctxpop::menu(
                 "dbg-menu",
                 at,
                 &rows,
                 move |id| {
-                    let debugger = pick.clone();
+                    let (debugger, workspace, dotnet) = (pick.clone(), workspace.clone(), dotnet.clone());
                     Box::new(move |_, window, cx| {
-                        if id == EVALUATE {
-                            debugger.update(cx, |d, _| d.menu = None);
-                            open_evaluate(debugger.clone(), window, cx);
+                        if let Some((session, name)) =
+                            dotnet.as_ref().filter(|_| matches!(id, DOTNET_COUNTERS | DOTNET_HEAP))
+                        {
+                            debugger.update(cx, |d, cx| d.close_menu(cx));
+                            let target = ide_profiler::dotnet_diag::DotnetTarget::Debug { session: *session };
+                            let show = |w: &mut Workspace, cx: &mut Context<Workspace>| match id {
+                                DOTNET_COUNTERS => crate::dotnetdiag::show_counters(w, target, name, cx),
+                                _ => crate::dotnetdiag::capture_heap(w, target, name, window, cx),
+                            };
+                            workspace.as_ref().map(|w| w.update(cx, show));
+                        } else if id == EVALUATE {
+                            let menu = debugger.update(cx, |d, _| d.menu.take());
+                            let seed = menu.and_then(|(_, m)| debugger.read(cx).menu_expression(&m));
+                            open_evaluate(debugger.clone(), seed, window, cx);
                         } else {
                             debugger.update(cx, |d, cx| d.menu_pick(id, cx));
                         }
@@ -3931,6 +4203,15 @@ impl Render for DebugPanel {
             )
             .into_any_element()
         });
+        let about = {
+            let d = self.debugger.read(cx);
+            let of = |s: &Session| Some((s.id.0.to_string(), s.config.clone()?, s.exit.is_none()));
+            d.current().and_then(of).map(|run| (run, d.backend.clone()))
+        };
+        let plugin_tools = about.map(|((id, config, live), backend)| {
+            crate::plugins::ui::run_toolbar(id, &config, live, true, &backend, cx)
+        });
+        let plugin_tools = plugin_tools.unwrap_or_default();
         let toolbar = div()
             .flex()
             .flex_row()
@@ -4016,6 +4297,7 @@ impl Render for DebugPanel {
                 cx,
                 |d, cx| d.show_execution_point(cx),
             ))
+            .children(plugin_tools)
             .child(
                 div().debug_selector(|| "dbg-more".into()).child(
                     div()
@@ -4220,7 +4502,7 @@ impl Render for DebugPanel {
         let selected_var = self.debugger.read(cx).selected_var().map(<[usize]>::to_vec);
         let var_rows = variables.into_iter().enumerate().map(|(i, row)| {
             let debugger = self.debugger.clone();
-            let VarRow { path, depth, name, value, type_name, expandable, open } = row;
+            let VarRow { path, depth, name, value, mark, type_name, expandable, open } = row;
             let selected = selected_var.as_ref() == Some(&path);
             div()
                 .id(("dbg-var", i))
@@ -4240,6 +4522,15 @@ impl Render for DebugPanel {
                     "\u{25b8}"
                 }))
                 .child(div().child(name))
+                .children(mark.map(|mark| {
+                    div()
+                        .debug_selector(move || format!("dbg-var-mark-{i}"))
+                        .flex_none()
+                        .max_w(relative(0.4))
+                        .truncate()
+                        .text_color(p.accent)
+                        .child(format!("[{mark}]"))
+                }))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(value))
                 .children(type_name.map(|t| {
                     div()
@@ -4290,6 +4581,7 @@ impl Render for DebugPanel {
             },
         );
         let editing = self.editing.clone();
+        let selected_watch = self.debugger.read(cx).selected_watch;
         let watch_rows = watches.into_iter().enumerate().map(|(i, (name, value))| {
             let (debugger, edit_debugger) = (self.debugger.clone(), self.debugger.clone());
             let field = editing.as_ref().filter(|(at, _)| *at == i).map(|(_, input)| input.clone());
@@ -4320,21 +4612,29 @@ impl Render for DebugPanel {
                     }))
                     .into_any_element(),
             };
+            let (menu_debugger, select_debugger) = (self.debugger.clone(), self.debugger.clone());
             div()
                 .id(("dbg-watch", i))
+                .debug_selector(move || format!("dbg-watch-{i}"))
+                .when(selected_watch == Some(i), |d| d.bg(theme.list_active))
+                .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                    let at = e.position;
+                    menu_debugger.update(cx, |d, cx| {
+                        d.select_watch(i, cx);
+                        d.open_menu(at, DbgMenu::Watch(i), cx)
+                    })
+                })
+                .on_click(move |_, _, cx| select_debugger.update(cx, |d, cx| d.select_watch(i, cx)))
                 .px_2()
                 .flex()
                 .flex_row()
                 .gap_2()
                 .child(label)
                 .child(div().flex_1().min_w_0().text_color(theme.muted_foreground).child(value))
-                .child(
-                    div()
-                        .id(("dbg-unwatch", i))
-                        .cursor_pointer()
-                        .child("\u{00d7}")
-                        .on_click(move |_, _, cx| debugger.update(cx, |d, cx| d.remove_watch(i, cx))),
-                )
+                .child(div().id(("dbg-unwatch", i)).cursor_pointer().child("\u{00d7}").on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    debugger.update(cx, |d, cx| d.remove_watch(i, cx))
+                }))
         });
         let vars_pane = self
             .pane("Variables and watches", cx)
@@ -4362,6 +4662,7 @@ impl Render for DebugPanel {
             }
             DebugTab::Coroutines => self.coroutines_body(cx),
             DebugTab::Console => {
+                let plugin_rules = crate::plugins::console::rules(cx);
                 let lines = console.iter().rev().take(MAX_ROWS).rev().enumerate().map(|(i, l)| {
                     let color = match l.kind {
                         Kind::Err => theme.danger,
@@ -4371,40 +4672,57 @@ impl Render for DebugPanel {
                     };
                     let intel = self.debugger.read(cx).intel.clone();
                     let root = self.debugger.read(cx).key.as_ref().map(|k| k.0.clone());
-                    let mut parts = div().id(("dbg-line", i)).px_2().flex().flex_row().flex_wrap().text_color(color);
-                    let mut at = 0;
-                    let bytes: Vec<usize> = l.text.char_indices().map(|(i, _)| i).chain([l.text.len()]).collect();
-                    for (n, link) in links::find_links(&l.text).into_iter().enumerate() {
-                        let (start, end) = link.range();
-                        let (start, end) = (bytes[start], bytes[end]);
-                        parts = parts.child(div().whitespace_nowrap().child(l.text[at..start].to_owned()));
-                        at = end;
-                        let (intel, root) = (intel.clone(), root.clone());
-                        parts = parts.child(
-                            div()
-                                .id(("dbg-link", i * 1000 + n))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .text_color(theme.primary)
-                                .underline()
-                                .child(l.text[start..end].to_owned())
-                                .on_click(move |_, _, cx| match &link {
-                                    Link::Url { url, .. } => cx.open_url(url),
-                                    Link::File { target, .. } => {
-                                        let pos = target.line.map(|l| {
-                                            Pos::new(l.saturating_sub(1), target.col.map_or(0, |c| c.saturating_sub(1)))
-                                        });
-                                        let path = PathBuf::from(&target.path);
-                                        let path = match &root {
-                                            Some(root) if path.is_relative() => root.join(&path),
-                                            _ => path,
-                                        };
-                                        intel.update(cx, |i, cx| i.open(path, pos, cx));
-                                    }
-                                }),
-                        );
-                    }
-                    parts.child(div().whitespace_nowrap().child(l.text[at..].to_owned()))
+                    let workspace = self.workspace.clone();
+                    let rules = match l.kind {
+                        Kind::Out | Kind::Err => plugin_rules.clone(),
+                        _ => Default::default(),
+                    };
+                    let color_of = |c| crate::term::default_color(c as usize, cx);
+                    let parts = rules.spans(&l.text).into_iter().enumerate().map(|(n, span)| {
+                        let look = span.look;
+                        let part = div()
+                            .id(("dbg-link", i * 1000 + n))
+                            .whitespace_nowrap()
+                            .when(span.link.is_some(), |d| d.cursor_pointer().text_color(theme.primary).underline())
+                            .when_some(look.fg, |d, c| d.text_color(color_of(c)))
+                            .when_some(look.bg, |d, c| d.bg(color_of(c)))
+                            .when(look.bold, |d| d.font_weight(FontWeight::BOLD))
+                            .when(look.italic, |d| d.italic())
+                            .when(look.underline, |d| d.underline())
+                            .when(look.strike, |d| d.line_through())
+                            .when(look.dim, |d| d.opacity(0.66))
+                            .child(l.text[span.range].to_owned());
+                        let Some(link) = span.link else { return part };
+                        let (intel, root, workspace) = (intel.clone(), root.clone(), workspace.clone());
+                        let tip = if let Link::Plugin { tooltip, .. } = &link { tooltip.clone() } else { None };
+                        part.when_some(tip, |d, tip| d.tooltip(theme::tooltip(tip))).on_click(move |_, _, cx| {
+                            match &link {
+                                Link::Url { url, .. } => cx.open_url(url),
+                                Link::Plugin { run, .. } => {
+                                    workspace.update(cx, |w, cx| w.run_plugin(run.clone(), cx)).ok();
+                                }
+                                Link::File { target, .. } => {
+                                    let pos = target.line.map(|l| {
+                                        Pos::new(l.saturating_sub(1), target.col.map_or(0, |c| c.saturating_sub(1)))
+                                    });
+                                    let path = PathBuf::from(&target.path);
+                                    let path = match &root {
+                                        Some(root) if path.is_relative() => root.join(&path),
+                                        _ => path,
+                                    };
+                                    intel.update(cx, |i, cx| i.open(path, pos, cx));
+                                }
+                            }
+                        })
+                    });
+                    div()
+                        .id(("dbg-line", i))
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .text_color(color)
+                        .children(parts.collect::<Vec<_>>())
                 });
                 div()
                     .flex_1()
@@ -4516,8 +4834,20 @@ impl Render for DebugPanel {
             DebugTab::Streams => self.stream_body(cx),
         };
         div()
+            .when(self.tab == DebugTab::Console, |d| {
+                d.on_action(cx.listener(|this, _: &crate::run::ClearConsole, _, cx| {
+                    this.debugger.update(cx, |d, cx| d.clear_console(cx))
+                }))
+            })
             .key_context("DebugPanel")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &MoveWatchUp, _, cx| {
+                this.debugger.update(cx, |d, cx| d.move_selected_watch(-1, cx))
+            }))
+            .on_action(cx.listener(|this, _: &MarkObject, _, cx| this.debugger.update(cx, |d, cx| d.mark_selected(cx))))
+            .on_action(cx.listener(|this, _: &MoveWatchDown, _, cx| {
+                this.debugger.update(cx, |d, cx| d.move_selected_watch(1, cx))
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -4536,6 +4866,8 @@ pub struct VarRow {
     pub depth: usize,
     pub name: String,
     pub value: String,
+    /// The label Mark Object gave the object shown.
+    pub mark: Option<String>,
     /// The type column: the adapter's type without paths and default arguments.
     pub type_name: Option<String>,
     pub expandable: bool,
@@ -4553,6 +4885,7 @@ impl Debugger {
                     depth,
                     name: n.name.clone(),
                     value: n.value.clone(),
+                    mark: s.mark(&n.value, n.type_name.as_deref()).map(str::to_owned),
                     type_name: n.type_name.as_deref().map(crate::dbgdata::short_type),
                     expandable: n.reference > 0,
                     open: n.open,
@@ -4598,8 +4931,42 @@ fn first_frame(frames: &[StackFrame], crashed: bool) -> usize {
         .unwrap_or(0)
 }
 
+/// The console's last line: the exit code, and the signal that ended the program.
+fn exit_line(code: i32, signal: Option<i32>) -> String {
+    let Some(signal) = signal else { return format!("Process finished with exit code {code}\n") };
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => "signal",
+    };
+    format!("Process finished with exit code {code} (interrupted by signal {signal}:{name})\n")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_exit_line_names_the_signal_a_stop_sent() {
+        assert_eq!(super::exit_line(0, None), "Process finished with exit code 0\n");
+        assert_eq!(
+            super::exit_line(143, Some(15)),
+            "Process finished with exit code 143 (interrupted by signal 15:SIGTERM)\n"
+        );
+        assert_eq!(
+            super::exit_line(137, Some(9)),
+            "Process finished with exit code 137 (interrupted by signal 9:SIGKILL)\n"
+        );
+    }
+
     #[test]
     fn sorted_values_go_by_name_and_numbers_by_their_value() {
         let mut nodes: Vec<super::Node> =
@@ -4607,6 +4974,16 @@ mod tests {
         super::sort_by_name(&mut nodes);
         let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["[2]", "[10]", "A", "a1", "a2", "a10", "b"]);
+    }
+
+    #[test]
+    fn the_execution_point_has_an_arrow_only_in_the_languages_clion_and_rider_debug() {
+        let look = crate::theme::Palette::of(true);
+        for (language, icon) in [("rust", true), ("cpp", true), ("csharp", true), ("python", false), ("java", false)] {
+            let point = super::execution_point(4, super::draws_arrow(language), 1, &look);
+            assert_eq!((point.row(), point.background()), (4, Some(look.debug_line)), "{language}");
+            assert_eq!(point.gutter_icon().is_some(), icon, "{language}");
+        }
     }
 
     #[test]
@@ -4630,6 +5007,13 @@ mod tests {
     }
 
     #[test]
+    fn the_exit_line_names_the_signal_that_ended_the_program() {
+        assert_eq!(super::exit_line(3, None), "Process finished with exit code 3\n");
+        let killed = "Process finished with exit code 143 (interrupted by signal 15:SIGTERM)\n";
+        assert_eq!(super::exit_line(143, Some(15)), killed);
+    }
+
+    #[test]
     fn go_skips_the_runtime_frames_only_when_it_crashed() {
         let frame = |name: &str| super::StackFrame {
             id: 0,
@@ -4639,6 +5023,7 @@ mod tests {
             column: 1,
             presentation_hint: None,
             instruction_pointer_reference: None,
+            adapter_source: false,
         };
         let frames = [frame("internal/poll.(*FD).Read"), frame("os.(*File).Read"), frame("main.main")];
         assert_eq!(super::first_frame(&frames, false), 0, "a step into the standard library shows where it is");

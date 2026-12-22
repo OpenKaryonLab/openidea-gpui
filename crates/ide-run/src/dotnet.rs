@@ -1,6 +1,7 @@
 //! Lightweight .NET project discovery; MSBuild remains the authority for build outputs.
 
 use crate::RunConfig;
+pub use crate::detect::dotnet_project_files as project_files;
 use ide_core::{IdeError, IdeResult};
 use quick_xml::{Reader, XmlVersion, events::Event};
 use serde::{Deserialize, Serialize};
@@ -82,6 +83,48 @@ fn elements(xml: &str) -> Option<Vec<Element>> {
 
 pub fn parse_project(xml: &str) -> Option<Project> {
     let tags = elements(xml)?;
+    parse_project_tags(&tags)
+}
+
+/// Parses a project file together with ancestor `Directory.Build.props` files under `root`
+/// (following MSBuild's rule: stop at the nearest `Directory.Build.props` unless it chains upward
+/// with `GetPathOfFileAbove`).
+pub fn parse_project_file(path: &Path, root: &Path) -> Option<Project> {
+    let xml = fs::read_to_string(path).ok()?;
+    let project_tags = elements(&xml)?;
+    if project_tags.first()?.name != "Project" {
+        return None;
+    }
+    let mut props = Vec::new();
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        if !d.starts_with(root) {
+            break;
+        }
+        let candidate = d.join("Directory.Build.props");
+        if let Ok(src) = fs::read_to_string(&candidate) {
+            let chains = src.contains("GetPathOfFileAbove");
+            if let Some(tags) = elements(&src) {
+                props.push(tags);
+            }
+            if !chains {
+                break;
+            }
+        }
+        dir = d.parent();
+    }
+    if props.is_empty() {
+        return parse_project_tags(&project_tags);
+    }
+    let mut combined = Vec::new();
+    for tags in props.into_iter().rev() {
+        combined.extend(tags);
+    }
+    combined.extend(project_tags);
+    parse_project_tags(&combined)
+}
+
+fn parse_project_tags(tags: &[Element]) -> Option<Project> {
     if tags.first()?.name != "Project" {
         return None;
     }
@@ -165,6 +208,13 @@ pub fn parse_profiles(json: &str) -> BTreeMap<String, Profile> {
         .collect()
 }
 
+/// An MSBuild project file of C#, F# or Visual Basic.
+pub(crate) fn is_project_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["csproj", "fsproj", "vbproj"].iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+}
+
 pub fn solution_projects(src: &str, xml: bool) -> Vec<PathBuf> {
     let paths: Vec<String> = if xml {
         elements(src)
@@ -184,19 +234,161 @@ pub fn solution_projects(src: &str, xml: bool) -> Vec<PathBuf> {
             })
             .collect()
     };
-    paths
-        .into_iter()
-        .filter(|p| p.to_ascii_lowercase().ends_with(".csproj"))
-        .map(|p| PathBuf::from(p.replace('\\', "/")))
-        .collect()
+    paths.into_iter().map(|p| PathBuf::from(p.replace('\\', "/"))).filter(|p| is_project_file(p)).collect()
 }
 
 pub(crate) fn profiles(project: &Path) -> BTreeMap<String, Profile> {
+    // Where `dotnet run` looks: Visual Basic keeps its properties folder as `My Project`.
+    let vb = project.extension().is_some_and(|e| e.eq_ignore_ascii_case("vbproj"));
+    let folder = if vb { "My Project" } else { "Properties" };
     project
         .parent()
-        .and_then(|p| fs::read_to_string(p.join("Properties/launchSettings.json")).ok())
+        .and_then(|p| fs::read_to_string(p.join(folder).join("launchSettings.json")).ok())
         .map(|s| parse_profiles(&s))
         .unwrap_or_default()
+}
+
+/// A folder publish profile (`Properties/PublishProfiles/*.pubxml`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishProfile {
+    pub name: String,
+    /// `LastUsedBuildConfiguration`: `dotnet publish` ignores it, so it is passed like Visual Studio does.
+    pub configuration: String,
+    pub framework: String,
+    pub directory: String,
+}
+
+/// An application whose `Program` can run the migrations of a project.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupProject {
+    pub path: ide_core::IpcPath,
+    pub frameworks: Vec<String>,
+}
+
+/// What the Publish and EF Core dialogs offer for one project.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOptions {
+    pub frameworks: Vec<String>,
+    pub profiles: Vec<PublishProfile>,
+    /// Profiles left out because they publish to a server or a container.
+    pub hidden_profiles: usize,
+    /// The applications that are this project or reference it.
+    pub startups: Vec<StartupProject>,
+}
+
+/// `None` for a profile that publishes to a server or a container.
+fn publish_profile(name: String, xml: &str) -> Option<PublishProfile> {
+    // An unreadable file stays listed: publishing with it reports MSBuild's own error.
+    let tags = elements(xml.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let value =
+        |tag: &str| tags.iter().find(|t| t.name == tag).map(|t| t.text.trim().to_owned()).filter(|v| !v.is_empty());
+    let method = value("WebPublishMethod").or_else(|| value("PublishProtocol"));
+    if method.is_some_and(|m| !m.eq_ignore_ascii_case("filesystem")) {
+        return None;
+    }
+    Some(PublishProfile {
+        name,
+        configuration: value("LastUsedBuildConfiguration").unwrap_or_default(),
+        framework: value("TargetFramework").unwrap_or_default(),
+        directory: value("PublishDir").or_else(|| value("PublishUrl")).unwrap_or_default(),
+    })
+}
+
+/// The projects a project file references, as existing canonical paths.
+fn references(project: &Path, xml: &str) -> Vec<PathBuf> {
+    let dir = project.parent().unwrap_or(project);
+    elements(xml)
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t.name == "ProjectReference")
+        .filter_map(|t| t.attrs.get("Include"))
+        .flat_map(|v| v.split(';'))
+        .filter_map(|v| dunce::canonicalize(dir.join(v.trim().replace('\\', "/"))).ok())
+        .collect()
+}
+
+pub fn project_options(root: &Path, project: &Path) -> IdeResult<ProjectOptions> {
+    let project = dunce::canonicalize(project)?;
+    let own = parse_project(&fs::read_to_string(&project)?).unwrap_or_default();
+    let vb = project.extension().is_some_and(|e| e.eq_ignore_ascii_case("vbproj"));
+    let dir = project.with_file_name(if vb { "My Project" } else { "Properties" }).join("PublishProfiles");
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pubxml")))
+        .collect();
+    files.sort();
+    let found: Vec<Option<PublishProfile>> = files
+        .iter()
+        .map(|p| {
+            let name = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            publish_profile(name, &fs::read_to_string(p).unwrap_or_default())
+        })
+        .collect();
+    let hidden_profiles = found.iter().filter(|p| p.is_none()).count();
+
+    let all: BTreeMap<PathBuf, (Project, Vec<PathBuf>)> = project_files(root)
+        .into_iter()
+        .filter_map(|path| {
+            let xml = fs::read_to_string(&path).ok()?;
+            let refs = references(&path, &xml);
+            Some((path, (parse_project(&xml)?, refs)))
+        })
+        .collect();
+    let reaches = |from: &PathBuf| {
+        let (mut queue, mut seen) = (vec![from], std::collections::BTreeSet::new());
+        while let Some(path) = queue.pop() {
+            if *path == project {
+                return true;
+            }
+            if seen.insert(path) {
+                queue.extend(all.get(path).into_iter().flat_map(|(_, refs)| refs));
+            }
+        }
+        false
+    };
+    // Test projects are executables too, but not what runs an application's migrations.
+    let startups = all
+        .iter()
+        .filter(|(path, (p, _))| p.executable && !p.test && reaches(path))
+        .map(|(path, (p, _))| StartupProject { path: path.clone().into(), frameworks: p.frameworks.clone() })
+        .collect();
+    Ok(ProjectOptions {
+        frameworks: own.frameworks,
+        profiles: found.into_iter().flatten().collect(),
+        hidden_profiles,
+        startups,
+    })
+}
+
+/// The file `dotnet ef migrations add <name>` wrote: the newest `<timestamp>_<name>.cs` below the project.
+pub fn newest_migration(project: &Path, name: &str) -> Option<PathBuf> {
+    let mut dirs = vec![project.parent()?.to_path_buf()];
+    let mut found: Option<(String, PathBuf)> = None;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let (path, file) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if !file.starts_with('.') && !matches!(file.as_str(), "bin" | "obj" | "node_modules") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            let Some((stamp, rest)) = file.split_once('_') else { continue };
+            let wanted = stamp.len() == 14
+                && stamp.bytes().all(|b| b.is_ascii_digit())
+                && ["cs", "fs", "vb"].iter().any(|ext| rest.eq_ignore_ascii_case(&format!("{name}.{ext}")));
+            if wanted && found.as_ref().is_none_or(|(best, _)| file > *best) {
+                found = Some((file, path));
+            }
+        }
+    }
+    found.map(|(_, path)| path)
 }
 
 /// Resolves the selected profile afresh so changing project/profile never reuses stale values.
@@ -276,7 +468,83 @@ pub async fn target_path(root: &Path, config: &RunConfig) -> IdeResult<String> {
     }
     let target = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if target.is_empty() || !Path::new(&target).is_file() {
-        return Err(IdeError::invalid(".NET build output is missing; run dotnet build before debugging"));
+        return Err(IdeError::invalid(
+            ".NET build output is missing; run dotnet build before running, debugging or profiling",
+        ));
     }
     Ok(target)
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+
+    #[test]
+    fn options_list_folder_profiles_and_the_applications_that_reach_a_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let project = |output: &str, body: &str| {
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>{output}<TargetFrameworks>net8.0;net10.0</TargetFrameworks></PropertyGroup><ItemGroup>{body}</ItemGroup></Project>"
+            )
+        };
+        let exe = "<OutputType>Exe</OutputType>";
+        write("Data/Data.csproj", &project("", ""));
+        write("Core/Core.csproj", &project("", r#"<ProjectReference Include="..\Data\Data.csproj" />"#));
+        write("App/App.csproj", &project(exe, r#"<ProjectReference Include="..\Core\Core.csproj" />"#));
+        write("Other/Other.csproj", &project(exe, ""));
+        write(
+            "Tests/Tests.csproj",
+            &project(exe, r#"<PackageReference Include="xunit" /><ProjectReference Include="..\Data\Data.csproj" />"#),
+        );
+        let data = project_options(&root, &root.join("Data/Data.csproj")).unwrap();
+        assert_eq!(
+            data.startups.iter().map(|s| s.path.to_path_buf()).collect::<Vec<_>>(),
+            [root.join("App/App.csproj")]
+        );
+        assert_eq!(data.frameworks, ["net8.0", "net10.0"]);
+
+        let profile = |body: &str| format!("\u{feff}<Project><PropertyGroup>{body}</PropertyGroup></Project>");
+        write(
+            "App/Properties/PublishProfiles/Folder.pubxml",
+            &profile(
+                "<WebPublishMethod>FileSystem</WebPublishMethod><LastUsedBuildConfiguration>Release</LastUsedBuildConfiguration><PublishUrl>out</PublishUrl>",
+            ),
+        );
+        write(
+            "App/Properties/PublishProfiles/Server.pubxml",
+            &profile("<WebPublishMethod>MSDeploy</WebPublishMethod>"),
+        );
+        let app = project_options(&root, &root.join("App/App.csproj")).unwrap();
+        let folder = PublishProfile {
+            name: "Folder".into(),
+            configuration: "Release".into(),
+            directory: "out".into(),
+            ..Default::default()
+        };
+        assert_eq!((app.profiles, app.hidden_profiles), (vec![folder], 1));
+    }
+
+    #[test]
+    fn the_newest_migration_of_a_name_is_found_outside_build_output() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "Migrations/20260101000000_Init.cs",
+            "Migrations/20260201000000_Init.cs",
+            "Migrations/20260201000000_Init.Designer.cs",
+            "obj/20270101000000_Init.cs",
+        ] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let project = dir.path().join("App.csproj");
+        assert_eq!(newest_migration(&project, "Init"), Some(dir.path().join("Migrations/20260201000000_Init.cs")));
+        assert_eq!(newest_migration(&project, "Gone"), None);
+    }
 }

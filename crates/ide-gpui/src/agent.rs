@@ -10,19 +10,30 @@ pub mod automations;
 pub mod changes;
 mod compose;
 pub mod composer;
+mod dropin;
 mod external;
+mod font;
 pub mod mcp;
 pub mod mcp_catalog;
 pub mod memory;
+mod openfile;
 pub mod organize;
+pub mod outline;
+mod pictures;
 pub mod plugins;
+pub mod preview;
 pub mod recovery;
+mod remember;
 pub mod replies;
+pub mod rows;
 pub mod skills;
 pub mod status;
+pub mod strip;
 pub mod tab;
 mod tasklist;
 pub mod timeline;
+pub mod typed;
+pub mod view;
 
 use crate::backend::{Backend, BackendEvent};
 use crate::theme::{self, metrics};
@@ -55,6 +66,7 @@ actions!(
         NewTask,
         SendPrompt,
         FindInConversation,
+        GoToTurn,
         TaskUp,
         TaskDown,
         OpenTask,
@@ -84,6 +96,8 @@ pub enum AgentPanelEvent {
     OpenDiff { path: PathBuf, sides: (String, String), names: (String, String) },
     /// Show the task in an editor tab.
     OpenInEditor { task: String },
+    /// Offer the turns of a conversation (their entries and first lines) to go to.
+    PickTurn { panel: WeakEntity<AgentPanel>, task: String, turns: Vec<(usize, String)> },
     /// A task was deleted.
     Removed { task: String },
     /// Tasks found interrupted when the project opened, and those the recovery policy resumed.
@@ -91,15 +105,6 @@ pub enum AgentPanelEvent {
     /// Run the agent's sign-in in a Terminal tab.
     SignIn { agent: String, name: String },
 }
-
-/// Image types the composer attaches as images rather than as file references.
-const IMAGE_TYPES: &[(&str, &str)] = &[
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("jpeg", "image/jpeg"),
-    ("gif", "image/gif"),
-    ("webp", "image/webp"),
-];
 
 /// Longest tool output shown under a tool call.
 const MAX_TOOL_OUTPUT: usize = 4000;
@@ -167,18 +172,6 @@ pub fn append(entries: &mut [AgentEntry], index: u32, from: u32, text: &str, hav
         }
         _ => None,
     }
-}
-
-/// The image at `path`, when its extension is one the composer sends as an image.
-pub fn image_of(path: &std::path::Path) -> Option<std::io::Result<AgentImage>> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let mime = IMAGE_TYPES.iter().find(|(e, _)| *e == ext)?.1;
-    Some(std::fs::read(path).map(|bytes| AgentImage {
-        mime_type: mime.into(),
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
-        name: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-        inline_number: None,
-    }))
 }
 
 fn now_ms() -> f64 {
@@ -311,6 +304,8 @@ pub struct AgentPanel {
     catalog_for: Option<String>,
     /// Settings chosen for the next new task, by option id.
     pub new_config: BTreeMap<String, String>,
+    /// The project's remembered new-task settings are in place.
+    restored: bool,
     pub isolation: Isolation,
     /// The branch a worktree task starts from; the current one when `None`.
     pub base: Option<String>,
@@ -324,6 +319,34 @@ pub struct AgentPanel {
     drafts: HashMap<(String, usize), ask::Draft>,
     /// The message whose context menu is open, and where.
     pub message_menu: Option<(usize, Point<Pixels>)>,
+    /// The file whose context menu is open, and where.
+    pub file_menu: Option<(PathBuf, Point<Pixels>)>,
+    /// Several background tasks are listed one by one rather than counted.
+    pub background_open: bool,
+    /// The parsed edit previews drawn so far, and those opened to show every line, by task, entry and diff.
+    previews: HashMap<(String, usize, usize), std::rc::Rc<preview::Parsed>>,
+    previews_open: HashSet<(String, usize, usize)>,
+    /// The files the shown task changed since it started, listed above the composer, and which ask they answer.
+    pub strip: Vec<ide_agent::AgentChange>,
+    pub strip_open: bool,
+    strip_asked: u64,
+    /// The agent display settings in effect, and where their menu is open.
+    pub display: ide_core::settings::AgentSettings,
+    pub view_menu: Option<Point<Pixels>>,
+    /// Thoughts folded while they stream, when the setting keeps those open.
+    folded_live: HashSet<(String, usize)>,
+    statusline: view::Statusline,
+    /// The editors whose active file the composer names, the file it last named, and the one the user took off.
+    editors: Option<WeakEntity<crate::editor::EditorArea>>,
+    _editors: Option<Subscription>,
+    shown_file: Option<PathBuf>,
+    removed_file: Option<openfile::Removed>,
+    /// Pictures still being made small enough to send.
+    preparing: usize,
+    /// The search box of the model picker, for an agent that takes models it doesn't list.
+    model_search: Option<typed::ModelSearch>,
+    /// Points added to the conversation's text size.
+    zoom: i32,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -447,9 +470,13 @@ impl AgentPanel {
                 if let BackendEvent::Ide(ide_core::event::IdeEvent::AutomationsChanged) = event {
                     this.load_automations(cx);
                 }
+                if let BackendEvent::Ide(ide_core::event::IdeEvent::SettingsChanged { .. }) = event {
+                    this.load_display(cx);
+                }
             });
         let (links, mut clicked) = unbounded::<String>();
         let mut this = Self {
+            display: view::display(&backend),
             backend,
             tasks: Vec::new(),
             providers: Vec::new(),
@@ -499,6 +526,7 @@ impl AgentPanel {
             catalog: None,
             catalog_for: None,
             new_config: BTreeMap::new(),
+            restored: false,
             isolation: Isolation::Local,
             base: None,
             branches: None,
@@ -507,6 +535,23 @@ impl AgentPanel {
             shell: HashMap::new(),
             drafts: HashMap::new(),
             message_menu: None,
+            file_menu: None,
+            background_open: false,
+            previews: HashMap::new(),
+            previews_open: HashSet::new(),
+            strip: Vec::new(),
+            strip_open: false,
+            strip_asked: 0,
+            view_menu: None,
+            folded_live: HashSet::new(),
+            statusline: view::Statusline::default(),
+            editors: None,
+            _editors: None,
+            shown_file: None,
+            removed_file: None,
+            preparing: 0,
+            model_search: None,
+            zoom: 0,
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -656,10 +701,15 @@ impl AgentPanel {
         self.utf16_len.clear();
         self.drafts.clear();
         self.expanded.clear();
+        self.previews.clear();
+        self.previews_open.clear();
+        self.folded_live.clear();
         self.files_seen.clear();
         self.marked_unread.clear();
         self.branches = None;
         self.base = None;
+        self.new_config.clear();
+        self.restored = false;
         self.find = None;
         self.changes = None;
         self.menu = None;
@@ -694,6 +744,7 @@ impl AgentPanel {
             self.provider = providers.iter().find(|p| p.installed).map(|p| p.id.clone());
         }
         self.providers = providers;
+        self.restore_new_task(cx);
         cx.notify();
     }
 
@@ -724,11 +775,20 @@ impl AgentPanel {
                     // A turn can create the files an earlier reply named: look for those again.
                     self.files_seen.retain(|_, file| *file);
                 }
+                let statusline = self.selected.as_deref() == Some(&task.id)
+                    && self.task(&task.id).is_some_and(|before| Self::statusline_due(before, &task));
+                let ended = was_busy && !busy(&task) && self.selected.as_deref() == Some(&task.id);
                 match self.tasks.iter_mut().find(|t| t.id == task.id) {
                     Some(have) => *have = task,
                     None => self.tasks.push(task),
                 }
                 self.tasks.sort_by(|a, b| b.updated_ms.total_cmp(&a.updated_ms));
+                if ended {
+                    self.load_strip(cx);
+                }
+                if statusline {
+                    self.refresh_statusline(cx);
+                }
             }
             AgentEvent::Removed { id } => {
                 if self.pinned.is_none() {
@@ -748,6 +808,7 @@ impl AgentPanel {
                 self.utf16_len.retain(|(t, i), _| *t != task || *i < length);
                 self.drafts.retain(|(t, i), _| *t != task || *i < length as usize);
                 self.expanded.retain(|(t, i)| *t != task || *i < length as usize);
+                self.previews_open.retain(|(t, i, _)| *t != task || *i < length as usize);
                 if self.selected.as_deref() == Some(&task) {
                     self.find = None;
                     self.message_menu = None;
@@ -858,12 +919,16 @@ impl AgentPanel {
             return;
         }
         self.picker = None;
-        if self.selected != task {
+        let moved = self.selected != task;
+        if moved {
             self.review = None;
             self.switch_composer(&task, cx);
             self.find = None;
             self.context = None;
             self.message_menu = None;
+            self.file_menu = None;
+            self.view_menu = None;
+            self.background_open = false;
             self.changes = None;
             self.recovery_menu = None;
         }
@@ -886,9 +951,25 @@ impl AgentPanel {
                 }
             }
         }
+        if moved {
+            self.strip = Vec::new();
+            self.strip_open = false;
+            self.load_strip(cx);
+            self.refresh_statusline(cx);
+        }
         self.rows.0 = None;
         self.update_counts(cx);
         cx.notify();
+    }
+
+    /// Shows `task` with `prompt` in its message field, for the user to read and send.
+    pub fn open_with_prompt(&mut self, task: String, prompt: String, cx: &mut Context<Self>) {
+        // Leaving and coming back lets `switch_composer` put the text in, whichever task is shown.
+        if self.selected.as_ref() == Some(&task) {
+            self.select(None, cx);
+        }
+        self.composers.entry(Some(task.clone())).or_default().text = prompt;
+        self.select(Some(task), cx);
     }
 
     /// Keeps what the composer holds for the task left, and puts back what it held for `next`: a draft, its file
@@ -1101,6 +1182,10 @@ impl AgentPanel {
         if self.pinned.is_some() && self.selected_task().is_none() {
             return;
         }
+        // The message waits for its pictures.
+        if self.preparing > 0 {
+            return;
+        }
         let raw = self.composer.read(cx).value().to_string();
         let text = raw.trim().to_owned();
         if text.is_empty() && self.files.is_empty() && self.images.is_empty() {
@@ -1130,7 +1215,9 @@ impl AgentPanel {
             text,
             files: self.files.iter().map(|p| IpcPath(p.clone())).collect(),
             images: self.images.clone(),
+            editor: self.open_file_context(cx),
         };
+        self.open_file_sent();
         self.error = None;
         match self.selected.clone() {
             Some(task) => {
@@ -1274,19 +1361,6 @@ impl AgentPanel {
         let task = task.to_owned();
         let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_archive(&host, &w, task) });
         self.after(call, |this, _, cx| this.select(None, cx), cx);
-    }
-
-    /// Adds files (as references) and images to the next message.
-    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            match image_of(&path) {
-                Some(Ok(image)) => self.images.push(image),
-                Some(Err(e)) => self.error = Some(format!("Could not read {}: {e}", path.display())),
-                None if !self.files.contains(&path) => self.files.push(path),
-                None => {}
-            }
-        }
-        cx.notify();
     }
 
     fn same_project(&self, expected: &std::sync::Weak<ide_host::Project>) -> bool {
@@ -1461,10 +1535,8 @@ impl AgentPanel {
                             if this.import.is_some() {
                                 this.load_history(Some(id.clone()), cx);
                             }
-                            this.provider = Some(id.clone());
-                            this.load_catalog(cx);
                             this.picker = None;
-                            cx.notify();
+                            this.choose_provider(&id, cx);
                         }))
                     })
                     .when(!provider.installed, |d| d.opacity(0.5))
@@ -1578,6 +1650,65 @@ impl AgentPanel {
             },
             Some(Picker::Config(n)) => match self.config_options().get(n) {
                 None => Vec::new(),
+                Some(option) if self.takes_typed_model() => {
+                    let kept = self.typed_models().unwrap_or_default();
+                    let (found, typed) = typed::matches(&option.values, &self.model_query(cx));
+                    let mut rows: Vec<AnyElement> =
+                        found
+                            .into_iter()
+                            .map(|v| {
+                                let (id, value) = (option.id.clone(), v.value.clone());
+                                let current = option.current.as_deref() == Some(v.value.as_str());
+                                let removable = !current && kept.contains(&v.value);
+                                let forget = v.value.clone();
+                                row(
+                                    format!("agent-config-value-{}", v.value),
+                                    v.name.clone(),
+                                    v.description.clone().unwrap_or_default(),
+                                    current,
+                                )
+                                .when(removable, |d| {
+                                    let selector = format!("agent-model-remove-{forget}");
+                                    d.child(
+                                        Button::new(SharedString::from(selector.clone()))
+                                            .debug_selector(move || selector)
+                                            .xsmall()
+                                            .ghost()
+                                            .child(crate::icons::icon("close", metrics::fs_small(), cx))
+                                            .tooltip("Remove model")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.forget_model(&forget, cx)
+                                            })),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_model(&id, value.clone(), window, cx)
+                                }))
+                                .into_any_element()
+                            })
+                            .collect();
+                    if let Some(typed) = typed {
+                        let id = option.id.clone();
+                        let label = crate::locale::message("Use \"{id}\"", "id", &typed);
+                        rows.push(
+                            row("agent-model-use".into(), label, String::new(), false)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_model(&id, typed.clone(), window, cx)
+                                }))
+                                .into_any_element(),
+                        );
+                    } else if rows.is_empty() {
+                        rows.push(
+                            div()
+                                .px_2()
+                                .text_color(p.fg_muted)
+                                .child("No models reported by this agent.")
+                                .into_any_element(),
+                        );
+                    }
+                    rows
+                }
                 Some(option) => option
                     .values
                     .iter()
@@ -1653,10 +1784,11 @@ impl AgentPanel {
         let expanded = self.expanded.contains(&(task.to_owned(), index));
         let now = now_ms();
         match entry {
-            AgentEntry::User { recovery: Some(reason), .. } => {
-                base.child(self.recovery_divider(*reason, cx)).into_any_element()
-            }
-            AgentEntry::User { text, attachments, images, .. } => base
+            AgentEntry::User { recovery: Some(reason), turn_summary, .. } => base
+                .child(self.recovery_divider(*reason, cx))
+                .children(turn_summary.map(|s| self.turn_summary(index, s, cx)))
+                .into_any_element(),
+            AgentEntry::User { text, attachments, images, turn_summary, .. } => base
                 .child(
                     div()
                         .flex()
@@ -1667,7 +1799,7 @@ impl AgentPanel {
                         .rounded(metrics::control_radius())
                         .bg(p.selected)
                         .text_color(p.fg_strong)
-                        .child(text.clone())
+                        .child(self.chat_text(div()).child(text.clone()))
                         .children(attachments.iter().map(|a| {
                             let name = Path::new(a).file_name().map_or(a.clone(), |n| n.to_string_lossy().into_owned());
                             div()
@@ -1694,21 +1826,28 @@ impl AgentPanel {
                             ))
                         }),
                 )
+                .children(turn_summary.map(|s| self.turn_summary(index, s, cx)))
                 .into_any_element(),
             AgentEntry::Agent { text } | AgentEntry::Message { text, .. } => {
                 let markdown = self.linked(text);
                 let links = self.links.clone();
                 base.text_color(p.fg)
                     .child(
-                        TextView::markdown(SharedString::from(format!("agent-md-{task}-{index}")), markdown)
-                            .selectable(true)
-                            .on_link_click(move |url, _, _, _| {
-                                links.unbounded_send(url.to_string()).ok();
-                            }),
+                        self.chat_text(div()).child(
+                            TextView::markdown(SharedString::from(format!("agent-md-{task}-{index}")), markdown)
+                                .style(self.reply_style())
+                                .selectable(true)
+                                .on_link_click(move |url, _, _, _| {
+                                    links.unbounded_send(url.to_string()).ok();
+                                }),
+                        ),
                     )
                     .into_any_element()
             }
             AgentEntry::Thought { text, .. } => {
+                let last = self.entries.get(task).is_some_and(|e| e.len() == index + 1);
+                let live = last && self.task(task).is_some_and(busy);
+                let expanded = self.thought_open(task, index, live);
                 let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().to_owned();
                 let more = text.trim().lines().count() > 1;
                 let toggle = format!("agent-thought-{index}");
@@ -1732,9 +1871,14 @@ impl AgentPanel {
                                 .map(|d| if expanded { d.child(text.clone()) } else { d.truncate().child(first) }),
                         )
                         .when(more, |d| d.child(div().flex_none().child(if expanded { "Less" } else { "More" })))
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(index, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_thought(index, live, cx))),
                 )
                 .into_any_element()
+            }
+            AgentEntry::Tool { compaction: Some(c), status, output, started_ms, ended_ms, .. } => {
+                let took = started_ms.map(|s| ended_ms.unwrap_or(now) - s);
+                base.child(self.compaction_row(index, (*status, c), took, output.as_deref(), expanded, cx))
+                    .into_any_element()
             }
             AgentEntry::Tool { title, kind, status, output, diffs, started_ms, ended_ms, command, .. } => {
                 let (mark, color) = match status {
@@ -1744,12 +1888,22 @@ impl AgentPanel {
                     AgentToolStatus::Failed => ("\u{2715}", p.danger),
                 };
                 let took = started_ms.map(|s| timeline::elapsed(ended_ms.unwrap_or(now) - s));
+                let expanded = expanded != self.display.expand_tool_output;
                 let output = output.as_deref().filter(|o| !o.trim().is_empty()).map(|o| {
                     let cut = o.char_indices().nth(MAX_TOOL_OUTPUT).map_or(o.len(), |(i, _)| i);
                     (o[..cut].to_owned(), o.lines().count())
                 });
                 let cwd = self.cwd();
                 let header = format!("agent-tool-{index}");
+                let deleted = kind == "delete";
+                let previews: Vec<Option<AnyElement>> = diffs
+                    .iter()
+                    .enumerate()
+                    .map(|(j, d)| {
+                        let preview = d.preview.as_ref()?;
+                        Some(self.edit_preview((index, j), &d.path.0, preview, deleted, cx))
+                    })
+                    .collect();
                 base.child(
                     div()
                         .flex()
@@ -1784,7 +1938,7 @@ impl AgentPanel {
                                 .text_color(p.fg_secondary)
                                 .child(format!("$ {c}"))
                         }))
-                        .children(diffs.iter().enumerate().map(|(j, d)| {
+                        .children(diffs.iter().zip(previews).enumerate().map(|(j, (d, preview))| {
                             let path = d.path.0.clone();
                             let shown = cwd
                                 .as_deref()
@@ -1794,7 +1948,8 @@ impl AgentPanel {
                                 .to_string();
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                             let selector = format!("agent-diff-{index}-{j}");
-                            div()
+                            let menu_path = path.clone();
+                            let row = div()
                                 .id(SharedString::from(selector.clone()))
                                 .debug_selector(move || selector)
                                 .flex()
@@ -1810,6 +1965,14 @@ impl AgentPanel {
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(AgentPanelEvent::OpenFile { path: path.clone(), line: None, column: None })
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_file_menu(menu_path.clone(), e.position, cx)
+                                    }),
+                                );
+                            div().flex().flex_col().gap_1().child(row).children(preview)
                         }))
                         .children(output.map(|(o, lines)| {
                             let toggle = format!("agent-tool-output-{index}");
@@ -1835,20 +1998,9 @@ impl AgentPanel {
                 )
                 .into_any_element()
             }
-            AgentEntry::Plan { items } => base
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(small("Plan".into(), p.fg_muted))
-                .children(items.iter().map(|i| {
-                    let (mark, color) = match i.status.as_str() {
-                        "completed" => ("\u{2611}", p.fg_muted),
-                        "in_progress" => ("\u{25b8}", p.fg_strong),
-                        _ => ("\u{2610}", p.fg_secondary),
-                    };
-                    small(format!("{mark} {}", i.content), color)
-                }))
-                .into_any_element(),
+            AgentEntry::Plan { items, explanation } => {
+                base.child(self.plan_row(index, items, explanation.as_deref(), expanded, cx)).into_any_element()
+            }
             AgentEntry::Subagent { id, title, description, status, error, tools, activity, cancellable, .. } => {
                 let (label, color) = match status {
                     AgentSubagentStatus::Running => ("Running", p.accent),
@@ -1919,7 +2071,17 @@ impl AgentPanel {
             AgentEntry::Question { title, questions, chosen, .. } => {
                 base.child(self.question_card(index, title, questions, chosen.as_deref(), cx)).into_any_element()
             }
-            AgentEntry::Error { message } => base.text_color(p.danger).child(message.clone()).into_any_element(),
+            AgentEntry::Notice { title, description, severity } => {
+                base.child(self.notice_row(index, title, description, severity, cx)).into_any_element()
+            }
+            AgentEntry::Error { message, warning: true } => base
+                .flex()
+                .items_start()
+                .gap_1p5()
+                .child(crate::icons::icon_tinted("warning", px(14.), Some(p.warning), cx))
+                .child(small(message.clone(), p.fg_muted).flex_1().min_w_0())
+                .into_any_element(),
+            AgentEntry::Error { message, .. } => base.text_color(p.danger).child(message.clone()).into_any_element(),
         }
     }
 
@@ -2069,6 +2231,7 @@ impl Render for AgentPanel {
                                     .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
                             )
                         })
+                        .child(self.view_button(cx))
                         .child(
                             Button::new("agent-changes-toggle")
                                 .debug_selector(|| "agent-changes-toggle".into())
@@ -2166,6 +2329,8 @@ impl Render for AgentPanel {
                     .children(self.automation_banner(task, cx))
                     .children(self.find_bar(cx))
                     .children(self.message_menu(cx))
+                    .children(self.file_menu(cx))
+                    .children(self.view_menu(cx))
                     .child(if loaded {
                         MessageScroller::new("agent-rows", self.scroller.clone(), move |i, _, cx| {
                             weak.update(cx, |this, cx| this.row(i, cx)).unwrap_or_else(|_| div().into_any_element())
@@ -2203,6 +2368,15 @@ impl Render for AgentPanel {
                 },
             },
         };
+        let search = self.model_search.as_ref().filter(|_| self.takes_typed_model()).map(|s| {
+            div()
+                .debug_selector(|| "agent-model-search".into())
+                .mx_2()
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    this.close_model_search(window, cx)
+                }))
+                .child(Input::new(&s.input).small())
+        });
         let picker = self.picker.map(|_| {
             div()
                 .id("agent-picker")
@@ -2265,7 +2439,11 @@ impl Render for AgentPanel {
         let settings = self.settings_row(cx);
         let context = if self.recalling(cx) { "AgentComposer recalling" } else { "AgentComposer" };
         let shell = self.selected.as_ref().is_some_and(|t| self.shell.contains_key(t));
-        let composer = div()
+        let statusline = self.statusline_row(cx);
+        let open_file = self.open_file_chip(cx);
+        let pasted = cx.entity();
+        let preparing = self.preparing > 0;
+        let composer = dropin::accept_files(div().debug_selector(|| "agent-composer".into()), cx)
             .key_context(context)
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| this.send(window, cx)))
             .on_action(cx.listener(|this, _: &CompletionUp, _, cx| this.move_completion(false, cx)))
@@ -2281,14 +2459,29 @@ impl Render for AgentPanel {
             .p_2()
             .border_t_1()
             .border_color(p.border)
+            .children(self.changes_strip(cx))
             .children(self.schedule_strip(cx))
             .children(queue)
             .children(completion)
-            .when(!chips.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap_1().children(chips)))
+            .when(!chips.is_empty() || open_file.is_some() || preparing, |d| {
+                d.child(div().flex().flex_row().flex_wrap().gap_1().children(open_file).children(chips).when(
+                    preparing,
+                    |d| {
+                        d.child(
+                            div()
+                                .text_size(metrics::fs_small())
+                                .text_color(p.fg_muted)
+                                .child(crate::locale::text("Preparing image\u{2026}")),
+                        )
+                    },
+                ))
+            })
             .child(
-                div()
-                    .when(completing, |d| d.key_context("AgentCompletion"))
-                    .child(Textarea::new(&self.composer).aria_label("Message to the agent")),
+                div().when(completing, |d| d.key_context("AgentCompletion")).child(
+                    Textarea::new(&self.composer)
+                        .aria_label("Message to the agent")
+                        .on_paste(move |item, _, cx| pasted.update(cx, |this, cx| this.paste(item, cx))),
+                ),
             )
             .when(!settings.is_empty(), |d| {
                 d.child(div().flex().flex_row().flex_wrap().items_center().gap_1().children(settings))
@@ -2377,12 +2570,13 @@ impl Render for AgentPanel {
                             .disabled(!can_send)
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),
-            );
-        div()
-            .id("agent-panel")
+            )
+            .children(statusline);
+        Self::zoomable(div().id("agent-panel"), cx)
             .key_context("AgentPanel")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FindInConversation, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &GoToTurn, _, cx| this.pick_turn(cx)))
             .on_action(
                 cx.listener(|this, _: &FocusComposer, window, cx| {
                     this.composer.update(cx, |c, cx| c.focus(window, cx))
@@ -2406,7 +2600,9 @@ impl Render for AgentPanel {
             }))
             .map(|d| match self.review_view(cx) {
                 Some(review) => d.child(review),
-                None => d.child(body).children(self.pinned_permission(cx)).children(picker).child(composer),
+                None => {
+                    d.child(body).children(self.pinned_permission(cx)).children(search).children(picker).child(composer)
+                }
             })
     }
 }
@@ -2459,15 +2655,5 @@ mod tests {
         assert_eq!(append(&mut entries, 0, 5, "👋", Some(5)), Some(7), "a known length is trusted");
         assert_eq!(entries[0], AgentEntry::Agent { text: "Hello👋".into() });
         assert_eq!(append(&mut entries, 1, 0, "x", None), None);
-    }
-
-    #[test]
-    fn images_attach_by_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("shot.PNG");
-        std::fs::write(&png, [1u8, 2, 3]).unwrap();
-        let image = image_of(&png).unwrap().unwrap();
-        assert_eq!((image.mime_type.as_str(), image.data.as_str()), ("image/png", "AQID"));
-        assert!(image_of(&dir.path().join("main.rs")).is_none());
     }
 }

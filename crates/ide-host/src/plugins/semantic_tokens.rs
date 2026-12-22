@@ -9,6 +9,7 @@ pub(crate) fn merge(server: Option<SemanticTokens>, plugin: Vec<SemanticToken>) 
         token_modifiers: Vec::new(),
         server: None,
         plugin_tokens: Vec::new(),
+        by_range: false,
     });
     let mut added: Vec<[u32; 5]> = Vec::with_capacity(plugin.len());
     let mut lines: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
@@ -89,6 +90,7 @@ mod tests {
             token_modifiers: vec!["readonly".into()],
             server: Some("rust-analyzer".into()),
             plugin_tokens: Vec::new(),
+            by_range: false,
         }
     }
 

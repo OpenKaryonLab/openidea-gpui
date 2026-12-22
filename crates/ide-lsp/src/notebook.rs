@@ -10,7 +10,7 @@ use crate::{Attached, DocState, LspManager, uri};
 use ide_core::{DocId, LanguageId, ServerId};
 use lsp_types as lsp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ pub struct NotebookCell {
 }
 
 /// The document the language servers know a code cell by.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotebookCellDoc {
     pub cell: String,
@@ -273,7 +273,10 @@ impl LspManager {
                     notebook: Some(path.to_owned()),
                     changed: std::time::Instant::now(),
                     flutter_outline: None,
+                    symbols: None,
                     closing_labels: None,
+                    semantic_tokens: None,
+                    semantic_by_range: None,
                 },
             );
             state.cells.push((cell.id.clone(), doc));

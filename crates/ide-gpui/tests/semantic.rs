@@ -43,6 +43,30 @@ fn semantic_colours_move_with_the_keys(cx: &mut TestAppContext) {
     assert_eq!(columns(&rig), vec![(1, 0, 3), (2, 0, 3)]);
 }
 
+/// gopls refuses the tokens of a whole file over 100 KB: the lines on screen are asked for instead.
+#[gpui_kit::test]
+fn a_file_too_large_for_the_server_is_coloured_as_its_lines_come_into_view(cx: &mut TestAppContext) {
+    let text = format!("// too large\n{}", "let x = 1;\n".repeat(2000));
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes())]);
+    let view = open_file(&mut rig, "a.fk", 1);
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let coloured = |cx: &gpui_kit::VisualTestContext, line: u32| {
+        state.read_with(cx, |s, _| s.lsp().semantic_tokens_cache().iter().any(|(r, _)| r.start.line == line))
+    };
+    rig.until_clocked("the first lines", |cx| coloured(cx, 1));
+    assert!(!coloured(&rig.cx, 1500), "only what is shown is asked for");
+    assert_eq!(rig.asked("textDocument/semanticTokens/range"), 1);
+
+    caret(&mut rig, &view, 1500, 0);
+    rig.until_clocked("the lines scrolled to", |cx| coloured(cx, 1500));
+    assert!(coloured(&rig.cx, 1), "the first ones keep their colours");
+    assert_eq!(rig.asked("textDocument/semanticTokens/full"), 1, "the whole file is not asked for again");
+    let asked = rig.asked("textDocument/semanticTokens/range");
+    caret(&mut rig, &view, 1501, 0);
+    rig.cx.run_until_parked();
+    assert_eq!(rig.asked("textDocument/semanticTokens/range"), asked, "nor lines already answered");
+}
+
 const SOURCE: &[u8] = b"let x = 1;\n";
 
 fn alt_server(project: &Path) {

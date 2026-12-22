@@ -51,14 +51,10 @@ impl InputBaseState<EditorMode> {
         // task, so positions the pointer merely passes over never reach it.
         self.extras.lsp._hover_task = cx.spawn_in(window, async move |this, cx| {
             if should_delay {
-                cx.background_executor()
-                    .timer(delay)
-                    .await;
+                cx.background_executor().timer(delay).await;
             }
 
-            let task = this.update_in(cx, |_, window, cx| {
-                provider.hover(&text, offset, window, cx)
-            })?;
+            let task = this.update_in(cx, |_, window, cx| provider.hover(&text, offset, window, cx))?;
             let result = task.await?;
 
             _ = editor.update(cx, |editor, cx| {
@@ -84,10 +80,7 @@ impl InputBaseState<EditorMode> {
                     let end = self.text.position_to_offset(&range.end);
                     symbol_range = start..end;
                 }
-                self.extras.hover_popover = Some(HoverPopoverState {
-                    symbol_range,
-                    hover,
-                });
+                self.extras.hover_popover = Some(HoverPopoverState { symbol_range, hover });
             }
             None => {
                 self.extras.hover_popover = None;
@@ -96,12 +89,7 @@ impl InputBaseState<EditorMode> {
         cx.notify();
     }
 
-    pub(crate) fn on_action_show_hover(
-        &mut self,
-        _: &ShowHover,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn on_action_show_hover(&mut self, _: &ShowHover, window: &mut Window, cx: &mut Context<Self>) {
         self.show_hover(window, cx);
     }
 
@@ -188,9 +176,18 @@ impl InputBaseState<EditorMode> {
         }
     }
 
+    /// OpenIDEA: gives the open popover another text in its place, or closes it.
+    pub fn replace_hover(&mut self, hover: Option<lsp_types::Hover>, cx: &mut Context<Self>) {
+        match (hover, self.extras.hover_popover.as_mut()) {
+            (Some(hover), Some(popover)) => popover.hover = hover,
+            (None, Some(_)) => return self.clear_hover_state(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
     pub fn clear_hover_state(&mut self, cx: &mut Context<Self>) {
-        let changed =
-            !self.extras.hover_definition.is_empty() || self.extras.hover_popover.is_some();
+        let changed = !self.extras.hover_definition.is_empty() || self.extras.hover_popover.is_some();
         self.extras.hover_definition.clear();
         self.extras.hover_popover = None;
         self.extras.lsp._hover_task = Task::ready(Ok(()));

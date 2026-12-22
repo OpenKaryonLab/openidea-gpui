@@ -59,15 +59,15 @@ fn rebinding_go_to_line_moves_it_to_the_new_key(cx: &mut TestAppContext) {
     rig.cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.remove_key("navigate.gotoLine", "Meta+L", cx);
-            v.assign("navigate.gotoLine", "Ctrl+Alt+L".into(), window, cx);
+            v.assign("navigate.gotoLine", "Ctrl+Alt+G".into(), window, cx);
         })
     });
     assert!(!view.read_with(&rig.cx, |v, _| v.has_conflict()));
     assert_eq!(keys_for(&mut rig, &GoToLine), ["Meta+L"], "nothing changes before Apply");
     apply(&mut rig, &draft);
-    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+L"]);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+G"]);
     let text = std::fs::read_to_string(rig.dir.path().join("config/settings.toml")).unwrap();
-    assert!(text.contains("\"navigate.gotoLine\" = [\"Ctrl+Alt+L\"]"), "{text}");
+    assert!(text.contains("\"navigate.gotoLine\" = [\"Ctrl+Alt+G\"]"), "{text}");
 
     // In the editor: the old key does nothing, the new one opens Go to Line.
     let file = rig.project().join("a.txt");
@@ -81,7 +81,7 @@ fn rebinding_go_to_line_moves_it_to_the_new_key(cx: &mut TestAppContext) {
     rig.cx.simulate_keystrokes("cmd-l");
     rig.cx.run_until_parked();
     assert!(!quick.read_with(&rig.cx, |q, _| q.is_open()), "the old key does nothing");
-    rig.cx.simulate_keystrokes("ctrl-alt-l");
+    rig.cx.simulate_keystrokes("ctrl-alt-g");
     rig.cx.run_until_parked();
     assert!(quick.read_with(&rig.cx, |q, _| q.is_open()), "the new key opens Go to Line");
 }
@@ -89,14 +89,14 @@ fn rebinding_go_to_line_moves_it_to_the_new_key(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_assigned_shortcut_asks_and_remove_takes_it_from_the_other_action(cx: &mut TestAppContext) {
     let (mut rig, draft, view) = setup(cx);
-    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.assign("navigate.gotoLine", "Meta+B".into(), window, cx)));
-    assert!(view.read_with(&rig.cx, |v, _| v.has_conflict()), "Meta+B is Go to Declaration's");
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.assign("navigate.gotoLine", "Meta+T".into(), window, cx)));
+    assert!(view.read_with(&rig.cx, |v, _| v.has_conflict()), "Meta+T is Update Project's");
     rig.cx.update(|_, cx| view.update(cx, |v, cx| v.resolve(Some(true), cx)));
     let overrides = rig.cx.update(|_, cx| view.read(cx).overrides(cx));
-    assert_eq!(overrides["navigate.gotoLine"], ["Meta+L", "Meta+B"]);
-    assert!(overrides["navigate.declaration"].is_empty());
+    assert_eq!(overrides["navigate.gotoLine"], ["Meta+L", "Meta+T"]);
+    assert!(overrides["vcs.update"].is_empty());
     apply(&mut rig, &draft);
-    assert!(keys_for(&mut rig, &gpui_kit::component::input::GoToDefinition).is_empty());
+    assert!(keys_for(&mut rig, &ide_gpui::menus::GitPull).is_empty());
 }
 
 #[gpui_kit::test]
@@ -105,11 +105,11 @@ fn reset_to_default_restores_the_original_key(cx: &mut TestAppContext) {
     rig.cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.remove_key("navigate.gotoLine", "Meta+L", cx);
-            v.assign("navigate.gotoLine", "Ctrl+Alt+L".into(), window, cx);
+            v.assign("navigate.gotoLine", "Ctrl+Alt+G".into(), window, cx);
         })
     });
     apply(&mut rig, &draft);
-    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+L"]);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+G"]);
     rig.cx.update(|_, cx| view.update(cx, |v, cx| v.reset("navigate.gotoLine", cx)));
     apply(&mut rig, &draft);
     assert_eq!(keys_for(&mut rig, &GoToLine), ["Meta+L"]);
@@ -132,17 +132,17 @@ fn the_selected_custom_keymap_supplies_and_receives_the_overrides(cx: &mut TestA
             let scope = ide_gpui::settings::PageScope::Global;
             d.set("keymap", serde_json::json!("custom.mine"), scope, cx);
             let mine = serde_json::json!({"custom.mine": {"name": "Mine", "parent": "intellij-macos",
-                "overrides": {"navigate.gotoLine": ["Ctrl+Alt+L"]}}});
+                "overrides": {"navigate.gotoLine": ["Ctrl+Alt+G"]}}});
             d.set("customKeymaps", mine, scope, cx);
         })
     });
     apply(&mut rig, &draft);
-    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+L"]);
-    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.assign("navigate.gotoLine", "Ctrl+Alt+K".into(), window, cx)));
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+G"]);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.assign("navigate.gotoLine", "Ctrl+Alt+Y".into(), window, cx)));
     apply(&mut rig, &draft);
-    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+L", "Ctrl+Alt+K"]);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+Alt+G", "Ctrl+Alt+Y"]);
     let text = std::fs::read_to_string(rig.dir.path().join("config/settings.toml")).unwrap();
-    assert!(!text.contains("keymapOverrides") && text.contains("Ctrl+Alt+K"), "{text}");
+    assert!(!text.contains("keymapOverrides") && text.contains("Ctrl+Alt+Y"), "{text}");
 }
 
 #[gpui_kit::test]
@@ -186,4 +186,51 @@ fn reset_ide_zoom_has_the_menu_id_and_keeps_a_shortcut_saved_under_the_old_one(c
     .unwrap();
     rig.cx.update(|_, cx| ide_gpui::settings::keymap::sync(cx));
     assert_eq!(keys_for(&mut rig, &ide_gpui::viewopts::ZoomIdeReset), ["Ctrl+Alt+9"]);
+}
+
+fn choose(rig: &mut common::Rig, draft: &Entity<Draft>, keymap: &str) {
+    let scope = ide_gpui::settings::PageScope::Global;
+    rig.cx.update(|_, cx| draft.update(cx, |d, cx| d.set("keymap", serde_json::json!(keymap), scope, cx)));
+    apply(rig, draft);
+}
+
+#[gpui_kit::test]
+fn choosing_a_keymap_rebinds_the_actions_and_default_brings_the_own_keys_back(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::GoToDefinition;
+    let (mut rig, draft, view) = setup(cx);
+    let vscode = if cfg!(target_os = "macos") { "vscode-macos" } else { "vscode-windows" };
+    choose(&mut rig, &draft, vscode);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+G"]);
+    assert_eq!(keys_for(&mut rig, &GoToDefinition), ["F12"]);
+    assert_eq!(rig.cx.update(|_, cx| view.read(cx).keys("navigate.gotoLine", cx)), ["Ctrl+G"]);
+
+    // The user's own shortcut goes on top, and removing it returns to the chosen keymap's.
+    rig.cx
+        .update(|window, cx| view.update(cx, |v, cx| v.assign("navigate.gotoLine", "Ctrl+Alt+F9".into(), window, cx)));
+    apply(&mut rig, &draft);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+G", "Ctrl+Alt+F9"]);
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.reset("navigate.gotoLine", cx)));
+    choose(&mut rig, &draft, ide_gpui::settings::keymap::PRESETS[0].0);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Meta+L"]);
+}
+
+#[gpui_kit::test]
+fn every_offered_keymap_is_bundled(cx: &mut TestAppContext) {
+    let (mut rig, draft, view) = setup(cx);
+    for (id, name) in &ide_gpui::settings::keymap::PRESETS[1..] {
+        let scope = ide_gpui::settings::PageScope::Global;
+        rig.cx.update(|_, cx| draft.update(cx, |d, cx| d.set("keymap", serde_json::json!(id), scope, cx)));
+        let keys = |action: &str, rig: &mut common::Rig| rig.cx.update(|_, cx| view.read(cx).keys(action, cx));
+        assert!(!keys("navigate.declaration", &mut rig).is_empty(), "{name}: the keymap is in the bundled data");
+        assert_ne!(keys("navigate.declaration", &mut rig), keys("navigate.gotoLine", &mut rig), "{name}");
+    }
+}
+
+#[test]
+fn the_editing_and_font_size_ids_of_idea_name_actions_of_the_keymap() {
+    let actions = ide_gpui::keymap::keymap_actions();
+    for idea in ["Duplicate", "JoinLines", "ToggleCase", "IncreaseFontSize", "DecreaseFontSize", "ResetFontSize"] {
+        let id = ide_host::ops::settings_import::action_id(&format!("Editor{idea}"));
+        assert!(actions.iter().any(|a| Some(a.id) == id), "Editor{idea}: {id:?}");
+    }
 }

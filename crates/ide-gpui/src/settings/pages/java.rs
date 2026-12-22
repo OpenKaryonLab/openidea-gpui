@@ -41,6 +41,24 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::toggle("languages.java.jdtlsShared", "Share one language server across builds"),
                 ],
             )),
+        PageSpec::new("build.maven", groups::BUILD, "Build Tools › Maven")
+            .order(19)
+            .keywords(&["mvn", "mvnw", "settings.xml", "local repository", "pom", "threads"])
+            .project_scope()
+            .section(Section::new(
+                "Maven",
+                vec![
+                    Opt::text("languages.java.maven.home", "Maven home path")
+                        .hint("Empty: the project's Maven wrapper, else mvn on PATH."),
+                    Opt::text("languages.java.maven.userSettings", "User settings file")
+                        .hint("Empty: ~/.m2/settings.xml."),
+                    Opt::text("languages.java.maven.localRepository", "Local repository")
+                        .hint("Empty: the one of settings.xml."),
+                    Opt::text("languages.java.maven.threads", "Thread count")
+                        .hint("Passed as -T: a number (4) or a multiple of the cores (2C)."),
+                    sdk_picker("JRE", SdkKind::Jdk, "languages.java.maven.runnerJre", "Project JDK"),
+                ],
+            )),
         PageSpec::new("build.gradle", groups::BUILD, "Build Tools › Gradle")
             .order(20)
             .keywords(&["gradle jvm", "wrapper", "gradle home", "kotlin"])
@@ -68,6 +86,21 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     ),
                     Opt::toggle("languages.java.gradle.parallel", "Build projects in parallel")
                         .hint("Decoupled projects build at the same time (--parallel)."),
+                ],
+            )),
+        PageSpec::new("build.javaCompiler", groups::BUILD, "Compiler › Java Compiler")
+            .order(24)
+            .keywords(&["javac", "jvm", "xmx", "jvm.config", "heap", "lint", "parameters"])
+            .project_scope()
+            .section(Section::new(
+                "Java Compiler",
+                vec![
+                    Opt::int("build.javacHeapMb", "Java build process heap size (MB)", 0, 1_048_576).hint(
+                        "Of the IDE's own javac process. 0: the limit in .mvn/jvm.config, else the JVM's default.",
+                    ),
+                    Opt::text("build.javacOptions", "Additional command line parameters").hint(
+                        "Passed to javac for a project without Maven or Gradle, e.g. -Xlint:unchecked -parameters.",
+                    ),
                 ],
             )),
         PageSpec::new("build.kotlinCompiler", groups::BUILD, "Compiler › Kotlin Compiler")

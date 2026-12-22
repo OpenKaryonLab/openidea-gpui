@@ -24,9 +24,9 @@ The first word of a prompt picks what the agent does:
 - The continuation prompt a resumed task sends (it opens with "The previous turn was interrupted") is answered
   "Picked up where I left off.".
 
-Every session offers slash commands (`/review`, `/explain <topic>`) and three settings (model,
-mode, effort). It can fork a session, roll back turns, and take messages into a running turn (an
-`echo` one is answered there). Every message it receives goes to the file named by its first argument (or FAKE_ACP_LOG) when given.
+Every session offers slash commands (`/review`, `/explain <topic>`) and four settings (model,
+mode, effort and the ultracode switch). It can fork a session, roll back turns, and take messages into a running turn (an
+`echo` one is answered there; a `wait` one waits for the next tick of `slow`). Every message it receives goes to the file named by its first argument (or FAKE_ACP_LOG) when given.
 """
 import glob
 import json
@@ -40,7 +40,8 @@ LOG = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FAKE_ACP_LOG")
 NAME = os.environ.get("FAKE_ACP_NAME", "fake-acp")
 next_id = 1000
 cancelled = set()
-config = {"model": "fast", "mode": "default", "effort": "medium"}
+waiting = []  # steered messages not taken yet
+config = {"model": "fast", "mode": "default", "effort": "medium", "ultracode": False}
 COMMANDS = [
     {"name": "review", "description": "Review the current changes"},
     {"name": "explain", "description": "Explain a topic", "input": {"hint": "topic"}},
@@ -109,6 +110,8 @@ def config_options():
         select_option("model", "Model", "model", [("fast", "Fast Model"), ("smart", "Smart Model")]),
         select_option("mode", "Mode", "mode", [("default", "Default"), ("plan", "Plan")]),
         select_option("effort", "Effort", "thought_level", [("low", "Low"), ("medium", "Medium"), ("high", "High")]),
+        {"id": "ultracode", "name": "Ultracode", "category": "model_config", "type": "boolean",
+         "currentValue": config["ultracode"], "description": "Run a dynamic workflow on every task, at any effort level"},
     ]
 
 
@@ -127,7 +130,7 @@ def answer(message):
                 "loadSession": True,
                 "promptCapabilities": {"image": True, "embeddedContext": True},
                 "sessionCapabilities": {"fork": {}, "list": {}},
-                "_meta": {"openidea": {"rollback": True, "steer": True, "backgroundTasks": True, "contextUsage": True}},
+                "_meta": {"openidea": {"rollback": True, "steer": True, "steerWaits": True, "backgroundTasks": True, "contextUsage": True}},
             },
             "agentInfo": {"name": NAME, "version": "1.2.3"},
             "authMethods": [],
@@ -157,8 +160,13 @@ def answer(message):
     elif method == "_openidea/steer":
         params = message["params"]
         texts = [b.get("text", "") for b in params.get("prompt") or [] if b.get("type") == "text"]
-        reply_to(params["sessionId"], texts[-1].strip() if texts else "")
-        result = {}
+        text = texts[-1].strip() if texts else ""
+        if text.startswith("wait "):
+            waiting.append(params["id"])
+            result = {"waits": True}
+        else:
+            reply_to(params["sessionId"], text)
+            result = {}
     elif method == "_openidea/context_usage":
         result = {
             "categories": [
@@ -261,7 +269,7 @@ def edit(session, cwd, rest):
     full = path if os.path.isabs(path) else os.path.join(cwd, path)
     # As written, without the platform's line endings: the diff and the file say the same.
     old = open(full, newline="").read() if os.path.exists(full) else None
-    new = text + "\n"
+    new = text.replace("\\n", "\n") + "\n"
     update(session, {"sessionUpdate": "tool_call", "toolCallId": "e1", "title": f"Edit {path}", "kind": "edit",
                      "status": "in_progress", "locations": [{"path": full}]})
     os.makedirs(os.path.dirname(full) or ".", exist_ok=True)
@@ -284,6 +292,8 @@ def slow(session, rest, pause_at=4):
                 answer(message)
             if session in cancelled:
                 return "cancelled"
+        while n >= pause_at and waiting:
+            send({"jsonrpc": "2.0", "method": "_openidea/steer_taken", "params": {"sessionId": session, "id": waiting.pop(0)}})
         message = reader.poll(0.1)
         while message is not None:
             answer(message)
@@ -397,7 +407,8 @@ def prompt(message):
     session = message["params"]["sessionId"]
     blocks = message["params"].get("prompt") or []
     # The user's message is the last text block; context the client adds (a `!` command's output) comes before it.
-    texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+    context = lambda b: (b.get("_meta") or {}).get("openidea", {}).get("editorContext")
+    texts = [b.get("text", "") for b in blocks if b.get("type") == "text" and not context(b)]
     text = texts[-1].strip() if texts else ""
     files = [b.get("resource", {}).get("uri") or b.get("uri") for b in blocks if b.get("type") in ("resource", "resource_link")]
     word, _, rest = text.partition(" ")
@@ -419,7 +430,7 @@ def prompt(message):
             {"content": "Read the code", "status": "completed", "priority": "medium"},
             {"content": "Write the fix", "status": "in_progress", "priority": "medium"},
             {"content": "Run the tests", "status": "pending", "priority": "medium"},
-        ]})
+        ], **({"explanation": rest} if rest else {})})
         say(session, "Planned.")
     elif word == "slow":
         stop = slow(session, rest)
@@ -433,8 +444,24 @@ def prompt(message):
         reply_to(session, text)
     elif word == "form":
         form(session)
+    elif word == "notice":
+        update(session, {"sessionUpdate": "notice", "title": "Memory injected", "description": rest,
+                         "severity": "warning"})
+    elif word == "compact":
+        meta = {"openidea": {"compaction": {"preTokens": 120000, "postTokens": 32000}}}
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "k1", "title": "Compact conversation",
+                         "kind": "other", "status": "in_progress", "_meta": {"openidea": {"compaction": {}}}})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "k1", "status": "completed", "_meta": meta})
+        update(session, {"sessionUpdate": "tool_call", "toolCallId": "k2", "title": "Compact conversation",
+                         "kind": "other", "status": "in_progress", "_meta": {"openidea": {"compaction": {}}}})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "k2", "status": "failed",
+                         "content": [{"type": "content", "content": {"type": "text", "text": "No quota"}}],
+                         "_meta": {"openidea": {"compaction": {}}}})
+        say(session, "Compacted.")
     elif word == "background":
         background["bg1"] = {"task_id": "bg1", "task_type": "local_bash", "description": "npm run watch"}
+        if rest == "two":
+            background["bg2"] = {"task_id": "bg2", "task_type": "local_bash", "description": "npm run lint"}
         update(session, {"sessionUpdate": "openidea_background_tasks", "tasks": list(background.values())})
         say(session, "Started a watcher.")
     elif word == "retry":

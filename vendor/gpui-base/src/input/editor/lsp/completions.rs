@@ -2,9 +2,8 @@ use crate::input::EditorMode;
 use anyhow::Result;
 use gpui::{App, Context, EntityInputHandler, Pixels, Task, Window, px};
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionResponse, InlineCompletionContext,
-    InlineCompletionItem, InlineCompletionResponse, InlineCompletionTriggerKind,
-    request::Completion,
+    CompletionContext, CompletionItem, CompletionResponse, InlineCompletionContext, InlineCompletionItem,
+    InlineCompletionResponse, InlineCompletionTriggerKind, request::Completion,
 };
 use ropey::Rope;
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
@@ -26,12 +25,7 @@ pub type CompletionHighlighter = dyn Fn(&str, &CompletionItem) -> Vec<Range<usiz
 /// one, otherwise the query. It is shortened so the range never splits a
 /// character. An empty length paints nothing.
 pub fn highlight_prefix(query: &str, item: &CompletionItem) -> Vec<Range<usize>> {
-    let matched_len = item
-        .filter_text
-        .as_ref()
-        .map(|text| text.len())
-        .unwrap_or(query.len())
-        .min(item.label.len());
+    let matched_len = item.filter_text.as_ref().map(|text| text.len()).unwrap_or(query.len()).min(item.label.len());
     let end = item.label.floor_char_boundary(matched_len);
     if end == 0 { Vec::new() } else { vec![0..end] }
 }
@@ -81,9 +75,8 @@ pub fn highlight_characters(query: &str, item: &CompletionItem) -> Vec<Range<usi
     let mut rest = item.label.as_str();
     let mut base = 0usize;
     for query_char in query.chars() {
-        let Some((index, matched)) = rest
-            .char_indices()
-            .find(|(_, label_char)| chars_eq_ignore_case(query_char, *label_char))
+        let Some((index, matched)) =
+            rest.char_indices().find(|(_, label_char)| chars_eq_ignore_case(query_char, *label_char))
         else {
             return Vec::new();
         };
@@ -105,9 +98,7 @@ pub fn highlight_characters(query: &str, item: &CompletionItem) -> Vec<Range<usi
 }
 
 fn chars_eq_ignore_case(left: char, right: char) -> bool {
-    left == right
-        || left.eq_ignore_ascii_case(&right)
-        || left.to_lowercase().eq(right.to_lowercase())
+    left == right || left.eq_ignore_ascii_case(&right) || left.to_lowercase().eq(right.to_lowercase())
 }
 
 /// Display options for the LSP completion popover.
@@ -160,12 +151,7 @@ impl Default for CodeActionMenuOptions {
 
 impl Default for CompletionMenuOptions {
     fn default() -> Self {
-        Self {
-            max_width: px(320.),
-            row_height: px(26.),
-            kind_icon: None,
-            match_color: None,
-        }
+        Self { max_width: px(320.), row_height: px(26.), kind_icon: None, match_color: None }
     }
 }
 
@@ -221,11 +207,7 @@ pub trait CompletionProvider {
     }
 
     /// OpenIDEA: the selection moved to `item`; the answer replaces it (documentation, late edits).
-    fn resolve_item(
-        &self,
-        item: &lsp_types::CompletionItem,
-        _: &mut App,
-    ) -> Task<Result<lsp_types::CompletionItem>> {
+    fn resolve_item(&self, item: &lsp_types::CompletionItem, _: &mut App) -> Task<Result<lsp_types::CompletionItem>> {
         Task::ready(Ok(item.clone()))
     }
 
@@ -253,10 +235,7 @@ pub(crate) struct InlineCompletion {
 
 impl Default for InlineCompletion {
     fn default() -> Self {
-        Self {
-            item: None,
-            task: Task::ready(Ok(InlineCompletionResponse::Array(vec![]))),
-        }
+        Self { item: None, task: Task::ready(Ok(InlineCompletionResponse::Array(vec![]))) }
     }
 }
 
@@ -317,9 +296,7 @@ impl InputBaseState<EditorMode> {
                 && start <= latched + completion.query.len()
                 && self.text.is_char_boundary(latched)
                 && self.text.is_char_boundary(start)
-                && completion
-                    .query
-                    .starts_with(self.text.slice(latched..start).to_string().as_str())
+                && completion.query.starts_with(self.text.slice(latched..start).to_string().as_str())
         });
         let start_offset = latched.unwrap_or(start);
         if new_offset < start_offset {
@@ -327,12 +304,7 @@ impl InputBaseState<EditorMode> {
         }
 
         let query = self
-            .text_for_range(
-                self.range_to_utf16(&(start_offset..new_offset)),
-                &mut None,
-                window,
-                cx,
-            )
+            .text_for_range(self.range_to_utf16(&(start_offset..new_offset)), &mut None, window, cx)
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         self.request_completions(
@@ -399,10 +371,7 @@ impl InputBaseState<EditorMode> {
             provider,
             start_offset,
             query,
-            CompletionContext {
-                trigger_kind: lsp_types::CompletionTriggerKind::INVOKED,
-                trigger_character: None,
-            },
+            CompletionContext { trigger_kind: lsp_types::CompletionTriggerKind::INVOKED, trigger_character: None },
             window,
             cx,
         );
@@ -422,19 +391,11 @@ impl InputBaseState<EditorMode> {
         let revision = self.document_revision;
         self.extras.context_menu_task = Task::ready(Ok(()));
         self.extras.context_menu_content.code_action.open = false;
-        self.extras
-            .context_menu_content
-            .completion
-            .trigger_start_offset = Some(start_offset);
+        self.extras.context_menu_content.completion.trigger_start_offset = Some(start_offset);
         self.extras.context_menu_content.completion.session = true;
-        self.extras
-            .context_menu_content
-            .completion
-            .query
-            .clone_from(&query);
+        self.extras.context_menu_content.completion.query.clone_from(&query);
 
-        let provider_responses =
-            provider.completions(&self.text, new_offset, completion_context, window, cx);
+        let provider_responses = provider.completions(&self.text, new_offset, completion_context, window, cx);
         self.extras.context_menu_task = cx.spawn_in(window, async move |editor, cx| {
             let mut completions: Vec<CompletionItem> = vec![];
             if let Some(provider_responses) = provider_responses.await.ok() {
@@ -480,8 +441,7 @@ impl InputBaseState<EditorMode> {
     }
 
     pub fn is_context_menu_open(&self, _cx: &gpui::App) -> bool {
-        self.extras.context_menu_content.completion.open
-            || self.extras.context_menu_content.code_action.open
+        self.extras.context_menu_content.completion.open || self.extras.context_menu_content.code_action.open
     }
 
     pub(crate) fn handle_action_for_context_menu(
@@ -490,8 +450,7 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let closes_overlay =
-            crate::input::Enter::is_primary(&*action) || action.partial_eq(&crate::input::Escape);
+        let closes_overlay = crate::input::Enter::is_primary(&*action) || action.partial_eq(&crate::input::Escape);
         let kind = if self.extras.context_menu_content.completion.open {
             Some(super::InputOverlayKind::Completion)
         } else if self.extras.context_menu_content.code_action.open {
@@ -510,11 +469,7 @@ impl InputBaseState<EditorMode> {
     }
 
     /// Schedule an inline completion request after debouncing.
-    pub(crate) fn schedule_inline_completion(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn schedule_inline_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Clear any existing inline completion on text change
         self.clear_inline_completion(cx);
 
@@ -595,11 +550,7 @@ impl InputBaseState<EditorMode> {
 
     /// Accept the inline completion, inserting it at the cursor position.
     /// Returns true if a completion was accepted, false if there was none.
-    pub(crate) fn accept_inline_completion(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(crate) fn accept_inline_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(completion_item) = self.extras.inline_completion.item.take() else {
             return false;
         };
@@ -617,21 +568,14 @@ mod tests {
     use super::*;
 
     fn item(label: &str, filter_text: Option<&str>) -> CompletionItem {
-        CompletionItem {
-            label: label.to_string(),
-            filter_text: filter_text.map(str::to_string),
-            ..Default::default()
-        }
+        CompletionItem { label: label.to_string(), filter_text: filter_text.map(str::to_string), ..Default::default() }
     }
 
     #[test]
     fn prefix_uses_the_query_length_unless_filter_text_is_set() {
         assert_eq!(highlight_prefix("fl", &item("flag", None)), vec![0..2]);
         assert_eq!(highlight_prefix("fl", &item("flag", Some("f"))), vec![0..1]);
-        assert_eq!(
-            highlight_prefix("flagpole", &item("flag", None)),
-            vec![0..4]
-        );
+        assert_eq!(highlight_prefix("flagpole", &item("flag", None)), vec![0..4]);
         assert!(highlight_prefix("", &item("flag", None)).is_empty());
     }
 
@@ -644,22 +588,10 @@ mod tests {
     #[test]
     fn contains_highlights_the_first_contiguous_match() {
         // "dialog" itself ends in "log", so that hit comes before the suffix.
-        assert_eq!(
-            highlight_contains("log", &item("dialog_log", None)),
-            vec![3..6]
-        );
-        assert_eq!(
-            highlight_contains("LOG", &item("dialog_log", None)),
-            vec![3..6]
-        );
-        assert_eq!(
-            highlight_contains("log", &item("catalog", None)),
-            vec![4..7]
-        );
-        assert_eq!(
-            highlight_contains("好世", &item("你好世界", None)),
-            vec![3..9]
-        );
+        assert_eq!(highlight_contains("log", &item("dialog_log", None)), vec![3..6]);
+        assert_eq!(highlight_contains("LOG", &item("dialog_log", None)), vec![3..6]);
+        assert_eq!(highlight_contains("log", &item("catalog", None)), vec![4..7]);
+        assert_eq!(highlight_contains("好世", &item("你好世界", None)), vec![3..9]);
         assert!(highlight_contains("log", &item("flag", None)).is_empty());
         assert!(highlight_contains("", &item("flag", None)).is_empty());
     }
@@ -667,14 +599,8 @@ mod tests {
     #[test]
     fn characters_highlight_gaps_and_merge_adjacent_hits() {
         assert_eq!(highlight_characters("fl", &item("flag", None)), vec![0..2]);
-        assert_eq!(
-            highlight_characters("fl", &item("file_loader", None)),
-            vec![0..1, 2..3]
-        );
-        assert_eq!(
-            highlight_characters("你世", &item("你好世界", None)),
-            vec![0..3, 6..9]
-        );
+        assert_eq!(highlight_characters("fl", &item("file_loader", None)), vec![0..1, 2..3]);
+        assert_eq!(highlight_characters("你世", &item("你好世界", None)), vec![0..3, 6..9]);
         assert!(highlight_characters("fx", &item("flag", None)).is_empty());
         assert!(highlight_characters("", &item("flag", None)).is_empty());
     }

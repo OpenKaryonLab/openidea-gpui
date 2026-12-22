@@ -4,6 +4,7 @@ mod common;
 
 use gpui_kit::component::input::Position;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use ide_core::event::ServerStatus;
 use ide_gpui::editor::DocView;
 use std::time::{Duration, Instant};
 
@@ -101,8 +102,13 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
         t.contains("fn area(&self) -> f64 {") && t.contains("fn name(&self) -> String {")
     });
 
-    // rust-analyzer answers before it has indexed the standard library, when it does not know that `f64` is `Copy`:
-    // its getter returns `&f64` then. Undo and ask again, as a user would.
+    // Until the standard library is loaded rust-analyzer cannot tell that f64 is Copy, and its getter returns `&f64`.
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let project = backend.host.project(&backend.window).unwrap();
+    rig.until("the loaded project", |_| {
+        project.lsp.servers().iter().any(|s| s.name == "rust-analyzer" && s.status == ServerStatus::Ready)
+    });
+    // It can still answer before the index is complete. Undo and ask again then, as a user would.
     let asked = Instant::now();
     loop {
         let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");

@@ -21,6 +21,9 @@ const ARCHIVE: usize = 4;
 const UNARCHIVE: usize = 5;
 const DELETE: usize = 6;
 const IN_EDITOR: usize = 7;
+const AUTOMATION: usize = 8;
+const TOGGLE_SCHEDULE: usize = 9;
+const COPY_SESSION: usize = 10;
 
 impl AgentPanel {
     /// Whether `task` has a reply the user hasn't seen, or was marked so.
@@ -110,14 +113,12 @@ impl AgentPanel {
         let (panel, id) = (cx.entity(), task.to_owned());
         let prompt = Prompt {
             title: "Rename Agent Task".into(),
-            body: "Name".into(),
+            body: "Name. Empty: the automatic title.".into(),
             input: Some(title),
             choices: vec![
                 Choice::new("Rename", move |value, _, cx| {
                     let title = value.unwrap_or_default().trim().to_owned();
-                    if title.is_empty() {
-                        return;
-                    }
+                    // Without a name the task goes back to its automatic title.
                     panel.update(cx, |this, cx| {
                         let call = this
                             .backend
@@ -242,14 +243,19 @@ impl AgentPanel {
         } else {
             crate::locale::message("Delete \u{201c}{name}\u{201d}? Files it changed are kept.", "name", &t.title)
         };
+        let provider = self.providers.iter().find(|p| p.id == t.provider).and_then(|p| p.base.as_deref());
+        let records = matches!(provider.unwrap_or(&t.provider), "claude" | "codex" | "copilot");
+        let delete_session = std::rc::Rc::new(std::cell::Cell::new(false));
         let run = |remove_worktree: bool| {
+            let delete_session = delete_session.clone();
             let (panel, id) = (cx.entity(), t.id.clone());
             let listed = files.clone().filter(|_| remove_worktree);
             move |_: Option<String>, _: &mut Window, cx: &mut App| {
+                let delete_session = delete_session.get();
                 panel.update(cx, |this, cx| {
-                    let call = this
-                        .backend
-                        .call(cx, move |host, w| async move { ops::agent::agent_delete(&host, &w, id, listed).await });
+                    let call = this.backend.call(cx, move |host, w| async move {
+                        ops::agent::agent_delete(&host, &w, id, listed, delete_session).await
+                    });
                     this.after(call, |_, _, _| {}, cx);
                 })
             }
@@ -261,7 +267,34 @@ impl AgentPanel {
             .collect();
         choices.push(Choice::cancel());
         let prompt = Prompt { title: "Delete Agent Task".into(), body, input: None, choices };
-        self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+        self.overlay.update(cx, |o, cx| {
+            if records {
+                let label = "Also move the agent's own session history to the Trash";
+                o.ask_with_option(prompt, label, delete_session, window, cx)
+            } else {
+                o.ask(prompt, window, cx)
+            }
+        });
+    }
+
+    /// Copies the agent's own id of `task`'s session, which its CLI resumes it by.
+    pub fn copy_session_id(&mut self, task: &str, cx: &mut Context<Self>) {
+        let task = task.to_owned();
+        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_session_id(&host, &w, task) });
+        self.after(
+            call,
+            |this, id, cx| {
+                let text = match id {
+                    Some(id) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        crate::locale::message("Copied {text}", "text", &id)
+                    }
+                    None => crate::locale::text("The agent has not started this session yet").to_string(),
+                };
+                this.overlay.update(cx, |o, cx| o.notify_with(crate::prompt::Level::Info, text, Vec::new(), cx));
+            },
+            cx,
+        );
     }
 
     /// Marks `task` unread, or read when it is.
@@ -293,7 +326,19 @@ impl AgentPanel {
             ARCHIVE => self.archive(task, cx),
             UNARCHIVE => self.unarchive(task, cx),
             DELETE => self.delete(task, window, cx),
+            COPY_SESSION => self.copy_session_id(task, cx),
             IN_EDITOR => cx.emit(AgentPanelEvent::OpenInEditor { task: task.to_owned() }),
+            AUTOMATION | TOGGLE_SCHEDULE => {
+                let Some(id) = self.task(task).and_then(|t| t.automation.as_ref()).map(|a| a.automation_id.clone())
+                else {
+                    return;
+                };
+                match self.automation_active(&id) {
+                    Some(active) if item == TOGGLE_SCHEDULE => self.automation_set_enabled(&id, !active, cx),
+                    Some(_) => self.automation_show(&id, window, cx),
+                    None => {}
+                }
+            }
             _ => {}
         }
         cx.notify();
@@ -302,10 +347,11 @@ impl AgentPanel {
     fn menu_rows(&self, task: &AgentTask) -> Vec<ctxpop::Row> {
         let archived = task.status == AgentStatus::Archived;
         let idle = !matches!(task.status, AgentStatus::Starting | AgentStatus::Running | AgentStatus::NeedsInput);
-        vec![
+        let mut rows = vec![
             ctxpop::Row::item(OPEN, "Open"),
             ctxpop::Row::item(IN_EDITOR, "Open in Editor").when(!archived),
             ctxpop::Row::item(RENAME, "Rename\u{2026}").hint("F2"),
+            ctxpop::Row::item(COPY_SESSION, "Copy Session ID"),
             ctxpop::Row::item(FORK, "Fork").when(!archived),
             ctxpop::Row::item(READ, if self.is_unread(task) { "Mark as Read" } else { "Mark as Unread" }),
             ctxpop::Row::Sep,
@@ -315,7 +361,18 @@ impl AgentPanel {
                 ctxpop::Row::item(ARCHIVE, "Archive").when(idle)
             },
             ctxpop::Row::item(DELETE, "Delete\u{2026}").hint("Delete").when(idle),
-        ]
+        ];
+        // The automation this run belongs to, while it exists.
+        if let Some(active) = task.automation.as_ref().and_then(|a| self.automation_active(&a.automation_id)) {
+            let toggle = if active { "Pause Schedule" } else { "Resume Schedule" };
+            let own = [
+                ctxpop::Row::item(AUTOMATION, "Open Automation"),
+                ctxpop::Row::item(TOGGLE_SCHEDULE, toggle),
+                ctxpop::Row::Sep,
+            ];
+            rows.splice(2..2, own);
+        }
+        rows
     }
 
     fn task_row(&self, task: &AgentTask, cx: &mut Context<Self>) -> AnyElement {
@@ -354,9 +411,25 @@ impl AgentPanel {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(task.title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.fg_strong)
+                            .child(organize::display_title(task).to_owned()),
+                    )
                     .when_some(task.automation.as_ref(), |d, meta| {
                         let marker = format!("agent-task-automation-{}", task.id);
+                        // The snapshot is read on its own: until then nothing is known to be deleted.
+                        let detached = matches!(self.automation_snapshot, Some(Ok(_)))
+                            && self.automation_active(&meta.automation_id).is_none();
+                        let named = organize::display_title(task) != meta.automation_name;
+                        let run = if named {
+                            format!("{} #{}", meta.automation_name, meta.run_number)
+                        } else {
+                            format!("#{}", meta.run_number)
+                        };
                         d.child(
                             div()
                                 .debug_selector(move || marker)
@@ -368,13 +441,11 @@ impl AgentPanel {
                                 .gap_1()
                                 .text_size(metrics::fs_small())
                                 .text_color(p.fg_secondary)
-                                .child(crate::icons::icon("clock", px(12.), cx))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(format!("{} #{}", meta.automation_name, meta.run_number)),
-                                ),
+                                .when(organize::section_of(task) != Group::Automated, |d| {
+                                    d.child(crate::icons::icon("clock", px(12.), cx))
+                                })
+                                .child(div().min_w_0().truncate().child(run))
+                                .when(detached, |d| d.child(div().flex_none().child(crate::locale::text("Detached")))),
                         )
                     })
                     .when(unread, |d| {
@@ -442,7 +513,8 @@ impl AgentPanel {
                                 cx.notify();
                             }))
                     })
-                    .child(format!("{} \u{b7} {}", group.label(), members.len()))
+                    .when(*group == Group::Automated, |d| d.child(crate::icons::icon("clock", px(12.), cx)))
+                    .child(format!("{} \u{b7} {}", crate::locale::text(group.label()), members.len()))
                     .when(*group == Group::Interrupted, |d| {
                         d.child(div().flex_1()).child(
                             Button::new("agent-resume-all")

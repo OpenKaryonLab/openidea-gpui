@@ -384,6 +384,33 @@ mod tests {
         (path, listener)
     }
 
+    /// The socket file of a process that is gone. It never listened: a child another test forks holds a copy of a
+    /// closed listener until its exec, and a connection made meanwhile is accepted instead of refused.
+    fn bind_without_listening(dir: &Path) -> PathBuf {
+        let path = dir.join(".java_pid1");
+        // SAFETY: a plain socket call; the descriptor is owned right away.
+        let socket = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        // SAFETY: `sockaddr_un` is plain data; the path fits with its NUL, which is checked.
+        let bound = unsafe {
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let bytes = path.as_os_str().as_bytes();
+            assert!(bytes.len() < addr.sun_path.len(), "{}", path.display());
+            for (to, from) in addr.sun_path.iter_mut().zip(bytes) {
+                *to = *from as libc::c_char;
+            }
+            let len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            libc::bind(socket.as_raw_fd(), (&raw const addr).cast(), len)
+        };
+        assert_eq!(bound, 0, "{}", io::Error::last_os_error());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
     /// Accepts one connection, returns the request bytes (5 NUL-terminated strings), sends `reply`.
     fn serve_once(listener: UnixListener, reply: &'static [u8]) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
@@ -458,9 +485,7 @@ mod tests {
     fn stale_socket_maps_to_refused() {
         let _serial = crate::test_serial::hold();
         let dir = tempfile::tempdir().unwrap();
-        let (path, listener) = bind_private(dir.path());
-        drop(listener);
-        assert!(path.exists());
+        let path = bind_without_listening(dir.path());
         let result = jcmd_at(&path, "Thread.print", Duration::from_secs(1));
         assert!(matches!(result, Err(AttachError::Refused)), "{result:?}");
     }

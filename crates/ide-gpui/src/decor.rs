@@ -10,13 +10,14 @@ use crate::outline::{self, Outline};
 use crate::targets::{self, Target};
 use crate::theme;
 use gpui_kit::component::input::{
-    EditorState, GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
+    EditorState, GutterDecoration, GutterDecorationCollection, InlayHint, OverviewRulerDecoration,
     OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle, RopeExt as _, TextDecoration, TextDecorationCollection,
 };
 use gpui_kit::*;
 use ide_core::{DocId, IdeResult, Pos, Severity};
 use ide_host::Host;
+use ide_host::ops::routes::Endpoint;
 use ide_vcs::{HunkKind, LineHunk};
 use std::cell::RefCell;
 use std::future::Future;
@@ -41,6 +42,8 @@ const SELECTION_MATCHES: usize = 500;
 pub enum MarkKind {
     Run(Target),
     Implemented(Vec<(PathBuf, Pos)>),
+    /// A Spring request mapping.
+    Endpoint(Box<Endpoint>),
     /// The method overrides or implements these declarations (the up arrow).
     Overrides(Vec<(PathBuf, Pos)>),
     /// The Python declaration's counterpart in its stub (`.pyi`), or a stub declaration's implementation.
@@ -49,6 +52,10 @@ pub enum MarkKind {
         at: Pos,
         title: String,
     },
+    /// The line calls the method it is in.
+    Recursive,
+    /// A colour of the line, with the declaration of the variable that gives it.
+    Color(Hsla, Option<(PathBuf, Pos)>),
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +75,10 @@ pub struct Marks {
     /// Kotlin Multiplatform `expect` / `actual` pairs: a down arrow to the actuals, an up arrow to the expect.
     paired: RefCell<Vec<Mark>>,
     stubs: RefCell<Vec<Mark>>,
+    /// The Spring request mappings, by the row of their annotation.
+    endpoints: RefCell<Vec<Mark>>,
+    recursive: RefCell<Vec<Mark>>,
+    colors: RefCell<Vec<Mark>>,
     /// Where the stub markers' counterpart was looked for: a change there refreshes them.
     stub_candidates: RefCell<Vec<PathBuf>>,
     /// The answer of `most_per_row`; cleared whenever a list changes.
@@ -80,6 +91,15 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// How many implementations each line's declaration has.
+    pub(crate) fn implemented_rows(&self) -> std::collections::HashMap<u32, usize> {
+        let count = |m: &Mark| match &m.kind {
+            MarkKind::Implemented(places) => Some((m.row, places.len())),
+            _ => None,
+        };
+        self.implemented.borrow().iter().filter_map(count).collect()
+    }
+
     /// Whether no Cargo package owns the Rust file, as the last scan read it.
     pub fn is_loose(&self) -> bool {
         self.loose.get()
@@ -117,13 +137,25 @@ impl Marks {
         Self::in_rows(&self.overrides, &rows, &mut f);
         Self::in_rows(&self.paired, &rows, &mut f);
         Self::in_rows(&self.stubs, &rows, &mut f);
+        Self::in_rows(&self.endpoints, &rows, &mut f);
+        Self::in_rows(&self.recursive, &rows, &mut f);
+        Self::in_rows(&self.colors, &rows, &mut f);
     }
 
     /// The most icons any row holds.
     pub fn most_per_row(&self) -> usize {
         self.most.get().unwrap_or_else(|| {
             let mut rows = std::collections::BTreeMap::<usize, usize>::new();
-            for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+            for list in [
+                &self.run,
+                &self.implemented,
+                &self.overrides,
+                &self.paired,
+                &self.stubs,
+                &self.endpoints,
+                &self.recursive,
+                &self.colors,
+            ] {
                 for m in list.borrow().iter() {
                     *rows.entry(m.row as usize).or_default() += 1;
                 }
@@ -141,9 +173,28 @@ impl Marks {
         found.into_iter().nth(n)
     }
 
+    /// The request mappings and the rows they stand at now.
+    pub fn endpoints(&self) -> Vec<(u32, Endpoint)> {
+        let marks = self.endpoints.borrow();
+        let of = |m: &Mark| match &m.kind {
+            MarkKind::Endpoint(e) => Some((m.row, (**e).clone())),
+            _ => None,
+        };
+        marks.iter().filter_map(of).collect()
+    }
+
     fn shift(&self, e: RowEdit) {
         self.most.take();
-        for list in [&self.run, &self.implemented, &self.overrides, &self.paired, &self.stubs] {
+        for list in [
+            &self.run,
+            &self.implemented,
+            &self.overrides,
+            &self.paired,
+            &self.stubs,
+            &self.endpoints,
+            &self.recursive,
+            &self.colors,
+        ] {
             list.borrow_mut().retain_mut(|m| {
                 let (row, kept) = outline::map_row(m.row, e);
                 m.row = row;
@@ -152,6 +203,8 @@ impl Marks {
         }
     }
 }
+
+pub type FoldTints = std::rc::Rc<RefCell<std::collections::HashMap<usize, Hsla>>>;
 
 pub struct Decor {
     /// Counts the edits of the text; an answer for an older count is dropped.
@@ -169,11 +222,22 @@ pub struct Decor {
     pub lane: crate::lane::Lane,
     pub hunks: Vec<LineHunk>,
     pub popup: Option<usize>,
+    /// The words of the shown change that replaced others, marked while its popup is open.
+    popup_words: RangeDecorationCollection,
     /// The outline node whose siblings the crumb chooser lists.
     pub crumb_popup: Option<usize>,
     /// The Run / Debug menu of a play icon: its row and target.
     pub run_menu: Option<(u32, Target)>,
+    /// The colours of a style sheet painted behind their text, and the text colour that reads on each.
+    swatches: RangeDecorationCollection,
+    swatch_text: TextDecorationCollection,
     occurrences: RangeDecorationCollection,
+    /// Whether each of `occurrences` is a write.
+    writes: Vec<bool>,
+    /// The colour of the chip of a folded block that hides an occurrence, by the block's first line.
+    pub fold_tints: FoldTints,
+    /// The occurrences of the selected text on the overview lane.
+    selected: OverviewRulerDecorationCollection,
     brackets: RangeDecorationCollection,
     bold: TextDecorationCollection,
     /// Rainbow bracket colours and method separators (`rainbow.rs`).
@@ -192,7 +256,7 @@ pub struct Decor {
     pub outline: Outline,
     pub indent: (u8, bool),
     pub sticky_rows: usize,
-    tasks: [Option<Task<()>>; 8],
+    tasks: [Option<Task<()>>; 12],
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +269,10 @@ enum Slot {
     Overrides,
     Paired,
     Stubs,
+    Endpoints,
+    Recursive,
+    Colors,
+    ServerColors,
 }
 
 impl Decor {
@@ -227,9 +295,15 @@ impl Decor {
             stripe: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             hunks: Vec::new(),
             popup: None,
+            popup_words: state.create_range_decorations_collection(Vec::new(), cx),
             crumb_popup: None,
             run_menu: None,
+            swatches: state.create_range_decorations_collection(Vec::new(), cx),
+            swatch_text: state.create_decorations_collection(Vec::new(), cx),
+            writes: Vec::new(),
+            fold_tints: FoldTints::default(),
             occurrences: state.create_range_decorations_collection(Vec::new(), cx),
+            selected: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             brackets: state.create_range_decorations_collection(Vec::new(), cx),
             bold: state.create_decorations_collection(Vec::new(), cx),
             rainbow: state.create_decorations_collection(Vec::new(), cx),
@@ -260,12 +334,24 @@ impl Decor {
         self.brackets.get_ranges(cx)
     }
 
+    pub fn popup_word_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.popup_words.get_ranges(cx)
+    }
+
+    pub fn swatch_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.swatches.get_ranges(cx)
+    }
+
     pub fn occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.occurrences.get_ranges(cx)
     }
 
     pub fn typo_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.typos.get_ranges(cx)
+    }
+
+    pub fn selected_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.selected.get_ranges(cx)
     }
 
     pub fn stripe_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -353,6 +439,8 @@ pub fn open(view: &mut DocView, cx: &mut Context<DocView>) {
     outline_later(view, Duration::ZERO, cx);
     paired_later(view, cx);
     stubs_later(view, Duration::ZERO, cx);
+    endpoints_later(view, Duration::ZERO, cx);
+    colors_later(view, Duration::ZERO, cx);
     run_targets(view, Duration::ZERO, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::cppcode::open(view, cx);
@@ -370,6 +458,9 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
             if touched {
                 stubs_later(view, STUBS_AFTER_EDIT, cx);
             }
+            if created.iter().chain(modified).chain(removed).any(|p| ide_host::ops::routes::is_route_source(&p.0)) {
+                endpoints_later(view, STUBS_AFTER_EDIT, cx);
+            }
         }
         BackendEvent::Saved { doc, result: Ok(()) } if *doc == view.doc => changes(view, CHANGES_AFTER_VCS, cx),
         BackendEvent::Ide(IdeEvent::LanguageServer { status: ide_core::event::ServerStatus::Ready, .. }) => {
@@ -384,10 +475,15 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
         BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::CodeLens, .. }) => {
             crate::lens::recount(view, cx)
         }
-        BackendEvent::Ide(IdeEvent::LanguageServer { .. }) => crate::cppcode::server_changed(view, cx),
+        BackendEvent::Ide(IdeEvent::LanguageServer { .. }) => {
+            crate::cppcode::server_changed(view, cx);
+            server_colors_later(view, RUN_AFTER_EDIT, cx);
+        }
         BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
             // The margin follows the project's effective Code Style in `DocView::on_backend`.
             crate::lens::reconfigured(view, cx);
+            endpoints_later(view, Duration::ZERO, cx);
+            colors_later(view, Duration::ZERO, cx);
             cx.notify();
         }
         _ => {}
@@ -404,11 +500,12 @@ pub fn shifted(view: &mut DocView, edit: RowEdit) {
 /// The edits of one event are applied; recomputations start their debounce again.
 pub fn edited(view: &mut DocView, cx: &mut Context<DocView>) {
     view.decor.rev += 1;
-    view.decor.popup = None;
+    show_popup(view, None, cx);
     view.decor.run_menu = None;
     changes(view, CHANGES_AFTER_EDIT, cx);
     outline_later(view, OUTLINE_AFTER_EDIT, cx);
     paired_later(view, cx);
+    colors_later(view, RUN_AFTER_EDIT, cx);
     run_targets(view, RUN_AFTER_EDIT, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::cppcode::edited(view, cx);
@@ -444,7 +541,7 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
             v.decor.marks.loose.set(loose);
             *v.decor.marks.found.borrow_mut() = found;
             let run = v.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade());
-            show_targets(&v.decor.marks, &v.path, run.as_ref().map(|r| r.read(cx)));
+            show_targets(&v.decor.marks, &v.path, &rel_of(v), run.as_ref().map(|r| r.read(cx)));
             if let Some(run) = run {
                 set_states(v, run.read(cx), cx);
             }
@@ -455,11 +552,12 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
 }
 
 /// The play icons of the scanned targets: a C / C++ test needs the CMake target that runs it; a `main` no target
-/// builds runs its file alone.
-fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::Run>) {
+/// builds runs its file alone. A Gleam file runs only in its `gleam.toml` project.
+fn show_targets(marks: &Marks, path: &std::path::Path, rel: &str, run: Option<&crate::run::Run>) {
     let configs = run.map(|r| r.configs()).unwrap_or_default();
     let native = targets::is_native(path);
     let test = !native || targets::native_owner(targets::Kind::Test, path, configs).is_some();
+    let gleam = !targets::is_gleam(path) || targets::gleam_config(rel, configs).is_some();
     marks.most.take();
     *marks.run.borrow_mut() = marks
         .found
@@ -467,6 +565,7 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
         .iter()
         .filter(|t| t.kind != targets::Kind::Test || test)
         .filter(|t| !targets::kotlin_main_runs_nothing(t, path))
+        .filter(|_| gleam)
         .map(|t| Mark { row: t.row, kind: MarkKind::Run(t.clone()) })
         .collect();
 }
@@ -474,11 +573,14 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
 /// The configuration a play icon runs; `None` when nothing runs it (a C / C++ test outside the CMake targets).
 pub fn target_config(view: &DocView, row: u32, target: &Target, cx: &App) -> Option<ide_run::RunConfig> {
     let rel = view.rel_path().to_string_lossy().into_owned();
-    if !targets::is_native(&view.path) {
+    if !targets::is_native(&view.path) && !targets::is_gleam(&view.path) {
         let buffer = (rel.ends_with(".py") || rel.ends_with(".kt")).then(|| view.state.read(cx).text().to_string());
         return targets::config_in(target, &view.path, &rel, buffer.as_deref());
     }
     let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade())?;
+    if targets::is_gleam(&view.path) {
+        return targets::gleam_config(&rel, run.read(cx).configs());
+    }
     let text = view.state.read(cx).text();
     let row = row as usize;
     let line = text.slice(text.line_start_offset(row)..text.line_end_offset(row)).to_string();
@@ -511,7 +613,7 @@ fn set_states(view: &DocView, run: &crate::run::Run, cx: &App) {
                 };
                 Some((m.row, state?))
             }
-            MarkKind::Run(t) if t.kind == targets::Kind::Script => {
+            MarkKind::Run(t) if matches!(t.kind, targets::Kind::Script | targets::Kind::Make) => {
                 let config = targets::config(t, &view.path, &view.rel_path().to_string_lossy())?;
                 Some((m.row, run.config_state(&config.id)?))
             }
@@ -531,8 +633,8 @@ pub fn adopt_runs(view: &mut DocView, run: &Entity<crate::run::Run>, cx: &mut Co
 /// Re-reads the last test result of every play icon of `view` (a run ended).
 pub fn refresh_states(view: &mut DocView, run: &Entity<crate::run::Run>, cx: &mut Context<DocView>) {
     *view.decor.marks.runs.borrow_mut() = Some(run.downgrade());
-    if targets::is_native(&view.path) {
-        show_targets(&view.decor.marks, &view.path, Some(run.read(cx)));
+    if targets::is_native(&view.path) || targets::is_gleam(&view.path) {
+        show_targets(&view.decor.marks, &view.path, &rel_of(view), Some(run.read(cx)));
     }
     set_states(view, run.read(cx), cx);
     view.state.update(cx, |_, cx| cx.notify());
@@ -563,6 +665,7 @@ fn outline_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>)
             v.decor.indent = outline::detect_indent(&head);
             implemented_later(v, cx);
             overrides_later(v, cx);
+            recursive_later(v, cx);
             stubs_later(v, Duration::ZERO, cx);
             cx.notify();
         },
@@ -659,6 +762,7 @@ fn implemented_later(view: &mut DocView, cx: &mut Context<DocView>) {
             marks.sort_by_key(|m| m.row);
             v.decor.marks.most.take();
             *v.decor.marks.implemented.borrow_mut() = marks;
+            crate::lens::inherited(v, cx);
             v.state.update(cx, |_, cx| cx.notify());
         },
     );
@@ -751,6 +855,7 @@ fn overrides_later(view: &mut DocView, cx: &mut Context<DocView>) {
                 let Ok(supers) = ide_host::ops::lsp::lsp_type_hierarchy(
                     &host,
                     &w,
+                    ide_core::RequestId::next(),
                     doc,
                     at,
                     ide_lsp::types::HierarchyDirection::Incoming,
@@ -763,7 +868,7 @@ fn overrides_later(view: &mut DocView, cx: &mut Context<DocView>) {
                 for (row, name) in methods {
                     let places: Vec<(PathBuf, Pos)> = supers
                         .iter()
-                        .filter_map(|s| crate::hints::method_in(s, &name))
+                        .filter_map(|s| crate::hints::method_in(&host, s, &name))
                         .map(|(_, p, pos)| (p, pos))
                         .collect();
                     if !places.is_empty() {
@@ -782,6 +887,55 @@ fn overrides_later(view: &mut DocView, cx: &mut Context<DocView>) {
         },
     );
     view.decor.put(Slot::Overrides, task);
+}
+
+/// The calls of a Java file that reach the method they are in, one icon a line.
+fn recursive_later(view: &mut DocView, cx: &mut Context<DocView>) {
+    if view.path.extension().is_none_or(|e| e != "java") {
+        return;
+    }
+    let task = fetch(
+        cx,
+        IMPLEMENTED_AFTER,
+        true,
+        |v, cx| (v.path.clone(), v.state.read(cx).text().to_string()),
+        |host, w, doc, (path, text)| async move {
+            let syntax = host.syntax();
+            let mut calls = ide_host::ops::blocking(move || {
+                Ok(syntax.java_recursive_calls(&ide_core::LanguageId::new("java"), &text))
+            })
+            .await?;
+            calls.truncate(100);
+            if calls.is_empty() {
+                return Ok(Vec::new());
+            }
+            let asked = calls.iter().map(|c| c.call).chain(calls.iter().filter_map(|c| c.qualifier.map(|q| q.0)));
+            let kind = ide_lsp::types::GotoKind::Definition;
+            let found =
+                ide_host::ops::lsp::lsp_gotos(&host, &w, ide_core::RequestId::next(), doc, kind, asked.collect())
+                    .await?;
+            let reaches = |answer: Option<&Vec<ide_core::Location>>, at: Pos| {
+                answer.is_some_and(|l| l.iter().any(|l| l.range.start == at && *l.path == *path))
+            };
+            let mut qualifiers = found.iter().skip(calls.len());
+            let mut rows: Vec<u32> = Vec::new();
+            for (call, answer) in calls.iter().zip(&found) {
+                let class = call.qualifier.is_none_or(|(_, class)| reaches(qualifiers.next(), class));
+                if class && reaches(Some(answer), call.method) {
+                    rows.push(call.call.line);
+                }
+            }
+            rows.dedup();
+            Ok(rows)
+        },
+        |v, rows, cx| {
+            let marks = rows.unwrap_or_default().into_iter().map(|row| Mark { row, kind: MarkKind::Recursive });
+            *v.decor.marks.recursive.borrow_mut() = marks.collect();
+            v.decor.marks.most.take();
+            v.state.update(cx, |_, cx| cx.notify());
+        },
+    );
+    view.decor.put(Slot::Recursive, task);
 }
 
 /// Python stub markers (web `pythonStubs.ts`): the declarations of a module that its stub declares too, and
@@ -827,6 +981,51 @@ fn stubs_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
     view.decor.put(Slot::Stubs, task);
 }
 
+/// The gutter icon group of `editor.gutterIconsDisabled` for request mappings.
+pub const SPRING_REQUESTS: &str = "springRequests";
+
+/// The request mappings of a Spring source, as the project's endpoint list has them: that list follows the saved
+/// files, so a mapping being typed gets its icon when the file is saved.
+fn endpoints_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    if !view.path.extension().is_some_and(|e| e == "java" || e == "kt") {
+        return;
+    }
+    let editor = view.backend.effective().editor;
+    let on = editor.show_gutter_icons && !editor.gutter_icons_disabled.iter().any(|g| g == SPRING_REQUESTS);
+    if !on || !view.state.read(cx).text().to_string().contains("Mapping") {
+        view.decor.tasks[Slot::Endpoints as usize] = None;
+        if !view.decor.marks.endpoints.borrow().is_empty() {
+            view.decor.marks.most.take();
+            view.decor.marks.endpoints.borrow_mut().clear();
+            view.state.update(cx, |_, cx| cx.notify());
+        }
+        return;
+    }
+    let path = view.path.clone();
+    let task = fetch(
+        cx,
+        delay,
+        true,
+        |_, _| (),
+        |host, w, _, ()| async move { ide_host::ops::routes::routes_list(&host, &w).await },
+        move |v, found, cx| {
+            let Some(mut found) = found else { return };
+            found.retain(|e| e.framework == "Spring");
+            let mut marks: Vec<Mark> = Vec::new();
+            for (row, endpoint) in crate::endpoints::of_file(found, &path) {
+                // One mapping of several methods or paths is one icon.
+                if marks.last().is_none_or(|m| m.row != row) {
+                    marks.push(Mark { row, kind: MarkKind::Endpoint(Box::new(endpoint)) });
+                }
+            }
+            v.decor.marks.most.take();
+            *v.decor.marks.endpoints.borrow_mut() = marks;
+            v.state.update(cx, |_, cx| cx.notify());
+        },
+    );
+    view.decor.put(Slot::Endpoints, task);
+}
+
 impl Decor {
     fn overrides_clear(&mut self) {
         self.marks.most.take();
@@ -842,6 +1041,89 @@ impl Decor {
 }
 
 // --- change bars and their marks on the error stripe ---
+
+/// The colours a language server finds on text that is no colour itself (Tailwind classes): swatches before that text.
+fn server_colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    let language = view.language.clone();
+    let task = fetch(
+        cx,
+        delay,
+        false,
+        |_, _| (),
+        |host, w, doc, ()| async move { ide_host::ops::lsp::lsp_document_colors(&host, &w, doc).await },
+        move |v, served, cx| {
+            let (state, text) = (v.state.clone(), v.state.read(cx).text().clone());
+            let served = served.unwrap_or_default();
+            let own = match served.is_empty() || !crate::colors::supported(&language) {
+                true => Vec::new(),
+                false => crate::colors::find(&text.to_string(), &language, &|_| Some("#000".into())),
+            };
+            let inline = served.iter().filter_map(|c| {
+                let range = lsp::offset_of(&text, c.range.start)..lsp::offset_of(&text, c.range.end);
+                let shown = own.iter().any(|o| o.range.start < range.end && range.start < o.range.end);
+                let color = gpui::Rgba { r: c.red, g: c.green, b: c.blue, a: c.alpha };
+                (!shown).then(|| InlayHint { offset: range.start, label: "\u{25a0}".into(), color: Some(color.into()) })
+            });
+            let inline = inline.collect();
+            v.hints_mut().set_swatches(inline, &state, cx);
+        },
+    );
+    view.decor.put(Slot::ServerColors, task);
+}
+
+/// Finds the colours of a style sheet; `var()` usages resolve through the project's custom properties.
+fn colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    server_colors_later(view, delay, cx);
+    if !crate::colors::supported(&view.language) {
+        return;
+    }
+    let language = view.language.clone();
+    let task = fetch(
+        cx,
+        delay,
+        false,
+        move |v, cx| (v.state.read(cx).text().clone(), language),
+        |host, w, doc, (text, language)| async move {
+            let mut places = std::collections::HashMap::new();
+            for v in ide_host::ops::nav::web_css_variables(&host, &w, doc).await.unwrap_or_default() {
+                let place = (v.location.path.to_path_buf(), v.location.range.start);
+                places.entry(v.name).or_insert((v.value.unwrap_or_default(), place));
+            }
+            let found = crate::colors::find(&text.to_string(), &language, &|name| {
+                places.get(name).map(|(value, _)| value.clone())
+            });
+            let place = |c: &crate::colors::Color| Some(places.get(c.variable.as_ref()?)?.1.clone());
+            Ok(found.into_iter().map(|c| (place(&c), c)).collect::<Vec<_>>())
+        },
+        |v, found, cx| {
+            let Some(found) = found else { return };
+            let text = v.state.read(cx).text().clone();
+            let marks = found.iter().map(|(place, c)| Mark {
+                row: lsp::pos_at(&text, c.range.start).line,
+                kind: MarkKind::Color(c.color, place.clone()),
+            });
+            v.decor.marks.colors.replace(marks.collect());
+            v.decor.marks.most.take();
+            let behind = ide_host::ops::project::settings_get(&v.backend.host, &v.backend.window)
+                .editor
+                .appearance
+                .color_preview_background;
+            let painted = || found.iter().filter(|_| behind).map(|(_, c)| c);
+            let fills = painted().map(|c| {
+                RangeDecoration::new(c.range.clone()).with_style(RangeDecorationStyle::Fill).with_color(c.color)
+            });
+            v.decor.swatches.set(fills.collect(), cx);
+            let texts = painted().filter_map(|c| {
+                let color = Some(crate::colors::text_on(c.color)?);
+                Some(TextDecoration::new(c.range.clone(), gpui::HighlightStyle { color, ..Default::default() }))
+            });
+            v.decor.swatch_text.set(texts.collect(), cx);
+            v.state.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        },
+    );
+    view.decor.put(Slot::Colors, task);
+}
 
 fn changes(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
     let path = view.path.clone();
@@ -943,8 +1225,7 @@ fn apply_hunks(view: &mut DocView, hunks: Vec<LineHunk>, cx: &mut Context<DocVie
         cx,
     );
     view.decor.hunks = hunks;
-    view.decor.popup = view.decor.popup.filter(|i| *i < view.decor.hunks.len());
-    cx.notify();
+    show_popup(view, view.decor.popup.filter(|i| *i < view.decor.hunks.len()), cx);
 }
 
 /// The marks of the diagnostics on the error stripe; typos have none (as the web) but a green wave under the text.
@@ -973,10 +1254,11 @@ pub fn stripe(view: &mut DocView, cx: &mut Context<DocView>) {
     view.decor.typos.set(typos, cx);
 }
 
-/// The ranges the overview lane lets a press go to: problems and changes.
+/// The ranges the overview lane lets a press go to: problems, changes and the occurrences of the selected text.
 pub fn lane_marks(view: &DocView, cx: &App) -> Vec<Range<usize>> {
     let mut marks = view.decor.stripe.get_ranges(cx);
     marks.extend(view.decor.ruler.get_ranges(cx));
+    marks.extend(view.decor.selected.get_ranges(cx));
     marks
 }
 
@@ -1045,6 +1327,47 @@ pub fn brace_at(text: &gpui_kit::component::input::Rope, caret: usize, inert: &d
     })
 }
 
+/// The brace pair at the caret of an editor that is no document: a side of a diff or of a merge.
+pub(crate) struct BraceMarks {
+    marks: RangeDecorationCollection,
+    seen: Option<(Range<usize>, usize, u32)>,
+}
+
+impl BraceMarks {
+    pub fn new(state: &mut EditorState, cx: &mut Context<EditorState>) -> Self {
+        Self { marks: state.create_range_decorations_collection(Vec::new(), cx), seen: None }
+    }
+
+    /// The text changed: the pair is looked for again even when the caret stays.
+    pub fn reset(&mut self) {
+        self.seen = None;
+    }
+
+    pub fn follow(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        let s = state.read(cx);
+        let now = (s.selected_range(), s.text().len(), theme::generation());
+        if self.seen.as_ref() == Some(&now) {
+            return;
+        }
+        let brace =
+            now.0.is_empty().then(|| brace_at(s.text(), s.cursor(), &|at| s.in_string_or_comment(at))).flatten();
+        self.seen = Some(now);
+        let p = *theme::palette(cx);
+        let marks: Vec<_> = match brace {
+            Some(Brace::Pair(a, b)) => vec![(a, p.matched_brace), (b, p.matched_brace)],
+            Some(Brace::Lone(a)) => vec![(a, p.danger.opacity(0.14))],
+            None => Vec::new(),
+        };
+        let mark =
+            |(at, color)| RangeDecoration::new(at..at + 1).with_style(RangeDecorationStyle::Fill).with_color(color);
+        self.marks.set(marks.into_iter().map(mark).collect(), cx);
+    }
+
+    pub fn ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.marks.get_ranges(cx)
+    }
+}
+
 fn brackets(view: &mut DocView, cx: &mut Context<DocView>) {
     let p = *theme::palette(cx);
     let dark = theme::is_dark(cx);
@@ -1085,13 +1408,35 @@ pub fn find_all(text: &str, needle: &str, cap: usize) -> Vec<Range<usize>> {
     text.match_indices(needle).take(cap).map(|(i, m)| i..i + m.len()).collect()
 }
 
+/// The chips of the folds that hide a usage of the element at the caret take its colour; a write wins.
+fn tint_folds(view: &mut DocView, cx: &App) {
+    let state = view.state.read(cx);
+    let folds = state.display_map().folded_ranges();
+    let mut tints = std::collections::HashMap::new();
+    let used = view.decor.occurrences.get_ranges(cx);
+    if !folds.is_empty() && used.len() == view.decor.writes.len() {
+        let p = theme::palette(cx);
+        for (range, write) in used.iter().zip(&view.decor.writes) {
+            let row = state.text().offset_to_position(range.start).line as usize;
+            for fold in folds.iter().filter(|f| f.start_line < row && row < f.end_line) {
+                let tint = tints.entry(fold.start_line).or_insert(p.identifier_read);
+                if *write {
+                    *tint = p.identifier_write;
+                }
+            }
+        }
+    }
+    view.decor.fold_tints.replace(tints);
+}
+
 fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
-    let (selection, text) = {
+    let (selection, text, carets) = {
         let s = view.state.read(cx);
-        (s.selected_range(), s.text().clone())
+        (s.selected_range(), s.text().clone(), s.selections().len())
     };
     let p = *theme::palette(cx);
     let task = if selection.is_empty() {
+        view.decor.selected.set(Vec::new(), cx);
         fetch(
             cx,
             OCCURRENCES_AFTER,
@@ -1103,16 +1448,14 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
             |host, w, doc, pos| async move { ide_host::ops::lsp::lsp_document_highlights(&host, &w, doc, pos).await },
             move |v, found, cx| {
                 let text = v.state.read(cx).text().clone();
+                let found = found.unwrap_or_default();
+                let write = |h: &ide_lsp::types::Highlight| h.kind == ide_lsp::types::HighlightKind::Write;
+                v.decor.writes = found.iter().map(write).collect();
                 let marks = found
-                    .unwrap_or_default()
                     .into_iter()
                     .map(|h| {
                         let range = lsp::offset_of(&text, h.range.start)..lsp::offset_of(&text, h.range.end);
-                        let color = if h.kind == ide_lsp::types::HighlightKind::Write {
-                            p.identifier_write
-                        } else {
-                            p.identifier_read
-                        };
+                        let color = if write(&h) { p.identifier_write } else { p.identifier_read };
                         RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color)
                     })
                     .collect();
@@ -1132,12 +1475,18 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
                 None => Vec::new(),
             };
             this.update(cx, |v, cx| {
+                let lane = if carets == 1 { found.clone() } else { Vec::new() };
+                let lane = lane.into_iter().map(|r| {
+                    OverviewRulerDecoration::new(r).with_lane(OverviewRulerLane::Right).with_color(p.fg_muted)
+                });
+                v.decor.selected.set(lane.collect(), cx);
                 let marks = found
                     .into_iter()
                     .map(|r| {
                         RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(p.identifier_read)
                     })
                     .collect();
+                v.decor.writes.clear();
                 v.decor.occurrences.set(marks, cx);
             })
             .ok();
@@ -1148,6 +1497,7 @@ fn occurrences(view: &mut DocView, cx: &mut Context<DocView>) {
 
 /// Called each frame the editor renders: acts only when the selection, the text or the theme changed.
 pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
+    tint_folds(view, cx);
     let generation = theme::generation();
     let key = (view.state.read(cx).selected_range(), view.decor.rev, generation);
     if view.decor.seen.as_ref() == Some(&key) {
@@ -1178,6 +1528,10 @@ pub fn icon_click(view: &mut DocView, row: usize, slot: usize, cx: &mut Context<
             view.decor.run_menu = Some((mark.row, target));
             cx.notify();
         }
+        MarkKind::Endpoint(endpoint) => cx.emit(crate::editor::DocEvent::Endpoint(endpoint)),
+        MarkKind::Recursive => {}
+        MarkKind::Color(_, None) => {}
+        MarkKind::Color(_, Some((path, at))) => view.intel.clone().update(cx, |i, cx| i.open(path, Some(at), cx)),
         MarkKind::Stub { path, at, .. } => view.intel.clone().update(cx, |i, cx| i.open(path, Some(at), cx)),
         MarkKind::Implemented(places) | MarkKind::Overrides(places) => {
             let items: Vec<(String, PathBuf, Pos)> =
@@ -1202,12 +1556,29 @@ pub fn hunk_at_row(view: &DocView, row: usize, cx: &App) -> Option<usize> {
     })
 }
 
+/// Opens the popup of change `index`, or closes it; the words the change put in place of others are marked meanwhile.
+pub fn show_popup(view: &mut DocView, index: Option<usize>, cx: &mut Context<DocView>) {
+    view.decor.popup = index;
+    let hunk = index.and_then(|i| Some((view.decor.hunks.get(i)?, view.decor.gutter_ranges(cx).get(i)?.clone())));
+    let words = match hunk {
+        Some((h, range)) if h.kind == HunkKind::Modified => {
+            let new = view.state.read(cx).text().slice(range.clone()).to_string();
+            let words = crate::difftab::changed_words(&h.old_text, &new).1;
+            words.into_iter().map(|r| range.start + r.start..range.start + r.end).collect()
+        }
+        _ => Vec::new(),
+    };
+    let color = theme::palette(cx).gutter_modified.opacity(0.35);
+    let mark = |r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color);
+    view.decor.popup_words.set(words.into_iter().map(mark).collect(), cx);
+    cx.notify();
+}
+
 pub fn goto_hunk(view: &mut DocView, index: usize, window: &mut Window, cx: &mut Context<DocView>) {
     let Some(range) = view.decor.gutter_ranges(cx).get(index).cloned() else { return };
     let at = view.state.read(cx).text().offset_to_position(range.start);
     view.state.update(cx, |s, cx| s.set_cursor_position(at, window, cx));
-    view.decor.popup = Some(index);
-    cx.notify();
+    show_popup(view, Some(index), cx);
 }
 
 pub fn rollback(view: &mut DocView, index: usize, window: &mut Window, cx: &mut Context<DocView>) {
@@ -1217,7 +1588,7 @@ pub fn rollback(view: &mut DocView, index: usize, window: &mut Window, cx: &mut 
         return;
     }
     let old = hunk.old_text.clone();
-    view.decor.popup = None;
+    show_popup(view, None, cx);
     view.state.update(cx, |s, cx| {
         s.set_selected_range(range, cx);
         s.replace(old, window, cx);

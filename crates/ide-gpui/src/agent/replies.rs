@@ -99,7 +99,10 @@ pub fn operations(task: &AgentTask, reply: &ReplyTurn, prompt: &AgentEntry, turn
     };
     Operations {
         regenerate: idle && latest && caps.rollback && !reply.steered && plain,
-        fork: idle && caps.fork && (caps.rollback || latest),
+        // While a turn runs, a copy can only stop at a finished one.
+        fork: caps.fork
+            && task.status != AgentStatus::Archived
+            && if idle { caps.rollback || latest } else { caps.rollback && !latest },
     }
 }
 
@@ -238,7 +241,7 @@ impl AgentPanel {
                 };
                 let panel = cx.entity();
                 let run = move |_: Option<String>, window: &mut Window, cx: &mut App| {
-                    let prompt = AgentPrompt { text, files: vec![], images };
+                    let prompt = AgentPrompt { text, images, ..Default::default() };
                     panel.update(cx, |this, cx| this.rerun(&task, reply.turn, prompt, window, cx))
                 };
                 self.confirm(title, body, ok, run, window, cx);

@@ -30,7 +30,7 @@ pub fn vendors() -> Vec<JdkVendor> {
 }
 
 /// Java versions a vendor publishes.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct JdkReleases {
     /// Feature versions, newest first.

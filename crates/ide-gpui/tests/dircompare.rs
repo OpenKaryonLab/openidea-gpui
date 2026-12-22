@@ -186,3 +186,95 @@ fn copy_over_a_different_file_asks_before_replacing_it(cx: &mut TestAppContext) 
     rig.until("the copy", |cx| probe.read_with(cx, |d, _| !d.is_busy() && d.rows().len() == 2));
     assert_eq!(std::fs::read_to_string(right.join("b.txt")).unwrap(), "one\nold\nthree\n");
 }
+
+#[gpui_kit::test]
+fn selected_rows_are_copied_and_deleted_together_and_the_sides_swap(cx: &mut TestAppContext) {
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("left/a.txt", b"left\n"),
+            ("left/b.txt", b"left\n"),
+            ("left/new/one.txt", b"1\n"),
+            ("left/new/two.txt", b"2\n"),
+            ("right/a.txt", b"right\n"),
+            ("right/b.txt", b"right\n"),
+            ("right/old.txt", b"old\n"),
+        ],
+    );
+    rig.trust();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
+    let (left, right) = (dir.join("left"), dir.join("right"));
+    let dialog = rig
+        .cx
+        .update(|window, cx| rig.ws.update(cx, |w, cx| w.compare_directories(left.clone(), right.clone(), window, cx)));
+    let settled = |rig: &mut common::Rig, rows: &[&str]| {
+        let probe = dialog.clone();
+        rig.until("the comparison", |cx| {
+            probe
+                .read_with(cx, |d, _| !d.is_busy() && d.rows().iter().map(|r| r.path.as_str()).eq(rows.iter().copied()))
+        });
+    };
+    settled(&mut rig, &["a.txt", "b.txt", "new", "new/one.txt", "new/two.txt", "old.txt"]);
+
+    let click = |rig: &mut common::Rig, what: &'static str, modifiers| {
+        let at = rig.cx.debug_bounds(what).unwrap().center();
+        rig.cx.simulate_click(at, modifiers);
+    };
+    let answer = |rig: &mut common::Rig, title: &str, choice: &str| {
+        let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+        assert_eq!(overlay.read_with(&rig.cx, |o, _| o.title().map(str::to_owned)).as_deref(), Some(title));
+        rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(choice, window, cx)));
+    };
+    click(&mut rig, "dircompare-row-0", Default::default());
+    click(&mut rig, "dircompare-row-4", gpui_kit::Modifiers::shift());
+    click(&mut rig, "dircompare-to-right", Default::default());
+    answer(&mut rig, "Replace 2 files on the right?", "Replace");
+    settled(&mut rig, &["old.txt"]);
+    assert_eq!(std::fs::read_to_string(right.join("b.txt")).unwrap(), "left\n");
+    assert_eq!(std::fs::read_to_string(right.join("new/two.txt")).unwrap(), "2\n");
+
+    click(&mut rig, "dircompare-swap", Default::default());
+    settled(&mut rig, &["old.txt"]);
+    dialog.read_with(&rig.cx, |d, _| {
+        assert_eq!((&d.left, &d.right), (&right, &left));
+        assert_eq!(status_label(d.rows()[0].status), "Only on the left");
+    });
+}
+
+/// An uncompressed tar of `files`, gzipped by the system's own tool.
+fn tar_gz(at: &std::path::Path, files: &[(&str, &str)]) {
+    let source = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        std::fs::create_dir_all(source.path().join(name).parent().unwrap()).unwrap();
+        std::fs::write(source.path().join(name), text).unwrap();
+    }
+    let done = std::process::Command::new("tar").arg("-czf").arg(at).arg("-C").arg(source.path()).arg(".").status();
+    assert!(done.unwrap().success());
+}
+
+#[gpui_kit::test]
+fn archives_are_compared_as_read_only_folders(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("readme.txt", b"")]);
+    rig.trust();
+    let dir = dunce::canonicalize(rig.project()).unwrap();
+    let (old, new) = (dir.join("old.tar.gz"), dir.join("new.tar.gz"));
+    tar_gz(&old, &[("src/a.txt", "one\n"), ("same.txt", "same\n")]);
+    tar_gz(&new, &[("src/a.txt", "two\n"), ("same.txt", "same\n")]);
+    let dialog = rig
+        .cx
+        .update(|window, cx| rig.ws.update(cx, |w, cx| w.compare_directories(old.clone(), new.clone(), window, cx)));
+    let probe = dialog.clone();
+    rig.until("the comparison", |cx| probe.read_with(cx, |d, _| !d.is_busy() && !d.rows().is_empty()));
+    let file = dialog.read_with(&rig.cx, |d, _| {
+        let rows: Vec<&str> = d.rows().iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(rows, ["src", "src/a.txt"], "{:?}", d.error());
+        rows.len() - 1
+    });
+    dialog.update(&mut rig.cx, |d, cx| d.open_diff(file, cx));
+    let probe = dialog.clone();
+    rig.until("the diff", |cx| probe.read_with(cx, |d, cx| d.diff().is_some_and(|t| t.read(cx).sides().is_some())));
+    dialog.read_with(&rig.cx, |d, cx| {
+        assert_eq!(d.diff().unwrap().read(cx).sides().unwrap(), &("one\n".to_owned(), "two\n".to_owned()));
+        assert!(!d.can_copy(true) && !d.can_copy(false), "an archive is read-only");
+    });
+}
