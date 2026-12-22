@@ -34,6 +34,10 @@ pub struct FileStatus {
     /// Unstaged (working tree) change, if any.
     pub unstaged: Option<ChangeKind>,
     pub renamed_from: Option<String>,
+    /// True when the entry itself is a directory (e.g. a Subversion folder with property changes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[specta(optional)]
+    pub dir: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1084,7 +1088,7 @@ pub use submodules::SubmoduleRollbackSource;
 mod text_encoding;
 mod write;
 
-pub use backend::{Backend, BackendProvider};
+pub use backend::{Backend, BackendProvider, ExternalUpdate, UpdateSummary, UpdatedItem};
 pub use cherry_pick_plan::CherryPickOptions;
 pub use cli::{
     GitCommandObserver, askpass_env, detected_git_executable, filter_overrides_from, git_version, restrict,
