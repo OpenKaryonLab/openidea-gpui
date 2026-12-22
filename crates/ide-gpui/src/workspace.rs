@@ -693,6 +693,7 @@ impl Workspace {
                     E::Configure => this.deployment_configuration(window, cx),
                     E::Load(server) => this.remote_host_load(server.clone(), window, cx),
                     E::Open(server, entry) => this.remote_host_open(server.clone(), entry.clone(), window, cx),
+                    E::Compare(..) | E::Sync(..) | E::Terminal(..) => this.remote_host_action(event, window, cx),
                 }
             }),
             cx.subscribe_in(&database, window, |this, _, event: &crate::db::DatabaseEvent, window, cx| match event {
@@ -2016,7 +2017,10 @@ impl Workspace {
     }
 
     /// The server Upload and Sync use, or `None` after saying why there is none.
-    fn deploy_server(&mut self, cx: &mut Context<Self>) -> Option<ide_core::remote_settings::DeploymentServer> {
+    pub(crate) fn deploy_server(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<ide_core::remote_settings::DeploymentServer> {
         let settings = self.deployment_settings();
         if let Some(server) = crate::deploy::default_server(&settings) {
             return Some(server.clone());
@@ -2071,6 +2075,17 @@ impl Workspace {
     pub fn sync_with_deployed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project.as_ref().map(|p| p.root.clone()) else { return };
         let Some(server) = self.deploy_server(cx) else { return };
+        self.sync_paths(server, root, window, cx)
+    }
+
+    /// Compares `path` of the project with `server` and lists what differs.
+    pub(crate) fn sync_paths(
+        &mut self,
+        server: ide_core::remote_settings::DeploymentServer,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (id, name) = (server.id.clone(), server.name.clone());
         let task = self.with_ssh(
             crate::deploy::secret_key(&server),
@@ -2173,11 +2188,34 @@ impl Workspace {
                 E::Add(form) => this.add_deployment_server(form),
                 E::Remove(id) => this.change_deployment(|d| {
                     d.servers.retain(|s| &s.id != id);
+                    d.groups.iter_mut().for_each(|g| g.servers.retain(|s| s != id));
                     if &d.default_server == id {
                         d.default_server.clear();
                     }
                 }),
                 E::SetDefault(id) => this.change_deployment(|d| d.default_server = id.clone()),
+                E::AddGroup(name) => this.change_deployment(|d| {
+                    // The default is a server or a group by id: the two kinds never share one.
+                    let taken: Vec<String> =
+                        d.groups.iter().map(|g| &g.id).chain(d.servers.iter().map(|s| &s.id)).cloned().collect();
+                    let id = crate::deploy::new_id(&format!("group-{name}"), &taken);
+                    let group = ide_core::remote_settings::DeploymentGroup { id, name: name.clone(), servers: vec![] };
+                    d.groups.push(group);
+                }),
+                E::RemoveGroup(id) => this.change_deployment(|d| {
+                    d.groups.retain(|g| &g.id != id);
+                    if &d.default_server == id {
+                        d.default_server.clear();
+                    }
+                }),
+                E::Member { group, server, on } => this.change_deployment(|d| {
+                    for g in d.groups.iter_mut().filter(|g| &g.id == group) {
+                        g.servers.retain(|s| s != server);
+                        if *on {
+                            g.servers.push(server.clone());
+                        }
+                    }
+                }),
                 E::Close => return this.close_deploy_dialog(window, cx),
             };
             if let Err(e) = result {
@@ -2218,6 +2256,13 @@ impl Workspace {
             host,
             w,
             scope,
+            "deployment.groups".into(),
+            serde_json::to_string(&deployment.groups).map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
+        )?;
+        ops::project::settings_set(
+            host,
+            w,
+            scope,
             "deployment.defaultServer".into(),
             serde_json::to_string(&deployment.default_server)
                 .map_err(|e| ide_core::IdeError::internal(e.to_string()))?,
@@ -2244,7 +2289,7 @@ impl Workspace {
             ops::ssh::ssh_set_secret(&host, &w, ssh.id.clone(), Some(form.password.clone()), form.save_password);
         }
         self.change_deployment(move |d| {
-            if d.default_server.is_empty() {
+            if d.servers.is_empty() && d.default_server.is_empty() {
                 d.default_server = server.id.clone();
             }
             d.servers.push(server);
@@ -2268,8 +2313,8 @@ impl Workspace {
             move |backend, cx| {
                 let (id, connection) = (id.clone(), connection.clone());
                 backend.call_trusted(cx, move |host, w| async move {
-                    let root = ops::deploy::deploy_server_root(&w, &host, id).await?.root;
-                    let entries = ops::deploy::remote_list(&host, connection, root.clone()).await?;
+                    let root = ops::deploy::deploy_server_root(&w, &host, id).await?;
+                    let entries = ops::deploy::remote_list(&host, connection, root.root.clone()).await?;
                     Ok((root, entries))
                 })
             },

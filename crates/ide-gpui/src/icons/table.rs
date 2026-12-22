@@ -271,6 +271,7 @@ pub static NAMES: &[(&str, &str)] = &[
     ("symbol-trait", "expui/nodes/interface"),
     ("symbol-type", "expui/nodes/type"),
     ("symbol-variable", "expui/nodes/variable"),
+    ("symlink", "expui/nodes/symlink"),
     ("test-error", "expui/run/testError"),
     ("test-failed", "expui/run/testFailed"),
     ("test-ignored", "expui/run/testIgnored"),

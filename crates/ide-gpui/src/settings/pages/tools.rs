@@ -153,6 +153,7 @@ const SSH_COLUMNS: &[Column] = &[
     ("port", "Port (22)"),
     ("user", "User name"),
     ("keyFile", "Private key file; empty: ~/.ssh/config and the agent"),
+    ("startDirectory", "Start directory of a session; empty: the home folder"),
 ];
 
 /// SSH configurations as rows. A row keeps the id (deployment servers name it), the authentication and the
@@ -162,7 +163,7 @@ pub const SSH: Codec = Codec { read: read_ssh, write: write_ssh };
 fn ssh_cells(item: &Json) -> Vec<String> {
     let text = |f: &str| item.get(f).and_then(Json::as_str).unwrap_or_default().to_owned();
     let port = item.get("port").and_then(Json::as_u64).map(|p| p.to_string()).unwrap_or_default();
-    vec![text("name"), text("host"), port, text("user"), text("keyFile")]
+    vec![text("name"), text("host"), port, text("user"), text("keyFile"), text("startDirectory")]
 }
 
 fn read_ssh(value: &Json, _: &[Column]) -> Vec<Vec<String>> {
@@ -192,6 +193,13 @@ fn write_ssh(rows: Vec<Vec<String>>, _: &[Column], current: &Json) -> Json {
             if let Some(same) = same {
                 return same.clone();
             }
+            // Another start directory is the same configuration: servers that use it keep it.
+            let moved = old.iter_mut().find(|c| c.is_some_and(|c| ssh_cells(c)[..5] == row[..row.len().min(5)]));
+            if let Some(moved) = moved.and_then(Option::take) {
+                let mut moved = moved.clone();
+                moved["startDirectory"] = row.get(5).map(|d| d.trim()).unwrap_or_default().into();
+                return moved;
+            }
             let cell = |i: usize| row.get(i).map(|s| s.trim().to_owned()).unwrap_or_default();
             let id = new_ssh_id(&taken);
             taken.push(id.clone());
@@ -207,6 +215,7 @@ fn write_ssh(rows: Vec<Vec<String>>, _: &[Column], current: &Json) -> Json {
                 "auth": auth,
                 "keyFile": key,
                 "saveSecret": true,
+                "startDirectory": cell(5),
             })
         })
         .collect();
@@ -462,7 +471,7 @@ mod tests {
              "keyFile": "", "saveSecret": true},
         ]);
         let mut rows = read_ssh(&current, SSH_COLUMNS);
-        assert_eq!(rows[0], ["prod", "p.example", "2222", "deploy", ""]);
+        assert_eq!(rows[0], ["prod", "p.example", "2222", "deploy", "", ""]);
         rows.remove(1);
         rows.push(["", "new.example", "2200", "me", "~/.ssh/id_ed25519"].map(str::to_owned).to_vec());
         rows.push(["agent", "a.example", "x", "", ""].map(str::to_owned).to_vec());
@@ -479,6 +488,20 @@ mod tests {
         assert_ne!(configs[2].id, new.id);
         assert_eq!(configs[2].port, None, "not a port: the default");
         assert_eq!(configs[2].auth, ide_core::remote_settings::SshAuth::OpenSsh);
+    }
+
+    #[test]
+    fn a_new_start_directory_keeps_the_ssh_configuration() {
+        let current = serde_json::json!([
+            {"id": "ssh-1", "name": "prod", "host": "p.example", "port": 2222, "user": "deploy", "auth": "password",
+             "keyFile": "", "saveSecret": false},
+        ]);
+        let mut rows = read_ssh(&current, SSH_COLUMNS);
+        rows[0][5] = "/srv/app".into();
+        let written = write_ssh(rows, SSH_COLUMNS, &current);
+        assert_eq!(written[0]["id"], "ssh-1");
+        assert_eq!(written[0]["auth"], "password");
+        assert_eq!(written[0]["startDirectory"], "/srv/app");
     }
 
     #[test]
