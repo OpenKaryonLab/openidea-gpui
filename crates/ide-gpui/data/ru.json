@@ -1361,6 +1361,7 @@
   "Show Diff": "Показать различия",
   "Show Diff Preview": "Показать предпросмотр различий",
   "Show Execution Point": "Показать точку выполнения",
+  "Show GroupId": "Показывать GroupId",
   "Show in the file manager": "Показать в файловом менеджере",
   "Show inline blame for the current line": "Показывать автора текущей строки",
   "Show options before Update Project": "Показывать параметры перед обновлением проекта",
