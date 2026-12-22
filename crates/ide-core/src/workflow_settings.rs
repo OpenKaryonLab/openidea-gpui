@@ -713,6 +713,8 @@ pub struct TerminalSettings {
     pub right_click_paste: bool,
     pub override_ide_shortcuts: bool,
     pub shell_integration: bool,
+    /// New tabs of a trusted project find the SDKs selected in the settings first on their PATH.
+    pub use_project_sdks: bool,
     pub highlight_hyperlinks: bool,
     /// Highlights typed commands the IDE recognises; Run Highlighted Command runs them with it.
     pub run_commands_using_ide: bool,
@@ -754,6 +756,7 @@ impl Default for TerminalSettings {
             right_click_paste: false,
             override_ide_shortcuts: true,
             shell_integration: false,
+            use_project_sdks: false,
             highlight_hyperlinks: true,
             run_commands_using_ide: true,
             option_as_meta: false,
