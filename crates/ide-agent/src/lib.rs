@@ -5394,13 +5394,44 @@ impl Task {
 
     /// The prompt as ACP content blocks for `live`'s agent.
     async fn content(&self, live: &Live, prompt: &AgentPrompt) -> Vec<Value> {
-        let contents = if live.embedded && !prompt.files.is_empty() {
+        let prepared = if !prompt.files.is_empty() {
             let files: Vec<PathBuf> = prompt.files.iter().map(|f| f.0.clone()).collect();
             tokio::task::spawn_blocking(move || files.iter().map(|f| embeddable(f)).collect()).await.unwrap_or_default()
         } else {
             Vec::new()
         };
-        blocks(prompt, &contents)
+        blocks(prompt, &prepared, self.editor_note(prompt).await)
+    }
+
+    async fn editor_note(&self, prompt: &AgentPrompt) -> Option<String> {
+        let editor = prompt_editor(prompt)?;
+        // Tasks saved before per-task roots have none: they ran in the backend's project.
+        let (cwd, root) = {
+            let s = self.state.lock();
+            if s.active_scheduled_turn.is_some() || s.task.automation.is_some() {
+                return None;
+            }
+            (
+                s.task.cwd.0.clone(),
+                s.task
+                    .project_root
+                    .as_ref()
+                    .map(|r| r.0.clone())
+                    .unwrap_or_else(|| self.shared.paths.project_root.clone()),
+            )
+        };
+        // Looking up attached projects and checking a worktree can both touch the filesystem.
+        let roots = self.shared.workspace_roots.read().clone();
+        tokio::task::spawn_blocking(move || {
+            let path = &editor.path.0;
+            let known = path.starts_with(&cwd)
+                || path.starts_with(&root)
+                || roots.is_some_and(|hook| hook().iter().any(|r| path.starts_with(r)));
+            known.then(|| editor_context_text(&editor, &cwd, Some(&root)))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// What a failed request means for the user: signed out, out of quota, or the agent's message.
@@ -6802,9 +6833,15 @@ fn asked_questions(params: &Value) -> (Vec<AgentQuestion>, bool) {
     (Vec::new(), false)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreparedFile {
+    mime_type: Option<&'static str>,
+    size: Option<u64>,
+}
+
 /// ACP content blocks, with text and inline images in prompt order. File references and
 /// attachments without an inline label follow the prompt.
-fn blocks(prompt: &AgentPrompt, contents: &[Option<String>]) -> Vec<Value> {
+fn blocks(prompt: &AgentPrompt, prepared: &[PreparedFile], editor: Option<String>) -> Vec<Value> {
     let mut out = Vec::new();
     let mut inline: HashMap<_, _> =
         prompt.images.iter().filter_map(|image| Some((image.inline_number?, image))).collect();
