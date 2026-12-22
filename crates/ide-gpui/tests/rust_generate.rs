@@ -95,20 +95,25 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
         t.contains("fn area(&self) -> f64 {") && t.contains("fn name(&self) -> String {")
     });
 
-    let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");
-    assert!(t.iter().any(|t| t == "Generate a setter method"), "{t:?}");
-    pick(&mut rig, &view, "Generate a getter method");
-    // What the editor holds if the getter does not come: another action's edit, a new line, or nothing.
+    // rust-analyzer answers before it has indexed the standard library, when it does not know that `f64` is `Copy`:
+    // its getter returns `&f64` then. Undo and ask again, as a user would.
     let asked = Instant::now();
-    rig.until_clocked("the getter", |cx| {
-        let t = text(cx);
-        assert!(
-            asked.elapsed() < Duration::from_secs(110),
-            "no getter; the list is {:?}, the text\n{t}",
-            titles(&view, cx)
-        );
-        t.contains("fn side(&self) -> f64 {")
-    });
+    loop {
+        let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");
+        assert!(t.iter().any(|t| t == "Generate a setter method"), "{t:?}");
+        let before = text(&rig.cx);
+        pick(&mut rig, &view, "Generate a getter method");
+        rig.until_clocked("the getter", |cx| text(cx).contains("fn side(&self) -> "));
+        let now = text(&rig.cx);
+        if now.contains("fn side(&self) -> f64 {") {
+            break;
+        }
+        assert!(now.contains("fn side(&self) -> &f64 {"), "{now}");
+        assert!(asked.elapsed() < Duration::from_secs(110), "`f64` is still not known as `Copy`: {now}");
+        rig.cx.simulate_keystrokes(common::UNDO);
+        rig.until_clocked("the getter to be undone", |cx| text(cx) == before);
+        rig.settle(Duration::from_secs(1));
+    }
 }
 
 const IMPORTS: &str = concat!(
