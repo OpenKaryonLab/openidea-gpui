@@ -1,6 +1,6 @@
 use super::*;
 use ide_core::IdeError;
-use ide_db::DbSslMode;
+use ide_db::{DbAuth, DbSslMode};
 
 pub(super) struct Form {
     previous: Option<DataSource>,
@@ -42,8 +42,15 @@ impl Form {
         } else {
             Some(read(2).parse::<u16>().ok().filter(|p| *p > 0).ok_or("Port must be 1–65535")?)
         };
+        if s.driver != DbDriver::SqlServer {
+            s.auth = DbAuth::default();
+        }
+        let windows = s.auth == DbAuth::Windows;
+        if windows {
+            s.user.clear();
+        }
         if s.host.is_empty()
-            || s.user.is_empty()
+            || s.user.is_empty() && !windows
             || s.host.contains(['@', '/', '?', '#'])
             || s.host.contains(char::is_whitespace)
         {
@@ -166,21 +173,53 @@ impl DatabasePanel {
     }
 
     pub(super) fn network_form(&self, form: &Form, cx: &mut Context<Self>) -> AnyElement {
-        let pg = form.draft.driver == DbDriver::Postgres;
-        let driver = if pg { "PostgreSQL" } else { "MySQL" };
-        let port = if pg { "Port (5432)" } else { "Port (3306)" };
+        let (driver, port) = match form.draft.driver {
+            DbDriver::Postgres => ("PostgreSQL", "Port (5432)"),
+            DbDriver::SqlServer => ("SQL Server", "Port (1433)"),
+            _ => ("MySQL", "Port (3306)"),
+        };
         let mut body = div().id("db-network-form").size_full().overflow_y_scroll().p_2().child(
-            Button::new("db-driver").small().label(format!("Driver · {driver}  ↻")).disabled(form.busy).on_click(
-                cx.listener(|this, _, _, cx| {
+            Button::new("db-driver")
+                .debug_selector(|| "db-driver".into())
+                .small()
+                .label(format!("Driver · {driver}  ↻"))
+                .disabled(form.busy)
+                .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(f) = this.form.as_mut() {
-                        f.draft.driver =
-                            if f.draft.driver == DbDriver::Postgres { DbDriver::Mysql } else { DbDriver::Postgres };
+                        f.draft.driver = match f.draft.driver {
+                            DbDriver::Postgres => DbDriver::Mysql,
+                            DbDriver::Mysql => DbDriver::SqlServer,
+                            _ => DbDriver::Postgres,
+                        };
                         f.status = None;
                         cx.notify();
                     }
-                }),
-            ),
+                })),
         );
+        let windows = form.draft.auth == DbAuth::Windows && form.draft.driver == DbDriver::SqlServer;
+        // Only a Windows machine can sign in with the account it runs as; a source that asks for it keeps the choice.
+        if form.draft.driver == DbDriver::SqlServer && (cfg!(windows) || windows) {
+            let auth = if windows { "Windows credentials" } else { "User & Password" };
+            body = body.child(
+                div().mt_1().child(
+                    Button::new("db-auth")
+                        .debug_selector(|| "db-auth".into())
+                        .small()
+                        .label(format!("{} · {}  ↻", locale::text("Authentication"), locale::text(auth)))
+                        .disabled(form.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(f) = this.form.as_mut() {
+                                f.draft.auth = match f.draft.auth {
+                                    DbAuth::Windows => DbAuth::UserPassword,
+                                    DbAuth::UserPassword => DbAuth::Windows,
+                                };
+                                f.status = None;
+                                cx.notify();
+                            }
+                        })),
+                ),
+            );
+        }
         for (i, label) in [
             "Name",
             "Host",
@@ -193,6 +232,9 @@ impl DatabasePanel {
         .into_iter()
         .enumerate()
         {
+            if windows && matches!(i, 4 | 5) {
+                continue;
+            }
             body = body.child(div().mt_1().child(label)).child(Input::new(&form.fields[i]).small().disabled(form.busy));
         }
         let tls = match form.draft.ssl {
