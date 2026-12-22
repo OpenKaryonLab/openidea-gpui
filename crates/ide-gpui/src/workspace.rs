@@ -784,6 +784,7 @@ impl Workspace {
                     this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                 TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
@@ -1061,6 +1062,7 @@ impl Workspace {
                         }
                     }
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                    AreaEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                     AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
                     AreaEvent::StageHunk(path, start, lines) => {

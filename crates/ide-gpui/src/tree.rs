@@ -116,6 +116,7 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
+    pub const INSTALL_DEPENDENCIES: usize = 64;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -271,6 +272,8 @@ pub enum TreeEvent {
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
+    /// Install the dependencies of this package manifest.
+    InstallDependencies(PathBuf),
     XcodeContainer {
         path: PathBuf,
         delete_derived_data: bool,
@@ -2364,6 +2367,13 @@ impl Tree {
                 ],
             );
         }
+        let manifest =
+            sel.first().filter(|_| file).and_then(|p| crate::installdeps::Manifest::of(p, self.root.as_deref()));
+        if let Some(manifest) = manifest {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            rows.splice(at..at, [MenuRow::item(INSTALL_DEPENDENCIES, manifest.title()), MenuRow::Sep]);
+        }
         let name = sel.first().and_then(|p| p.file_name()?.to_str());
         if file && name.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             let at =
@@ -2713,6 +2723,11 @@ impl Tree {
                         crate::swift::PackageOperation::Update
                     };
                     cx.emit(TreeEvent::SwiftPackage(operation, path.clone()));
+                }
+            }
+            INSTALL_DEPENDENCIES => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::InstallDependencies(path.clone()));
                 }
             }
             SYNC_REQUIREMENTS => {

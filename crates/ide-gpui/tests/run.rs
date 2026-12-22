@@ -1639,6 +1639,31 @@ fn import_preview_lists_the_settings_each_row_leaves_out(cx: &mut TestAppContext
     assert!(!row("Serve").contains("ignored"), "{body}");
 }
 
+/// A manifest's menu in the Project view installs its dependencies; so does the action, from a file next to it.
+#[gpui_kit::test]
+fn a_manifest_installs_its_dependencies_from_its_menu_and_the_action(cx: &mut TestAppContext) {
+    let files: &[(&str, &[u8])] = &[("composer.json", b"{}"), ("web/package.json", b"{}"), ("web/a.js", b"1\n")];
+    let mut rig = common::rig_with(cx, files);
+    rig.trust();
+    let root = dunce::canonicalize(rig.project()).unwrap();
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    rig.until("the files", |cx| tree.read_with(cx, |t, _| t.visible().contains(&"composer.json".to_owned())));
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| {
+            t.select(root.join("composer.json"), cx);
+            t.run_command(64, window, cx)
+        })
+    });
+    let run = run(&rig);
+    rig.until("composer", |cx| run.read_with(cx, |r, _| r.tab_name(0) == Some("composer install")));
+
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(root.join("web/a.js"), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::installdeps::InstallDependencies), cx));
+    rig.until("npm", |cx| run.read_with(cx, |r, _| (0..3).any(|i| r.tab_name(i) == Some("npm install"))));
+}
+
 /// Opening a project with JetBrains configurations offers the import once; nothing is imported by itself.
 #[gpui_kit::test]
 fn jetbrains_configurations_are_offered_for_import_once(cx: &mut TestAppContext) {

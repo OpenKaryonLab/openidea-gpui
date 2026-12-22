@@ -357,6 +357,11 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
                 list = with_run_items(list, &crate::targets::label(&target), debug);
             }
+            let root = view.root.clone();
+            if let Some(manifest) = crate::installdeps::Manifest::of(&view.path, root.as_deref()) {
+                let install = Box::new(crate::installdeps::InstallDependencies);
+                list.extend([Entry::Sep, Entry::Item(manifest.title().into(), install, false)]);
+            }
             list.extend(file_entries(&view.path));
             if view.language == "ruby" {
                 list.push(Entry::Sep);

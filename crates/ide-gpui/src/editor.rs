@@ -4403,6 +4403,8 @@ pub enum AreaEvent {
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
+    /// Install the dependencies of this package manifest.
+    InstallDependencies(PathBuf),
     /// Undo in a tab the Project tree's file move `id` left: the tree takes the move back.
     UndoFileMove(u32),
     /// Save As wrote this file.
@@ -4576,6 +4578,7 @@ mod cmd {
     pub const SWIFT_RESOLVE: usize = 26;
     pub const SWIFT_UPDATE: usize = 27;
     pub const SYNC_REQUIREMENTS: usize = 28;
+    pub const INSTALL_DEPENDENCIES: usize = 29;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
@@ -6355,6 +6358,9 @@ impl EditorArea {
                 Row::item(SWIFT_UPDATE, crate::swift::PackageOperation::Update.title()),
             ]);
         }
+        if let Some(manifest) = crate::installdeps::Manifest::of(&view.read(cx).path, self.root.as_deref()) {
+            rows.extend([Row::Sep, Row::item(INSTALL_DEPENDENCIES, manifest.title())]);
+        }
         let requirements = view.read(cx).path.file_name().and_then(|n| n.to_str());
         if requirements.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             rows.extend([Row::Sep, Row::item(SYNC_REQUIREMENTS, "Sync Requirements from Imports\u{2026}")]);
@@ -6442,6 +6448,7 @@ impl EditorArea {
             SWIFT_RESOLVE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Resolve, path)),
             SWIFT_UPDATE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Update, path)),
             SYNC_REQUIREMENTS => cx.emit(AreaEvent::SyncRequirements(path)),
+            INSTALL_DEPENDENCIES => cx.emit(AreaEvent::InstallDependencies(path)),
             n @ COLOR..=CLEAR_COLOR => {
                 self.set_file_color(&path, crate::filecolor::NAMES.get(n - COLOR).map(|c| c.0), cx)
             }
