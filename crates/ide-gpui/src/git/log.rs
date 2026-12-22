@@ -485,6 +485,13 @@ impl LogPanel {
         let many = self.selection_of(id).len() > 1;
         let git = self.git.read(cx);
         let commit = git.log.iter().find(|c| c.id == id);
+        if git.shows_svn() {
+            return vec![
+                Row::item(0, "Copy Revision Number"),
+                Row::Sep,
+                Row::item(4, if many { "Reverse Merge Revisions" } else { "Reverse Merge Revision" }),
+            ];
+        }
         let on_head = git.branch_name();
         let heads: Vec<&String> = commit
             .map(|c| {

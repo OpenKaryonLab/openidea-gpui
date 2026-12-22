@@ -746,6 +746,12 @@ impl Workspace {
                         ws.update(cx, |w, cx| w.compare_with_revision(paths, window, cx)).ok();
                     });
                 }
+                TreeEvent::Git(crate::tree::GitCommand::Svn(command), paths) => {
+                    let (ws, command, paths) = (cx.weak_entity(), *command, paths.clone());
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.svn_command(command, paths, window, cx)).ok();
+                    });
+                }
                 TreeEvent::Git(crate::tree::GitCommand::PutLabel, _) => this.put_label(window, cx),
                 TreeEvent::Git(command, paths) => {
                     let (git, paths) = (this.git(cx), paths.clone());
@@ -757,6 +763,7 @@ impl Workspace {
                             crate::tree::GitCommand::Rollback => g.confirm_rollback(paths, window, cx),
                             crate::tree::GitCommand::History
                             | crate::tree::GitCommand::Compare
+                            | crate::tree::GitCommand::Svn(_)
                             | crate::tree::GitCommand::LocalHistory
                             | crate::tree::GitCommand::PutLabel => {}
                         })
@@ -977,12 +984,14 @@ impl Workspace {
                 let mut stamp = (u64::MAX, 0);
                 move |this, git, cx| {
                     let g = git.read(cx);
+                    let svn = g.svn_roots();
                     if stamp != (g.revision, g.changes.len()) {
                         stamp = (g.revision, g.changes.len());
                         let changes = g.changes.clone();
                         this.tree.update(cx, |t, cx| t.set_status(&changes, cx));
                         this.editors.update(cx, |a, cx| a.set_status(&changes, cx));
                     }
+                    this.tree.update(cx, |t, _| t.set_svn_roots(svn));
                     cx.notify()
                 }
             }),
@@ -2465,6 +2474,32 @@ impl Workspace {
     ) -> Entity<crate::dircompare::DirCompareDialog> {
         let (backend, git) = (self.backend.clone(), self.git(cx));
         crate::dircompare::open_dir_compare(backend, git, cx.weak_entity(), left, right, window, cx)
+    }
+
+    /// Runs the entry `command` (a `tree::cmd` id) of the Subversion menu on `paths`.
+    pub fn svn_command(&mut self, command: usize, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::tree::cmd::*;
+        let git = self.git(cx);
+        let Some(first) = paths.first().cloned() else { return };
+        let Some(root) = git.read(cx).svn_root_of(&first) else { return };
+        if command == SVN_PROPERTIES {
+            crate::git::svn::open_properties(git, first, window, cx);
+            return;
+        }
+        // A prompt is asked in the overlay of this workspace, which is being updated now.
+        window.defer(cx, move |window, cx| {
+            git.update(cx, |g, cx| match command {
+                SVN_UPDATE => g.svn_update(paths, cx),
+                SVN_IGNORE => g.ask_svn_ignore(paths, window, cx),
+                SVN_LOCK => g.ask_svn_lock(paths, window, cx),
+                SVN_UNLOCK => g.ask_svn_unlock(paths, window, cx),
+                SVN_LINE => g.ask_svn_line(root, window, cx),
+                SVN_MERGE => g.ask_svn_merge(root, window, cx),
+                SVN_RELOCATE => g.ask_svn_relocate(root, window, cx),
+                SVN_CLEANUP => g.svn_cleanup(root, cx),
+                _ => {}
+            })
+        });
     }
 
     /// Compare with Branch or Revision of the files and folders `paths`.

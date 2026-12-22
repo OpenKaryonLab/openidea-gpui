@@ -96,6 +96,15 @@ actions!(
         GitShowHistory,
         GitShowHistoryForSelection,
         GitCompareWithRevision,
+        SvnUpdate,
+        SvnIgnore,
+        SvnLock,
+        SvnUnlock,
+        SvnProperties,
+        SvnCreateLine,
+        SvnMergeFrom,
+        SvnRelocate,
+        SvnCleanup,
         GitCommitAndPush,
         GitGenerateCommitMessage,
         GitBranches,
@@ -606,6 +615,30 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             this.compare_with_revision(vec![path], window, cx);
         }
     });
+    // On the file in the editor, else on the whole project.
+    let svn_target =
+        ws.active_editor(cx).map(|v| v.read(cx).path.clone()).or_else(|| ws.project().map(|p| p.root.clone()));
+    let svn = svn_target.is_some_and(|p| ws.git(cx).read(cx).svn_root_of(&p).is_some());
+    macro_rules! svn {
+        ($action:ty, $command:ident) => {
+            on!(svn, $action, |this, window, cx| {
+                let path = this
+                    .active_editor(cx)
+                    .map(|v| v.read(cx).path.clone())
+                    .or_else(|| this.project().map(|p| p.root.clone()));
+                this.svn_command(crate::tree::cmd::$command, path.into_iter().collect(), window, cx)
+            });
+        };
+    }
+    svn!(SvnUpdate, SVN_UPDATE);
+    svn!(SvnIgnore, SVN_IGNORE);
+    svn!(SvnLock, SVN_LOCK);
+    svn!(SvnUnlock, SVN_UNLOCK);
+    svn!(SvnProperties, SVN_PROPERTIES);
+    svn!(SvnCreateLine, SVN_LINE);
+    svn!(SvnMergeFrom, SVN_MERGE);
+    svn!(SvnRelocate, SVN_RELOCATE);
+    svn!(SvnCleanup, SVN_CLEANUP);
     on!(true, LocalHistoryShow, |this, _, cx| {
         if let Some(path) = this.active_editor(cx).map(|v| v.read(cx).path.clone()) {
             this.open_local_history(path, cx);
@@ -1088,6 +1121,21 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Initialize Repository", GitInit),
                 MenuItem::separator(),
                 MenuItem::submenu(crate::gitlab::menu()),
+                MenuItem::Submenu(Menu {
+                    name: "Subversion".into(),
+                    items: vec![
+                        MenuItem::action("Update", SvnUpdate),
+                        MenuItem::action("Add to svn:ignore\u{2026}", SvnIgnore),
+                        MenuItem::action("Lock\u{2026}", SvnLock),
+                        MenuItem::action("Unlock\u{2026}", SvnUnlock),
+                        MenuItem::action("Properties", SvnProperties),
+                        MenuItem::action("Create Branch or Tag\u{2026}", SvnCreateLine),
+                        MenuItem::action("Merge From\u{2026}", SvnMergeFrom),
+                        MenuItem::action("Relocate\u{2026}", SvnRelocate),
+                        MenuItem::action("Cleanup", SvnCleanup),
+                    ],
+                    disabled: false,
+                }),
             ],
         ),
         menu(

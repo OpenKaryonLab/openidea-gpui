@@ -24,6 +24,7 @@ mod share;
 mod shelf;
 mod stash;
 mod submodules;
+pub mod svn;
 mod sync;
 mod track;
 mod worktrees;

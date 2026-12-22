@@ -370,7 +370,8 @@ impl Backend {
                 runtime: runtime.handle().clone(),
                 project_environment: false,
             })
-            .with_home_dir(dirs.home.clone()),
+            .with_home_dir(dirs.home.clone())
+            .with_subversion(true),
         );
         // Agent automations and session schedules fire while the app runs. The app has no headless
         // `--scheduler` worker, so the login-service file stays in its data folder instead of the OS's.
