@@ -191,3 +191,17 @@ fn an_xunit_v3_testing_platform_project_gets_a_test_configuration() {
     assert_eq!(configs[0].extras.params["project"], "tests/App.Tests/App.Tests.csproj");
     assert_eq!(configs[0].args, ["test", "tests/App.Tests/App.Tests.csproj", "--framework", "net11.0"]);
 }
+
+#[test]
+fn detection_skips_dependency_and_build_trees_without_dropping_deep_projects() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // Deeply nested project without a solution near the root is still discovered.
+    write(root, "services/billing/api/src/Billing.Api/Billing.Api.csproj", CONSOLE);
+    for skipped in ["venv", "VENV", "__pycache__", "out", "Pods", "Carthage", "SourcePackages", "DerivedData"] {
+        write(root, &format!("{skipped}/Ignored.csproj"), CONSOLE);
+    }
+    let configs = detect(root);
+    let projects: Vec<&str> = configs.iter().map(|c| c.extras.params["project"].as_str()).collect();
+    assert_eq!(projects, ["services/billing/api/src/Billing.Api/Billing.Api.csproj"]);
+}
