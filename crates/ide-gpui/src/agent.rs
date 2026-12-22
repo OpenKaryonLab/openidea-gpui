@@ -2268,9 +2268,11 @@ impl Render for AgentPanel {
                                     .on_click(cx.listener(move |this, _, _, cx| this.archive(&id, cx))),
                             )
                         }),
-                    None if self.pinned.is_some() => d.child(div().flex_1().text_color(p.fg_muted).child("Agent task")),
+                    None if self.pinned.is_some() => {
+                        d.child(div().flex_1().text_color(p.fg_muted).child(crate::locale::text("Agent task")))
+                    }
                     None => d
-                        .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.fg_strong).child(crate::locale::text(
                             if self.settings.is_some() {
                                 "Agent Settings"
                             } else if self.import.is_some() {
@@ -2280,7 +2282,7 @@ impl Render for AgentPanel {
                             } else {
                                 "Agent tasks"
                             },
-                        ))
+                        )))
                         .child(
                             Button::new("agent-provider")
                                 .debug_selector(|| "agent-provider".into())
@@ -2569,7 +2571,7 @@ impl Render for AgentPanel {
                             .debug_selector(|| "agent-send".into())
                             .small()
                             .primary()
-                            .label(if selected.is_some() { "Send" } else { "Start Task" })
+                            .label(crate::locale::text(if selected.is_some() { "Send" } else { "Start Task" }))
                             .disabled(!can_send)
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     ),

@@ -1329,7 +1329,7 @@ impl Tree {
         let node = libraries_node();
         rows.push(Row {
             path: node.to_path_buf(),
-            name: "External Libraries".into(),
+            name: crate::locale::text("External Libraries").to_string(),
             depth: 0,
             dir: true,
             dimmed: false,
@@ -1377,7 +1377,7 @@ impl Tree {
             }
             rows.push(Row {
                 path: extra.path.clone(),
-                name: extra.label.clone(),
+                name: if extra.module { extra.label.clone() } else { crate::locale::text(&extra.label).to_string() },
                 depth: 0,
                 dir: true,
                 dimmed: false,

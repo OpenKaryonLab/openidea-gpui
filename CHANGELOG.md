@@ -74,7 +74,7 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 
 ### Workbench and settings
 
-- The interface is available in Russian.
+- The main menu, settings, dialogs and tool windows are available in Russian.
 - Linux and Windows: Ctrl shortcuts for the actions that needed Super, and keymaps of other editors.
 - Switch between project windows, hide or maximize tool windows, Quick Lists, context menus that filter as you type, and contexts restored with the branch.
 - Find in Files: scopes, recent masks, import filter and export.

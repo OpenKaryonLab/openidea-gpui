@@ -1766,7 +1766,9 @@ impl Render for StatusBar {
             .child(crumb_row)
             .children(self.plugin_items(crate::plugins::status::Side::Left, cx))
             .child(div().flex_1().min_w_0())
-            .children(restricted.then(|| div().px(px(4.)).flex_none().text_color(p.warning).child("Restricted mode")))
+            .children(restricted.then(|| {
+                div().px(px(4.)).flex_none().text_color(p.warning).child(crate::locale::text("Restricted mode"))
+            }))
             .children(self.agents(cx))
             .children(self.background_item(cx))
             .children(self.background_menu(cx))

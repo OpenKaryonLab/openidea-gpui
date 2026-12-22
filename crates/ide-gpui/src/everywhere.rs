@@ -1221,7 +1221,7 @@ impl Render for Everywhere {
                             .items_center()
                             .text_size(metrics::fs_small())
                             .text_color(p.fg_secondary)
-                            .child(sec.title())
+                            .child(crate::locale::text(sec.title()))
                             .into_any_element(),
                         Row::More(_) => div()
                             .id(("more", i))

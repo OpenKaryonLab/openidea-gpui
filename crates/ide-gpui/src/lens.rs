@@ -193,9 +193,9 @@ pub fn server_lenses(lenses: Vec<ide_lsp::types::CodeLens>) -> Vec<ServerLens> {
 
 pub fn usages_label(n: usize) -> String {
     match n {
-        0 => "no usages".into(),
-        1 => "1 usage".into(),
-        n => format!("{n} usages"),
+        0 => crate::locale::text("no usages").to_string(),
+        1 => crate::locale::text("1 usage").to_string(),
+        n => crate::locale::message("{n} usages", "n", &n.to_string()),
     }
 }
 
