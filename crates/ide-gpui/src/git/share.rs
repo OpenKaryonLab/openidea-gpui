@@ -214,7 +214,7 @@ async fn share_steps(
             .map(|f| f.path.clone())
             .collect();
         let options = CommitOptions { run_hooks: true, stage, ..Default::default() };
-        vcs::vcs_commit(host, w, None, form.message.trim().to_owned(), options).await?;
+        vcs::vcs_commit(host, w, None, form.message.trim().to_owned(), options, ide_core::RequestId::next()).await?;
     }
     let repo = match created.clone() {
         Some(repo) => repo,

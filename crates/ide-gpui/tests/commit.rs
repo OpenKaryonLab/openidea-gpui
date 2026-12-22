@@ -246,6 +246,27 @@ fn author_sign_off_hooks_history_and_commit_and_push(cx: &mut TestAppContext) {
     assert_eq!(panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string()), "msg one");
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_commit_whose_hook_never_returns_can_be_cancelled(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, panel) = changed(&mut rig);
+    let (hook, started) = (dir.join(".git/hooks/pre-commit"), rig.dir.path().join("started"));
+    std::fs::write(&hook, format!("#!/bin/sh\necho > '{}'\nsleep 120\n", started.display())).unwrap();
+    Command::new("chmod").args(["+x", hook.to_str().unwrap()]).status().unwrap();
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, cx| p.message().update(cx, |m, cx| m.set_value("msg one", window, cx)))
+    });
+    let at = bounds(&mut rig, "commit-button").center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.until("the hook to start", |_| started.exists());
+    let at = bounds(&mut rig, "commit-cancel").center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    wait(&mut rig, &git, "the commit to stop", |g| !g.committing() && g.output.is_empty());
+    assert_eq!(git_cli(&dir, &["log", "--format=%s"]).trim(), "first", "nothing is committed");
+    assert!(rig.cx.debug_bounds("commit-cancel").is_none(), "Cancel goes with the commit");
+}
+
 #[gpui_kit::test]
 fn cmd_k_shows_the_commit_window_with_the_cursor_in_the_message(cx: &mut TestAppContext) {
     let mut rig = rig(cx);

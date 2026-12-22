@@ -184,6 +184,8 @@ pub struct Git {
     log_wanted: bool,
     log_gate: LogGate,
     pub busy: Option<String>,
+    /// The commit being made, which [`Self::cancel_commit`] stops with its hooks.
+    committing: Option<RequestId>,
     /// The last line git printed during a remote operation.
     pub progress: String,
     /// What the last failed or blocked operation said, in full.
@@ -282,6 +284,7 @@ impl Git {
             log_wanted: false,
             log_gate: LogGate::default(),
             busy: None,
+            committing: None,
             progress: String::new(),
             output: String::new(),
             refresh_error: None,
@@ -479,8 +482,10 @@ impl Git {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.busy = None;
+                this.committing = None;
                 match result {
                     Ok(value) => then(this, value, cx),
+                    Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                     Err(e) => this.fail(e.message, cx),
                 }
                 this.refresh(cx);
@@ -794,15 +799,16 @@ impl Git {
         let include = request.include.clone();
         let roots = self.root_paths();
         let merging = self.merging();
+        let id = RequestId::next();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if roots.len() > 1 {
-                return commit_each(&host, &w, &roots, include, request.message, options, merging).await;
+                return commit_each(&host, &w, &roots, include, request.message, options, merging, id).await;
             }
             if let Some(include) = include {
                 let status = ops::vcs::vcs_status(&host, &w).await?;
                 plan_ticked(&status, &include, &mut options);
             }
-            vcs::vcs_commit(&host, &w, None, request.message, options).await.map(|_| vec![None])
+            vcs::vcs_commit(&host, &w, None, request.message, options, id).await.map(|_| vec![None])
         });
         self.exec("Committing\u{2026}", task, cx, move |this, committed, cx| {
             this.remember(message);
@@ -812,6 +818,20 @@ impl Git {
                 this.push_committed(committed, cx);
             }
         });
+        self.committing = Some(id);
+    }
+
+    /// Whether a commit is being made, which [`Self::cancel_commit`] can stop.
+    pub fn committing(&self) -> bool {
+        self.committing.is_some()
+    }
+
+    /// Stops the commit being made, a hook that never returns included; nothing is committed.
+    pub fn cancel_commit(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.committing.take() {
+            self.backend.host.cancel_request(id);
+            cx.notify();
+        }
     }
 
     /// Commit and Push: pushes every repository a commit went to, submodules before their parents, so the
@@ -1745,6 +1765,7 @@ fn rollback_hits<'a>(
 }
 
 /// A commit in each repository that has something to commit, submodules before their parents.
+#[allow(clippy::too_many_arguments)]
 async fn commit_each(
     host: &ide_host::Host,
     w: &str,
@@ -1753,6 +1774,7 @@ async fn commit_each(
     message: String,
     options: CommitOptions,
     merging: bool,
+    request: RequestId,
 ) -> IdeResult<Vec<Option<PathBuf>>> {
     let status = ops::vcs::vcs_status(host, w).await?;
     let own = |root: Option<&PathBuf>| -> Vec<FileStatus> {
@@ -1764,7 +1786,7 @@ async fn commit_each(
         if let Some(include) = &include {
             plan_ticked(&own(None), include, &mut options);
         }
-        vcs::vcs_commit(host, w, None, message, options).await?;
+        vcs::vcs_commit(host, w, None, message, options, request).await?;
         return Ok(vec![None]);
     }
     let files: Vec<PathBuf> = match &include {
@@ -1777,7 +1799,7 @@ async fn commit_each(
         if include.is_some() {
             plan_ticked(&own(root.as_ref()), &files, &mut options);
         }
-        vcs::vcs_commit(host, w, root.clone(), message.clone(), options).await?;
+        vcs::vcs_commit(host, w, root.clone(), message.clone(), options, request).await?;
         committed.push(root);
     }
     Ok(committed)
