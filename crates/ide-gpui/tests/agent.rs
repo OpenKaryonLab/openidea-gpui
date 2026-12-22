@@ -2802,6 +2802,7 @@ fn an_agents_notice_is_a_row(cx: &mut TestAppContext) {
 /// View Options turns the meters and Claude Code's status line on and off; the line shows under the composer.
 #[gpui_kit::test]
 fn view_options_turn_meters_and_the_status_line_on_and_off(cx: &mut TestAppContext) {
+    let settings = br#"{"statusLine": {"type": "command", "command": "printf '\\033[32mready\\033[0m now\\nmore'"}}"#;
     let mut a = agent_rig(cx, &[(".claude/settings.local.json", settings)], false);
     a.new_task("usage 50000 200000");
     assert!(rig::shown(a.cx(), "agent-context"));
@@ -2834,4 +2835,33 @@ fn view_options_turn_meters_and_the_status_line_on_and_off(cx: &mut TestAppConte
     a.update(|p, _, cx| p.view_command(3, cx));
     a.wait("the setting", |p| !p.display.show_claude_status_line);
     assert!(!rig::shown(a.cx(), "agent-statusline"));
+}
+
+/// A task can be forked from a finished turn while its next one runs, and goes on.
+#[gpui_kit::test]
+fn a_running_task_forks_up_to_a_finished_turn(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    let task = a.new_task("echo first");
+    let reply = index_of(&a, |e| matches!(e, AgentEntry::Agent { .. }));
+    let release = hold_turn(&a);
+    a.send("stream 12");
+    a.wait("the running turn", |p| {
+        let entries = p.selected.as_ref().and_then(|id| p.entries.get(id));
+        entries.is_some_and(|e| matches!(e.last(), Some(AgentEntry::Agent { text }) if text.contains("tick")))
+    });
+    let running = a.entries().len() - 1;
+    let offers = |a: &AgentRig, i: usize| {
+        a.read(|p, _| p.message_actions(i).0.contains(&ide_gpui::agent::replies::MessageAction::Fork))
+    };
+    assert!(offers(&a, reply));
+    assert!(!offers(&a, running), "the running turn has nothing finished to copy");
+    a.update(|p, window, cx| {
+        p.message_action(reply, ide_gpui::agent::replies::MessageAction::Fork, window, cx);
+    });
+    a.wait("the fork", |p| p.selected.as_deref().is_some_and(|s| s != task) && p.error.is_none());
+    a.wait("its conversation", |p| p.selected.as_ref().is_some_and(|id| p.entries.contains_key(id)));
+    assert_eq!(a.replies().len(), 1, "only the finished turn: {:?}", a.entries());
+    let status = a.read(|p, _| p.task(&task).unwrap().status);
+    assert_eq!(status, AgentStatus::Running, "the source goes on");
+    release();
 }

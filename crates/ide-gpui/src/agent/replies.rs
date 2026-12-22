@@ -99,7 +99,10 @@ pub fn operations(task: &AgentTask, reply: &ReplyTurn, prompt: &AgentEntry, turn
     };
     Operations {
         regenerate: idle && latest && caps.rollback && !reply.steered && plain,
-        fork: idle && caps.fork && (caps.rollback || latest),
+        // While a turn runs, a copy can only stop at a finished one.
+        fork: caps.fork
+            && task.status != AgentStatus::Archived
+            && if idle { caps.rollback || latest } else { caps.rollback && !latest },
     }
 }
 
