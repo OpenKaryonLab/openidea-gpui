@@ -55,7 +55,7 @@ impl RegistryPaths {
 }
 
 /// A registry agent this machine can run (or has installed).
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryAgent {
     pub id: String,
@@ -81,7 +81,7 @@ pub struct RegistryAgent {
     pub installing: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum RegistryDistribution {
     /// A release archive for this OS and architecture.
@@ -92,7 +92,7 @@ pub enum RegistryDistribution {
     Uvx,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegistry {
     pub agents: Vec<RegistryAgent>,
@@ -406,7 +406,7 @@ pub fn mark_updates(paths: &RegistryPaths, providers: &mut [AgentProvider]) {
 /// HTTPS only, redirects included. Tests serve downloads over `file://`.
 fn http() -> IdeResult<Http> {
     let http = Http::new(&ide_core::tool_path::search_path())?;
-    Ok(if cfg!(test) { http } else { http.https_only() })
+    Ok(if cfg!(test) { http.allow_insecure() } else { http })
 }
 
 fn check_url(url: &str) -> IdeResult<()> {

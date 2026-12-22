@@ -1,6 +1,18 @@
 //! Plugins (`features/plugins`): the plugin host every window shares, the Plugins page (installed plugins and the
 //! marketplace, Install from Disk, Import IntelliJ Theme), plugin commands in Find Action, and plugin themes.
 
+pub mod console;
+pub mod content;
+pub mod decorations;
+pub mod events;
+pub mod prompts;
+pub mod requests;
+pub mod status;
+pub mod ui;
+pub mod view;
+pub mod when;
+mod window;
+
 use crate::backend::{Backend, BackendEvent, EVERY_WINDOW, Tagged};
 use crate::theme::{self, metrics};
 use futures::channel::mpsc::UnboundedSender;
@@ -135,7 +147,35 @@ pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     let snapshot = plugins.list(None);
     let list = commands_of(&snapshot);
     cx.default_global::<Commands>().list = list;
+    ui::set(&snapshot, cx);
+    console::refresh(plugins, cx);
+    decorations::refresh(plugins, cx);
     apply_theme(snapshot.active_theme.as_ref(), cx);
+    theme::set_plugin_schemes(themes_of(&snapshot), cx);
+}
+
+/// The themes `snapshot`'s live plugins contribute, in plugin order.
+fn themes_of(snapshot: &PluginsSnapshot) -> Vec<theme::PluginTheme> {
+    let themes = snapshot.ui.iter().filter(|c| c.point == ide_host::plugins::THEMES);
+    themes.filter_map(|c| Some(plugin_theme(&c.plugin_id, serde_json::from_value(c.decl.clone()).ok()?))).collect()
+}
+
+fn plugin_theme(plugin: &str, def: ThemeDef) -> theme::PluginTheme {
+    theme::PluginTheme {
+        reference: theme_ref(plugin, &def.id),
+        name: def.name,
+        dark: def.kind != ThemeKind::Light,
+        tokens: def.tokens,
+        background: def.background_image.map(|i| {
+            let own = ide_core::settings::BackgroundImageSettings::default();
+            ide_core::settings::BackgroundImageSettings {
+                path: i.path,
+                opacity: i.opacity.unwrap_or(own.opacity),
+                fill: i.fill.unwrap_or(own.fill),
+                anchor: i.anchor.unwrap_or(own.anchor),
+            }
+        }),
+    }
 }
 
 /// The commands of `snapshot`'s live plugins, in plugin order.
@@ -166,12 +206,7 @@ pub fn take_command(cx: &mut App) -> Option<(String, String)> {
 
 /// The selected plugin theme becomes the palette's when the appearance setting names it.
 pub fn apply_theme(active: Option<&ActiveTheme>, cx: &mut App) {
-    let theme = active.map(|a| theme::PluginTheme {
-        reference: theme_ref(&a.plugin_id, &a.theme.id),
-        dark: a.theme.kind != ThemeKind::Light,
-        tokens: a.theme.tokens.clone(),
-    });
-    theme::set_plugin_theme(theme, cx);
+    theme::set_plugin_theme(active.map(|a| plugin_theme(&a.plugin_id, a.theme.clone())), cx);
 }
 
 /// How the appearance setting names a plugin theme.
@@ -367,7 +402,13 @@ pub fn convert_intellij_theme(json: &str) -> IdeResult<ThemeDef> {
         .filter_map(|(token, keys)| keys.iter().find_map(|k| lookup(k)).map(|c| ((*token).to_owned(), c)))
         .collect();
     let dark = src["dark"].as_bool().unwrap_or(true);
-    Ok(ThemeDef { id: slug(&name), name, kind: if dark { ThemeKind::Dark } else { ThemeKind::Light }, tokens })
+    Ok(ThemeDef {
+        id: slug(&name),
+        name,
+        kind: if dark { ThemeKind::Dark } else { ThemeKind::Light },
+        tokens,
+        background_image: None,
+    })
 }
 
 fn toml_string(s: &str) -> String {
@@ -778,9 +819,10 @@ pub fn use_theme(backend: &Backend, plugin: &str, theme: &str, cx: &mut App) {
         if let Ok(active) = task.await {
             cx.update(|cx| {
                 apply_theme(active.as_ref(), cx);
-                if let Some(appearance) = Backend::appearance(cx) {
+                // With the editor's font and colour scheme, which are not part of the appearance settings.
+                if let Some(settings) = Backend::settings(cx) {
                     let system_dark = cx.window_appearance() == WindowAppearance::Dark;
-                    theme::set_setting(theme::Setting::from(&appearance), system_dark, cx);
+                    theme::set_setting(theme::Setting::from_settings(&settings), system_dark, cx);
                 }
             });
         }

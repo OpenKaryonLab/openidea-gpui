@@ -5,25 +5,30 @@ use crate::ops::Channel;
 use ide_command::command;
 
 use ide_core::{IdeError, IdeResult, RequestId};
+use ide_sdk::dotnet::DotnetStatus;
 use ide_sdk::python::PythonPackage;
 use ide_sdk::{Sdk, SdkKind};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub mod container_php;
 pub mod container_python;
+pub use container_php::{ContainerPhp, sdk_container_php};
 pub use container_python::{ContainerPython, sdk_container_python, sdk_container_python_refresh, sdk_wsl_pythons};
 
 /// Executables found for "run this file", and where single files are compiled to.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LocatedTools {
     pub tools: Vec<ide_sdk::locate::LocatedTool>,
     pub compile_dir: ide_core::IpcPath,
+    /// macOS SDK for `clang -isysroot`; absent off macOS or when no SDK is installed.
+    pub macos_sysroot: Option<ide_core::IpcPath>,
 }
 
 /// An interpreter another project uses: the project root and the SDK itself.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInterpreter {
     pub project: ide_core::IpcPath,
@@ -45,17 +50,77 @@ pub async fn sdk_detect(host: &Host, window: &str, kind: SdkKind) -> IdeResult<V
         (Some(p), SdkKind::Python) => ide_sdk::apply::python_interpreter(&p.root, &p.settings.effective()),
         _ => None,
     };
+    // Explicitly added interpreters belong to the user, not to the project being opened.
+    // Include them in discovery for every selector, even after a different interpreter is chosen.
+    let registered = if kind == SdkKind::Python {
+        host.global_settings.effective().languages.python.interpreters
+    } else {
+        Vec::new()
+    };
     blocking_value(move || {
         let mut sdks = ide_sdk::detect(kind, root.as_deref());
-        if let Some(path) = current
-            && !sdks.iter().any(|s| *s.path == *path)
-            && let Some(sdk) = ide_sdk::python_interpreter_sdk(&path, root.as_deref())
-        {
-            sdks.push(sdk);
+        let registered = registered.into_iter().map(PathBuf::from).filter(|path| path.is_absolute());
+        for path in current.into_iter().chain(registered) {
+            if !sdks.iter().any(|s| *s.path == *path)
+                && let Some(sdk) = ide_sdk::python_interpreter_sdk(&path, root.as_deref())
+                && !sdks.iter().any(|s| s.path == sdk.path)
+            {
+                sdks.push(sdk);
+            }
         }
         sdks
     })
     .await
+}
+
+/// The .NET SDK `dotnet` resolves in the project, the installed ones and the `global.json` that
+/// applies. Runs `dotnet` in the project folder, where `global.json` may name SDK folders inside it.
+#[command(trust = outside_restricted)]
+pub async fn sdk_dotnet_status(host: &Host, window: &str) -> IdeResult<DotnetStatus> {
+    host.require_trust_if_project(window)?;
+    let root = host.project(window)?.root.clone();
+    blocking(move || Ok(ide_sdk::dotnet::status(&root))).await
+}
+
+/// Writes `sdk.version` to the project's `global.json`, creating the file if needed.
+#[command(trust = outside_restricted)]
+pub async fn sdk_dotnet_pin(host: &Host, window: &str, version: String) -> IdeResult<()> {
+    host.require_trust_if_project(window)?;
+    let root = host.project(window)?.root.clone();
+    blocking(move || {
+        ide_sdk::dotnet::pin(&root, &version).map_err(|e| IdeError::invalid(format!("Cannot write global.json: {e}")))
+    })
+    .await
+}
+
+/// Manage User Secrets: the `secrets.json` of a `UserSecretsId`, created with `{}` when missing.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_user_secrets(host: &Host, window: &str, id: String) -> IdeResult<ide_core::IpcPath> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::user_secrets(&id).map(Into::into).map_err(IdeError::invalid)).await
+}
+
+/// The `UserSecretsId` of a project file, `None` without one; `init` adds one to the file first.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_user_secrets_id(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    init: bool,
+) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::user_secrets_id(&file, init).map_err(IdeError::invalid)).await
+}
+
+/// Why `dotnet ef` cannot run for a project file: the tool is not installed, or not restored.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_ef_problem(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+) -> IdeResult<Option<ide_sdk::dotnet::EfProblem>> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::ef_problem(file.parent().unwrap_or(&file)).map_err(IdeError::invalid)).await
 }
 
 /// The Python interpreters of the recently opened projects, each with its project.
@@ -219,7 +284,7 @@ pub async fn sdk_php_xdebug(
 
 /// The PHP language level of the project `path` belongs to (a workspace member, by path, as
 /// the language server configuration picks it).
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PhpLanguageLevels {
     /// The one Intelephense checks against; `None`: its default.
@@ -247,7 +312,7 @@ pub async fn sdk_php_language_level(host: &Host, window: &str, path: PathBuf) ->
         };
         PhpLanguageLevels {
             effective: ide_sdk::php::language_level(root, &settings),
-            auto: ide_sdk::php::composer_level(root),
+            auto: ide_sdk::php::composer_level_with_settings(root, &settings),
             member: member.map(ide_core::IpcPath),
         }
     })
@@ -255,7 +320,7 @@ pub async fn sdk_php_language_level(host: &Host, window: &str, path: PathBuf) ->
 }
 
 /// The Composer project `path` belongs to, when its dependencies need `composer install`.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposerInstallState {
     pub root: ide_core::IpcPath,
@@ -274,9 +339,9 @@ pub async fn sdk_php_composer_install(
     if !project.is_trusted() {
         return Ok(None);
     }
-    let root = project.root.clone();
+    let (root, settings) = (project.root.clone(), project.settings.effective());
     blocking_value(move || {
-        ide_sdk::php::composer_install(&path, &root)
+        ide_sdk::php::composer_install_with_settings(&path, &root, &settings)
             .map(|(root, reason)| ComposerInstallState { root: ide_core::IpcPath::from(root), reason })
     })
     .await
@@ -296,51 +361,76 @@ pub async fn sdk_project_libraries(
     let (root, cache, settings) = (project.root.clone(), project.build_cache_dir(), project.settings.effective());
     let cancel = host.begin_project_request(window, request);
     let container = container_python::library_group(host, &root, &settings);
-    let libraries = {
-        let (root, settings, cancel, on_groups) = (root.clone(), settings.clone(), cancel.clone(), on_groups.clone());
-        tokio::task::spawn_blocking(move || {
-            if let Some(group) = &container {
-                let _ = on_groups.send(vec![group.clone()]);
-            }
-            let groups = ide_sdk::libraries::project_libraries_stream(&root, &settings, &[], &cancel, &|groups| {
-                let _ = on_groups.send(groups);
-            });
-            container.into_iter().chain(groups).collect::<Vec<_>>()
-        })
-    };
-    let dependencies = {
-        let cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            if cancel.is_cancelled() {
-                return Vec::new();
-            }
-            let model = crate::ops::build::load(&root, &cache, &settings);
-            let deps: Vec<ide_sdk::libraries::BuildDependency> = ide_build::dependency_coordinates(&root, &model)
-                .into_iter()
-                .map(|c| ide_sdk::libraries::BuildDependency {
-                    gradle: c.gradle,
-                    group: c.group_id,
-                    artifact: c.artifact_id,
-                    version: c.version,
-                })
-                .collect();
-            if cancel.is_cancelled() {
-                return Vec::new();
-            }
-            let groups = ide_sdk::libraries::dependency_groups(&root, &settings, &deps);
-            if !cancel.is_cancelled() {
-                let _ = on_groups.send(groups.clone());
-            }
-            groups
-        })
-    };
-    let (libraries, dependencies) = tokio::join!(libraries, dependencies);
+    let settings_key = serde_json::to_string(&(&settings.languages, &settings.project_structure)).unwrap_or_default();
+    let result = project
+        .libraries_flight
+        .run(
+            |epoch| (epoch, settings_key.clone()),
+            &cancel,
+            on_groups,
+            |leader_cancel, fanout| {
+                let (root, cache, settings, container) =
+                    (root.clone(), cache.clone(), settings.clone(), container.clone());
+                async move {
+                    let libraries = {
+                        let (root, settings, cancel, on_groups) =
+                            (root.clone(), settings.clone(), leader_cancel.clone(), fanout.clone());
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(group) = &container {
+                                let _ = on_groups.send(vec![group.clone()]);
+                            }
+                            let groups = ide_sdk::libraries::project_libraries_stream(
+                                &root,
+                                &settings,
+                                &[],
+                                &cancel,
+                                &|groups| {
+                                    let _ = on_groups.send(groups);
+                                },
+                            );
+                            container.into_iter().chain(groups).collect::<Vec<_>>()
+                        })
+                    };
+                    let dependencies = {
+                        let cancel = leader_cancel.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if cancel.is_cancelled() {
+                                return Vec::new();
+                            }
+                            let model = crate::ops::build::load(&root, &cache, &settings);
+                            let deps: Vec<ide_sdk::libraries::BuildDependency> =
+                                ide_build::dependency_coordinates(&root, &model, &cache)
+                                    .into_iter()
+                                    .map(|c| ide_sdk::libraries::BuildDependency {
+                                        gradle: c.gradle,
+                                        group: c.group_id,
+                                        artifact: c.artifact_id,
+                                        version: c.version,
+                                    })
+                                    .collect();
+                            if cancel.is_cancelled() {
+                                return Vec::new();
+                            }
+                            let groups = ide_sdk::libraries::dependency_groups(&root, &settings, &deps);
+                            if !cancel.is_cancelled() {
+                                let _ = fanout.send(groups.clone());
+                            }
+                            groups
+                        })
+                    };
+                    let (libraries, dependencies) = tokio::join!(libraries, dependencies);
+                    if leader_cancel.is_cancelled() {
+                        return Err(IdeError::cancelled());
+                    }
+                    Ok(ide_sdk::libraries::merge_groups(
+                        [libraries.map_err(join_error)?, dependencies.map_err(join_error)?].concat(),
+                    ))
+                }
+            },
+        )
+        .await;
     host.end_request(request);
-    if cancel.is_cancelled() {
-        return Err(IdeError::cancelled());
-    }
-    let groups =
-        ide_sdk::libraries::merge_groups([libraries.map_err(join_error)?, dependencies.map_err(join_error)?].concat());
+    let groups = result?;
     if host.project(window).is_ok_and(|current| std::sync::Arc::ptr_eq(&current, &project)) {
         host.mcp_reports
             .set_libraries(window, groups.iter().flat_map(|g| g.roots.iter().map(|r| r.path.0.clone())).collect());
@@ -358,9 +448,12 @@ pub async fn sdk_locate_tools(
     near: Option<PathBuf>,
 ) -> IdeResult<LocatedTools> {
     host.require_trust_if_project(window)?;
-    blocking_value(move || LocatedTools {
-        tools: ide_sdk::locate::locate_tools(&names, near.as_deref()),
-        compile_dir: ide_sdk::locate::compile_dir().into(),
+    blocking(move || {
+        Ok(LocatedTools {
+            tools: ide_sdk::locate::locate_tools(&names, near.as_deref()),
+            compile_dir: ide_sdk::locate::compile_dir()?.into(),
+            macos_sysroot: ide_sdk::locate::macos_sysroot().map(Into::into),
+        })
     })
     .await
 }
@@ -451,7 +544,12 @@ pub async fn sdk_python_pip(
     on_output: Channel<String>,
 ) -> IdeResult<()> {
     host.require_trust_if_project(window)?;
-    let project_root = host.project(window).ok().map(|p| p.root.clone());
+    let project = host.project(window).ok();
+    let project_root = project.as_ref().map(|p| p.root.clone());
+    let stubs_context = project
+        .filter(|_| !uninstall && !upgrade && !editable && requirement == "django-types")
+        .map(|p| (p.root.clone(), p.settings.effective()));
+    let local_data_dir = host.local_data_dir.clone();
     let cancel = host.begin_project_request(window, request);
     let result = blocking(move || {
         let send = |line: String| {
@@ -459,6 +557,10 @@ pub async fn sdk_python_pip(
         };
         if uninstall {
             ide_sdk::python::uninstall_package(&python, &requirement, &cancel, &send)
+        } else if stubs_context.as_ref().is_some_and(|(root, settings)| {
+            container_python::is_stubs_interpreter(&local_data_dir, root, settings, &python)
+        }) {
+            ide_sdk::python::install_container_django_stubs(&python, &cancel, &send)
         } else {
             ide_sdk::python::install_package(
                 &python,
@@ -476,12 +578,52 @@ pub async fn sdk_python_pip(
     result
 }
 
+/// Installs package `name`, which an unresolved import in the file `path` names, for the interpreter
+/// that file uses (`uv add` in a uv project, else pip); output streams through `on_output`.
+/// The project's Python type checkers then restart: they read installed packages when they start.
+#[command(trust = trusted)]
+pub async fn sdk_python_add_package(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    name: String,
+    request: RequestId,
+    on_output: Channel<String>,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let config_dir = host.config_dir.clone();
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking({
+        let project = project.clone();
+        move || {
+            let python = effective_python(&config_dir, &project, Some(&path))
+                .ok_or_else(|| IdeError::unavailable("no Python interpreter is selected for this project"))?;
+            let dir = path.parent().unwrap_or(&project.root);
+            ide_sdk::python::add_package(&python, &name, dir, &project.root, &cancel, &|line| {
+                let _ = on_output.send(line);
+            })
+        }
+    })
+    .await;
+    host.end_request(request);
+    result?;
+    let checkers = ["basedpyright", "pyright", "ty", "pyrefly"];
+    for server in project.lsp.servers().into_iter().filter(|s| checkers.contains(&s.name.as_str())) {
+        if let Err(e) = project.lsp.restart(server.id).await {
+            tracing::debug!("{}: restart after installing a package: {e}", server.name);
+        }
+    }
+    Ok(())
+}
+
 /// The JDK whose home is `path`, as the SDK list shows it; `None` when it is no JDK home. SDKs
 /// are IDE-wide, so Add JDK from Disk works from the Welcome screen as well (#7361).
 #[command(trust = outside_restricted)]
 pub async fn sdk_jdk_at(path: String) -> IdeResult<Option<Sdk>> {
-    // A macOS bundle too (Add JDK from Disk…).
-    blocking_value(move || ide_sdk::java::jdk_at(std::path::Path::new(&path)).map(|j| ide_sdk::jdk_sdk(&j))).await
+    // A macOS bundle too, or the folder just above the home (Add JDK from Disk…).
+    blocking_value(move || ide_sdk::java::jdk_at_or_inside(std::path::Path::new(&path)).map(|j| ide_sdk::jdk_sdk(&j)))
+        .await
 }
 
 /// `flutter --version --machine` of the Flutter SDK at `path`, or of the `flutter` on the
@@ -620,6 +762,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_python_interpreters_remain_detectable_after_switch_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let root = base.join("project");
+        let a = fake_venv(&root, ".venv");
+        let b = fake_venv(&root, ".venv-alt");
+        let missing = root.join("missing/bin/python");
+        let host = Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) });
+        host.trust.decide(&root, true, false).unwrap();
+        host.global_settings
+            .set(
+                ide_workspace::SettingsScope::Global,
+                "languages.python.interpreters",
+                serde_json::json!([a, b, b, missing]),
+            )
+            .unwrap();
+        host.open_project("main", &root).unwrap();
+        let project = host.project("main").unwrap();
+        for python in [&b, &a] {
+            project
+                .settings
+                .set(
+                    ide_workspace::SettingsScope::Project,
+                    "languages.python.interpreter",
+                    serde_json::to_value(python).unwrap(),
+                )
+                .unwrap();
+        }
+        host.close_project("main");
+        host.open_project("main", &root).unwrap();
+        let detected = sdk_detect(&host, "main", SdkKind::Python).await.unwrap();
+        assert_eq!(detected.iter().filter(|s| *s.path == a).count(), 1);
+        assert_eq!(detected.iter().filter(|s| *s.path == b).count(), 1);
+        assert!(!detected.iter().any(|s| *s.path == missing));
+        assert_eq!(sdk_python_effective(&host, "main", None).await.unwrap(), Some(a.into()));
+        host.close_project("main");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_projects_interpreter_is_listed_with_its_project() {
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
@@ -662,6 +843,11 @@ mod tests {
 ide_command::domain!(
     sdk:
     sdk_detect,
+    sdk_dotnet_pin,
+    sdk_dotnet_status,
+    sdk_dotnet_ef_problem,
+    sdk_dotnet_user_secrets,
+    sdk_dotnet_user_secrets_id,
     sdk_flutter_at,
     sdk_jdk_at,
     sdk_locate_tools,
@@ -677,6 +863,7 @@ ide_command::domain!(
     sdk_python_packages,
     sdk_python_package_index,
     sdk_python_pip,
+    sdk_python_add_package,
     sdk_python_project_interpreters,
     sdk_python_sys_path,
     sdk_python_user_path_problems,

@@ -4,6 +4,7 @@ mod common;
 
 use gpui_kit::component::input::Position;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use ide_core::event::ServerStatus;
 use ide_gpui::editor::DocView;
 use std::time::{Duration, Instant};
 
@@ -80,25 +81,45 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
         assert!(t.iter().any(|t| t == want), "{want} in {t:?}");
     }
     pick(&mut rig, &view, "Derive `Clone`");
-    rig.until("the derive", |cx| text(cx).contains("#[derive(Clone)]\nstruct Square {"));
+    rig.until_clocked("the derive", |cx| text(cx).contains("#[derive(Clone)]\nstruct Square {"));
 
     let t = list_at(&mut rig, &view, 6, 8, "generate", "Derive `Copy`");
     assert!(!t.iter().any(|t| t == "Derive `Clone`"), "Clone is derived already: {t:?}");
     pick(&mut rig, &view, "Derive `Copy`");
-    rig.until("the grown derive", |cx| text(cx).contains("#[derive(Clone, Copy)]\nstruct Square {"));
+    rig.until_clocked("the grown derive", |cx| text(cx).contains("#[derive(Clone, Copy)]\nstruct Square {"));
 
     let t = list_at(&mut rig, &view, 10, 16, "generate", "Implement missing members");
     assert!(!t.iter().any(|t| t.starts_with("Derive")), "no derive on an impl: {t:?}");
     pick(&mut rig, &view, "Implement missing members");
-    rig.until("the stubs", |cx| {
+    rig.until_clocked("the stubs", |cx| {
         let t = text(cx);
         t.contains("fn area(&self) -> f64 {") && t.contains("fn name(&self) -> String {")
     });
 
-    let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");
-    assert!(t.iter().any(|t| t == "Generate a setter method"), "{t:?}");
-    pick(&mut rig, &view, "Generate a getter method");
-    rig.until("the getter", |cx| text(cx).contains("fn side(&self) -> f64 {"));
+    // Until the standard library is loaded rust-analyzer cannot tell that f64 is Copy, and its getter returns `&f64`.
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let project = backend.host.project(&backend.window).unwrap();
+    rig.until("the loaded project", |_| {
+        project.lsp.servers().iter().any(|s| s.name == "rust-analyzer" && s.status == ServerStatus::Ready)
+    });
+    // It can still answer before the index is complete. Undo and ask again then, as a user would.
+    let asked = Instant::now();
+    loop {
+        let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");
+        assert!(t.iter().any(|t| t == "Generate a setter method"), "{t:?}");
+        let before = text(&rig.cx);
+        pick(&mut rig, &view, "Generate a getter method");
+        rig.until_clocked("the getter", |cx| text(cx).contains("fn side(&self) -> "));
+        let now = text(&rig.cx);
+        if now.contains("fn side(&self) -> f64 {") {
+            break;
+        }
+        assert!(now.contains("fn side(&self) -> &f64 {"), "{now}");
+        assert!(asked.elapsed() < Duration::from_secs(110), "`f64` is still not known as `Copy`: {now}");
+        rig.cx.simulate_keystrokes(common::UNDO);
+        rig.until_clocked("the getter to be undone", |cx| text(cx) == before);
+        rig.settle(Duration::from_secs(1));
+    }
 }
 
 const IMPORTS: &str = concat!(

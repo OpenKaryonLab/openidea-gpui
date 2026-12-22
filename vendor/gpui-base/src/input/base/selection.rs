@@ -146,12 +146,7 @@ mod tests {
     #[test]
     fn test_line_range() {
         let rope = Rope::from("first line\nsecond line\nthird");
-        let tests = vec![
-            (0, 0, "first line"),
-            (0, 5, "first line"),
-            (1, 3, "second line"),
-            (2, 1, "third"),
-        ];
+        let tests = vec![(0, 0, "first line"), (0, 5, "first line"), (1, 3, "second line"), (2, 1, "third")];
 
         for (line, column, expected) in tests {
             let line_start_offset = rope.line_start_offset(line);

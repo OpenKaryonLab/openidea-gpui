@@ -87,7 +87,7 @@ fn a_stopped_run_still_writes_its_profile() {
     }
     // What the first Stop sends.
     assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
-    child.wait().unwrap();
+    finish(child);
     let p = collect(&spec).unwrap();
     // One completed fib(22) followed by one completed fib(18).
     assert!(method(&p, "fib").calls.unwrap() >= 65_674.0, "both completed passes were profiled");

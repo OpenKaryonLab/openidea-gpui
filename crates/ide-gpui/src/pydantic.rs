@@ -68,8 +68,8 @@ pub fn schedule(view: &mut DocView, now: bool, cx: &mut Context<DocView>) {
     }));
 }
 
-/// Counts the tab; the warnings go when the last tab of the file closes.
-pub fn track(path: PathBuf, intel: Entity<Intel>, cx: &mut Context<DocView>) {
+/// Counts the tab; what `producer` published goes when the last tab of the file closes.
+pub fn track(path: PathBuf, producer: &'static str, intel: Entity<Intel>, cx: &mut Context<DocView>) {
     let key = (intel.entity_id(), path.clone());
     OPEN.with(|open| *open.borrow_mut().entry(key.clone()).or_default() += 1);
     cx.on_release(move |_, cx| {
@@ -85,7 +85,7 @@ pub fn track(path: PathBuf, intel: Entity<Intel>, cx: &mut Context<DocView>) {
             left == 0
         });
         if last {
-            intel.update(cx, |i, cx| i.publish(path, PRODUCER, Vec::new(), cx));
+            intel.update(cx, |i, cx| i.publish(path, producer, Vec::new(), cx));
         }
     })
     .detach();

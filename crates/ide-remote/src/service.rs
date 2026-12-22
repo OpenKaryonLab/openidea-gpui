@@ -69,13 +69,14 @@ pub fn server(settings: &Settings, id: Option<&str>) -> IdeResult<DeploymentServ
 }
 
 /// The servers automatic upload goes to: the default server, or each server of the default group.
+/// Servers that no longer exist are left out, so a stale default uploads nothing.
 pub fn default_targets(settings: &Settings) -> Vec<String> {
     let d = &settings.deployment;
-    match d.groups.iter().find(|g| g.id == d.default_server) {
-        Some(group) => group.servers.iter().filter(|id| d.servers.iter().any(|s| &s.id == *id)).cloned().collect(),
-        None if d.default_server.is_empty() => Vec::new(),
-        None => vec![d.default_server.clone()],
-    }
+    let ids = match d.groups.iter().find(|g| g.id == d.default_server) {
+        Some(group) => group.servers.as_slice(),
+        None => std::slice::from_ref(&d.default_server),
+    };
+    ids.iter().filter(|id| d.servers.iter().any(|s| &s.id == *id)).cloned().collect()
 }
 
 /// One report for transfers to several servers, failures named after their server.
@@ -337,6 +338,14 @@ impl RemoteService {
     pub async fn remote_rename(&self, connection: &FsConnection, from: &str, to: &str) -> IdeResult<()> {
         let fs = self.fs(connection).await?;
         let r = fs.rename(from, to).await;
+        fs.close().await;
+        r
+    }
+
+    /// Resolves `path` (`~`, `~/…`, or absolute) on `connection` to an absolute remote path.
+    pub async fn resolve_path(&self, connection: &FsConnection, path: &str) -> IdeResult<String> {
+        let fs = self.fs(connection).await?;
+        let r = fs.resolve(path).await;
         fs.close().await;
         r
     }
@@ -843,8 +852,9 @@ pub async fn download_into(
             report.fail(remote.clone(), e.into());
             continue;
         }
-        match fs.download(remote, local).await {
+        match fs.download_cancellable(remote, local, cancel).await {
             Ok(()) => report.files += 1,
+            Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
             Err(e) => report.fail(remote.clone(), e),
         }
     }

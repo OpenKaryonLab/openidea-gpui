@@ -350,9 +350,27 @@ impl Provider {
         self.view.clone()
     }
 
+    pub fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    /// The language the document is edited as, while its tab is open.
+    pub fn language(&self, cx: &App) -> Option<ide_core::LanguageId> {
+        self.view.upgrade().map(|v| ide_core::LanguageId::new(&v.read(cx).language))
+    }
+
     /// Whether the document is C, C++ or Objective-C.
     pub fn is_c_family(&self, cx: &App) -> bool {
         self.view.upgrade().is_some_and(|v| is_c_family(&v.read(cx).path))
+    }
+
+    /// Whether inactive preprocessor branches are greyed out (`editor.dimInactiveCode`).
+    pub fn dims_inactive(&self) -> bool {
+        ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.dim_inactive_code
     }
 
     /// The end of the range Tab replaces for the listed item `item`, when the server gave one (`replaceRangeTab`).
@@ -483,7 +501,11 @@ impl Provider {
             let items: Vec<(String, PathBuf, Pos)> = several
                 .iter()
                 .map(|l| {
-                    (format!("{}:{}", l.path.display(), l.range.start.line + 1), l.path.to_path_buf(), l.range.start)
+                    let label = match l.path.is_dir() {
+                        true => l.path.display().to_string(),
+                        false => format!("{}:{}", l.path.display(), l.range.start.line + 1),
+                    };
+                    (label, l.path.to_path_buf(), l.range.start)
                 })
                 .collect();
             me.intel.update(cx, |intel, cx| match (items.len() > 1, at) {
@@ -625,8 +647,29 @@ fn filter_label<'a>(label: &'a str, filter: Option<&'a str>) -> &'a str {
     }
 }
 
+/// The rank a server gives an item: its `sortText` up to the item's own name. basedpyright writes
+/// `12.9999.print`, clangd a score and the name; both leave equal ranks to the name. A `sortText` without the name
+/// (rust-analyzer, JDT LS) is the server's whole ranking.
+fn server_rank(i: &CompletionItem) -> &str {
+    let Some(sort) = i.sort_text.as_deref() else { return "" };
+    let bare = i.label.trim_end_matches(['=', '(', ':']);
+    let at = [i.label.as_str(), bare].into_iter().filter(|n| !n.is_empty()).filter_map(|n| sort.find(n));
+    &sort[..at.filter(|at| *at > 0).min().unwrap_or(sort.len())]
+}
+
+/// Values first, then callables, then types: a plain name is what a call is usually written from.
+fn kind_rank(kind: Option<ide_lsp::types::CompletionKind>) -> u8 {
+    use ide_lsp::types::CompletionKind::*;
+    match kind {
+        Some(Variable | Field | Property | Constant | Text) => 0,
+        Some(Class | Interface | Struct | TypeParameter | Enum) => 2,
+        Some(Keyword | Snippet) => 3,
+        _ => 1,
+    }
+}
+
 /// The items each matches its own typed text, best first: match score plus boost (preselect 99, deprecated -20, a
-/// template's own), then sort text.
+/// template's own), then the server's own rank, the nearest declaration, and values before callables.
 fn rank(items: Vec<(i32, String, CompletionItem)>) -> Vec<CompletionItem> {
     let mut hits: Vec<(i32, CompletionItem)> = items
         .into_iter()
@@ -643,7 +686,10 @@ fn rank(items: Vec<(i32, String, CompletionItem)>) -> Vec<CompletionItem> {
         })
         .collect();
     let key = |i: &CompletionItem| i.sort_text.clone().unwrap_or_else(|| i.label.clone()).to_lowercase();
-    hits.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| key(x).cmp(&key(y))));
+    hits.sort_by_cached_key(|(score, i)| {
+        let distance = i.distance.unwrap_or(u32::MAX);
+        (std::cmp::Reverse(*score), server_rank(i).to_lowercase(), distance, kind_rank(i.kind), key(i))
+    });
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
@@ -670,6 +716,7 @@ fn template_item(row: &crate::templates::Row, text: &Rope, offset: usize) -> Com
         data: None,
         command: None,
         server: ide_core::ServerId(0),
+        distance: None,
     }
 }
 
@@ -706,6 +753,7 @@ fn named_item(name: &str, description: &str, text: &Rope, offset: usize) -> Comp
         data: None,
         command: None,
         server: ide_core::ServerId(0),
+        distance: None,
     }
 }
 
@@ -982,6 +1030,7 @@ fn coordinate_items(text: &str, found: ide_build::maven::completion::PomCompleti
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         })
         .collect();
     ide_lsp::types::CompletionList { is_incomplete: true, items }
@@ -1071,10 +1120,7 @@ impl CompletionProvider for Provider {
             })
         });
         let parens = self.parens();
-        let docs_on = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window)
-            .editor
-            .completion
-            .show_documentation;
+        let docs_on = self.backend.effective().editor.completion.show_documentation;
         let extras_cell = self.extras.clone();
         let listed_cell = self.listed.clone();
         let (view, config) = (self.view.clone(), self.backend.dirs.config.clone());
@@ -1169,8 +1215,7 @@ impl CompletionProvider for Provider {
             ide_host::ops::lsp::lsp_resolve_completion(&host, &w, doc, asked).await
         });
         let (extras, parens) = (self.extras.clone(), self.parens());
-        let completion =
-            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
+        let completion = self.backend.effective().editor.completion;
         cx.spawn(async move |cx| {
             let mut resolved = ask.await?;
             if resolved.documentation.is_none() {
@@ -1198,14 +1243,36 @@ impl HoverProvider for Provider {
         &self,
         text: &Rope,
         offset: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
+        let marked = self.view.upgrade().map(|v| v.read(cx)).filter(|v| !v.plugin_marks.is_empty());
+        if let Some(this) = marked.and_then(DocView::provider) {
+            let text = text.clone();
+            // The editor asks from inside its own update: what is drawn at the pointer is read after it.
+            return window.spawn(cx, async move |cx| {
+                if let Some(card) = cx.update(|window, cx| this.plugin_card(&text, offset, window, cx))? {
+                    return Ok(Some(card));
+                }
+                cx.update(|_, cx| this.hover_in(&this.hover, &text, offset, cx))?.await
+            });
+        }
         self.hover_in(&self.hover, text, offset, cx)
     }
 }
 
 impl Provider {
+    /// The card a plugin put at the pointer.
+    fn plugin_card(&self, text: &Rope, offset: usize, window: &Window, cx: &App) -> Option<lsp_types::Hover> {
+        let view = self.view.upgrade()?.read(cx);
+        // The kit resolves a point beside the text to the end of the line; a message is drawn there.
+        let end = text.line_end_offset(text.offset_to_point(offset).row);
+        let bounds = view.state.read(cx).range_to_bounds(&(end..end))?;
+        let mouse = window.mouse_position();
+        let past_end = offset == end && mouse.x <= bounds.right();
+        view.plugin_marks.hover(offset, past_end, text)
+    }
+
     pub fn hover_in(
         &self,
         slot: &Slot,
@@ -1213,6 +1280,9 @@ impl Provider {
         offset: usize,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
+        if let Some(hover) = self.catalog_hover(text, offset, cx) {
+            return Task::ready(Ok(Some(hover)));
+        }
         let (text, pos) = (text.clone(), pos_at(text, offset));
         let ask = self.ask(slot, text.len(), cx, move |host, w, id, doc| async move {
             ide_host::ops::lsp::lsp_hover(&host, &w, id, doc, pos).await
@@ -1313,8 +1383,13 @@ impl Provider {
         })
     }
 
-    /// In a Gradle build script, a version catalog accessor (`libs.ktor.client`) leads to its alias in the TOML file.
-    fn catalog_definition(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::LocationLink> {
+    /// The catalog alias a Gradle build script's accessor (`libs.ktor.client`) names, and the accessor's range.
+    fn catalog_entry(
+        &self,
+        text: &Rope,
+        offset: usize,
+        cx: &App,
+    ) -> Option<(crate::catalog::Catalog, crate::catalog::Entry, lsp_types::Range)> {
         let view = self.view.upgrade()?;
         let (path, root) = {
             let v = view.read(cx);
@@ -1332,16 +1407,34 @@ impl Provider {
         let (catalogs, _) = crate::catalog::file_catalogs(&path, &root);
         let (from, to, _) = crate::catalog::chain_at(&line, offset - start)?;
         let (catalog, entry) = crate::catalog::lookup(&catalogs, &line, offset - start)?;
+        let origin = lsp_types::Range::new(text.offset_to_position(start + from), text.offset_to_position(start + to));
+        Some((catalog.clone(), entry.clone(), origin))
+    }
+
+    /// The coordinates and versions a version catalog accessor stands for.
+    fn catalog_hover(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::Hover> {
+        let (catalog, entry, range) = self.catalog_entry(text, offset, cx)?;
+        let lines = crate::catalog::resolved(&std::fs::read_to_string(&catalog.path).ok()?, &entry)?;
+        let value = format!("```text\n{}\n```\n\n{}", lines.join("\n"), catalog.path.file_name()?.to_string_lossy());
+        Some(lsp_types::Hover {
+            contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value,
+            }),
+            range: Some(range),
+        })
+    }
+
+    /// In a Gradle build script, a version catalog accessor (`libs.ktor.client`) leads to its alias in the TOML file.
+    fn catalog_definition(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::LocationLink> {
+        let (catalog, entry, origin) = self.catalog_entry(text, offset, cx)?;
         let alias_end = entry.col + entry.alias.encode_utf16().count() as u32;
         let range = ide_core::Range::new(Pos::new(entry.line, entry.col), Pos::new(entry.line, alias_end));
         *self.definitions.borrow_mut() = vec![Location { path: catalog.path.clone().into(), range, uri: None }];
         let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
         let target = lsp_types::Range::new(to_lsp(range.start), to_lsp(range.end));
         Some(lsp_types::LocationLink {
-            origin_selection_range: Some(lsp_types::Range::new(
-                text.offset_to_position(start + from),
-                text.offset_to_position(start + to),
-            )),
+            origin_selection_range: Some(origin),
             target_uri: uri_of(&catalog.path)?,
             target_range: target,
             target_selection_range: target,
@@ -1467,13 +1560,33 @@ impl Provider {
         if let Some(link) = self.go_mod_folder(&text, offset, cx) {
             return Task::ready(Ok(vec![link]));
         }
+        let path = self.view.upgrade().map(|v| v.read(cx).path.clone()).unwrap_or_default();
+        let java = path
+            .extension()
+            .is_some_and(|e| e == "xml")
+            .then(|| crate::xmljava::segment_at(&text.to_string(), offset))
+            .flatten();
+        let segment = java.as_ref().map(|s| s.range.clone());
+        let jvm = self.view.upgrade().map(|v| v.read(cx).path.clone()).filter(|p| crate::javanav::applies(p));
+        let jvm = jvm.map(|path| (path, text.to_string()));
         let ask = self.ask(&self.definition, text.len(), cx, move |host, w, _, doc| async move {
+            if let Some(segment) = java {
+                return crate::xmljava::targets(&host, &w, path, segment).await;
+            }
             // A pytest fixture's name leads to the fixture pytest uses; the server sees a parameter.
             if python && let Some((_, fixture)) = crate::python::fixture_definition(&host, &w, doc, pos, pydantic).await
             {
                 return Ok(vec![fixture]);
             }
-            ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await
+            let found = ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await;
+            // A package or a property key, which a JVM server has no declaration for.
+            if let Some((path, text)) = jvm.filter(|_| !found.as_ref().is_ok_and(|f| !f.is_empty())) {
+                let own = crate::javanav::definitions(&host, &w, &path, &text, offset).await;
+                if !own.is_empty() {
+                    return Ok(own);
+                }
+            }
+            found
         });
         let cell = self.definitions.clone();
         let view = self.view.clone();
@@ -1498,6 +1611,7 @@ impl Provider {
             let include =
                 c_family.then(|| include_span(&line)).flatten().map(|s| line_start + s.start..line_start + s.end);
             let word = include
+                .or(segment)
                 .or_else(|| text.word_range(offset))
                 .map(|r| lsp_types::Range::new(text.offset_to_position(r.start), text.offset_to_position(r.end)));
             let links = found
@@ -1521,6 +1635,10 @@ impl Provider {
 
 pub enum IntelEvent {
     Open(PathBuf, Option<Pos>),
+    /// Autoscroll to Source: shows the place and leaves the keyboard where it is.
+    Reveal(PathBuf, Pos),
+    /// A text that is not the user's to edit, such as a source the debug adapter supplied.
+    OpenReadOnly(PathBuf, Option<Pos>),
     Show(ToolId),
     /// A short list to choose from: label, file, position.
     Pick(String, Vec<(String, PathBuf, Pos)>),
@@ -1543,6 +1661,12 @@ pub enum IntelEvent {
     Changed,
     /// A language server became ready: answers asked while it started may have been empty.
     Ready,
+    /// A server runs but something keeps it from working well; `install_tool` is the tool that fixes it, or empty.
+    Warning {
+        name: String,
+        message: String,
+        install_tool: String,
+    },
     /// A server could not start: its program is missing, or its configuration cannot launch it.
     Unavailable {
         name: String,
@@ -1562,6 +1686,8 @@ struct Server {
 /// What the host reports about code intelligence: diagnostics by file and producer, server state.
 #[derive(Default)]
 pub struct Intel {
+    /// The interpreters of the status bar, for the banner of Python files.
+    pub interpreters: Option<WeakEntity<crate::python::Interpreters>>,
     diagnostics: BTreeMap<PathBuf, HashMap<String, Vec<ide_core::Diagnostic>>>,
     /// Errors and warnings of each file with each problem once, kept up to date when its diagnostics change.
     tally: BTreeMap<PathBuf, (usize, usize)>,
@@ -1643,8 +1769,10 @@ impl Intel {
                 self.servers.remove(&server.0);
                 cx.emit(IntelEvent::Changed);
             }
-            IdeEvent::LanguageServerWarning { name, message, .. } => {
+            IdeEvent::LanguageServerWarning { name, message, install_tool } => {
                 self.warnings.push(format!("{name}: {message}"));
+                let (name, message, install_tool) = (name.clone(), message.clone(), install_tool.clone());
+                cx.emit(IntelEvent::Warning { name, message, install_tool });
                 cx.emit(IntelEvent::Changed);
             }
             IdeEvent::SettingsChanged { .. } => return self.reload_profile(cx),
@@ -1751,6 +1879,14 @@ impl Intel {
 
     pub fn open(&mut self, path: PathBuf, pos: Option<Pos>, cx: &mut Context<Self>) {
         cx.emit(IntelEvent::Open(path, pos));
+    }
+
+    pub fn reveal(&mut self, path: PathBuf, pos: Pos, cx: &mut Context<Self>) {
+        cx.emit(IntelEvent::Reveal(path, pos));
+    }
+
+    pub fn open_read_only(&mut self, path: PathBuf, pos: Option<Pos>, cx: &mut Context<Self>) {
+        cx.emit(IntelEvent::OpenReadOnly(path, pos));
     }
 
     pub fn quick_fixes(&mut self, path: PathBuf, at: Pos, cx: &mut Context<Self>) {
@@ -1902,6 +2038,7 @@ mod tests {
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         };
         let text = Rope::from("x.le");
         assert_eq!(super::insertion(&item, &text, 4, true).1.text, "len()");
@@ -1947,7 +2084,36 @@ mod tests {
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         }
+    }
+
+    #[test]
+    fn equal_matches_go_by_the_servers_rank_then_the_nearest_declaration() {
+        use ide_lsp::types::CompletionKind::{Function, Variable};
+        let item = |label: &str, sort: Option<&str>, distance, kind| ide_lsp::types::CompletionItem {
+            sort_text: sort.map(Into::into),
+            distance,
+            kind: Some(kind),
+            ..bare(label)
+        };
+        let ranked = |items: Vec<ide_lsp::types::CompletionItem>| {
+            let items = items.into_iter().map(|i| (0, "va".to_owned(), i)).collect();
+            super::rank(items).into_iter().map(|i| i.label).collect::<Vec<_>>()
+        };
+        // basedpyright: one bucket for all names, a later one for the library's.
+        let python = vec![
+            item("value_far", Some("12.9999.value_far"), Some(90), Variable),
+            item("vars", Some("15.9999.vars"), Some(0), Function),
+            item("value_unknown", Some("12.9999.value_unknown"), None, Variable),
+            item("value_near", Some("12.9999.value_near"), Some(2), Variable),
+        ];
+        assert_eq!(ranked(python), ["value_near", "value_far", "value_unknown", "vars"]);
+        // rust-analyzer's own ranking stays; without one, values go before callables.
+        let rust =
+            vec![item("vac", Some("7fffffff"), Some(1), Variable), item("vab", Some("7ffffff2"), None, Function)];
+        assert_eq!(ranked(rust), ["vab", "vac"]);
+        assert_eq!(ranked(vec![item("vaa", None, None, Function), item("vab", None, None, Variable)]), ["vab", "vaa"]);
     }
 
     #[test]
@@ -2039,6 +2205,7 @@ mod tests {
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         };
         let got = super::lsp_item(&item, &Rope::from("x.le"), 4, 0, true);
         assert_eq!(got.kind, Some(lsp_types::CompletionItemKind::METHOD));

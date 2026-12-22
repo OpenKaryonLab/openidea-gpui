@@ -249,6 +249,28 @@ async fn reads_unsaved_text_and_searches_the_overlay_with_a_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn external_library_reads_require_project_trust() {
+    let h = Harness::new();
+    let library = h.tmp.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let file = library.join("fixture.txt");
+    std::fs::write(&file, "library text").unwrap();
+    let project = h.host.project("main").unwrap();
+    project
+        .settings
+        .set(
+            ide_workspace::SettingsScope::Project,
+            "projectStructure.libraries",
+            json!([{"name": "sample", "sources": [library]}]),
+        )
+        .unwrap();
+    assert!(h.error("read_file", json!({"file_path": file})).await.contains("outside"));
+    assert!(h.error("list_directory_tree", json!({"directoryPath": library})).await.contains("outside"));
+    h.trust().await;
+    assert_eq!(h.call("read_file", json!({"file_path": file})).await, "L1: library text");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_match_of_a_long_line_is_found_once() {
     let h = Harness::new();
     std::fs::write(
@@ -271,8 +293,8 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
         Some(FocusedEditor {
             path: path.clone().into(),
             selection: Range::new(Pos::new(1, 2), Pos::new(1, 4)),
-            selected_text: "ed".into(),
             agent_fallback: false,
+            selected_text: "ed".into(),
         }),
         true,
     );
@@ -327,7 +349,6 @@ async fn agent_tab_selection_is_current_only_in_its_window_and_does_not_claim_fo
     assert_eq!(h.json("get_all_open_file_paths", json!({})).await["activeFilePath"], Value::Null);
     reports.set_focused_editor("other", None, true);
     assert_eq!(h.json("get_current_file", json!({})).await, json!({}));
-    h.host.close_project("other");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -697,10 +718,11 @@ async fn git_status_and_diff_on_a_temporary_repository() {
     git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Initial"]);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let helper = h.tmp.path().join("fsmonitor");
-        std::fs::write(&helper, format!("#!/bin/sh\ntouch '{}'\n", h.tmp.path().join("executed").display())).unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &helper,
+            format!("#!/bin/sh\ntouch '{}'\n", h.tmp.path().join("executed").display()),
+        );
         git(&["config", "core.fsmonitor", helper.to_str().unwrap()]);
     }
     std::fs::write(h.root.join("src/a.txt"), "changed\n").unwrap();
@@ -926,18 +948,250 @@ async fn paths_reach_an_attached_worktree_the_repository_ignores() {
     assert_eq!(items.iter().filter(|i| i["filePath"] == ".wt/feature/src/b.txt").count(), 1, "{all}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn search_file_matches_fs_read_dir_for_ignored_names_excluded_folders_and_gitignore() {
+    let h = Harness::new();
+    h.trust().await;
+    let git = |dir: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&h.root, &["init"]);
+    std::fs::write(h.root.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+    std::fs::write(h.root.join(".ignore"), "extra_ignored.txt\n").unwrap();
+
+    // Normal files, Settings › File Types ignored names (`*.pyc`, `node_modules`), excluded folder
+    // not in `.gitignore`, `.gitignore`/`.ignore` entries, and a nested Git repository.
+    std::fs::create_dir_all(h.root.join("pkg")).unwrap();
+    std::fs::write(h.root.join("pkg/keep.py"), "x = 1\n").unwrap();
+    std::fs::write(h.root.join("pkg/cache.pyc"), "bin\n").unwrap();
+    std::fs::create_dir_all(h.root.join("node_modules/dep")).unwrap();
+    std::fs::write(h.root.join("node_modules/dep/index.js"), "export {}\n").unwrap();
+    std::fs::create_dir_all(h.root.join("generated/sub")).unwrap();
+    std::fs::write(h.root.join("generated/sub/out.txt"), "gen\n").unwrap();
+    std::fs::create_dir_all(h.root.join("ignored_dir")).unwrap();
+    std::fs::write(h.root.join("ignored_dir/secret.txt"), "secret\n").unwrap();
+    std::fs::write(h.root.join("src/ignored.log"), "log\n").unwrap();
+    std::fs::write(h.root.join("extra_ignored.txt"), "ripgrep-ignore\n").unwrap();
+    std::fs::create_dir_all(h.root.join("nested_repo")).unwrap();
+    git(&h.root.join("nested_repo"), &["init"]);
+    std::fs::write(h.root.join("nested_repo/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::write(h.root.join("nested_repo/local.tmp"), "tmp\n").unwrap();
+    std::fs::write(h.root.join("nested_repo/ok.txt"), "ok\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(h.root.join("src"), h.root.join("link_dir")).unwrap();
+
+    // Settings › File Types ignored names + excluded folder not listed in `.gitignore`.
+    ide_host::ops::project::set_settings(
+        &h.host,
+        "main",
+        ide_workspace::settings::SettingsScope::Project,
+        "files.ignoredNames",
+        r#"["*.pyc", "node_modules"]"#,
+    )
+    .unwrap();
+    ide_host::ops::project::set_settings(
+        &h.host,
+        "main",
+        ide_workspace::settings::SettingsScope::Project,
+        "projectStructure.excluded",
+        r#"["generated"]"#,
+    )
+    .unwrap();
+
+    // Attached external project with its own `.gitignore` and excluded folder.
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("attached_ext");
+    std::fs::create_dir_all(attached.join("src")).unwrap();
+    std::fs::create_dir_all(attached.join("ignored_ext")).unwrap();
+    std::fs::create_dir_all(attached.join("gen_ext")).unwrap();
+    git(&attached, &["init"]);
+    std::fs::write(attached.join(".gitignore"), "ignored_ext/\n").unwrap();
+    std::fs::write(attached.join("src/lib.rs"), "pub fn ext() {}\n").unwrap();
+    std::fs::write(attached.join("ignored_ext/drop.rs"), "fn drop() {}\n").unwrap();
+    std::fs::write(attached.join("gen_ext/drop.txt"), "gen\n").unwrap();
+    std::fs::create_dir_all(attached.join(".openidea")).unwrap();
+    std::fs::write(attached.join(".openidea/settings.toml"), "[projectStructure]\nexcluded = [\"gen_ext\"]\n").unwrap();
+    h.host.trust.decide(&attached, true, false).unwrap();
+    ide_host::ops::project::attach_workspace(&h.host, "main", &attached).unwrap();
+    let attached_shown = |rel: &str| attached.join(rel).to_string_lossy().replace('\\', "/");
+
+    // Reference walk using `ops::fs::fs_read_dir` + `FileMask` (the exact source of truth).
+    fn reference_walk_dir<'a>(
+        host: &'a Arc<ide_host::Host>,
+        root: &'a Path,
+        dir: PathBuf,
+        base: &'a Path,
+        include_excluded: bool,
+        mask: Option<&'a ide_search::FileMask>,
+        out: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+        Box::pin(async move {
+            let mut entries = ide_host::ops::fs::fs_read_dir(host, "main", dir).await.unwrap();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in entries {
+                if entry.name == ".git" || (!include_excluded && (entry.ignored || entry.excluded)) {
+                    continue;
+                }
+                let Ok(in_base) = entry.path.strip_prefix(base) else { continue };
+                let in_base = in_base.to_string_lossy().replace('\\', "/");
+                if mask.is_some_and(|m| {
+                    !m.matches(&in_base) || (entry.kind == ide_vfs::EntryKind::Dir && m.excludes_dir(&in_base))
+                }) {
+                    continue;
+                }
+                match entry.kind {
+                    ide_vfs::EntryKind::Dir => {
+                        reference_walk_dir(host, root, entry.path.0, base, include_excluded, mask, out).await;
+                    }
+                    ide_vfs::EntryKind::File => {
+                        let shown = entry
+                            .path
+                            .0
+                            .strip_prefix(root)
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| entry.path.0.to_string_lossy().replace('\\', "/"));
+                        out.push(shown);
+                    }
+                    ide_vfs::EntryKind::Symlink => {}
+                }
+            }
+        })
+    }
+
+    let items_of = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|i| i["filePath"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let project = h.host.project("main").unwrap();
+    let walk_roots = vec![h.root.clone(), attached.clone()];
+    for include_excluded in [false, true] {
+        let mut expected = Vec::new();
+        for base in &walk_roots {
+            let mask = if include_excluded {
+                None
+            } else {
+                Some(ide_search::FileMask::new(&[], &project.search_excludes_in(base)).unwrap())
+            };
+            reference_walk_dir(&h.host, &h.root, base.clone(), base, include_excluded, mask.as_ref(), &mut expected)
+                .await;
+        }
+        let actual =
+            items_of(&h.json("search_file", json!({"q":"**/*","includeExcluded":include_excluded,"limit":500})).await);
+        assert_eq!(actual, expected, "parity mismatch for includeExcluded={include_excluded}");
+
+        if !include_excluded {
+            assert!(actual.contains(&"pkg/keep.py".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"nested_repo/ok.txt".to_owned()), "{actual:?}");
+            assert!(actual.contains(&attached_shown("src/lib.rs")), "{actual:?}");
+            for absent in [
+                "pkg/cache.pyc".to_owned(),
+                "node_modules/dep/index.js".to_owned(),
+                "generated/sub/out.txt".to_owned(),
+                "ignored_dir/secret.txt".to_owned(),
+                "src/ignored.log".to_owned(),
+                "extra_ignored.txt".to_owned(),
+                "nested_repo/local.tmp".to_owned(),
+                attached_shown("ignored_ext/drop.rs"),
+                attached_shown("gen_ext/drop.txt"),
+            ] {
+                assert!(!actual.contains(&absent), "{absent} should be excluded: {actual:?}");
+            }
+            // Paging slices match the exact reference order.
+            let page2 = items_of(&h.json("search_file", json!({"q":"**/*","limit":2,"offset":2})).await);
+            assert_eq!(page2, expected[2..4]);
+        } else {
+            assert!(actual.contains(&"pkg/cache.pyc".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"node_modules/dep/index.js".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"generated/sub/out.txt".to_owned()), "{actual:?}");
+            assert!(actual.contains(&"ignored_dir/secret.txt".to_owned()), "{actual:?}");
+        }
+    }
+
+    // Prefix-narrowed queries obey the same exclusions, `.git` skip, and symlink skip.
+    assert!(items_of(&h.json("search_file", json!({"q":"generated/**/*.txt"})).await).is_empty());
+    assert_eq!(
+        items_of(&h.json("search_file", json!({"q":"generated/**/*.txt","includeExcluded":true})).await),
+        ["generated/sub/out.txt"]
+    );
+    assert!(items_of(&h.json("search_file", json!({"q":"ignored_dir/**/*.txt"})).await).is_empty());
+    assert!(items_of(&h.json("search_file", json!({"q":"node_modules/**/*.js"})).await).is_empty());
+    assert!(items_of(&h.json("search_file", json!({"q":".git/**","includeExcluded":true})).await).is_empty());
+    #[cfg(unix)]
+    assert!(items_of(&h.json("search_file", json!({"q":"link_dir/**","includeExcluded":true})).await).is_empty());
+
+    // Absolute query targeting an attached project narrows directly to it and respects its ignores.
+    let ext_src = format!("{}/src/*.rs", attached_shown("").trim_end_matches('/'));
+    assert_eq!(items_of(&h.json("search_file", json!({"q": ext_src})).await), [attached_shown("src/lib.rs")]);
+    let ext_ignored = format!("{}/ignored_ext/*.rs", attached_shown("").trim_end_matches('/'));
+    assert!(items_of(&h.json("search_file", json!({"q": ext_ignored})).await).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_file_respects_trust_rules_and_prefix_narrowing() {
+    let h = Harness::new();
+    // Do NOT trust the project yet: an external content root configured by the project is ignored.
+    let attached = dunce::canonicalize(h.tmp.path()).unwrap().join("untrusted_attached");
+    std::fs::create_dir_all(attached.join("src")).unwrap();
+    std::fs::write(attached.join("src/ext.rs"), "pub fn ext() {}\n").unwrap();
+    std::fs::create_dir_all(h.root.join("MixedCase")).unwrap();
+    std::fs::write(h.root.join("MixedCase/Item.rs"), "pub fn item() {}\n").unwrap();
+    ide_host::ops::project::set_settings(
+        &h.host,
+        "main",
+        ide_workspace::settings::SettingsScope::Project,
+        "projectStructure.contentRoots",
+        &json!([attached]).to_string(),
+    )
+    .unwrap();
+
+    let items_of = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|i| i["filePath"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let ext_shown = attached.join("src/ext.rs").to_string_lossy().replace('\\', "/");
+    let ext_glob = format!("{}/src/*.rs", attached.to_string_lossy().replace('\\', "/"));
+
+    // Untrusted: external content root is neither walked nor accepted in `q`.
+    assert!(!items_of(&h.json("search_file", json!({"q":"**/*.rs"})).await).contains(&ext_shown));
+    let err = h.error("search_file", json!({"q": ext_glob})).await;
+    assert!(err.contains("outside of the project directory"), "{err}");
+
+    // Trusted: external content root is included and directly reachable via absolute `q`.
+    h.trust().await;
+    assert!(items_of(&h.json("search_file", json!({"q":"**/*.rs"})).await).contains(&ext_shown));
+    assert_eq!(items_of(&h.json("search_file", json!({"q": ext_glob})).await), [ext_shown]);
+
+    // Prefix narrowing: exact file, non-existent prefix, and on-disk casing preservation.
+    assert_eq!(items_of(&h.json("search_file", json!({"q":"src/a.txt"})).await), ["src/a.txt"]);
+    assert!(items_of(&h.json("search_file", json!({"q":"does/not/exist/**/*.rs"})).await).is_empty());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert_eq!(items_of(&h.json("search_file", json!({"q":"mixedcase/*.rs"})).await), ["MixedCase/Item.rs"]);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn reformat_uses_the_formatter_chain_and_preserves_a_dirty_buffer() {
-    use std::os::unix::fs::PermissionsExt;
     let h = Harness::new();
     h.trust().await;
     std::fs::create_dir_all(h.root.join("vendor/bin")).unwrap();
     std::fs::write(h.root.join("vendor/bin/php-cs-fixer"), "").unwrap();
     std::fs::write(h.root.join(".php-cs-fixer.dist.php"), "<?php").unwrap();
     let php = h.root.join("fake-php");
-    std::fs::write(&php, "#!/bin/sh\nfor last; do :; done\nsed 's/  echo/    echo/' \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n").unwrap();
-    std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &php,
+        "#!/bin/sh\nfor last; do :; done\nsed 's/  echo/    echo/' \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n",
+    );
     let p = h.host.project("main").unwrap();
     p.settings.set(ide_workspace::SettingsScope::Project, "languages.php.interpreter", json!(php)).unwrap();
     let path = h.root.join("src/Example.php");
@@ -954,6 +1208,51 @@ async fn reformat_uses_the_formatter_chain_and_preserves_a_dirty_buffer() {
     assert!(p.documents.is_dirty(doc.id).unwrap());
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reformat_runs_laravel_pint_with_the_configured_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::create_dir_all(h.root.join("vendor/bin")).unwrap();
+    std::fs::create_dir_all(h.root.join("build")).unwrap();
+    std::fs::write(h.root.join("vendor/bin/pint"), "").unwrap();
+    std::fs::write(h.root.join("pint.json"), "{}").unwrap();
+    std::fs::write(h.root.join("build/pint.json"), "{}").unwrap();
+    // Stands in for `php vendor/bin/pint --config=<file> …`: indents the copy and names the configuration.
+    let php = h.root.join("fake-php");
+    std::fs::write(
+        &php,
+        "#!/bin/sh\nfor last; do :; done\nsed \"s/  echo/    echo/; s|CONFIG|${2#--config=}|\" \"$last\" > \"$last.new\" && mv \"$last.new\" \"$last\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let p = h.host.project("main").unwrap();
+    let set = |key: &str, value: Value| p.settings.set(ide_workspace::SettingsScope::Project, key, value).unwrap();
+    set("languages.php.interpreter", json!(php));
+    let text = "<?php\n  echo 'CONFIG';\n";
+    std::fs::write(h.root.join("src/Invoice.php"), text).unwrap();
+    std::fs::write(h.root.join("src/Order.php"), text).unwrap();
+
+    let diff = h.call("reformat_file", json!({"files":["src/Invoice.php"]})).await;
+    assert!(diff.contains("+    echo 'pint.json';"), "{diff}");
+    set("languages.php.pintConfig", json!("build/pint.json"));
+    let diff = h.call("reformat_file", json!({"files":["src/Order.php"]})).await;
+    assert!(diff.contains("+    echo 'build/pint.json';"), "{diff}");
+
+    // Pint chosen but missing: Reformat Code says what is missing; a save with format on save
+    // off is left alone.
+    std::fs::remove_file(h.root.join("vendor/bin/pint")).unwrap();
+    set("languages.php.formatter", json!("pint"));
+    set("editor.formatOnSave", json!(false));
+    let error = h.error("reformat_file", json!({"files":["src/Order.php"]})).await;
+    assert!(error.contains("Laravel Pint is selected to reformat PHP files"), "{error}");
+    let doc = p.documents.open(&h.root.join("src/Order.php")).unwrap();
+    let on_save = ide_lsp::types::FormatOptions { tab_size: 4, insert_spaces: true, on_save: true, tool: None };
+    let edits = ide_host::ops::lsp::lsp_format(&h.host, "main", doc.id, None, on_save).await.unwrap();
+    assert!(edits.is_empty(), "{edits:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn optimize_imports_is_a_write_tool_with_only_a_files_argument() {
     let h = Harness::new();
@@ -968,16 +1267,13 @@ async fn optimize_imports_is_a_write_tool_with_only_a_files_argument() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn optimize_imports_removes_unused_imports_without_reformatting() {
-    use std::os::unix::fs::PermissionsExt;
     let h = Harness::new();
     h.trust().await;
     let ruff = h.root.join("fake-ruff");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &ruff,
         "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"check --extend-select I --fixable I,F401\" ] || exit 2\nsed '/^import sys$/d'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&ruff, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let p = h.host.project("main").unwrap();
     p.settings
         .set(ide_workspace::SettingsScope::Project, "languages.ruff.path", json!(ruff.to_string_lossy()))
@@ -1248,6 +1544,25 @@ async fn brave_mode_runs_tools_without_asking_only_from_the_global_settings() {
     .unwrap();
     assert!(!format!("{result:?}").contains("denied"), "{result:?}");
     assert!(!h.events.lock().unwrap().iter().any(|(_, e)| matches!(e, IdeEvent::McpRequest { .. })), "nothing asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_files_reports_the_managed_vue_release_missing_from_the_project() {
+    let h = Harness::new();
+    std::fs::write(h.root.join("package.json"), r#"{"dependencies":{"vue":"^2.7.16"}}"#).unwrap();
+    std::fs::write(h.root.join("src/App.vue"), "<template><div /></template>").unwrap();
+    h.trust().await;
+
+    let result = h.json("check_files", json!({"filePaths": ["src/App.vue"], "timeout": 5000})).await;
+    let vue = result["files"][0]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "vue-language-server")
+        .expect("Vue language server");
+    assert_eq!(vue["status"], "missing", "{vue}");
+    let message = vue["message"].as_str().unwrap();
+    assert!(message.contains("3.0.x") && !message.contains("npm i -g"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1533,6 +1848,197 @@ async fn http_list_and_run_require_confirmation() {
     // Secrets must not appear as request headers/body in the tool payload.
     assert!(result.get("headers").is_none(), "{result}");
     assert!(result.get("request").is_none(), "{result}");
+}
+
+async fn answer_http_script(h: &Harness, allow: bool) {
+    let id = h.request().await;
+    let shown = h.shown("main");
+    assert!(
+        matches!(&shown[0].1, McpUiRequest::Confirm { subject, detail: Some(detail), .. }
+        if subject == "Pre-request script" && detail.contains("api.http")),
+        "{shown:?}"
+    );
+    h.events.lock().unwrap().clear();
+    h.host.mcp_requests.answer("main", id, allow, None).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_run_request_needs_approval_before_a_script_even_in_brave_mode() {
+    let h = Harness::new();
+    h.trust().await;
+    h.set("runWithoutConfirmation", json!(true));
+    h.host.mcp_requests.set_ready("main", true);
+    std::fs::write(h.root.join("api.http"), "< {% throw new Error('ran'); %}\nGET http://127.0.0.1:1/\n").unwrap();
+    let run = h.error("http_run_request", json!({"path": "api.http", "index": 0}));
+    tokio::pin!(run);
+    let error = tokio::select! {
+        result = &mut run => result,
+        () = answer_http_script(&h, false) => run.await,
+    };
+    assert!(error.contains("denied by the user"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_run_request_returns_pre_script_logs() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    });
+    std::fs::write(h.root.join("api.http"), format!("< {{%\nclient.log(\"signed\");\n%}}\nGET http://{addr}/ok\n"))
+        .unwrap();
+    let run = h.json("http_run_request", json!({"path": "api.http", "index": 0}));
+    let allow = async {
+        answer_http_script(&h, true).await;
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (result, ()) = tokio::join!(run, allow);
+    assert_eq!(result["preScript"]["logs"], json!(["signed"]), "{result}");
+    assert!(result.get("script").is_none(), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_run_request_hides_script_errors_before_send_confirmation() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    std::fs::write(h.root.join("http-client.private.env.json"), r#"{"dev":{"token":"private-value"}}"#).unwrap();
+    std::fs::write(
+        h.root.join("api.http"),
+        r#"< {%
+client.log("secret");
+throw new Error(request.environment.get("token"));
+%}
+GET http://127.0.0.1:1/nope
+"#,
+    )
+    .unwrap();
+    h.events.lock().unwrap().clear();
+    let run = h.error("http_run_request", json!({"path": "api.http", "index": 0, "env": "dev"}));
+    let (error, ()) = tokio::join!(run, answer_http_script(&h, true));
+    assert_eq!(error, "Could not prepare the request with a pre-request script; run it in the IDE to see why");
+    assert!(h.shown("main").is_empty(), "{:?}", h.shown("main"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_list_includes_kind_run() {
+    let h = Harness::new();
+    // A `run` after the request line is body text. A new `###` starts the directive.
+    std::fs::write(h.root.join("api.http"), "### Health\nGET https://example.test/health\n\n###\nrun #login\n")
+        .unwrap();
+    let listed = h.json("http_list_requests", json!({"path": "api.http"})).await;
+    let requests = listed["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2, "{listed}");
+    assert_eq!(requests[0]["kind"], "request");
+    assert_eq!(requests[1]["kind"], "run");
+    assert_eq!(requests[1]["method"], "RUN");
+    assert_eq!(requests[1]["url"], "#login");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_run_rejected_without_approval_opens_no_connections() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::fs::write(h.root.join("api.http"), format!("run ./auth.http\nGET http://{addr}/should-not-run\n")).unwrap();
+    h.events.lock().unwrap().clear();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        h.error("http_run_request", json!({"path": "api.http", "index": 0})),
+    )
+    .await
+    .expect("run waited for confirmation");
+    assert!(
+        error.contains("run is not supported in the HTTP client tool; run the requests it points to one by one"),
+        "{error}"
+    );
+    assert!(h.shown("main").is_empty(), "{:?}", h.shown("main"));
+    let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "run entry opened a connection");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_run_request_hides_script_values_in_preparation_errors() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::write(h.root.join("api.http"), "< {% request.variables.set('path', '/secret'); %}\nGET {{path}}\n")
+        .unwrap();
+    h.host.mcp_requests.set_ready("main", true);
+    let run = h.error("http_run_request", json!({"path": "api.http", "index": 0}));
+    let (error, ()) = tokio::join!(run, answer_http_script(&h, true));
+    assert_eq!(error, "Could not prepare the request with a pre-request script; run it in the IDE to see why");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_run_request_masks_only_the_selected_scripted_entry() {
+    let h = Harness::new();
+    h.trust().await;
+    std::fs::write(
+        h.root.join("api.http"),
+        r#"import ./auth.http
+###
+run ./auth.http
+###
+GET /plain
+###
+< {% request.variables.set("path", "/secret"); %}
+GET {{path}}
+###
+< {% client.log("secret"); %}
+POST https://example.test/
+
+< ./missing.txt
+"#,
+    )
+    .unwrap();
+    let masked = "Could not prepare the request with a pre-request script; run it in the IDE to see why";
+    h.host.mcp_requests.set_ready("main", true);
+    for index in [2, 3] {
+        let run = h.error("http_run_request", json!({"path": "api.http", "index": index}));
+        let (error, ()) = tokio::join!(run, answer_http_script(&h, true));
+        assert_eq!(error, masked);
+    }
+    let plain = h.error("http_run_request", json!({"path": "api.http", "index": 1})).await;
+    assert_ne!(plain, masked);
+    assert!(h.shown("main").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_run_request_rejected_does_not_apply_pre_globals() {
+    let h = Harness::new();
+    h.trust().await;
+    h.host.mcp_requests.set_ready("main", true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::fs::write(
+        h.root.join("api.http"),
+        format!("< {{%\nclient.global.set(\"nonce\", \"new\");\nclient.log(\"ran\");\n%}}\nGET http://{addr}/x\n"),
+    )
+    .unwrap();
+    let denied = h.error("http_run_request", json!({"path": "api.http", "index": 0}));
+    h.set("runWithoutConfirmation", json!(true));
+    let deny = async {
+        answer_http_script(&h, true).await;
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, false, None).unwrap();
+    };
+    let (error, ()) = tokio::join!(denied, deny);
+    assert!(error.contains("denied by the user"), "{error}");
+    let globals = h.host.project("main").unwrap().http_globals.lock().clone();
+    assert!(!globals.contains_key("nonce"), "{globals:?}");
+    let accepted = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+    assert!(accepted.is_err(), "rejected request connected");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3755,7 +4261,7 @@ async fn automation_tools_enforce_trust_mandatory_confirm_even_in_brave_mode_and
             id: None,
             name: "Global ChatOnly".into(),
             enabled: true,
-            prompt: ide_agent::AgentPrompt { text: "chat".into(), files: vec![], images: vec![] },
+            prompt: ide_agent::AgentPrompt { text: "chat".into(), files: vec![], images: vec![], ..Default::default() },
             workspace: ide_agent::AutomationWorkspace::ChatOnly,
             continuity: ide_agent::AutomationContinuity::NewTask,
             provider: "claude".into(),
@@ -3781,7 +4287,12 @@ async fn automation_tools_enforce_trust_mandatory_confirm_even_in_brave_mode_and
             id: None,
             name: "Second Project Cron".into(),
             enabled: true,
-            prompt: ide_agent::AgentPrompt { text: "second".into(), files: vec![], images: vec![] },
+            prompt: ide_agent::AgentPrompt {
+                text: "second".into(),
+                files: vec![],
+                images: vec![],
+                ..Default::default()
+            },
             workspace: ide_agent::AutomationWorkspace::Project {
                 root: ide_core::IpcPath(second.clone()),
                 isolation: ide_agent::Isolation::Local,

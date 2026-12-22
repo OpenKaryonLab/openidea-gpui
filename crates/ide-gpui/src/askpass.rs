@@ -1,6 +1,6 @@
 //! Credential prompts of `ssh`, `git` and `svn` child processes (`IdeEvent::Askpass`), shown one at a time in the
 //! active window; prompts that arrive meanwhile wait in order. A password or text field, or Yes / No for a host
-//! key; "Remember for this host" for git's HTTPS passwords.
+//! key; "Remember for this host" for git's HTTPS passwords, "Save passphrase" for its SSH keys.
 
 use crate::backend::Backend;
 use crate::dialog;
@@ -18,7 +18,7 @@ pub struct Prompt {
     pub id: u64,
     pub prompt: String,
     pub kind: AskpassKind,
-    /// The dialog offers "Remember for this host" (git HTTPS passwords).
+    /// The dialog offers to keep the answer (git HTTPS passwords and SSH key passphrases).
     pub remember: bool,
 }
 
@@ -38,12 +38,18 @@ pub fn title(kind: AskpassKind, prompt: &str) -> &'static str {
     let https = lower.contains("https://") || lower.contains("http://");
     match kind {
         AskpassKind::Secret if https || svn => "Password",
+        AskpassKind::Secret if is_passphrase(prompt) => "SSH Key Passphrase",
         AskpassKind::Secret => "SSH Password",
         _ if svn && kind == AskpassKind::Text && prompt.starts_with("Subversion username") => "Username",
         _ if svn => "Subversion",
         _ if https => "Username",
         _ => "SSH",
     }
+}
+
+/// `ssh` asks for the passphrase of a private key.
+fn is_passphrase(prompt: &str) -> bool {
+    ide_ssh::git_creds::prompt_key(prompt).is_some_and(|k| k.starts_with(ide_ssh::git_creds::SSH_KEY))
 }
 
 /// The prompts of a window and the field of the one shown.
@@ -62,6 +68,13 @@ pub struct Askpass {
 impl Askpass {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Self::field(false, window, cx);
+        // The dialog is drawn in the active window only, and a field that is not drawn loses the focus.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.focus_head(window, cx);
+            }
+        })
+        .detach();
         Self {
             backend,
             queue: Vec::new(),
@@ -124,11 +137,7 @@ impl Askpass {
                 self.input_for = Some(id);
                 self.remember = true;
                 self.input = Self::field(kind == AskpassKind::Secret, window, cx);
-                if kind == AskpassKind::Confirm {
-                    window.focus(&self.focus, cx);
-                } else {
-                    self.input.update(cx, |i, cx| i.focus(window, cx));
-                }
+                self.focus_head(window, cx);
             }
             Some(_) => {}
             None => {
@@ -139,6 +148,15 @@ impl Askpass {
             }
         }
         cx.notify();
+    }
+
+    /// The focus goes to the shown prompt: its field, or the dialog of a yes/no question.
+    fn focus_head(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current().map(|p| p.kind) {
+            Some(AskpassKind::Confirm) => window.focus(&self.focus, cx),
+            Some(_) => self.input.update(cx, |i, cx| i.focus(window, cx)),
+            None => {}
+        }
     }
 
     /// Sends `answer` for the shown prompt (`None`: cancelled); every window drops it.
@@ -196,7 +214,11 @@ impl Render for Askpass {
                     d.child(
                         div().debug_selector(|| "askpass-remember".to_owned()).child(
                             Checkbox::new("askpass-remember")
-                                .label(crate::locale::text("Remember for this host"))
+                                .label(crate::locale::text(if is_passphrase(&p.prompt) {
+                                    "Save passphrase"
+                                } else {
+                                    "Remember for this host"
+                                }))
                                 .checked(self.remember)
                                 .on_click(cx.listener(|this, on: &bool, _, cx| this.set_remember(*on, cx))),
                         ),
@@ -230,6 +252,7 @@ mod tests {
     #[test]
     fn the_title_says_who_asks() {
         assert_eq!(title(AskpassKind::Secret, "git@github.com's password: "), "SSH Password");
+        assert_eq!(title(AskpassKind::Secret, "Enter passphrase for key '/u/.ssh/id': "), "SSH Key Passphrase");
         assert_eq!(title(AskpassKind::Secret, "Password for 'https://me@github.com': "), "Password");
         assert_eq!(title(AskpassKind::Text, "Username for 'https://github.com': "), "Username");
         assert_eq!(title(AskpassKind::Confirm, "Are you sure you want to continue connecting (yes/no)? "), "SSH");

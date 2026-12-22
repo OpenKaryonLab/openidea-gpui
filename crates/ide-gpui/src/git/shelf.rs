@@ -60,7 +60,55 @@ impl Git {
         );
     }
 
+    /// The changelist an unshelve goes to by default: the one named like the shelf, else the active one.
+    fn shelf_list(&self, id: &str) -> String {
+        let name = self.shelves.iter().find(|s| s.id == id).map(|s| &s.name);
+        let lists = &self.lists.lists;
+        lists
+            .iter()
+            .find(|l| Some(&l.name) == name)
+            .or_else(|| lists.iter().find(|l| l.id == self.lists.active))
+            .map_or_else(String::new, |l| l.name.clone())
+    }
+
     pub fn unshelve(&mut self, id: String, remove: bool, cx: &mut Context<Self>) {
+        let list = self.shelf_list(&id);
+        self.unshelve_into(id, remove, list, cx);
+    }
+
+    /// Asks for the changelist the changes go to; a new name makes a new one.
+    fn ask_unshelve(&self, shelf: ShelvedChangeList, window: &mut Window, cx: &mut Context<Self>) {
+        let choice = |label: &'static str, remove: bool| {
+            let (git, id) = (cx.entity(), shelf.id.clone());
+            Choice::new(label, move |text, _, cx| {
+                let list = text.unwrap_or_default().trim().to_owned();
+                if !list.is_empty() {
+                    git.update(cx, |g, cx| g.unshelve_into(id.clone(), remove, list, cx));
+                }
+            })
+        };
+        let prompt = Prompt {
+            title: "Unshelve Changes".into(),
+            body: "Changelist (a new name adds one)".into(),
+            input: Some(self.shelf_list(&shelf.id)),
+            choices: vec![choice("Unshelve", false).primary(), choice("Unshelve and Delete", true), Choice::cancel()],
+        };
+        self.ask(prompt, window, cx);
+    }
+
+    /// The paths of a shelf, relative to its `base`, as the changes list them: relative to their own repository.
+    fn shelved_rels(&self, base: Option<&std::path::Path>, paths: &[String]) -> Vec<String> {
+        let roots = self.root_paths();
+        let rel = |path: &String| {
+            let full = base.or_else(|| self.root())?.join(path);
+            let root = roots.iter().filter(|r| full.starts_with(r)).max_by_key(|r| r.components().count())?;
+            Some(full.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"))
+        };
+        paths.iter().map(|p| rel(p).unwrap_or_else(|| p.clone())).collect()
+    }
+
+    /// Unshelves into the changelist named `list`, which is added when there is none and something was applied.
+    pub fn unshelve_into(&mut self, id: String, remove: bool, list: String, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -69,10 +117,17 @@ impl Git {
                 if this.busy.is_some() {
                     return;
                 }
+                let shelf = this.shelves.iter().find(|s| s.id == id);
+                let base = shelf.and_then(|s| s.repo.clone()).map(|r| r.into_path_buf());
                 let task = this.backend.call_trusted(cx, move |host, w| async move {
                     vcs::vcs_unshelve(&host, &w, id, remove, None).await
                 });
-                this.exec("Unshelving\u{2026}", task, cx, |this, outcome, cx| {
+                this.exec("Unshelving\u{2026}", task, cx, move |this, outcome, cx| {
+                    let paths = [outcome.applied.as_slice(), &outcome.conflicts].concat();
+                    let rels = this.shelved_rels(base.as_deref(), &paths);
+                    if !rels.is_empty() {
+                        this.edit_lists(|s| super::move_to_named(s, &rels, &list), cx);
+                    }
                     if outcome.conflicts.is_empty() {
                         this.done("Changes unshelved".into(), cx)
                     } else {
@@ -231,6 +286,10 @@ impl Render for ShelfPanel {
                         Act::Unshelve(true),
                         cx,
                     )))
+                    .child(
+                        tool("shelf-unshelve-into", "layers", "Unshelve into Changelist\u{2026}", false, cx)
+                            .on_click(act(current.clone(), Act::UnshelveInto, cx)),
+                    )
                     .child(tool("shelf-rename", "changelist", "Rename Shelf\u{2026}", false, cx).on_click(act(
                         current.clone(),
                         Act::Rename,
@@ -300,6 +359,7 @@ impl Render for ShelfPanel {
 #[derive(Clone, Copy)]
 enum Act {
     Unshelve(bool),
+    UnshelveInto,
     Rename,
     Delete,
     Export,
@@ -314,6 +374,7 @@ fn act(
         let Some(shelf) = shelf.clone() else { return };
         this.git.update(cx, |g, cx| match what {
             Act::Unshelve(remove) => g.unshelve(shelf.id, remove, cx),
+            Act::UnshelveInto => g.ask_unshelve(shelf, window, cx),
             Act::Rename => g.ask_rename_shelf(shelf, window, cx),
             Act::Delete => g.confirm_delete_shelf(shelf, window, cx),
             Act::Export => g.ask_export_shelf(shelf, window, cx),

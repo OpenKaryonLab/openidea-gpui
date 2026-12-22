@@ -612,6 +612,108 @@ fn looks_like_spec_target(a: &str) -> bool {
 const BUNDLER: Field = check("bundler", "Run with Bundler (bundle exec)");
 const LAUNCHER: Field = f("command", "Launcher");
 
+/// The command line of a .NET project's params (`dotnetCommand` in `dotnetTypes.ts`).
+fn dotnet_line(q: &Params) -> Line {
+    let executable = p(q, "executable");
+    let mut args: Vec<String> = Vec::new();
+    if p(q, "watch") == "true" {
+        // Without it, an edit hot reload can't apply stops to ask before restarting.
+        args.extend(["watch".into(), "--non-interactive".into()]);
+    }
+    args.extend(["run".into(), "--project".into(), p(q, "project").trim().to_owned()]);
+    for (flag, key) in [("--framework", "framework"), ("--configuration", "configuration")] {
+        if !p(q, key).trim().is_empty() {
+            args.extend([flag.into(), p(q, key).trim().to_owned()]);
+        }
+    }
+    match p(q, "launchProfile").trim() {
+        "" => args.push("--no-launch-profile".into()),
+        profile => args.extend(["--launch-profile".into(), profile.to_owned()]),
+    }
+    let program = words(q, "programArgs");
+    if !program.is_empty() {
+        args.push("--".into());
+        args.extend(program);
+    }
+    line(if executable.is_empty() { "dotnet" } else { executable }, args)
+}
+
+/// The fields of a `dotnet run` command line, `None` when it uses anything the form can't show.
+fn dotnet_params(c: &RunConfig) -> Option<Params> {
+    if name_of(&c.command) != "dotnet" {
+        return None;
+    }
+    let mut args = c.args.iter().map(String::as_str).peekable();
+    let mut q = params(&[("project", String::new())]);
+    if args.next_if_eq(&"watch").is_some() {
+        q.insert("watch".into(), "true".into());
+        args.next_if_eq(&"--non-interactive");
+    }
+    args.next_if_eq(&"run")?;
+    while let Some(arg) = args.next() {
+        let key = match arg {
+            "--" => {
+                let rest: Vec<String> = args.map(str::to_owned).collect();
+                q.insert("programArgs".into(), join_args(&rest));
+                break;
+            }
+            "--no-launch-profile" => continue,
+            "--project" => "project",
+            "--framework" => "framework",
+            "--configuration" => "configuration",
+            "--launch-profile" => "launchProfile",
+            _ => return None,
+        };
+        q.insert(key.into(), args.next()?.to_owned());
+    }
+    if c.command != "dotnet" {
+        q.insert("executable".into(), c.command.clone());
+    }
+    Some(q)
+}
+
+/// The program arguments of a resolved .NET configuration: its own, else its launch profile's.
+pub fn dotnet_program_args(params: &Params) -> Vec<String> {
+    let key = if p(params, "programArgs").trim().is_empty() { "profileArgs" } else { "programArgs" };
+    words(params, key)
+}
+
+/// The command line that starts a resolved .NET configuration (`run_dotnet_resolve`). The profile is applied already, so
+/// environment and working directory edits also count on older SDKs.
+pub fn dotnet_resolved(mut config: RunConfig) -> RunConfig {
+    let mut q = config.extras.params.clone();
+    q.remove("launchProfile");
+    q.remove("programArgs");
+    let mut args = dotnet_line(&q).args;
+    let program = dotnet_program_args(&config.extras.params);
+    if !program.is_empty() {
+        args.push("--".into());
+        args.extend(program);
+    }
+    config.args = args;
+    // With a piped stdin, dotnet watch outlives Stop's interrupt once an ASP.NET Core app has shut down.
+    if p(&q, "watch") == "true" && config.extras.stdin_file.is_none() {
+        config.extras.emulate_terminal = true;
+    }
+    config
+}
+
+static DOTNET: Type = Type {
+    id: "dotnet",
+    label: ".NET Project",
+    owns_cwd: false,
+    defaults: &[],
+    fields: &[
+        req("project", ".NET project"),
+        f("framework", "Target framework"),
+        f("launchProfile", "Launch profile"),
+        f("programArgs", "Program arguments"),
+        check("watch", "Run with dotnet watch"),
+    ],
+    line: dotnet_line,
+    from: dotnet_params,
+};
+
 static RUBY: Type = Type {
     id: "ruby",
     label: "Ruby",
@@ -887,6 +989,16 @@ static APPLICATION: Type = Type {
             "classpath",
             "Classpath",
             &[(CLASSPATH, "Runtime classpath of the module"), (TEST_CLASSPATH, "Test classpath of the module")],
+        ),
+        sel(
+            "shortenCommandLine",
+            "Shorten command line",
+            &[
+                ("", "Automatic"),
+                ("none", "None (java -classpath)"),
+                ("jarmanifest", "JAR manifest (java -cp classpath.jar)"),
+                ("argfile", "@argfile (Java 9+)"),
+            ],
         ),
     ],
     line: |q| {
@@ -1453,7 +1565,17 @@ fn compiled(file: &str, salt: &str, ext: &str) -> String {
         salt.hash(&mut hasher);
     }
     let name = format!("{stem}-{:08x}{ext}", hasher.finish() as u32);
-    ide_sdk::locate::compile_dir().join(name).to_string_lossy().into_owned()
+    run_dir().join(name).to_string_lossy().into_owned()
+}
+
+/// The folder compiled single files run from.
+pub fn run_dir() -> std::path::PathBuf {
+    ide_sdk::locate::compile_dir().unwrap_or_else(|_| first_run_dir())
+}
+
+/// [`run_dir`] of the first versions, still named by the steps saved then.
+fn first_run_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("openidea-run")
 }
 
 fn exe() -> &'static str {
@@ -1504,7 +1626,7 @@ fn cc_words(q: &Params) -> Vec<Word> {
 /// `words` as the line that creates the run cache folder and then runs them, for `sh` or for `cmd`. `legacy` quotes
 /// every word as the first versions did, to recognise a step saved then.
 fn compile_line(words: &[Word], windows: bool, legacy: bool) -> String {
-    let dir = ide_sdk::locate::compile_dir().to_string_lossy().into_owned();
+    let dir = run_dir().to_string_lossy().into_owned();
     if windows {
         let (compiler, args) = words.split_first().expect("the compiler");
         let words: Vec<String> = std::iter::once(cmd_path(&compiler.0))
@@ -1527,7 +1649,8 @@ fn sh_arg(word: &str, strict: bool) -> String {
     if plain { word.to_owned() } else { format!("{home}{}", sh_quote(rest)) }
 }
 
-/// The compile steps a configuration of type `id` with `q` had under any earlier quoting, for either shell.
+/// The compile steps a configuration of type `id` with `q` had under any earlier quoting or run folder, for either
+/// shell.
 fn step_lines(id: &str, q: &Params) -> Vec<String> {
     let words = match id {
         "cc" => cc_words(q),
@@ -1540,7 +1663,9 @@ fn step_lines(id: &str, q: &Params) -> Vec<String> {
     }
     [(false, false), (true, false), (false, true), (true, true)]
         .map(|(windows, legacy)| compile_line(&words, windows, legacy))
-        .to_vec()
+        .into_iter()
+        .flat_map(|line| [line.replace(&*run_dir().to_string_lossy(), &first_run_dir().to_string_lossy()), line])
+        .collect()
 }
 
 /// The jar a Kotlin File configuration compiles the `.kt` file `file` into, in the run cache.
@@ -1675,8 +1800,7 @@ impl RunDir {
     /// A new folder; the folders of this kind a crash or a quit left over a day ago are removed first.
     pub fn create() -> std::io::Result<RunDir> {
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let base = ide_sdk::locate::compile_dir();
-        std::fs::create_dir_all(&base)?;
+        let base = ide_sdk::locate::compile_dir()?;
         let day = std::time::Duration::from_secs(24 * 60 * 60);
         for entry in std::fs::read_dir(&base)?.flatten() {
             let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -1969,7 +2093,7 @@ static XCODE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 27 + cfg!(target_os = "macos") as usize] = [
+pub static TYPES: [&Type; 28 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -1985,6 +2109,7 @@ pub static TYPES: [&Type; 27 + cfg!(target_os = "macos") as usize] = [
     &GRADLE,
     &MAVEN,
     &JUNIT,
+    &DOTNET,
     &RUBY,
     &RAKE,
     &RSPEC,
@@ -2102,6 +2227,9 @@ impl Type {
         if self.id == "node-attach" {
             config.debug_adapter = Some("js-debug".into());
         }
+        if self.id == "dotnet" && config.debug_adapter.is_none() {
+            config.debug_adapter = Some("netcoredbg".into());
+        }
         if self.id == "go" {
             let q = &mut config.extras.params;
             q.insert("programArgv".into(), serde_json::to_string(&split_args(p(q, "programArgs"))).unwrap_or_default());
@@ -2142,6 +2270,29 @@ mod tests {
             allow_parallel: false,
             extras: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_dotnet_project_runs_watched_and_with_its_profile_applied() {
+        let ty = type_for("dotnet").unwrap();
+        let mut c = config("dotnet", "dotnet", &["run", "--project", "App/App.csproj", "--no-launch-profile"]);
+        let mut q = ty.form_params(&c).expect("the form shows it");
+        assert_eq!(q["project"], "App/App.csproj");
+        q.insert("watch".into(), "true".into());
+        q.insert("launchProfile".into(), "https".into());
+        c = ty.apply(c, q);
+        let shown = ["watch", "--non-interactive", "run", "--project", "App/App.csproj", "--launch-profile", "https"];
+        assert_eq!(c.args, shown);
+        assert_eq!(dotnet_params(&c).unwrap()["watch"], "true");
+        assert_eq!(c.debug_adapter.as_deref(), Some("netcoredbg"));
+        // As `run_dotnet_resolve` answers.
+        c.extras.params.insert("profileArgs".into(), "--port 1".into());
+        let started = dotnet_resolved(c);
+        let args = ["watch", "--non-interactive", "run", "--project", "App/App.csproj", "--no-launch-profile"];
+        assert_eq!(started.args, [&args[..], &["--", "--port", "1"]].concat());
+        assert!(started.extras.emulate_terminal, "Stop ends the watcher");
+        // Not a command line the form can show.
+        assert!(ty.form_params(&config("dotnet", "dotnet", &["run", "--verbosity", "q"])).is_none());
     }
 
     #[test]
@@ -2497,8 +2648,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_sweep_keeps_the_folder_of_a_live_owner() {
-        let base = ide_sdk::locate::compile_dir();
-        std::fs::create_dir_all(&base).unwrap();
+        let base = run_dir();
         let mine = base.join(format!("{RUN_DIR}{}-900000", std::process::id()));
         let gone = base.join(format!("{RUN_DIR}4000000000-1"));
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
@@ -2517,7 +2667,7 @@ mod tests {
     fn each_launch_of_a_rust_single_file_has_a_folder_that_goes_with_its_guard() {
         let (a, b) = (RunDir::create().unwrap(), RunDir::create().unwrap());
         assert_ne!(a.path(), b.path());
-        assert!(a.path().starts_with(ide_sdk::locate::compile_dir()));
+        assert!(a.path().starts_with(run_dir()));
         let binary = a.binary("/p/my file.rs");
         assert!(binary.ends_with(if cfg!(windows) { "my_file.exe" } else { "my_file" }), "{binary}");
         std::fs::write(&binary, "").unwrap();
@@ -2871,7 +3021,6 @@ mod tests {
 mod android_script {
     use super::*;
     use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, SystemTime};
 
@@ -2903,8 +3052,7 @@ esac
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let adb = dir.path().join("adb");
-            std::fs::write(&adb, FAKE_ADB).unwrap();
-            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&adb, FAKE_ADB);
             std::fs::create_dir_all(dir.path().join("apks")).unwrap();
             std::fs::write(dir.path().join("process"), "com.example.app").unwrap();
             Self(dir)

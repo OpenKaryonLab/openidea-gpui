@@ -23,6 +23,8 @@ pub enum Kind {
     Compose,
     /// A `package.json` script, run with the package manager.
     Script,
+    /// A Makefile rule; `name` holds its goals, separated by spaces when the rule has several.
+    Make,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -431,6 +433,12 @@ fn js(text: &str) -> Vec<Target> {
 }
 
 fn php(text: &str) -> Vec<Target> {
+    // Classes go by their full name, as the results name them.
+    let namespace = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("namespace "))
+        .map(|n| n.trim_end_matches([';', '{', ' ']))
+        .filter(|n| !n.is_empty());
     let (mut out, mut class, mut marked) = (Vec::new(), None::<String>, false);
     for (row, line) in text.lines().enumerate() {
         let row = row as u32;
@@ -441,7 +449,8 @@ fn php(text: &str) -> Vec<Target> {
                 name.ends_with("Test") || name.ends_with("TestCase") || parent.is_some_and(|p| p.ends_with("TestCase"));
             class = (test && !line.trim_start().starts_with("abstract")).then(|| name.to_owned());
             if let Some(c) = &class {
-                out.push(Target { row, kind: Kind::Suite, name: c.clone(), path: vec![c.clone()] });
+                let full = namespace.map_or_else(|| c.clone(), |n| format!("{n}\\{c}"));
+                out.push(Target { row, kind: Kind::Suite, name: c.clone(), path: vec![full] });
             }
             marked = false;
             continue;
@@ -458,7 +467,8 @@ fn php(text: &str) -> Vec<Target> {
             .map(|r| r.trim_start().strip_prefix("static ").unwrap_or(r.trim_start()));
         let name = method.and_then(|m| m.strip_prefix("function ")).and_then(ident);
         if let Some(n) = name.filter(|n| marked || n.starts_with("test")) {
-            out.push(Target { row, kind: Kind::Test, name: format!("{c}::{n}"), path: vec![c.clone(), n.into()] });
+            let full = namespace.map_or_else(|| c.clone(), |ns| format!("{ns}\\{c}"));
+            out.push(Target { row, kind: Kind::Test, name: format!("{c}::{n}"), path: vec![full, n.into()] });
         }
         if name.is_some() || ["public", "private", "protected"].iter().any(|w| line.trim_start().starts_with(w)) {
             marked = false;
@@ -1163,6 +1173,46 @@ pub fn native_config(target: &Target, file: &Path, rel: &str, line: &str, config
     Some(config)
 }
 
+pub fn is_gleam(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gleam")
+}
+
+/// The configuration of the nearest `gleam.toml` project that runs the file at `rel`: `gleam test` for any file under
+/// its `test/`, `gleam run` for its main module.
+pub fn gleam_config(rel: &str, configs: &[RunConfig]) -> Option<RunConfig> {
+    let rel = slashes(rel);
+    let nearest = configs
+        .iter()
+        .filter(|c| c.kind == "gleam" && c.detected)
+        .filter_map(|c| {
+            let module = c.extras.module.as_deref().unwrap_or_default();
+            let inner = if module.is_empty() { &*rel } else { rel.strip_prefix(module)?.strip_prefix('/')? };
+            Some((module.len(), inner, c))
+        })
+        .collect::<Vec<_>>();
+    let depth = nearest.iter().map(|(depth, ..)| *depth).max()?;
+    let runs = |inner: &str, c: &RunConfig| {
+        if inner.starts_with("test/") { c.is_test } else { c.extras.params.get("source").is_some_and(|s| s == inner) }
+    };
+    nearest.into_iter().find(|(d, inner, c)| *d == depth && runs(inner, c)).map(|(.., c)| c.clone())
+}
+
+/// A Gleam file's `pub fn main`; a file below a `test/` folder without one runs as a whole.
+fn gleam(text: &str, rel: &str) -> Vec<Target> {
+    let main = text.lines().position(|l| {
+        let mut words = l.split_whitespace();
+        l.starts_with("pub")
+            && (words.next(), words.next()) == (Some("pub"), Some("fn"))
+            && words.collect::<String>().starts_with("main(")
+    });
+    let test = rel.starts_with("test/") || rel.contains("/test/");
+    let name = if test { "gleam test" } else { "gleam run" };
+    let row = main.or(test.then_some(0));
+    row.map(|row| Target { row: row as u32, kind: Kind::Main, name: name.into(), path: Vec::new() })
+        .into_iter()
+        .collect()
+}
+
 /// The configuration that runs the `main` of a C or C++ file no CMake target builds (web: `compiled`): the file is
 /// compiled on its own into the run cache by a before launch step, so Debug launches the same binary.
 pub fn single_file_config(file: &Path, rel: &str) -> Option<RunConfig> {
@@ -1298,7 +1348,13 @@ pub fn package_scripts(text: &str) -> Vec<(u32, String)> {
 /// (a Ruby shebang gives them a Run icon).
 pub fn has_language(path: &Path) -> bool {
     let name = path.to_string_lossy();
-    if is_rake_file(&name) || is_package_json(&name) || is_native(path) || crate::compose::is_yaml(path) {
+    if is_rake_file(&name)
+        || is_package_json(&name)
+        || crate::makefile::is_makefile(&name)
+        || is_native(path)
+        || is_gleam(path)
+        || crate::compose::is_yaml(path)
+    {
         return true;
     }
     if path.extension().is_none() {
@@ -1333,6 +1389,7 @@ pub fn has_language(path: &Path) -> bool {
 /// One play icon per request of an `.http` file, on its request line.
 fn http(text: &str) -> Vec<Target> {
     ide_http::parse::requests(text)
+        .unwrap_or_default()
         .into_iter()
         .map(|r| Target {
             row: r.line,
@@ -1410,6 +1467,12 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
             .map(|(row, name)| Target { row, kind: Kind::Script, name, path: Vec::new() })
             .collect();
     }
+    if crate::makefile::is_makefile(rel) {
+        return crate::makefile::rules(text)
+            .into_iter()
+            .map(|(row, name)| Target { row, kind: Kind::Make, name, path: Vec::new() })
+            .collect();
+    }
     if crate::compose::is_yaml(Path::new(rel)) {
         return compose(rel, text);
     }
@@ -1453,6 +1516,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
         Some("kt") => jvm(text, true),
         Some("cs") => csharp(text),
         Some("http" | "rest") => http(text),
+        Some("gleam") => gleam(text, rel),
         Some("swift") => crate::swift::targets(text, rel),
         Some("c" | "cc" | "cpp" | "cxx" | "c++") => cpp(text),
         _ => Vec::new(),
@@ -1478,7 +1542,7 @@ pub fn title(t: &Target) -> String {
         Kind::Main => "Run 'main'".into(),
         Kind::Generate => "Run 'go generate'".into(),
         Kind::Suite => format!("Run tests of '{}'", t.name),
-        Kind::Test | Kind::Http | Kind::Script => format!("Run '{}'", t.name),
+        Kind::Test | Kind::Http | Kind::Script | Kind::Make => format!("Run '{}'", t.name),
         Kind::Bench if t.path.is_empty() => format!("Run benchmarks of '{}'", t.name),
         Kind::Bench => format!("Run benchmark '{}'", t.name),
         Kind::Doctest => format!("Run doctest '{}'", t.name),
@@ -1996,7 +2060,7 @@ fn npm_script_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfi
 /// Whether the target can be debugged: rustdoc builds and runs a doctest itself, and `go generate` runs commands, without
 /// an executable to debug.
 pub fn debuggable(t: &Target) -> bool {
-    !matches!(t.kind, Kind::Doctest | Kind::Generate | Kind::Compose)
+    !matches!(t.kind, Kind::Doctest | Kind::Generate | Kind::Compose | Kind::Make)
 }
 
 /// Whether the gutter offers Debug: the target has an executable and `config` names a debugger or runs on the JVM agent.
@@ -2245,8 +2309,8 @@ pub fn with_project_cargo_options(config: RunConfig, host: &ide_host::Host, wind
     if !takes_cargo_options(&config) {
         return config;
     }
-    let rust = ide_host::ops::project::settings_get(host, window).languages.rust;
-    let root = host.project(window).ok().map(|p| p.root.clone());
+    let rust = crate::backend::effective_settings(host, window).languages.rust;
+    let root = host.project_root(window).ok();
     let defaults = root.as_deref().map(default_packages).unwrap_or_default();
     with_cargo_options(config, &rust.features, &rust.profile, &defaults)
 }
@@ -2322,7 +2386,25 @@ pub fn root_package(root: &Path) -> Option<String> {
 
 /// Whether the project's Rust tests run with `cargo nextest run` (Rust settings, Test runner).
 pub fn nextest(host: &ide_host::Host, window: &str) -> bool {
-    ide_host::ops::project::settings_get(host, window).languages.rust.test_runner == "nextest"
+    crate::backend::effective_settings(host, window).languages.rust.test_runner == "nextest"
+}
+
+/// The `Test` task of the source set holding `file`, when it is another one than `test`: a JVM test suite or a
+/// source set the build script of `module` declares (`src/integrationTest/java`), whose task has its name.
+fn gradle_test_task(module: &Path, file: &Path) -> Option<String> {
+    let mut parts = file.strip_prefix(module).ok()?.iter().map(|p| p.to_string_lossy());
+    let (src, set, language) = (parts.next()?, parts.next()?, parts.next()?);
+    if src != "src" || matches!(&*set, "main" | "test") || !matches!(&*language, "java" | "kotlin" | "groovy") {
+        return None;
+    }
+    let script =
+        ["build.gradle.kts", "build.gradle"].iter().find_map(|f| std::fs::read_to_string(module.join(f)).ok())?;
+    // Multiplatform and Android builds name their test tasks after the target and the variant.
+    if script.contains("multiplatform") || script.contains("com.android") {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    script.split(|c| !word(c)).any(|w| w == set).then(|| set.into_owned())
 }
 
 /// The configuration that runs `target`; `file` is the absolute path, `rel` the one inside the project.
@@ -2344,6 +2426,9 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
     }
     if target.kind == Kind::Script {
         return npm_script_config(target, file, rel);
+    }
+    if target.kind == Kind::Make {
+        return crate::makefile::config(target.name.split(' ').next()?, file, rel);
     }
     if target.kind == Kind::Compose {
         return crate::compose::config(file, rel, Some(target.name.as_str()).filter(|n| !n.is_empty()));
@@ -2379,7 +2464,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                     true,
                     None,
                 ),
-                Kind::Http | Kind::Compose | Kind::Script => return None,
+                Kind::Http | Kind::Compose | Kind::Script | Kind::Make => return None,
                 Kind::Bench => {
                     let mut args = vec!["bench".to_owned()];
                     if let Some(bench) = bench_target(rel) {
@@ -2419,11 +2504,13 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
             }
             "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => return js_test_config(target, file, rel),
             "php" => {
-                let mut args = vec!["vendor/bin/phpunit".to_owned(), rel.to_owned()];
+                // PHPUnit reads its options up to the first path.
+                let mut args = vec!["vendor/bin/phpunit".to_owned()];
                 if target.kind == Kind::Test {
-                    args.extend(["--filter".into(), format!("::{}$", target.path[1])]);
+                    args.extend(["--filter".into(), crate::phptests::method_filter(&target.path[0], &target.path[1])]);
                 }
-                ("php", "php", args, true, None)
+                args.push(rel.to_owned());
+                ("phpunit", "php", args, true, None)
             }
             "rb" | "" | "rake" => {
                 let (kind, command, args, test, root) = ruby_config(target, file, rel)?;
@@ -2483,7 +2570,8 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                         .strip_prefix(build)
                         .map(|m| m.components().map(|c| format!(":{}", c.as_os_str().to_string_lossy())).collect())
                         .unwrap_or_default();
-                    let task = if module.is_empty() { "test".to_owned() } else { format!("{module}:test") };
+                    let test = gradle_test_task(root, file).unwrap_or_else(|| "test".into());
+                    let task = if module.is_empty() { test } else { format!("{module}:{test}") };
                     ("gradle", "gradle", vec![task, "--tests".into(), selector.replace('#', ".")], true, Some(build))
                 }
             }
@@ -2516,6 +2604,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
         debug_adapter: match kind {
             "go" => Some("delve".to_owned()),
             "cargo" => Some("codelldb".to_owned()),
+            "dotnet" => Some("netcoredbg".to_owned()),
             "ruby" | "rake" | "rspec" => Some("rdbg".to_owned()),
             _ => None,
         },
@@ -3215,6 +3304,30 @@ criterion_main!(benches);
     }
 
     #[test]
+    fn a_gleam_file_runs_in_its_nearest_project() {
+        let gleam = |id: &str, module: &str, source: Option<&str>| {
+            let mut c = single_file_config(Path::new("/p/a.c"), "a.c").unwrap();
+            (c.id, c.kind, c.detected, c.is_test) = (id.into(), "gleam".into(), true, source.is_none());
+            c.extras.module = (!module.is_empty()).then(|| module.to_owned());
+            c.extras.params = source.map(|s| ("source".to_owned(), s.to_owned())).into_iter().collect();
+            c
+        };
+        let configs =
+            [gleam("run", "", Some("src/app.gleam")), gleam("test", "", None), gleam("inner-test", "libs/inner", None)];
+        let id = |rel: &str| gleam_config(rel, &configs).map(|c| c.id);
+        assert_eq!(id("src/app.gleam").as_deref(), Some("run"));
+        assert_eq!(id("test/support/helpers.gleam").as_deref(), Some("test"));
+        assert_eq!(id("libs/inner/test/inner_test.gleam").as_deref(), Some("inner-test"));
+        for nothing in ["src/other.gleam", "dev/app_dev.gleam", "libs/inner/src/inner.gleam"] {
+            assert_eq!(id(nothing), None, "{nothing}");
+        }
+        let main = "import gleam/io\n\npub fn main() {\n  io.println(\"a\")\n}\n";
+        assert_eq!(summary(&find("src/app.gleam", main)), [(2, Kind::Main, "".into())]);
+        assert!(find("src/app.gleam", "pub fn mainly() {}\nfn main() {}\n").is_empty());
+        assert_eq!(title(&find("test/app_test.gleam", "pub fn a_test() {}\n")[0]), "Run 'gleam test'");
+    }
+
+    #[test]
     fn a_gutter_run_selects_the_package_that_owns_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let member = dir.path().join("worker");
@@ -3508,6 +3621,14 @@ class OrderSpec : BehaviorSpec({
         let c = config(test, &file, rel).unwrap();
         assert_eq!(c.cwd.as_ref().unwrap().0, dir.path(), "runs where the wrapper is");
         assert_eq!(c.args[..2], [":feature:billing:test", "--tests"]);
+        // Another source set's tests run with its own task, once the build script declares it.
+        let it = module.join("src/integrationTest/kotlin/MoneyTest.kt");
+        let it_rel = "feature/billing/src/integrationTest/kotlin/MoneyTest.kt";
+        assert_eq!(config(test, &it, it_rel).unwrap().args[0], ":feature:billing:test");
+        let suites = "testing { suites { register<JvmTestSuite>(\"integrationTest\") } }\n";
+        std::fs::write(module.join("build.gradle.kts"), suites).unwrap();
+        assert_eq!(config(test, &it, it_rel).unwrap().args[0], ":feature:billing:integrationTest");
+        assert_eq!(config(test, &file, rel).unwrap().args[0], ":feature:billing:test");
         let main = find("feature/billing/src/main/kotlin/Main.kt", "package shop.billing\n\nfun main() {\n}\n");
         let c = config(&main[0], &module.join("src/main/kotlin/Main.kt"), "feature/billing/src/main/kotlin/Main.kt")
             .unwrap();
@@ -3737,7 +3858,7 @@ fun main() {}
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("Gemfile"), "").unwrap();
         let text = "#!/usr/bin/env ruby\n# frozen_string_literal: true\nputs 1\n";
-        assert!(has_language(Path::new("bin/shelf")) && !has_language(Path::new("Makefile")));
+        assert!(has_language(Path::new("bin/shelf")) && !has_language(Path::new("LICENSE")));
         let found = find("bin/shelf", text);
         assert_eq!(summary(&found), [(0, Kind::Main, String::new())]);
         let c = config(&found[0], &root.join("bin/shelf"), "bin/shelf").unwrap();

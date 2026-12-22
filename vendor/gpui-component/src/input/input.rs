@@ -735,6 +735,15 @@ impl RenderOnce for Input {
                         .selected(is_folded)
                         .into_any_element()
                 })),
+                fold_end_icon_renderer: Some(Rc::new(|ix, _| {
+                    Button::new(("fold-end-icon", ix))
+                        .ghost()
+                        .icon(IconName::ChevronUp)
+                        .xsmall()
+                        .rounded(ButtonRounded::Small)
+                        .size(px(14.))
+                        .into_any_element()
+                })),
             },
             cx,
         );

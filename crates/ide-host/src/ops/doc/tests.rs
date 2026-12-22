@@ -15,6 +15,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let f = Self::with_background_sync();
+        // Keep background unwatched-file polling out of focus-sync tests so they exercise `doc_sync_from_disk` directly.
+        f.project.stop_unwatched_document_sync();
+        f
+    }
+
+    fn with_background_sync() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
         let root = base.join("project");
@@ -44,6 +51,14 @@ impl Fixture {
 
     async fn sync(&self) {
         doc_sync_from_disk(&self.host, "main").await.unwrap();
+    }
+
+    /// Writes `path` as another program would later on: two writes within one tick of the clock (some 15 ms on
+    /// Windows) have the same time, and one of the same size is then no change to see.
+    fn write_later(&self, path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
     }
 
     fn document_events(&self) -> Vec<IdeEvent> {
@@ -126,6 +141,10 @@ async fn save_as_copies_the_current_buffer_and_leaves_the_source_on_disk() {
     .unwrap();
     let target = f.outside.with_extension("copy.txt");
     std::fs::write(&target, "old\n").unwrap();
+    let error = doc_copy_as(&f.host, "main", original.id, target.clone()).await.unwrap_err();
+    assert_eq!(error.kind, ide_core::error::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");
+    std::fs::remove_file(&target).unwrap();
 
     assert!(doc_copy_as(&f.host, "main", original.id, target.clone()).await.unwrap());
 
@@ -166,6 +185,88 @@ async fn outside_project_document_reloads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_external_document_reloads_without_window_focus() {
+    let f = Fixture::with_background_sync();
+    let original = f.open(&f.outside).await;
+    std::fs::write(&f.outside, "newly materialized source\n").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let loaded = f.project.documents.snapshot(original.id).unwrap();
+            if loaded.text == "newly materialized source\n" {
+                assert!(!loaded.dirty);
+                assert!(loaded.version > original.version);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("open external file should refresh while the IDE is still focused");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_generated_document_reloads_without_window_focus() {
+    let f = Fixture::with_background_sync();
+    let generated = f.project.root.join("target/generated-sources/OwnersApi.java");
+    std::fs::create_dir_all(generated.parent().unwrap()).unwrap();
+    std::fs::write(&generated, "interface OwnersApi { void listOwners(String lastName); }\n").unwrap();
+    let original = f.open(&generated).await;
+    let rewritten = "interface OwnersApi { void listOwners(String lastName, String city); }\n";
+    std::fs::write(&generated, rewritten).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let loaded = f.project.documents.snapshot(original.id).unwrap();
+            if loaded.text == rewritten {
+                assert!(!loaded.dirty);
+                assert!(loaded.version > original.version);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("an open generated source should refresh while the IDE is still focused");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_unwatched_documents_keep_edits_on_background_sync() {
+    let f = Fixture::with_background_sync();
+    let mut dirty = Vec::new();
+    for path in [&f.outside, &f.path] {
+        let original = f.open(path).await;
+        doc_edit(
+            &f.host,
+            "main",
+            original.id,
+            original.version,
+            ChangeSet { changes: vec![TextChange { from: 0, to: 0, insert: "local ".into() }] },
+        )
+        .await
+        .unwrap();
+        std::fs::write(path, "external replacement\n").unwrap();
+        dirty.push((original.id, format!("local {}", original.text)));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let events = f.document_events();
+            if dirty.iter().all(|(id, _)| {
+                events.iter().any(|event| matches!(event, IdeEvent::DocDiskConflict { doc, .. } if doc == id))
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("background sync should report both conflicts");
+    for (id, expected) in dirty {
+        let loaded = f.project.documents.snapshot(id).unwrap();
+        assert_eq!(loaded.text, expected);
+        assert!(loaded.dirty);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setting_defaults_on_and_disabled_sync_keeps_buffer() {
     let f = Fixture::new();
     assert!(f.project.settings.effective().files.sync_on_focus);
@@ -185,7 +286,7 @@ async fn properties_reload_preserves_native_to_ascii_decoding() {
     let f = Fixture::new();
     let path = f.outside.with_extension("properties");
     std::fs::write(&path, "key=\\u4F60\n").unwrap();
-    let mut defaults = f.project.documents.file_defaults();
+    let mut defaults = (*f.project.documents.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.project.documents.set_file_defaults(defaults);
     let original = f.open(&path).await;
@@ -222,6 +323,7 @@ async fn synchronization_only_changes_the_calling_windows_documents() {
     let other_root = f.outside.parent().unwrap().join("other-project");
     std::fs::create_dir(&other_root).unwrap();
     let other = f.host.open_project("other", &other_root).unwrap();
+    other.stop_unwatched_document_sync();
     let other_doc = doc_open(&f.host, "other", f.outside.clone()).await.unwrap();
     std::fs::write(&f.outside, "external change in shared file\n").unwrap();
     f.sync().await;
@@ -244,7 +346,7 @@ async fn rearrange_returns_utf16_edits_that_put_methods_in_order() {
         "class Board:\n    def __init__(self):\n        self.名前 = 1  # 初始化\n\n    def 移动(self):\n        return '→'\n"
     );
     // Already in order, or broken: nothing to do.
-    std::fs::write(&path, rearranged.text()).unwrap();
+    f.write_later(&path, &rearranged.text());
     f.sync().await;
     assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
     std::fs::write(&path, "class A:\n    def b(self\n    def __init__(self): ...\n").unwrap();
@@ -268,7 +370,7 @@ async fn rearrange_puts_typescript_class_methods_in_order() {
         rearranged.text(),
         "class Board {\n  constructor(readonly 名前: string) {}\n\n  move(): string { return '→'; }\n}\n"
     );
-    std::fs::write(&path, rearranged.text()).unwrap();
+    f.write_later(&path, &rearranged.text());
     f.sync().await;
     assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
 }

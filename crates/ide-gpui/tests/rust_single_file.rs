@@ -108,7 +108,7 @@ fn run_to_end(rig: &mut Rig, config: &RunConfig) -> (usize, Option<i32>, String)
 /// The folders this process made in the run cache and has not removed.
 fn our_folders() -> Vec<String> {
     let prefix = format!("rustc-run-{}-", std::process::id());
-    let Ok(entries) = std::fs::read_dir(ide_sdk::locate::compile_dir()) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(ide_gpui::runtypes::run_dir()) else { return Vec::new() };
     let names = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
     names.filter(|n| n.starts_with(&prefix)).collect()
 }

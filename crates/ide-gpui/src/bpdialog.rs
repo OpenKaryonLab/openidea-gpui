@@ -16,7 +16,6 @@ use gpui_kit::*;
 use ide_core::Pos;
 use ide_dap::SessionExceptionFilters;
 use ide_host::ops;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -141,8 +140,61 @@ impl BreakpointsDialog {
         &self.filters
     }
 
-    fn enabled(&self, filter: &str, default: bool, cx: &App) -> bool {
-        self.debugger.read(cx).exception_choices().get(filter).copied().unwrap_or(default)
+    /// The filters by adapter: what the live sessions offer, then what the other adapters are known to offer.
+    fn exception_groups(&self) -> Vec<(String, Vec<Filter>)> {
+        let mut groups: Vec<(String, Vec<Filter>)> = Vec::new();
+        for s in self.filters.iter().filter(|s| !s.filters.is_empty()) {
+            if !groups.iter().any(|(adapter, _)| *adapter == s.adapter) {
+                let filters = s.filters.iter().map(|f| (f.filter.clone(), f.label.clone(), f.default)).collect();
+                groups.push((s.adapter.clone(), filters));
+            }
+        }
+        for (adapter, filters) in KNOWN_FILTERS {
+            if !groups.iter().any(|(live, _)| live == adapter) {
+                let filters = filters.iter().map(|&(id, label, on)| (id.into(), label.into(), on)).collect();
+                groups.push(((*adapter).into(), filters));
+            }
+        }
+        groups
+    }
+}
+
+/// An exception filter: its id, its label and whether the adapter turns it on by itself.
+type Filter = (String, String, bool);
+
+/// The adapters and their filters.
+type AdapterFilters = &'static [(&'static str, &'static [(&'static str, &'static str, bool)])];
+
+/// The filters of the supported adapters, shown until a session reports the adapter's own.
+const KNOWN_FILTERS: AdapterFilters = &[
+    ("java-debug", &[("caught", "Caught Exceptions", false), ("uncaught", "Uncaught Exceptions", false)]),
+    (
+        "debugpy",
+        &[
+            ("raised", "Raised Exceptions", false),
+            ("uncaught", "Uncaught Exceptions", true),
+            ("userUnhandled", "User Uncaught Exceptions", false),
+        ],
+    ),
+    ("js-debug", &[("all", "Caught Exceptions", false), ("uncaught", "Uncaught Exceptions", false)]),
+    (
+        "codelldb",
+        &[
+            ("rust_panic", "Rust: on panic", true),
+            ("cpp_throw", "C++: on throw", false),
+            ("cpp_catch", "C++: on catch", false),
+        ],
+    ),
+];
+
+/// What an adapter debugs; an adapter without an entry goes by its own name.
+fn adapter_title(adapter: &str) -> &str {
+    match adapter {
+        "java-debug" => "Java",
+        "debugpy" => "Python",
+        "js-debug" => "JavaScript",
+        "codelldb" => "Rust, C, C++",
+        other => other,
     }
 }
 
@@ -294,26 +346,31 @@ impl Render for BreakpointsDialog {
             })
             .collect();
         let no_watchpoints = watchpoints.is_empty();
-        let mut seen = BTreeSet::new();
-        let exceptions: Vec<AnyElement> = self
-            .filters
-            .iter()
-            .flat_map(|s| s.filters.iter())
-            .filter(|f| seen.insert(f.filter.clone()))
-            .enumerate()
-            .map(|(i, f)| {
-                let (id, on) = (f.filter.clone(), self.enabled(&f.filter, f.default, cx));
-                div()
-                    .debug_selector(move || format!("bpd-filter-{i}"))
-                    .child(Checkbox::new(("bpd-filter", i)).label(f.label.clone()).checked(on).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            let id = id.clone();
-                            this.debugger.update(cx, |d, cx| d.set_exception_choice(&id, !on, cx))
-                        },
-                    )))
-                    .into_any_element()
-            })
-            .collect();
+        let choices = self.debugger.read(cx).exception_choices().clone();
+        let mut index = 0usize;
+        let mut exceptions: Vec<AnyElement> = Vec::new();
+        for (adapter, filters) in self.exception_groups() {
+            let title = adapter_title(&adapter).to_owned();
+            exceptions.push(div().text_color(theme.muted_foreground).child(title).into_any_element());
+            for (filter, label, default) in filters {
+                let key = format!("{adapter}:{filter}");
+                let on = choices.get(&key).or_else(|| choices.get(&filter)).copied().unwrap_or(default);
+                let (i, selector) = (index, format!("bpd-filter-{key}"));
+                index += 1;
+                let check = Checkbox::new(("bpd-filter", i)).label(crate::locale::text(&label)).checked(on).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.debugger.update(cx, |d, cx| d.set_exception_choice(&key, !on, cx))
+                    }),
+                );
+                exceptions.push(
+                    div()
+                        .debug_selector(move || format!("bpd-filter-{i}"))
+                        .pl_3()
+                        .child(div().debug_selector(move || selector).child(check))
+                        .into_any_element(),
+                );
+            }
+        }
         let classes: Vec<AnyElement> = self
             .breakpoints
             .read(cx)
@@ -415,14 +472,6 @@ impl Render for BreakpointsDialog {
             })
             .children(watchpoints)
             .child(heading("Exception breakpoints", "bpd-exceptions"))
-            .when(exceptions.is_empty(), |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "bpd-exceptions-hint".into())
-                        .text_color(theme.muted_foreground)
-                        .child(crate::locale::text("Start a debug session to see exception breakpoints")),
-                )
-            })
             .children(exceptions)
             .children(
                 self.debugger

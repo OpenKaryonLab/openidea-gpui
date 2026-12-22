@@ -25,35 +25,20 @@ enum Content {
 }
 impl From<ShapedLine> for InputLine {
     fn from(line: ShapedLine) -> Self {
-        Self {
-            len: line.len,
-            width: line.width,
-            text: line.text.clone(),
-            content: Content::Text(Box::new(line)),
-        }
+        Self { len: line.len, width: line.width, text: line.text.clone(), content: Content::Text(Box::new(line)) }
     }
 }
 impl InputLine {
     pub(crate) fn inline(text: SharedString, fragments: Vec<InlineFragment>) -> Self {
         let width = fragments.last().map_or(px(0.), |f| f.x + f.width);
-        Self {
-            len: text.len(),
-            text,
-            width,
-            content: Content::Inline(fragments),
-        }
+        Self { len: text.len(), text, width, content: Content::Inline(fragments) }
     }
     /// A row away from the viewport, keeping its length without being shaped.
     ///
     /// It has no glyphs and no width: it is never painted where it can be seen, and only its
     /// length is needed to place the rows after it.
     pub(crate) fn unshaped(len: usize) -> Self {
-        Self {
-            len,
-            width: px(0.),
-            text: SharedString::default(),
-            content: Content::Inline(Vec::new()),
-        }
+        Self { len, width: px(0.), text: SharedString::default(), content: Content::Inline(Vec::new()) }
     }
     pub(crate) fn x_for_index(&self, ix: usize) -> Pixels {
         match &self.content {
@@ -62,10 +47,9 @@ impl InputLine {
                 for f in fragments {
                     if ix < f.range.end {
                         return f.x
-                            + f.text.as_ref().map_or(
-                                if ix <= f.range.start { px(0.) } else { f.width },
-                                |line| line.x_for_index(ix.saturating_sub(f.range.start)),
-                            );
+                            + f.text.as_ref().map_or(if ix <= f.range.start { px(0.) } else { f.width }, |line| {
+                                line.x_for_index(ix.saturating_sub(f.range.start))
+                            });
                     }
                 }
                 self.width
@@ -82,14 +66,12 @@ impl InputLine {
                         if f.range.is_empty() && f.text.is_some() {
                             return f.range.start;
                         }
-                        return f.text.as_ref().map_or(
-                            if x - f.x < f.width / 2. {
-                                f.range.start
-                            } else {
-                                f.range.end
-                            },
-                            |line| f.range.start + line.closest_index_for_x(x - f.x),
-                        );
+                        return f
+                            .text
+                            .as_ref()
+                            .map_or(if x - f.x < f.width / 2. { f.range.start } else { f.range.end }, |line| {
+                                f.range.start + line.closest_index_for_x(x - f.x)
+                            });
                     }
                 }
                 self.len
@@ -99,9 +81,7 @@ impl InputLine {
     pub(crate) fn index_for_x(&self, x: Pixels) -> Option<usize> {
         match &self.content {
             Content::Text(line) => line.index_for_x(x),
-            Content::Inline(_) => {
-                (x >= px(0.) && x <= self.width).then(|| self.closest_index_for_x(x))
-            }
+            Content::Inline(_) => (x >= px(0.) && x <= self.width).then(|| self.closest_index_for_x(x)),
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -157,14 +137,7 @@ impl InputLine {
                 };
                 for f in fragments {
                     if let Some(line) = &f.text {
-                        paint(
-                            line,
-                            pos + point(offset + f.x, px(0.)),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        paint(line, pos + point(offset + f.x, px(0.)), TextAlign::Left, None, window, cx);
                     }
                 }
             }

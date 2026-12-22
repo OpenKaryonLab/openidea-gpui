@@ -60,7 +60,7 @@ fn the_action_groups_findings_by_module_and_a_rerun_replaces_only_its_results(cx
         std::fs::write(config.join("settings.toml"), env).unwrap();
     });
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
-    let root = rig.project().canonicalize().unwrap();
+    let root = dunce::canonicalize(rig.project()).unwrap();
     let a_go = root.join("a/a.go");
 
     // Another tool's results: Inspect Code finds the fake server's error, Problems has a `test` diagnostic.

@@ -367,8 +367,7 @@ mod tests {
         let bin = dir.path().join(".venv/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let python = bin.join("python");
-        std::fs::write(&python, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&python, "#!/bin/sh\n");
         let out = std::process::Command::new("sh").args(["-c", FIND_PYTHONS, "sh"]).arg(dir.path()).output().unwrap();
         assert!(out.status.success());
         let found = parse_pythons(&String::from_utf8_lossy(&out.stdout));

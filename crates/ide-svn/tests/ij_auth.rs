@@ -612,7 +612,10 @@ fn unreachable_servers_and_rejected_logins_are_told_apart() {
         let dest = base.join(format!("wc{}", free_port()));
         WorkingCopy::checkout(url, None, &dest, Depth::Infinity, ctx.clone(), &cancel).unwrap_err()
     };
-    let closed = free_port();
+    // A client's end of a connection: nobody listens there, and no parallel test's server can be given the port.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(taken.local_addr().unwrap()).unwrap();
+    let closed = client.local_addr().unwrap().port();
     // The reason as svn passes it on, in any of the system's words (Windows: Winsock's;
     // a name lookup: APR's E670xxx from getaddrinfo, E731001 on Windows).
     let refused: &[&str] = &["Connection refused", "actively refused"];
@@ -784,4 +787,32 @@ fn reads_of_a_server_that_refuses_the_repository_root() {
     assert_eq!((blame[0].commit.as_str(), blame[0].summary.as_str()), ("2", "first line"));
     let lines: Vec<String> = wc.lines(&CancellationToken::new()).unwrap().into_iter().map(|b| b.name).collect();
     assert_eq!(lines, ["trunk", "branches/b1"]);
+}
+
+/// Review of #8212, H6: Incoming read by the IDE on its own (`quietly`) asks for no login, in
+/// interactive mode or through the login dialog; the error says a login is needed. A Refresh
+/// the user asks for still signs in.
+#[test]
+fn a_quiet_read_asks_for_no_login() {
+    if !have(&["svnserve"]) {
+        return;
+    }
+    let Some(repo) = repo() else { return };
+    let (_server, url) = serve(&repo.base.join("repo"), true);
+    let cancel = CancellationToken::new();
+    for interactive in [true, false] {
+        if interactive && cfg!(windows) {
+            continue;
+        }
+        let user = User::new(&[]);
+        let ctx = context(config(&repo.base, &format!("config-{interactive}"), false), interactive, &user);
+        let dest = repo.base.join(format!("wc-{interactive}"));
+        let wc = WorkingCopy::checkout(&format!("{url}/trunk"), None, &dest, Depth::Infinity, ctx, &cancel).unwrap();
+        let asked = user.asked.lock().len();
+        let err = ide_svn::quietly(|| wc.incoming_revisions(&cancel)).unwrap_err();
+        assert!(ide_svn::is_login_required(&err), "{err:?}");
+        assert_eq!(user.asked.lock().len(), asked, "nothing asked: {:?}", user.asked.lock());
+        wc.incoming_revisions(&cancel).unwrap();
+        assert!(user.asked.lock().len() > asked, "a Refresh signs in");
+    }
 }

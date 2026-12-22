@@ -118,6 +118,7 @@ impl AgentPanel {
             choices: vec![
                 Choice::new("Rename", move |value, _, cx| {
                     let title = value.unwrap_or_default().trim().to_owned();
+                    // Without a name the task goes back to its automatic title.
                     panel.update(cx, |this, cx| {
                         let call = this
                             .backend
@@ -276,10 +277,10 @@ impl AgentPanel {
         });
     }
 
-    /// Puts the agent's own id of the session on the clipboard, for resuming it in the agent's CLI.
-    fn copy_session_id(&mut self, task: &str, cx: &mut Context<Self>) {
-        let id = task.to_owned();
-        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_session_id(&host, &w, id) });
+    /// Copies the agent's own id of `task`'s session, which its CLI resumes it by.
+    pub fn copy_session_id(&mut self, task: &str, cx: &mut Context<Self>) {
+        let task = task.to_owned();
+        let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_session_id(&host, &w, task) });
         self.after(
             call,
             |this, id, cx| {
@@ -290,7 +291,7 @@ impl AgentPanel {
                     }
                     None => crate::locale::text("The agent has not started this session yet").to_string(),
                 };
-                this.overlay.update(cx, |o, cx| o.notify(crate::prompt::Level::Info, text, cx));
+                this.overlay.update(cx, |o, cx| o.notify_with(crate::prompt::Level::Info, text, Vec::new(), cx));
             },
             cx,
         );

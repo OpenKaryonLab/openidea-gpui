@@ -93,6 +93,8 @@ pub struct Overlay {
     option: Option<(&'static str, Rc<Cell<bool>>)>,
     input: Option<Entity<InputState>>,
     area: Option<Entity<TextareaState>>,
+    /// A checkbox under the question, with the cell its state is kept in.
+    check: Option<(&'static str, Rc<Cell<bool>>)>,
     notice: Option<(Level, String)>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
@@ -109,6 +111,7 @@ impl Overlay {
             activation: None,
             prompt: None,
             option: None,
+            check: None,
             input: None,
             area: None,
             notice: None,
@@ -131,8 +134,7 @@ impl Overlay {
     }
 
     pub fn ask(&mut self, prompt: Prompt, window: &mut Window, cx: &mut Context<Self>) {
-        self.area = None;
-        self.option = None;
+        (self.area, self.option, self.check) = (None, None, None);
         self.restore = window.focused(cx).filter(|f| *f != self.focus);
         self.input = prompt.input.as_ref().map(|initial| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(initial.clone()));
@@ -152,14 +154,26 @@ impl Overlay {
         cx.notify();
     }
 
+    /// [`ask`](Self::ask) with a checkbox such as "Don't ask again"; the answers read `checked`.
+    pub fn ask_with_check(
+        &mut self,
+        prompt: Prompt,
+        label: &'static str,
+        checked: Rc<Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask(prompt, window, cx);
+        self.check = Some((label, checked));
+    }
+
     /// A question whose answer is a message of several lines: Enter adds a line, a button answers.
     pub fn ask_message(&mut self, prompt: Prompt, initial: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.restore = window.focused(cx).filter(|f| *f != self.focus);
         let state = cx.new(|cx| TextareaState::new(window, cx).default_value(initial.to_owned()));
         state.update(cx, |s, cx| s.focus(window, cx));
         self.area = Some(state);
-        self.input = None;
-        self.option = None;
+        (self.input, self.option, self.check) = (None, None, None);
         self.prompt = Some(prompt);
         cx.notify();
     }
@@ -470,7 +484,7 @@ impl Render for Overlay {
                                 .on_click(cx.listener(move |this, _, _, cx| this.dismiss_balloon(id, cx))),
                         ),
                 )
-                .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().gap_1().children(actions)))
+                .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap_1().children(actions)))
         };
         let stack = {
             let cards: Vec<_> = self.balloons().into_iter().map(|e| card(e, cx)).collect();
@@ -518,7 +532,9 @@ impl Render for Overlay {
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_entry(id, cx))),
                             ),
                     )
-                    .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().gap_1().children(actions)))
+                    .when(!e.actions.is_empty(), |d| {
+                        d.child(div().flex().flex_row().flex_wrap().gap_1().children(actions))
+                    })
             });
             div()
                 .id("notification-log")
@@ -641,6 +657,17 @@ impl Render for Overlay {
                             }))
                             .children(self.input.as_ref().map(Input::new))
                             .children(self.area.as_ref().map(|a| Textarea::new(a).h(px(120.))))
+                            .children(self.check.clone().map(|(label, checked)| {
+                                div().debug_selector(|| "prompt-check".into()).child(
+                                    Checkbox::new("prompt-check")
+                                        .label(crate::locale::text(label))
+                                        .checked(checked.get())
+                                        .on_click(cx.listener(move |_, on: &bool, _, cx| {
+                                            checked.set(*on);
+                                            cx.notify();
+                                        })),
+                                )
+                            }))
                             .child(div().flex().flex_row().flex_wrap().justify_end().gap_2().children(buttons)),
                     ),
             )

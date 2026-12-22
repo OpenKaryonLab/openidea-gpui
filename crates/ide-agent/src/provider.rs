@@ -29,6 +29,14 @@ pub(crate) enum Driver {
     Copilot,
 }
 
+impl Driver {
+    /// Whether a model the agent doesn't list can be sent to it, as relay services need. The
+    /// others only take a value from the list they report.
+    pub(crate) fn accepts_any_model(self) -> bool {
+        matches!(self, Driver::Codex | Driver::Claude)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProviderSpec {
     pub id: String,
@@ -772,6 +780,7 @@ pub(crate) fn describe_with_login(
         cli_install_command: None,
         can_sign_in: spec.can_sign_in(cwd, terminal_auth_args),
         can_check_cli_update: spec.source == AgentSource::Builtin && crate::cli_update::package(&spec.id).is_some(),
+        accepts_any_model: spec.driver.accepts_any_model(),
         base: spec.base.clone(),
         can_duplicate: builtin.is_some(),
         env: spec.env.iter().cloned().collect(),

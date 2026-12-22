@@ -49,13 +49,16 @@ impl<'a> Conv<'a> {
     }
 
     fn text(&self, path: &Path) -> Option<Arc<DocText>> {
-        let mut cache = self.cache.lock();
-        cache
-            .entry(path.to_owned())
-            .or_insert_with(|| {
-                (self.lookup)(path).or_else(|| std::fs::read_to_string(path).ok().map(|t| Arc::new(DocText::new(&t))))
-            })
-            .clone()
+        // A hit is the common case (`pos` runs for every token, diagnostic and edit), so look
+        // it up by borrowed key rather than allocating one. The lookup and file read of a miss
+        // run outside the lock: they can be slow and lookup takes locks of its own.
+        let cached = self.cache.lock().get(path).cloned();
+        if let Some(cached) = cached {
+            return cached;
+        }
+        let text =
+            (self.lookup)(path).or_else(|| std::fs::read_to_string(path).ok().map(|t| Arc::new(DocText::new(&t))));
+        self.cache.lock().entry(path.to_owned()).or_insert(text).clone()
     }
 
     pub fn pos(&self, path: &Path, p: lsp::Position) -> Pos {
@@ -100,6 +103,41 @@ pub fn lsp_range(text: &DocText, enc: Encoding, r: Range) -> lsp::Range {
 
 pub fn lsp_text_edit(text: &DocText, enc: Encoding, e: &TextEdit) -> lsp::TextEdit {
     lsp::TextEdit { range: lsp_range(text, enc, e.range), new_text: e.new_text.clone() }
+}
+
+/// Saturates the `line` and `character` of each position in a server's message to `u32`, the type
+/// they are read into, where one out of range rejects the whole message. bash-language-server
+/// formats a file up to `Number.MAX_VALUE` (a float on the wire); applying an edit clamps a
+/// position past the end of the text.
+pub(crate) fn clamp_positions(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(clamp_positions),
+        Value::Object(fields) => {
+            if fields.contains_key("line") && fields.contains_key("character") {
+                for key in ["line", "character"] {
+                    if let Some(number) = fields.get_mut(key) {
+                        saturate(number);
+                    }
+                }
+            }
+            for (key, value) in fields.iter_mut() {
+                // Opaque payloads must survive resolve/execute round trips unchanged.
+                if !matches!(key.as_str(), "data" | "arguments") {
+                    clamp_positions(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Makes a number that isn't a `u32` one: saturated, without its fraction.
+fn saturate(number: &mut Value) {
+    let Some(n) = number.as_f64() else { return };
+    let saturated = n.clamp(0.0, f64::from(u32::MAX)) as u32;
+    if number.as_u64() != Some(u64::from(saturated)) {
+        *number = saturated.into();
+    }
 }
 
 // ---------------------------------------------------------------- kinds
@@ -330,6 +368,7 @@ pub fn completion_item(conv: &Conv, path: &Path, item: lsp::CompletionItem, serv
         command: None,
         data: None,
         server,
+        distance: None,
     };
     overlay_completion(conv, path, &mut out, item, true);
     out
@@ -790,17 +829,35 @@ pub fn goto_response(conv: &Conv, r: lsp::GotoDefinitionResponse) -> Vec<Locatio
     out
 }
 
+/// Canonicalizes ordinary file locations for project membership and collapses aliases. Roslyn's
+/// generated metadata sources keep their spelling so Roslyn recognizes them when opened.
 pub fn dedup_locations(v: &mut Vec<Location>) {
-    let mut canonical = std::collections::HashMap::new();
-    for location in v.iter_mut().filter(|l| l.uri.is_none()) {
-        let path =
-            canonical.entry(location.path.clone()).or_insert_with(|| dunce::canonicalize(&location.path).ok()).clone();
-        if let Some(path) = path {
-            location.path = path.into();
-        }
-    }
+    let mut canonical = HashMap::new();
     let mut seen = std::collections::HashSet::new();
-    v.retain(|l| seen.insert(l.clone()));
+    v.retain_mut(|location| {
+        let mut key = location.clone();
+        if location.uri.is_none() {
+            let real =
+                canonical.entry(location.path.clone()).or_insert_with(|| dunce::canonicalize(&location.path).ok());
+            if let Some(real) = real {
+                key.path = real.clone().into();
+                if !roslyn_metadata_source(&location.path) || !roslyn_metadata_source(real) {
+                    location.path = key.path.clone();
+                }
+            }
+        }
+        seen.insert(key)
+    });
+}
+
+fn roslyn_metadata_source(path: &Path) -> bool {
+    path.ancestors().skip(1).any(|dir| {
+        dir.parent().and_then(Path::file_name).is_some_and(|name| name == "MetadataAsSource")
+            && dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
 }
 
 pub fn highlight(conv: &Conv, path: &Path, h: lsp::DocumentHighlight) -> Highlight {
@@ -919,6 +976,31 @@ pub fn workspace_symbols(conv: &Conv, r: lsp::WorkspaceSymbolResponse) -> Vec<Wo
     }
 }
 
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The first `(` or `[` right after a name (`Take(`, `Echo<T>(`, `Grid[`), else the label's start.
+fn parameter_list_start(label: &str) -> usize {
+    label
+        .match_indices(['(', '['])
+        .find(|(i, _)| label[..*i].chars().next_back().is_some_and(|c| is_word(c) || c == '>'))
+        .map_or(0, |(i, _)| i)
+}
+
+/// Where the string parameter label `name` is in `label`, at or after `from`: as a whole word
+/// (`a` is not the one in `max`), else anywhere.
+fn find_parameter(label: &str, name: &str, from: usize) -> Option<usize> {
+    let whole = |start: usize| {
+        let glued = |a: Option<char>, b: Option<char>| a.is_some_and(is_word) && b.is_some_and(is_word);
+        !glued(label[..start].chars().next_back(), name.chars().next())
+            && !glued(name.chars().next_back(), label[start + name.len()..].chars().next())
+    };
+    let rest = &label[from..];
+    let mut found = rest.match_indices(name).map(|(i, _)| from + i);
+    found.find(|&start| whole(start)).or_else(|| rest.find(name).map(|i| from + i))
+}
+
 pub fn signature_help(conv_enc: Encoding, h: lsp::SignatureHelp) -> Option<SignatureHelp> {
     if h.signatures.is_empty() {
         return None;
@@ -930,7 +1012,9 @@ pub fn signature_help(conv_enc: Encoding, h: lsp::SignatureHelp) -> Option<Signa
         .signatures
         .into_iter()
         .map(|s| {
-            let mut search_from = 0usize; // byte offset in label
+            // Byte offset in the label: string labels are looked up from the parameter list on,
+            // so a name in front of it isn't taken for the parameter.
+            let mut search_from = parameter_list_start(&s.label);
             let parameters = s
                 .parameters
                 .unwrap_or_default()
@@ -939,12 +1023,10 @@ pub fn signature_help(conv_enc: Encoding, h: lsp::SignatureHelp) -> Option<Signa
                     lsp::ParameterLabel::LabelOffsets([a, b]) => {
                         convert_offsets(&s.label, a as usize, b as usize, conv_enc)
                     }
-                    lsp::ParameterLabel::Simple(name) => match s.label[search_from..].find(&name) {
-                        Some(i) => {
-                            let start = search_from + i;
-                            let end = start + name.len();
-                            search_from = end;
-                            convert_offsets(&s.label, start, end, Encoding::Utf8)
+                    lsp::ParameterLabel::Simple(name) => match find_parameter(&s.label, &name, search_from) {
+                        Some(start) => {
+                            search_from = start + name.len();
+                            convert_offsets(&s.label, start, search_from, Encoding::Utf8)
                         }
                         None => (0, 0),
                     },
@@ -1028,6 +1110,38 @@ pub fn decode_semantic_tokens(data: &[i64], enc: Encoding, text: Option<&DocText
     out.sort_by_key(|t| (t[0], t[1]));
     out.dedup();
     out.into_flattened()
+}
+
+/// Applies a `SemanticTokensDelta`'s `edits` to the raw (relative) data they were computed
+/// from. `None` when an edit is malformed, overlaps another or falls outside `base`.
+pub fn apply_semantic_token_edits(base: &[i64], edits: &[Value]) -> Option<Vec<i64>> {
+    let mut parsed = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let start = usize::try_from(edit.get("start")?.as_u64()?).ok()?;
+        let delete = usize::try_from(edit.get("deleteCount")?.as_u64()?).ok()?;
+        let data = match edit.get("data") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(a)) => a.as_slice(),
+            Some(_) => return None,
+        };
+        parsed.push((start, delete, data));
+    }
+    parsed.sort_by_key(|&(start, ..)| start);
+    let inserted: usize = parsed.iter().map(|(_, _, d)| d.len()).sum();
+    let mut out = Vec::with_capacity(base.len() + inserted);
+    let mut at = 0;
+    for (start, delete, data) in parsed {
+        if start < at || start.checked_add(delete)? > base.len() {
+            return None;
+        }
+        out.extend_from_slice(&base[at..start]);
+        for n in data {
+            out.push(n.as_i64()?);
+        }
+        at = start + delete;
+    }
+    out.extend_from_slice(&base[at..]);
+    Some(out)
 }
 
 pub fn code_lens(conv: &Conv, path: &Path, l: lsp::CodeLens) -> CodeLens {
@@ -1128,6 +1242,9 @@ pub fn diagnostic(conv: &Conv, path: &Path, d: lsp::Diagnostic, server_name: &st
         _ => Severity::Error,
     };
     let tags = d.tags.unwrap_or_default();
+    // svelte-language-server reports an unused selector without the tag; IDEA greys it as unused code.
+    let unused_selector = d.source.as_deref() == Some("svelte")
+        && matches!(&d.code, Some(lsp::NumberOrString::String(c)) if c == "css_unused_selector" || c == "css-unused-selector");
     Diagnostic {
         range: conv.range(path, d.range),
         severity,
@@ -1137,7 +1254,7 @@ pub fn diagnostic(conv: &Conv, path: &Path, d: lsp::Diagnostic, server_name: &st
             lsp::NumberOrString::Number(n) => n.to_string(),
             lsp::NumberOrString::String(s) => s,
         }),
-        unnecessary: tags.contains(&lsp::DiagnosticTag::UNNECESSARY),
+        unnecessary: unused_selector || tags.contains(&lsp::DiagnosticTag::UNNECESSARY),
         deprecated: tags.contains(&lsp::DiagnosticTag::DEPRECATED),
         server: Some(server_name.to_owned()),
     }
@@ -1152,6 +1269,26 @@ pub fn ranges_overlap(a: lsp::Range, b: lsp::Range) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn positions_are_saturated_to_u32_and_nothing_else_changes() {
+        let mut value = json!({
+            "range": { "start": { "line": -1, "character": 2.5 }, "end": { "line": f64::MAX, "character": 7 } },
+            "position": { "line": 4_294_967_296_u64, "character": 3 },
+            "foldingRange": { "startLine": 1e10, "endLine": 2 },
+            "data": { "line": -1, "character": 0.5 },
+        });
+        clamp_positions(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "range": { "start": { "line": 0, "character": 2 }, "end": { "line": u32::MAX, "character": 7 } },
+                "position": { "line": u32::MAX, "character": 3 },
+                "foldingRange": { "startLine": 1e10, "endLine": 2 },
+                "data": { "line": -1, "character": 0.5 },
+            })
+        );
+    }
 
     #[test]
     fn code_action_diagnostics_use_ide_coordinates_and_round_trip_for_resolve() {
@@ -1461,6 +1598,37 @@ mod tests {
     }
 
     #[test]
+    fn string_parameter_labels_are_whole_words_in_the_parameter_list() {
+        let bolded = |label: &str, parameters: &[&str]| {
+            let h: lsp::SignatureHelp = serde_json::from_value(json!({ "signatures": [{
+                "label": label,
+                "parameters": parameters.iter().map(|p| json!({ "label": p })).collect::<Vec<_>>(),
+            }] }))
+            .unwrap();
+            let units: Vec<u16> = label.encode_utf16().collect();
+            signature_help(Encoding::Utf16, h).unwrap().signatures[0]
+                .parameters
+                .iter()
+                .map(|&(a, b)| (a, String::from_utf16(&units[a as usize..b as usize]).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let at = |expected: &[(u32, &str)]| expected.iter().map(|&(a, p)| (a, p.to_owned())).collect::<Vec<_>>();
+        // Roslyn labels parameters by name: not the `a` of `Take`, the `t` of `string` or the method `count`.
+        assert_eq!(bolded("void Demo.Take(int a, int n)", &["a", "n"]), at(&[(19, "a"), (26, "n")]));
+        assert_eq!(bolded("void Demo.Log(string t)", &["t"]), at(&[(21, "t")]));
+        assert_eq!(bolded("int Demo.count(int count)", &["count"]), at(&[(19, "count")]));
+        // Generic methods, indexers, a tuple return type, type arguments without a parameter list.
+        assert_eq!(bolded("int Echo<value>(value value)", &["value"]), at(&[(16, "value")]));
+        assert_eq!(bolded("int Grid[int row, int r]", &["row", "r"]), at(&[(13, "row"), (22, "r")]));
+        assert_eq!(bolded("(int a, int b) Demo.Pair(int a)", &["a"]), at(&[(29, "a")]));
+        assert_eq!(bolded("Demo.Echo<T>", &["T"]), at(&[(10, "T")]));
+        // UTF-16 offsets after multi-byte names.
+        assert_eq!(bolded("void 日本😀.f(int 名前)", &["名前"]), at(&[(16, "名前")]));
+        // Not a whole word anywhere: the first occurrence, as before.
+        assert_eq!(bolded("f(xs)", &["x", "gone"]), at(&[(2, "x"), (0, "")]));
+    }
+
+    #[test]
     fn location_links_use_target_selection_range() {
         let conv = Conv::utf16();
         let r: lsp::GotoDefinitionResponse = serde_json::from_value(json!([{
@@ -1612,6 +1780,33 @@ mod tests {
     }
 
     #[test]
+    fn semantic_token_edits() {
+        let base = [0, 0, 3, 1, 0, 1, 2, 4, 2, 0, 0, 6, 1, 3, 0];
+        let edits = |v: Value| v.as_array().unwrap().clone();
+        // Replace the second token, append one, out of order (the spec doesn't sort them).
+        let out = apply_semantic_token_edits(
+            &base,
+            &edits(serde_json::json!([
+                { "start": 15, "deleteCount": 0, "data": [1, 0, 2, 5, 0] },
+                { "start": 5, "deleteCount": 5, "data": [1, 4, 4, 2, 1] },
+            ])),
+        );
+        assert_eq!(out.unwrap(), [0, 0, 3, 1, 0, 1, 4, 4, 2, 1, 0, 6, 1, 3, 0, 1, 0, 2, 5, 0]);
+        // A deletion without `data`.
+        let out = apply_semantic_token_edits(&base, &edits(serde_json::json!([{ "start": 0, "deleteCount": 5 }])));
+        assert_eq!(out.unwrap(), base[5..]);
+        // Past the end, overlapping or malformed: rejected, so the caller asks for everything.
+        for bad in [
+            serde_json::json!([{ "start": 14, "deleteCount": 2 }]),
+            serde_json::json!([{ "start": 0, "deleteCount": 6 }, { "start": 5, "deleteCount": 0, "data": [] }]),
+            serde_json::json!([{ "start": 0, "deleteCount": 0, "data": ["x"] }]),
+            serde_json::json!([{ "deleteCount": 0 }]),
+        ] {
+            assert_eq!(apply_semantic_token_edits(&base, &edits(bad)), None);
+        }
+    }
+
+    #[test]
     fn diagnostics_mapping() {
         let conv = Conv::utf16();
         let d: lsp::Diagnostic = serde_json::from_value(json!({
@@ -1627,10 +1822,63 @@ mod tests {
     }
 
     #[test]
+    fn svelte_unused_selector_is_unnecessary() {
+        let conv = Conv::utf16();
+        let svelte = |code: &str| {
+            let d: lsp::Diagnostic = serde_json::from_value(json!({
+                "range": {"start": {"line":5,"character":2}, "end": {"line":5,"character":15}},
+                "severity": 2, "code": code, "source": "svelte", "message": "Unused CSS selector \".unused-class\""
+            }))
+            .unwrap();
+            diagnostic(&conv, Path::new("/a.svelte"), d, crate::svelte::SERVER)
+        };
+        // Svelte 5 and Svelte 4 codes; the server sends no `Unnecessary` tag for them.
+        let unused = svelte("css_unused_selector");
+        assert!(unused.unnecessary);
+        assert_eq!((unused.severity, unused.code.as_deref()), (Severity::Warning, Some("css_unused_selector")));
+        assert!(svelte("css-unused-selector").unnecessary);
+        assert!(!svelte("a11y_missing_attribute").unnecessary);
+    }
+
+    #[test]
     fn utf8_conversion_uses_lookup() {
         let lookup = |_: &Path| Some(Arc::new(DocText::new("é = 1")));
         let conv = Conv::new(Encoding::Utf8, lookup);
         assert_eq!(conv.pos(Path::new("/a"), lsp::Position::new(0, 2)), p(0, 1));
+    }
+
+    /// A miss runs the lookup outside the cache lock: converting another path from a second
+    /// thread must not wait for it.
+    #[test]
+    fn lookup_runs_without_holding_the_cache_lock() {
+        let state = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+        let lookup_state = state.clone();
+        let conv = Arc::new(Conv::new(Encoding::Utf8, move |path: &Path| {
+            if path == Path::new("/slow") {
+                let (lock, condvar) = &*lookup_state;
+                let mut flags = lock.lock().unwrap();
+                flags.0 = true;
+                condvar.notify_all();
+                let (_guard, timeout) =
+                    condvar.wait_timeout_while(flags, std::time::Duration::from_secs(5), |f| !f.1).unwrap();
+                assert!(!timeout.timed_out(), "the cache lock was held across the lookup");
+            }
+            Some(Arc::new(DocText::new("ab")))
+        }));
+        let slow = {
+            let conv = conv.clone();
+            std::thread::spawn(move || conv.pos(Path::new("/slow"), lsp::Position::new(0, 1)))
+        };
+        let (lock, condvar) = &*state;
+        let mut flags = lock.lock().unwrap();
+        while !flags.0 {
+            flags = condvar.wait(flags).unwrap();
+        }
+        drop(flags);
+        assert_eq!(conv.pos(Path::new("/fast"), lsp::Position::new(0, 1)), p(0, 1));
+        lock.lock().unwrap().1 = true;
+        condvar.notify_all();
+        assert_eq!(slow.join().unwrap(), p(0, 1));
     }
 
     #[test]
@@ -1762,6 +2010,21 @@ mod alias_tests {
     use super::*;
 
     #[test]
+    fn a_single_alias_outside_the_workspace_resolves_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let src = workspace.join("Main.cs");
+        let alias = dir.path().join("alias.cs");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&src, "class Main {}").unwrap();
+        std::os::unix::fs::symlink(&src, &alias).unwrap();
+        let mut locations =
+            vec![Location { path: alias.into(), range: Range::new(Pos::new(0, 6), Pos::new(0, 10)), uri: None }];
+        dedup_locations(&mut locations);
+        assert_eq!(locations[0].path.as_ref(), dunce::canonicalize(src).unwrap());
+    }
+
+    #[test]
     fn references_to_a_file_and_its_symlink_are_one_location() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("main.cpp");
@@ -1775,5 +2038,23 @@ mod alias_tests {
         dedup_locations(&mut locations);
         assert_eq!(locations.len(), 1);
         assert_eq!(locations[0].path.as_ref(), dunce::canonicalize(real).unwrap());
+    }
+
+    #[test]
+    fn roslyn_metadata_locations_keep_the_servers_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let file = link.join("MetadataAsSource/0123456789abcdef0123456789abcdef/DecompilationMetadataAsSourceFileProvider/JsonConvert.cs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "class JsonConvert {}").unwrap();
+        let at = |line| Location {
+            path: file.clone().into(),
+            range: Range::new(Pos::new(line, 0), Pos::new(line, 1)),
+            uri: None,
+        };
+        let mut locations = vec![at(0), Location { path: dunce::canonicalize(&file).unwrap().into(), ..at(0) }, at(2)];
+        dedup_locations(&mut locations);
+        assert_eq!(locations, vec![at(0), at(2)]);
     }
 }

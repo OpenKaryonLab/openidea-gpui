@@ -94,7 +94,7 @@ run() { # <package> <target> <cargo target flags...>
   fi
   echo "::group::$pkg $*"
   local out exes
-  if ! out=$(cargo test --locked -p "$pkg" "$@" --no-run --message-format=json |
+  if ! out=$(cargo test --locked -p "$pkg" "$@" --no-run --message-format=json-render-diagnostics |
     jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test) | .executable'); then
     failed+=("$pkg $* (build)")
     echo "::endgroup::"

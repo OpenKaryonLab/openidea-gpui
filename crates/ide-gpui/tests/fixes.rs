@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, git_cli, rig_with};
 use gpui_kit::component::input::{Paste, Position};
 use gpui_kit::{AppContext as _, ClipboardItem, Entity, EntityInputHandler as _, TestAppContext};
 use ide_core::{DocId, IdeResult, Pos, Range, TextEdit};
@@ -392,18 +392,6 @@ fn closing_the_last_tab_keeps_the_shortcuts_working(cx: &mut TestAppContext) {
     assert!(quick.read_with(&rig.cx, |q, _| q.is_open()));
     rig.cx.simulate_keystrokes("escape");
     assert!(rig.cx.update(|window, cx| window.is_action_available(&OpenFile, cx)));
-}
-
-fn git_cli(dir: &std::path::Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn init_repo(rig: &Rig) -> PathBuf {

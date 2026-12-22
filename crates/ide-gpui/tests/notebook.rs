@@ -142,6 +142,55 @@ fn cells_run_on_a_real_kernel_and_show_output_errors_and_variables(cx: &mut Test
     rig.until("the variables to go", |cx| panel.read_with(cx, |p, _| p.rows.is_none()));
 }
 
+#[gpui_kit::test]
+fn shift_enter_runs_the_cell_shows_its_time_and_adds_a_cell_after_the_last(cx: &mut TestAppContext) {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python with ipykernel");
+        return;
+    };
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (path, view) = open_dirty_notebook(&mut rig);
+    view.update(&mut rig.cx, |v, _| v.python = Some(python));
+    let focus = |rig: &mut Rig, cell: &str| {
+        let editor = view.read_with(&rig.cx, |v, _| v.editor(cell).cloned()).unwrap();
+        rig.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        rig.cx.run_until_parked();
+    };
+    let idle = |rig: &mut Rig, ran: &'static str| {
+        let v = view.clone();
+        rig.until("the run", |cx| {
+            v.read_with(cx, |v, _| {
+                let cells = &v.snapshot.as_ref().unwrap().cells;
+                !v.running && cells.iter().any(|c| c.id == ran && ide_gpui::notebook::last_run(&c.metadata).is_some())
+            })
+        });
+    };
+    assert!(!on_screen(&mut rig, "nb-time-sum"), "a cell that never ran has no time");
+    focus(&mut rig, "sum");
+    rig.cx.simulate_keystrokes("shift-enter");
+    idle(&mut rig, "sum");
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.selected.clone()).as_deref(), Some("boom"));
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.editor("sum").unwrap().read(cx).text().to_string()), "x = 7");
+    assert!(on_screen(&mut rig, "nb-time-sum"));
+
+    focus(&mut rig, "boom");
+    rig.cx.simulate_keystrokes("shift-enter");
+    idle(&mut rig, "boom");
+    let (count, selected) =
+        view.read_with(&rig.cx, |v, _| (v.snapshot.as_ref().unwrap().cells.len(), v.selected.clone().unwrap()));
+    assert_eq!(count, 4);
+    assert!(!["intro", "sum", "boom"].contains(&selected.as_str()), "the new cell is selected");
+
+    // Saved in nbformat's own fields.
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    let v = view.clone();
+    rig.until("the save", |cx| v.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(ide_gpui::notebook::last_run(&saved["cells"][1]["metadata"]).is_some());
+}
+
 fn open_dirty_notebook(rig: &mut common::Rig) -> (std::path::PathBuf, Entity<NotebookView>) {
     let ws = rig.ws.clone();
     let path = rig.project().join("sums.ipynb");
@@ -757,13 +806,13 @@ fn tab_without_a_list_indents(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn text_typed_during_a_run_is_sent_when_it_ends(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
     rig.trust();
     let (_, view) = open_notebook(&mut rig, "sums.ipynb");
-    let script = rig.dir.path().join("hang.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = rig.dir.path().join("hang");
+    std::fs::write(&script, "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n").unwrap();
+    common::make_executable(&script);
+    let script = common::python_program(&script, rig.dir.path(), "hang");
     view.update(&mut rig.cx, |v, _| v.python = Some(script.display().to_string()));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
     rig.cx.run_until_parked();
@@ -864,4 +913,50 @@ fn restart_sends_the_text_and_a_refused_restart_does_not_stop_later_edits(cx: &m
         rig.cx.simulate_keystrokes("6");
         advance(&mut rig, "the later edit", |cx| held(&view, cx) == "x = 6");
     }
+}
+
+#[gpui_kit::test]
+fn a_notebook_another_program_changed_is_reloaded_unless_it_has_unsaved_edits(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    rig.trust();
+    let (path, view) = open_notebook(&mut rig, "sums.ipynb");
+    let text = |view: &Entity<NotebookView>, cx: &gpui_kit::VisualTestContext| {
+        view.read_with(cx, |v, cx| v.editor("sum").unwrap().read(cx).value().to_string())
+    };
+    std::fs::write(&path, NOTEBOOK.replace("x = 41", "x = 77")).unwrap();
+    let v = view.clone();
+    rig.until("the new source", |cx| text(&v, cx).starts_with("x = 77"));
+    assert!(!view.read_with(&rig.cx, |v, cx| v.is_dirty(cx)));
+
+    // With unsaved edits the file is left alone.
+    set_text(&view, "sum", "mine = 1", &mut rig);
+    assert!(view.read_with(&rig.cx, |v, cx| v.is_dirty(cx)));
+    std::fs::write(&path, NOTEBOOK.replace("# Sums", "# Theirs")).unwrap();
+    rig.settle(Duration::from_millis(1500));
+    assert_eq!(text(&view, &rig.cx), "mine = 1");
+    let intro = view.read_with(&rig.cx, |v, cx| v.editor("intro").unwrap().read(cx).value().to_string());
+    assert_eq!(intro, "# Sums");
+}
+
+#[gpui_kit::test]
+fn output_past_the_limit_is_cut_with_a_notice_and_the_kernel_keeps_its_variables(cx: &mut TestAppContext) {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python with ipykernel");
+        return;
+    };
+    let noisy = "import sys\\nkept = 5\\nfor i in range(12000):\\n    print(i, flush=True); sys.stderr.write('e'); sys.stderr.flush()";
+    let text = NOTEBOOK.replace("x = 41\\n\", \"print(x + 1)", noisy).replace("1 / 0", "print(kept)");
+    let mut rig = rig_with(cx, &[("noisy.ipynb", text.as_bytes())]);
+    rig.trust();
+    let (_, view) = open_notebook(&mut rig, "noisy.ipynb");
+    view.update(&mut rig.cx, |v, _| v.python = Some(python));
+    click(&mut rig, "nb-run");
+    let v = view.clone();
+    rig.until("the end of the run", |cx| !v.read_with(cx, |v, _| v.running));
+    assert!(view.read_with(&rig.cx, |v, _| v.truncated.contains("sum")));
+    assert!(on_screen(&mut rig, "nb-truncated-1"));
+    click(&mut rig, "nb-run");
+    rig.until("the kept variable", |cx| {
+        cell_outputs(&v, "boom", cx).contains(&Output::Text { text: "5\n".into(), error: false })
+    });
 }

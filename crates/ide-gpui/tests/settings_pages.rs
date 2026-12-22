@@ -418,9 +418,82 @@ fn an_edited_live_template_expands_with_its_new_text_after_apply(cx: &mut TestAp
     rig.until("the write", |_| done.get().is_some());
     assert_eq!(done.get(), Some(true));
     let user = t::User::load(&config);
-    let main = t::applicable(&user, "rust", true).into_iter().find(|t| t.abbrev == "main").unwrap();
+    let main = t::applicable(&user, "rust", std::path::Path::new("main.rs"), true)
+        .into_iter()
+        .find(|t| t.abbrev == "main")
+        .unwrap();
     assert!(main.body.contains("edited"), "{}", main.body);
     assert!(!rig.cx.update(|_, cx| draft.read(cx).modified()));
+}
+
+#[gpui_kit::test]
+fn a_postfix_template_of_the_user_is_added_edited_and_deleted(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::postfix::PostfixView;
+    use ide_gpui::templates::CustomPostfix;
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let draft = draft(&mut rig);
+    let view = rig.cx.update(|window, cx| cx.new(|cx| PostfixView::new(draft.clone(), window, cx)));
+    let own = CustomPostfix { key: "tap".into(), body: "tap($EXPR$)$END$".into(), ..Default::default() };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.show_group("rust", window, cx);
+            v.fill(&CustomPostfix { key: "not a key".into(), ..own.clone() }, window, cx);
+            v.store(true, cx);
+            assert!(v.options(cx).custom.is_empty(), "a key with spaces cannot be typed after a dot");
+            v.fill(&own, window, cx);
+            v.store(true, cx);
+        })
+    });
+    let custom = |rig: &common::Rig| view.read_with(&rig.cx, |v, cx| v.options(cx).custom);
+    let [added] = custom(&rig).try_into().unwrap();
+    assert_eq!((added.group.as_str(), added.key.as_str()), ("rust", "tap"));
+    assert!(rig.cx.update(|_, cx| draft.read(cx).modified()), "the edit waits for Apply");
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.fill(&CustomPostfix { key: "tap2".into(), statement: true, ..added.clone() }, window, cx);
+            v.store(false, cx);
+        })
+    });
+    assert_eq!(custom(&rig), [CustomPostfix { key: "tap2".into(), statement: true, ..added }]);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.delete(window, cx)));
+    assert!(custom(&rig).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_folded_live_template_group_hides_its_rows_until_a_template_is_saved_into_it(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::templates::LiveTemplatesView;
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let draft = draft(&mut rig);
+    let (view, window) = {
+        let draft = draft.clone();
+        rig.cx.update(|_, cx| {
+            let mut made = None;
+            let handle = gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| LiveTemplatesView::new(draft, window, cx));
+                made = Some(view.clone());
+                view
+            });
+            (made.unwrap(), handle.unwrap())
+        })
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(window.0, &rig.cx);
+    let first = view.read_with(&cx, |v, cx| v.templates(cx)).remove(0);
+    let row = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("live-template-0").is_some()
+    };
+    assert!(row(&mut cx));
+    view.update(&mut cx, |v, cx| v.toggle_group(&first.group, cx));
+    assert!(!row(&mut cx), "the rows of the folded group are gone");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.select(&first, window, cx);
+            v.save(cx);
+        })
+    });
+    assert!(row(&mut cx), "saving a template into the group opens it");
 }
 
 #[gpui_kit::test]

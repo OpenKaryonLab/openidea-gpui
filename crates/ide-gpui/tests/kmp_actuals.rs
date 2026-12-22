@@ -62,7 +62,7 @@ fn start(cx: &mut TestAppContext, files: &[(&str, &str)]) -> (Rig, Entity<DocVie
     let owned = module(files);
     let refs: Vec<(&str, &[u8])> = owned.iter().map(|(p, t)| (p.as_str(), t.as_slice())).collect();
     let mut rig = rig_with(cx, &refs);
-    let file = rig.project().canonicalize().unwrap().join("shared/src/commonMain/kotlin/a/Platform.kt");
+    let file = dunce::canonicalize(rig.project()).unwrap().join("shared/src/commonMain/kotlin/a/Platform.kt");
     let view = open(&mut rig, &file);
     (rig, view)
 }
@@ -82,14 +82,15 @@ fn only_the_missing_target_is_offered_and_the_stub_is_written_once(cx: &mut Test
     assert!(rig.cx.debug_bounds("edit-preview-row-0").is_some());
     assert!(rig.cx.debug_bounds("edit-preview-row-1").is_none(), "only the target without an actual");
     rig.cx.simulate_keystrokes("enter");
-    let ios = rig.project().canonicalize().unwrap().join("shared/src/iosArm64Main/kotlin/a/Platform.iosArm64.kt");
+    let ios = dunce::canonicalize(rig.project()).unwrap().join("shared/src/iosArm64Main/kotlin/a/Platform.iosArm64.kt");
     wait_for(&mut rig, "the dialog to close", |r| r.cx.debug_bounds("edit-preview").is_none());
     assert!(ios.exists());
+    // A new file gets the system's line ending, CRLF on Windows.
     assert_eq!(
-        std::fs::read_to_string(&ios).unwrap(),
+        std::fs::read_to_string(&ios).unwrap().replace("\r\n", "\n"),
         "package a\n\nactual fun platform(): String = TODO(\"Not yet implemented\")\n"
     );
-    let jvm = rig.project().canonicalize().unwrap().join("shared/src/jvmMain/kotlin/a/Platform.jvm.kt");
+    let jvm = dunce::canonicalize(rig.project()).unwrap().join("shared/src/jvmMain/kotlin/a/Platform.jvm.kt");
     assert_eq!(std::fs::read_to_string(jvm).unwrap(), JVM);
 
     generate(&mut rig, &view);
@@ -138,7 +139,7 @@ fn one_undo_in_the_expect_editor_takes_back_a_new_and_an_extended_file(cx: &mut 
     generate_at(&mut rig, &view, 3);
     wait_for(&mut rig, "the preview", |r| r.cx.debug_bounds("edit-preview-row-1").is_some());
     rig.cx.simulate_keystrokes("enter");
-    let root = rig.project().canonicalize().unwrap().join("shared/src");
+    let root = dunce::canonicalize(rig.project()).unwrap().join("shared/src");
     let (extended, created) =
         (root.join("iosArm64Main/kotlin/a/Platform.kt"), root.join("iosX64Main/kotlin/a/Platform.iosX64.kt"));
     wait_for(&mut rig, "both files", |_| created.exists());
@@ -202,7 +203,7 @@ fn the_gradle_model_offers_a_target_that_has_no_folder_yet(cx: &mut TestAppConte
     };
     let mut rig = rig_fake_with(cx, &[], layout).0;
     cache_model(&mut rig);
-    let file = rig.project().canonicalize().unwrap().join("shared/src/commonMain/kotlin/a/Platform.kt");
+    let file = dunce::canonicalize(rig.project()).unwrap().join("shared/src/commonMain/kotlin/a/Platform.kt");
     let view = open(&mut rig, &file);
     generate(&mut rig, &view);
     wait_for(&mut rig, "the preview", |r| r.cx.debug_bounds("edit-preview-row-0").is_some());

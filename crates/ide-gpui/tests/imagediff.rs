@@ -2,12 +2,11 @@
 
 mod common;
 
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext};
 use ide_gpui::difftab::{ChainFile, DiffTab, ImageDiff, ImageMode};
 use ide_gpui::git::{Git, RepoState};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// A PNG of one colour, `w` × `h`, written with uncompressed deflate blocks.
 fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
@@ -64,18 +63,6 @@ fn red() -> Vec<u8> {
 
 fn blue() -> Vec<u8> {
     png(300, 200, [0, 0, 255])
-}
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
@@ -249,4 +236,24 @@ fn switching_from_an_image_to_a_text_file_drops_the_pictures(cx: &mut TestAppCon
     let probe = tab.clone();
     rig.until("the text diff", |cx| probe.read_with(cx, |t, _| !t.is_loading()));
     assert!(tab.read_with(&rig.cx, |t, _| t.images().is_none()), "no picture under the text file");
+}
+
+#[gpui_kit::test]
+fn difference_marks_the_changed_pixels_and_is_remembered(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let logo = dir.join("logo.png");
+    std::fs::write(&logo, blue()).unwrap();
+    let (_, images) = open(&mut rig, &git, &logo, 1);
+    click(&mut rig, "image-mode-difference");
+    let probe = images.clone();
+    rig.until("the comparison", |cx| probe.read_with(cx, |i, _| i.changed_pixels().is_some()));
+    assert_eq!(images.read_with(&rig.cx, |i, _| i.changed_pixels()), Some(300 * 200), "every pixel is another");
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("image-difference").is_some());
+
+    let (_, again) = open(&mut rig, &git, &logo, 1);
+    assert_eq!(again.read_with(&rig.cx, |i, _| i.mode()), ImageMode::Difference, "the next diff opens the same way");
+    let probe = again.clone();
+    rig.until("compared at once", |cx| probe.read_with(cx, |i, _| i.changed_pixels().is_some()));
 }

@@ -289,6 +289,12 @@ impl Settings {
         Ok(())
     }
 
+    /// Runs `model`, which codex doesn't list: the previous model's effort isn't known to fit it.
+    pub fn set_unlisted_model(&mut self, model: &str) {
+        self.model = model.to_owned();
+        self.effort = None;
+    }
+
     /// `turn/start.serviceTier`: omission inherits; "default" explicitly resets Fast.
     pub fn service_tier_override<'a>(&self, models: &'a [ModelInfo]) -> Option<&'a str> {
         match self.fast_override {
@@ -308,6 +314,38 @@ pub(super) const MODE: &str = "mode";
 pub(super) const COLLABORATION_MODE: &str = "collaboration_mode";
 pub(super) const DEFAULT_COLLABORATION_MODE: &str = "default";
 pub(super) const PLAN_COLLABORATION_MODE: &str = "plan";
+
+/// Reshapes a `config/read` result into what [`Settings::of`] reads, so discovery offers
+/// the model, effort and mode new tasks actually run with instead of catalog defaults
+/// (what Claude's `get_settings` does): the config file speaks `model_reasoning_effort`
+/// kebab-case, a thread result spells it `reasoningEffort` and a sandbox object. Nulls
+/// and empty strings mean unset and are dropped.
+pub(super) fn config_as_thread_result(config: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for (key, renamed) in [
+        ("model", "model"),
+        ("model_reasoning_effort", "reasoningEffort"),
+        ("service_tier", "serviceTier"),
+        ("approval_policy", "approvalPolicy"),
+        ("approvals_reviewer", "approvalsReviewer"),
+    ] {
+        if let Some(value) = config.get(key).filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty())) {
+            out.insert(renamed.to_owned(), value.clone());
+        }
+    }
+    if let Some(mode) = config.get("sandbox_mode").and_then(Value::as_str).filter(|mode| !mode.is_empty()) {
+        out.insert(
+            "sandbox".into(),
+            json!({ "type": match mode {
+                "read-only" => "readOnly",
+                "workspace-write" => "workspaceWrite",
+                "danger-full-access" => "dangerFullAccess",
+                other => other,
+            } }),
+        );
+    }
+    Value::Object(out)
+}
 
 fn is_fast_tier(tier: &str) -> bool {
     matches!(tier, "fast" | "priority")
@@ -446,8 +484,13 @@ pub(super) fn user_input(prompt: &Value) -> Vec<Value> {
             "resource" => {
                 let r = b.get("resource")?;
                 let path = crate::images::uri_path(r.get("uri").and_then(Value::as_str).unwrap_or_default());
-                let text = r.get("text").and_then(Value::as_str)?;
-                Some(json!({ "type": "text", "text": format!("<file path=\"{path}\">\n{text}\n</file>") }))
+                if let Some(text) = r.get("text").and_then(Value::as_str) {
+                    Some(json!({ "type": "text", "text": format!("<file path=\"{path}\">\n{text}\n</file>") }))
+                } else if !path.is_empty() {
+                    Some(json!({ "type": "text", "text": path }))
+                } else {
+                    None
+                }
             }
             "resource_link" => {
                 Some(json!({ "type": "text", "text": crate::images::uri_path(b.get("uri")?.as_str()?) }))
@@ -577,6 +620,9 @@ pub(super) fn tool_call(item: &Value, done: bool, cwd: Option<&str>, output: Opt
     call.insert("title".into(), json!(title));
     call.insert("kind".into(), json!(kind));
     call.insert("status".into(), json!(tool_status(item, done)));
+    if ty == "contextCompaction" {
+        call.insert("_meta".into(), json!({ "openidea": { "compaction": {} } }));
+    }
     Some(Value::Object(call))
 }
 
@@ -596,6 +642,18 @@ fn generated_image(item: &Value) -> Option<crate::model::AgentImage> {
         return Some(crate::model::AgentImage { mime_type: image.media_type().into(), ..image });
     }
     crate::images::from_file(std::path::Path::new(item.get("savedPath")?.as_str()?))
+}
+
+/// Ends the compaction `id` left open by a turn that ended with `status` and maybe an `error`.
+pub(super) fn compaction_end(id: &str, status: Option<&str>, error: Option<&Value>) -> Value {
+    let stopped = status == Some("interrupted");
+    let ended = if status == Some("completed") && error.is_none() { "completed" } else { "failed" };
+    let mut update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": ended,
+        "_meta": { "openidea": { "compaction": { "stopped": stopped } } } });
+    if let Some(error) = error.filter(|_| !stopped) {
+        update["content"] = json!([text_content(&error_message(error))]);
+    }
+    update
 }
 
 /// The output of a running command, as a `tool_call_update`.
@@ -677,7 +735,12 @@ fn file_diff(change: &Value) -> Option<Value> {
             (change.pointer("/kind/move_path").and_then(Value::as_str).unwrap_or(path), old, new)
         }
     };
-    Some(json!({ "type": "diff", "path": path, "oldText": old, "newText": new }))
+    let mut item = json!({ "type": "diff", "path": path, "oldText": old, "newText": new });
+    match change.pointer("/kind/type").and_then(Value::as_str) {
+        Some("add" | "delete") => item["wholeFile"] = json!(true),
+        _ => item["unifiedDiff"] = json!(diff),
+    }
+    Some(item)
 }
 
 /// The old and new text a unified diff's hunks cover (context included).
@@ -734,7 +797,8 @@ fn display_path(path: &str, cwd: Option<&str>) -> String {
         .to_owned()
 }
 
-/// `turn/plan/updated` as an ACP `plan`.
+/// `turn/plan/updated` as an ACP `plan`, with the explanation (the goal the steps work
+/// toward) when the model gave one.
 pub(super) fn plan(params: &Value) -> Value {
     let entries: Vec<Value> = params
         .get("plan")
@@ -750,7 +814,13 @@ pub(super) fn plan(params: &Value) -> Value {
             json!({ "content": s.get("step").and_then(Value::as_str).unwrap_or_default(), "priority": "medium", "status": status })
         })
         .collect();
-    json!({ "sessionUpdate": "plan", "entries": entries })
+    let mut update = json!({ "sessionUpdate": "plan", "entries": entries });
+    if let Some(explanation) =
+        params.get("explanation").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        update["explanation"] = json!(explanation);
+    }
+    update
 }
 
 /// `thread/tokenUsage/updated` as an ACP `usage_update`: what the last request put in
@@ -915,6 +985,20 @@ pub(super) fn decisions(params: &Value, command: bool) -> Vec<Choice> {
     out
 }
 
+/// One page of `thread/backgroundTerminals/list`: the running terminals as
+/// `(processId, description)`.
+pub(super) fn background_terminals(page: &Value) -> Vec<(String, String)> {
+    let data = page.get("data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    data.iter()
+        .filter_map(|t| {
+            let process = t.get("processId").and_then(Value::as_str).filter(|p| !p.is_empty())?;
+            let command = t.get("command").and_then(Value::as_str).unwrap_or_default();
+            let description = crate::shell_script(command).unwrap_or_else(|| command.to_owned());
+            Some((process.to_owned(), description))
+        })
+        .collect()
+}
+
 /// A command prefix as typed: the script of a `<shell> -lc <script>` wrapper, else the words.
 fn shell_unwrapped(argv: &[&str]) -> String {
     match argv {
@@ -1012,6 +1096,11 @@ pub(super) fn history(thread: &Value, cwd: Option<&str>) -> Vec<Value> {
                         out.push(chunk("agent_thought_chunk", &text));
                     }
                 }
+                // When it ran isn't kept: announced as already over, it shows no duration.
+                Some("contextCompaction") => out.extend(tool_call(item, true, cwd, None).map(|mut call| {
+                    call["sessionUpdate"] = json!("tool_call");
+                    call
+                })),
                 _ => {
                     if let Some(call) = tool_call(item, false, cwd, None) {
                         out.push(call);
@@ -1099,6 +1188,22 @@ pub(super) fn mcp_config_with_external(
 ) -> Option<Value> {
     let mut servers = serde_json::Map::new();
     for server in params.get("mcpServers").and_then(Value::as_array).into_iter().flatten() {
+        if server.get("type").and_then(Value::as_str) == Some("http") {
+            let (Some(name), Some(url)) =
+                (server.get("name").and_then(Value::as_str), server.get("url").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            let headers: serde_json::Map<String, Value> = server
+                .get("headers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| Some((v.get("name")?.as_str()?.to_owned(), v.get("value")?.clone())))
+                .collect();
+            servers.insert(name.into(), json!({ "url": url, "http_headers": headers }));
+            continue;
+        }
         if server.get("type").and_then(Value::as_str).is_some_and(|t| t != "stdio") {
             continue;
         }

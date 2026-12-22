@@ -1,6 +1,7 @@
 //! Run with Profiler: runs a configuration under the sampling profiler of its runtime (async-profiler for JVM programs
-//! and Gradle `run` / test tasks, `node --cpu-prof`, cProfile or py-spy, perf) and opens what it recorded in a Profiler
-//! tab: a flame graph, the call tree and the method list. Saved snapshots (`.cpuprofile`, `pstats`) open there too.
+//! and Gradle `run` / test tasks, Java Flight Recorder without it, `node --cpu-prof`, cProfile, py-spy, yappi or
+//! memray, dotnet-trace, perf) and opens what it recorded in a Profiler tab: a flame graph, the call tree and the
+//! method list. Saved snapshots (`.cpuprofile`, `pstats`, `.jfr`) open there too.
 
 use crate::jvmagent;
 use crate::lsp::Intel;
@@ -10,7 +11,7 @@ use crate::workspace::{ToolId, Workspace};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::{IdeResult, IpcPath, Pos};
+use ide_core::{IdeError, IdeResult, IpcPath, Pos};
 use ide_host::Host;
 use ide_profiler::{Profile, ProfileFrameKind, ProfileMode, ProfilePrepared, ProfileSpec};
 use ide_run::RunConfig;
@@ -40,6 +41,10 @@ pub fn supports(config: &RunConfig) -> bool {
     if jvmagent::is_gradle(config) {
         return config.is_test || config.args.iter().any(|a| jvmagent::is_gradle_jvm_task(a));
     }
+    if config.kind == "dotnet" {
+        // dotnet-trace runs on this machine only.
+        return config.extras.target.as_ref().is_none_or(|t| t.is_empty());
+    }
     let p = program(&config.command);
     let manager_run = matches!(p.as_str(), "uv" | "poetry" | "pdm" | "pipenv" | "hatch" | "rye")
         && config.args.first().is_some_and(|a| a == "run");
@@ -50,9 +55,37 @@ pub fn supports(config: &RunConfig) -> bool {
         || matches!(config.kind.as_str(), "native" | "python" | "pytest" | "unittest")
 }
 
-/// Whether the runtime of `config` can record allocations (async-profiler's).
+/// Whether the runtime of `config` can record allocations: JVMs, and Python with memray except on Windows.
 pub fn supports_allocations(config: &RunConfig) -> bool {
-    jvmagent::is_gradle(config) && supports(config) || program(&config.command) == "java"
+    jvmagent::is_gradle(config) && supports(config)
+        || program(&config.command) == "java"
+        || !cfg!(windows) && config.kind != "native" && ide_run::wrap::python_command(config).is_some()
+}
+
+/// The folder a run writes its Java Flight Recorder recordings into: `java` with the recording option, or a Gradle
+/// build with the profiler's init script.
+pub fn recording_dir(config: &RunConfig) -> Option<PathBuf> {
+    let java = config.args.iter().find(|a| a.starts_with("-XX:StartFlightRecording="));
+    if let Some(file) = java.and_then(|a| a.rsplit_once("filename=")) {
+        return Path::new(file.1).parent().map(Path::to_path_buf);
+    }
+    let script = config.args.iter().map(Path::new).find(|a| a.ends_with("jfr.init.gradle"))?;
+    script.parent().map(Path::to_path_buf)
+}
+
+/// Asks the JVMs that record into `dir` to write their recordings now. Every process is looked at, not only the run's:
+/// a Gradle daemon forks the JVMs of its tasks.
+pub(crate) fn dump_recordings(dir: &Path) {
+    let done = ide_dap::attach::list_processes().map_err(|e| e.message).and_then(|all| {
+        let all: Vec<_> = all
+            .into_iter()
+            .map(|p| ide_profiler::RunProcess { pid: p.pid, exe: p.exe.into(), command_line: p.args })
+            .collect();
+        ide_profiler::dump_jfr_before_stop(&all, dir)
+    });
+    if let Err(e) = done {
+        tracing::info!("the flight recording was not written before Stop: {e}");
+    }
 }
 
 /// The JVM options a plan for `java` added to `JAVA_TOOL_OPTIONS`, split as the JVM splits them.
@@ -89,21 +122,19 @@ pub fn gradle_script(options: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "// Profile launch of a Gradle build: the run / bootRun JVM and the test workers start with the profiler.
+        "{}// Profile launch of a Gradle build: the run / bootRun JVM and the test workers start with the profiler.
 def options = [{list}]
-def each = {{ tasks, Closure action -> tasks.configureEach(action) }}
-gradle.projectsEvaluated {{
-    allprojects {{
-        each(tasks.withType(Test)) {{ Test task ->
-            task.outputs.upToDateWhen {{ false }}
-            task.doFirst {{ task.jvmArgs(options) }}
-        }}
-        each(tasks.matching {{ it.name == 'run' || it.name == 'bootRun' }}) {{ task ->
-            if (task instanceof JavaExec) task.doFirst {{ task.jvmArgs(options) }}
-        }}
+afterProjects {{ p ->
+    each(p.tasks.withType(Test)) {{ Test task ->
+        task.outputs.upToDateWhen {{ false }}
+        task.doFirst {{ task.jvmArgs(options) }}
+    }}
+    each(p.tasks.matching {{ it.name == 'run' || it.name == 'bootRun' }}) {{ task ->
+        if (task instanceof JavaExec) task.doFirst {{ task.jvmArgs(options) }}
     }}
 }}
-"
+",
+        ide_run::gradle_jvm::PROJECTS
     )
 }
 
@@ -115,12 +146,26 @@ fn gradle_plan(root: &Path, config: &RunConfig, out: &Path, mode: ProfileMode) -
                 .into(),
         });
     }
-    let mut java = RunConfig { command: "java".into(), args: Vec::new(), ..config.clone() };
+    let mut java = RunConfig { kind: "application".into(), command: "java".into(), args: Vec::new(), ..config.clone() };
     // The options the JVMs have anyway, the IDE's own when the configuration sets none: only what the profiler adds
     // goes into `jvmArgs`, so an inherited agent is not loaded twice.
     let before = java.env.remove("JAVA_TOOL_OPTIONS").or_else(|| std::env::var("JAVA_TOOL_OPTIONS").ok());
     let plan = ide_profiler::prepare(root, &java, out, mode, "");
     let ProfilePrepared::Ready { profiler, launch, spec } = plan else { return Ok(plan) };
+    if matches!(spec, ProfileSpec::Jfr { .. }) {
+        let runs = |a: &String| matches!(a.rsplit(':').next(), Some("run" | "bootRun"));
+        if config.args.iter().any(runs) {
+            return Ok(ide_profiler::prepare(root, config, out, mode, ""));
+        }
+        return Ok(ProfilePrepared::MissingTool {
+            tool: "async-profiler".into(),
+            message: "Profiling the tests of a Gradle build needs async-profiler: unpack a release and put its \
+                      bin/asprof on the PATH (or set ASYNC_PROFILER_HOME)."
+                .into(),
+            install: None,
+            homepage: Some("https://github.com/async-profiler/async-profiler".into()),
+        });
+    }
     let after = launch.env.get("JAVA_TOOL_OPTIONS").cloned().unwrap_or_default();
     let options = added_jvm_options(before.as_deref(), &after);
     let script = out.join(GRADLE_SCRIPT);
@@ -144,6 +189,11 @@ pub async fn prepare(
     let project = host.project(window)?;
     let (root, cache) = (project.root.clone(), project.cache_dir.join("profiles"));
     let python = project.settings.effective().languages.python.profiler.clone();
+    let config = if config.kind == "dotnet" && mode == ProfileMode::Cpu {
+        dotnet_config(host, root.clone(), config).await?
+    } else {
+        config
+    };
     host.blocking(move || {
         let out = ide_run::wrap::new_output_dir(&cache, KEEP_RUNS)?;
         if jvmagent::is_gradle(&config) {
@@ -154,14 +204,69 @@ pub async fn prepare(
     .await
 }
 
+const DOTNET_TRACE: &str = "dotnet-trace";
+
+/// A .NET Project configuration with its launch profile applied and, in its fields, the built program (`targetPath`)
+/// and `dotnetTrace`: the dotnet-trace the IDE installed or the one on `PATH`.
+async fn dotnet_config(host: &Arc<Host>, root: PathBuf, config: RunConfig) -> IdeResult<RunConfig> {
+    if config.extras.target.as_ref().is_some_and(|t| !t.is_empty()) {
+        return Err(IdeError::invalid("Profiling a .NET project runs on this machine only, not on a run target."));
+    }
+    let data = host.local_data_dir.clone();
+    let find = move || {
+        let info = ide_tools::Tools::new(&data).info(DOTNET_TRACE, &[])?;
+        let path = info.path.ok_or_else(|| IdeError::missing_tool(DOTNET_TRACE))?;
+        // An older one on PATH rejects the profiles the run asks for.
+        if let Some(version) = info.version.filter(|v| !ide_profiler::dotnet_trace_supported(v)) {
+            return Err(IdeError::unavailable(format!(
+                "dotnet-trace {version} is older than {}, the first version Profile works with. Update it \
+                 with `dotnet tool update --global dotnet-trace`.",
+                ide_profiler::DOTNET_TRACE_MIN
+            )));
+        }
+        Ok(path)
+    };
+    let trace = host.blocking(find).await?;
+    let resolve_root = root.clone();
+    let mut config = host.blocking(move || ide_run::dotnet::resolve(&resolve_root, config)).await?;
+    let target = ide_run::dotnet::target_path(&root, &config).await?;
+    config.extras.params.insert("targetPath".into(), target);
+    config.extras.params.insert("dotnetTrace".into(), trace.to_string_lossy().into_owned());
+    config.extras.before_launch.clear();
+    Ok(config)
+}
+
 /// Run with Profiler on `config`: the plan runs in the Run tool window; once it ends, its profile opens in a tab.
 pub fn run(ws: &mut Workspace, config: RunConfig, mode: ProfileMode, cx: &mut Context<Workspace>) {
+    // The trace starts the built program itself, so the build comes first.
+    if config.kind == "dotnet" && mode == ProfileMode::Cpu && supports(&config) {
+        let (run, weak, steps) = (ws.run_bar().read(cx).run().clone(), cx.entity().downgrade(), config.clone());
+        cx.defer(move |cx| {
+            let then = move |_: &mut crate::run::Run, _: RunConfig, cx: &mut Context<crate::run::Run>| {
+                let start = move |cx: &mut App| drop(weak.update(cx, |w, cx| start(w, config, mode, cx)));
+                cx.defer(start);
+            };
+            run.update(cx, |r, cx| r.after_steps(steps, then, cx))
+        });
+        return;
+    }
+    start(ws, config, mode, cx)
+}
+
+fn start(ws: &mut Workspace, config: RunConfig, mode: ProfileMode, cx: &mut Context<Workspace>) {
     let backend = ws.backend().clone();
     let plan_config = config.clone();
     let plan = backend.call_trusted(cx, move |host, w| async move { prepare(&host, &w, plan_config, mode).await });
     cx.spawn(async move |ws, cx| {
         let plan = plan.await;
         ws.update(cx, |w, cx| match plan {
+            Err(e) if matches!(&e.data, Some(ide_core::error::ErrorData::Tool { missing: true, .. })) => {
+                let text = "Profiling needs the .NET tool dotnet-trace.";
+                let text = crate::locale::text(text).to_string();
+                w.tool_prompts()
+                    .clone()
+                    .update(cx, |t, cx| t.offer_tool(DOTNET_TRACE.to_owned(), Level::Warning, text, cx));
+            }
             Err(e) => w.notify(Level::Error, format!("Cannot profile '{}': {}", config.name, e.message), cx),
             Ok(ProfilePrepared::Unsupported { reason }) => {
                 w.notify(Level::Info, format!("Cannot profile '{}'. {reason}", config.name), cx)
@@ -284,16 +389,16 @@ fn collect_then(
     again: Option<(RunConfig, ProfileMode)>,
     cx: &mut Context<Workspace>,
 ) {
-    let task = w.backend().call_trusted(cx, move |host, _| async move {
-        let spec = spec.clone();
-        host.blocking(move || ide_profiler::collect(&spec)).await
-    });
+    let of = spec.clone();
+    let task = w
+        .backend()
+        .call_trusted(cx, move |host, _| async move { host.blocking(move || ide_profiler::collect(&spec)).await });
     cx.spawn(async move |ws, cx| {
         let result = task.await;
         ws.update(cx, |w, cx| match result {
             Ok(profile) => {
                 let note = debug_info_note(&profile, again.as_ref().map(|(c, _)| c));
-                open(w, name, profile, cx);
+                open(w, name, profile, Some(of), cx);
                 if let Some(note) = note {
                     offer_debug_info(w, note, again, cx);
                 }
@@ -337,7 +442,7 @@ pub fn run_selected(ws: &mut Workspace, mode: ProfileMode, cx: &mut Context<Work
     }
 }
 
-/// File › Open Profiler Snapshot: a `.cpuprofile` or `pstats` file.
+/// File › Open Profiler Snapshot: a `.cpuprofile`, `pstats` or `.jfr` file.
 pub fn pick_snapshot(_ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let chosen = cx.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -358,15 +463,48 @@ pub fn pick_snapshot(_ws: &mut Workspace, window: &mut Window, cx: &mut Context<
 pub fn open_snapshot(w: &mut Workspace, path: PathBuf, cx: &mut Context<Workspace>) {
     let root = w.project().map(|p| IpcPath::from(p.root.clone()));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    collect(w, name, ProfileSpec::SnapshotFile { path: path.into(), root }, cx);
+    let spec = |mode| ProfileSpec::SnapshotFile { path: path.clone().into(), root: root.clone(), mode };
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jfr")) {
+        return collect(w, name, spec(None), cx);
+    }
+    // A recording's CPU and allocation samples open as two tabs, CPU in front.
+    let (first, allocations) = (spec(None), spec(Some(ProfileMode::Allocations)));
+    let task = w.backend().call_trusted(cx, move |host, _| async move {
+        host.blocking(move || {
+            let profile = ide_profiler::collect(&first)?;
+            let more = (profile.mode == ProfileMode::Cpu).then(|| ide_profiler::collect(&allocations).ok()).flatten();
+            Ok((profile, more))
+        })
+        .await
+    });
+    cx.spawn(async move |ws, cx| {
+        let result = task.await;
+        ws.update(cx, |w, cx| match result {
+            Ok((profile, more)) => {
+                if let Some(more) = more {
+                    open(w, format!("{name} Allocations"), more, None, cx);
+                }
+                open(w, name, profile, None, cx);
+            }
+            Err(e) => w.notify(Level::Warning, format!("Profile of '{name}': {}", e.message), cx),
+        })
+        .ok();
+    })
+    .detach();
 }
 
-fn open(w: &mut Workspace, name: String, profile: Profile, cx: &mut Context<Workspace>) {
+/// Opens `profile` in a tab. `spec` is where it was read, to read a single thread of it again.
+fn open(w: &mut Workspace, name: String, profile: Profile, spec: Option<ProfileSpec>, cx: &mut Context<Workspace>) {
     let intel = w.intel().clone();
     let root = w.project().map(|p| p.root.clone());
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let view = cx.new(|cx| ProfilerView::new(profile, intel, root, cx));
+    let ws = cx.entity().downgrade();
+    let view = cx.new(|cx| {
+        let mut view = ProfilerView::new(profile, intel, root, cx);
+        view.source = spec.filter(|s| matches!(s, ProfileSpec::PythonRun { .. })).map(|s| (ws, s));
+        view
+    });
     let tab = crate::editor::ViewTab {
         key: format!("profile:{serial}"),
         title: format!("{name} Profile").into(),
@@ -429,8 +567,12 @@ pub fn flame(profile: &Profile, zoom: u32) -> Vec<FlameBox> {
 
 /// The nodes on the way from the root down the heaviest child while it holds most of its parent: opened at first.
 pub fn hot_path(profile: &Profile) -> HashSet<u32> {
-    let mut open = HashSet::from([0]);
-    let mut at = 0u32;
+    hot_path_from(profile, 0)
+}
+
+fn hot_path_from(profile: &Profile, start: u32) -> HashSet<u32> {
+    let mut open = HashSet::from([start]);
+    let mut at = start;
     while let Some(&child) = profile.nodes.get(at as usize).and_then(|n| n.children.first()) {
         let (parent, heavy) = (&profile.nodes[at as usize], &profile.nodes[child as usize]);
         if heavy.total < parent.total * 0.5 {
@@ -442,8 +584,9 @@ pub fn hot_path(profile: &Profile) -> HashSet<u32> {
     open
 }
 
-/// The call tree as shown: `(node, depth)` of every row under the open nodes, the root left out.
-pub fn tree_rows(profile: &Profile, open: &HashSet<u32>) -> Vec<(u32, usize)> {
+/// The call tree as shown: `(node, depth)` of every row under the open nodes, the root left out. A `focused` node is
+/// the only one at the top.
+pub fn tree_rows(profile: &Profile, open: &HashSet<u32>, focused: Option<u32>) -> Vec<(u32, usize)> {
     fn walk(profile: &Profile, node: u32, depth: usize, open: &HashSet<u32>, out: &mut Vec<(u32, usize)>) {
         for &child in &profile.nodes[node as usize].children {
             out.push((child, depth));
@@ -453,7 +596,12 @@ pub fn tree_rows(profile: &Profile, open: &HashSet<u32>) -> Vec<(u32, usize)> {
         }
     }
     let mut out = Vec::new();
-    if !profile.nodes.is_empty() {
+    if let Some(top) = focused {
+        out.push((top, 0));
+        if open.contains(&top) {
+            walk(profile, top, 1, open, &mut out);
+        }
+    } else if !profile.nodes.is_empty() {
         walk(profile, 0, 0, open, &mut out);
     }
     out
@@ -472,6 +620,17 @@ pub struct ProfilerView {
     root: Option<PathBuf>,
     pane: Pane,
     zoom: u32,
+    /// Focus on Subtree: the node the call tree shows alone, with its callees.
+    focused: Option<u32>,
+    /// Where a yappi run's profile was read, to show one of its threads.
+    source: Option<(WeakEntity<Workspace>, ProfileSpec)>,
+    /// The thread shown (its id in `Profile::threads`), else all of them merged.
+    thread: Option<u32>,
+    /// Where the menu of the threads opened.
+    thread_menu: Option<Point<Pixels>>,
+    thread_task: Option<Task<()>>,
+    /// The call tree's context menu: where it opened and on which node.
+    menu: Option<(Point<Pixels>, u32)>,
     /// The flame box or call tree node shown as selected.
     selected: Option<u32>,
     open: HashSet<u32>,
@@ -494,6 +653,12 @@ impl ProfilerView {
             root,
             pane: Pane::Flame,
             zoom: 0,
+            focused: None,
+            source: None,
+            thread: None,
+            thread_menu: None,
+            thread_task: None,
+            menu: None,
             selected: None,
             open,
             method: None,
@@ -520,7 +685,7 @@ impl ProfilerView {
     }
 
     pub fn rows(&self) -> Vec<(u32, usize)> {
-        tree_rows(&self.profile, &self.open)
+        tree_rows(&self.profile, &self.open, self.focused)
     }
 
     pub fn show(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -577,6 +742,98 @@ impl ProfilerView {
         cx.notify();
     }
 
+    pub fn thread(&self) -> Option<u32> {
+        self.thread
+    }
+
+    /// Shows only what `thread` of a yappi run did; `None`: all threads merged.
+    pub fn show_thread(&mut self, thread: Option<u32>, cx: &mut Context<Self>) {
+        let Some((ws, ProfileSpec::PythonRun { profiler, dir, root, .. })) = self.source.clone() else { return };
+        let spec = ProfileSpec::PythonRun { profiler, dir, root, thread };
+        let Some(backend) = ws.read_with(cx, |w, _| w.backend().clone()).ok() else { return };
+        let read = backend
+            .call_trusted(cx, move |host, _| async move { host.blocking(move || ide_profiler::collect(&spec)).await });
+        // Only the last pick counts: another one drops this task.
+        self.thread_task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |this, cx| match result {
+                Ok(profile) => {
+                    this.open = hot_path(&profile);
+                    this.profile = profile;
+                    this.thread = thread;
+                    (this.zoom, this.focused, this.selected, this.method) = (0, None, None, None);
+                    cx.notify();
+                }
+                Err(e) => {
+                    let text = format!("{}: {}", crate::locale::text("Couldn't show that thread"), e.message);
+                    ws.update(cx, |w, cx| w.notify(Level::Error, text, cx)).ok();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// `All threads merged` and each thread of the run, busiest first.
+    fn thread_label(&self, thread: Option<u32>) -> String {
+        match thread.and_then(|id| self.profile.threads.iter().find(|t| t.id == id)) {
+            Some(t) => format!("{} ({})", t.name, weight(t.total * 1000., "ms")),
+            None => crate::locale::text("All threads merged").to_string(),
+        }
+    }
+
+    fn thread_menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let ids: Vec<Option<u32>> =
+            std::iter::once(None).chain(self.profile.threads.iter().map(|t| Some(t.id))).collect();
+        let rows: Vec<_> =
+            ids.iter().enumerate().map(|(i, id)| crate::ctxpop::Row::data(i, self.thread_label(*id))).collect();
+        let (pick, close) = (cx.entity(), cx.entity());
+        crate::ctxpop::menu(
+            "prof-thread",
+            at,
+            &rows,
+            move |i| {
+                let (view, thread) = (pick.clone(), ids[i]);
+                Box::new(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.thread_menu = None;
+                        this.show_thread(thread, cx);
+                        cx.notify();
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |this, cx| {
+                    this.thread_menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        )
+        .into_any_element()
+    }
+
+    pub fn focused(&self) -> Option<u32> {
+        self.focused
+    }
+
+    /// Shows only `node` and its callees in the call tree, opened along the heaviest ones.
+    pub fn focus_on(&mut self, node: u32, cx: &mut Context<Self>) {
+        self.focused = Some(node);
+        self.selected = Some(node);
+        self.open.extend(hot_path_from(&self.profile, node));
+        self.tree_scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    /// Shows the whole call tree again, with the selection in view.
+    pub fn reset_focus(&mut self, cx: &mut Context<Self>) {
+        self.focused = None;
+        if let Some(row) = self.selected.and_then(|s| self.rows().iter().position(|r| r.0 == s)) {
+            self.tree_scroll.scroll_to_item(row);
+        }
+        cx.notify();
+    }
+
     pub fn toggle(&mut self, node: u32, cx: &mut Context<Self>) {
         if !self.open.remove(&node) {
             self.open.insert(node);
@@ -609,6 +866,10 @@ impl ProfilerView {
                                 self.toggle(node, cx);
                             }
                         }
+                        return cx.stop_propagation();
+                    }
+                    "escape" if self.focused.is_some() => {
+                        self.reset_focus(cx);
                         return cx.stop_propagation();
                     }
                     "enter" => {
@@ -717,8 +978,75 @@ impl Render for ProfilerView {
                         .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
                 )
             })
+            .when_some(self.focused.filter(|_| self.pane == Pane::Tree), |d, node| {
+                let text = crate::locale::message("Focused on {name}", "name", self.name(node));
+                d.child(div().min_w_0().truncate().text_color(p.fg_muted).child(text)).child(
+                    div()
+                        .id("prof-reset-focus")
+                        .debug_selector(|| "prof-reset-focus".into())
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(p.link)
+                        .hover(|d| d.bg(p.toolbar_hover))
+                        .child("Reset Focus (Esc)")
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_focus(cx))),
+                )
+            })
             .child(div().flex_1())
+            .when(self.source.is_some() && self.profile.threads.len() > 1, |d| {
+                d.child(
+                    div()
+                        .id("prof-threads")
+                        .debug_selector(|| "prof-threads".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .py_0p5()
+                        .max_w(relative(0.4))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.toolbar_hover))
+                        .child(div().truncate().child(self.thread_label(self.thread)))
+                        .child(crate::icons::icon("chevron-down", theme::metrics::ICON, cx))
+                        .tooltip(theme::tooltip(crate::locale::text("Thread").to_string()))
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                            this.thread_menu = Some(e.position());
+                            cx.notify();
+                        })),
+                )
+            })
             .child(div().text_color(p.fg_muted).truncate().child(summary));
+        let threads = self.thread_menu.map(|at| self.thread_menu(at, cx));
+        let menu = self.menu.map(|(at, node)| {
+            let (pick, close) = (cx.entity(), cx.entity());
+            crate::ctxpop::menu(
+                "prof-menu",
+                at,
+                &[crate::ctxpop::Row::item(0, "Focus on Subtree")],
+                move |_| {
+                    let view = pick.clone();
+                    Box::new(move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.menu = None;
+                            this.focus_on(node, cx)
+                        })
+                    })
+                },
+                move |_, cx| {
+                    close.update(cx, |this, cx| {
+                        this.menu = None;
+                        cx.notify()
+                    })
+                },
+                cx,
+            )
+            .into_any_element()
+        });
 
         let body = match self.pane {
             Pane::Flame => {
@@ -822,6 +1150,15 @@ impl Render for ProfilerView {
                         )
                         .child(cell(format!("{}  {}", share(node.total, total), weight(node.total, &unit)), 120.))
                         .child(cell(weight(node.self_weight, &unit), 120.))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.selected = Some(id);
+                                this.menu = Some((e.position, id));
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                             window.focus(&this.focus, cx);
                             if e.click_count() >= 2 {
@@ -927,6 +1264,8 @@ impl Render for ProfilerView {
             .bg(p.island)
             .child(toolbar)
             .child(body)
+            .children(menu)
+            .children(threads)
     }
 }
 
@@ -940,6 +1279,23 @@ mod tests {
         ProfileFrame { name: name.into(), file: None, line: None, kind: ProfileFrameKind::Code }
     }
 
+    fn config(command: &str, args: &[&str]) -> RunConfig {
+        RunConfig {
+            id: "c".into(),
+            name: "c".into(),
+            kind: "shell".into(),
+            command: command.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            cwd: None,
+            env: Default::default(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        }
+    }
+
     fn node(frame: u32, total: f64, self_weight: f64, children: Vec<u32>) -> ProfileNode {
         ProfileNode { frame, total, self_weight, children }
     }
@@ -951,6 +1307,7 @@ mod tests {
             unit: "samples".into(),
             mode: ProfileMode::Cpu,
             total: 100.,
+            threads: Vec::new(),
             frames: ["all", "main", "work", "fib", "log", "tiny"].map(frame).to_vec(),
             nodes: vec![
                 node(0, 100., 0., vec![1]),
@@ -986,8 +1343,17 @@ mod tests {
         let p = profile();
         let open = hot_path(&p);
         assert_eq!(open, HashSet::from([0, 1, 2, 3]));
-        assert_eq!(tree_rows(&p, &open), [(1, 0), (2, 1), (3, 2), (4, 2), (5, 1)]);
-        assert_eq!(tree_rows(&p, &HashSet::from([0])), [(1, 0)]);
+        assert_eq!(tree_rows(&p, &open, None), [(1, 0), (2, 1), (3, 2), (4, 2), (5, 1)]);
+        assert_eq!(tree_rows(&p, &HashSet::from([0]), None), [(1, 0)]);
+    }
+
+    #[test]
+    fn a_focused_node_is_the_only_one_at_the_top_of_the_call_tree() {
+        let (p, open) = (profile(), HashSet::from([0, 2]));
+        assert_eq!(tree_rows(&p, &open, Some(2))[0], (2, 0));
+        assert!(tree_rows(&p, &open, Some(2)).contains(&(3, 1)), "its callees under it");
+        assert!(!tree_rows(&p, &open, Some(2)).iter().any(|r| r.0 == 1), "nothing of the other branches");
+        assert_eq!(tree_rows(&p, &HashSet::new(), Some(2)), [(2, 0)]);
     }
 
     #[test]
@@ -1061,20 +1427,6 @@ mod tests {
 
     #[test]
     fn profile_is_offered_for_runtimes_with_a_profiler() {
-        let config = |command: &str, args: &[&str]| RunConfig {
-            id: "c".into(),
-            name: "c".into(),
-            kind: "shell".into(),
-            command: command.into(),
-            args: args.iter().map(|a| a.to_string()).collect(),
-            cwd: None,
-            env: Default::default(),
-            detected: false,
-            is_test: false,
-            debug_adapter: None,
-            allow_parallel: false,
-            extras: Default::default(),
-        };
         assert!(supports(&config("./gradlew", &["run"])));
         assert!(supports(&config("gradle", &[":app:test"])));
         assert!(!supports(&config("./gradlew", &["build"])));
@@ -1087,6 +1439,16 @@ mod tests {
         assert!(!supports(&config("make", &[])));
         assert!(supports_allocations(&config("./gradlew", &["run"])));
         assert!(!supports_allocations(&config("node", &["index.js"])));
+        assert_eq!(supports_allocations(&config("python3", &["main.py"])), !cfg!(windows));
+    }
+
+    #[test]
+    fn a_recorded_run_names_its_recording_folder() {
+        let java = "-XX:StartFlightRecording=name=openidea,settings=profile,filename=/c/profiles/1/recording.jfr";
+        assert_eq!(recording_dir(&config("java", &[java, "App"])), Some("/c/profiles/1".into()));
+        let gradle = config("./gradlew", &["--init-script", "/c/profiles/2/jfr.init.gradle", "run"]);
+        assert_eq!(recording_dir(&gradle), Some("/c/profiles/2".into()));
+        assert_eq!(recording_dir(&config("java", &["App"])), None);
     }
 
     #[test]

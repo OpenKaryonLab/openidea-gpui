@@ -902,7 +902,7 @@ impl AgentPanel {
             id: editing.clone(),
             name: name.clone(),
             enabled: form.enabled,
-            prompt: AgentPrompt { text: prompt, files: Vec::new(), images: Vec::new() },
+            prompt: AgentPrompt { text: prompt, ..Default::default() },
             workspace: AutomationWorkspace::ChatOnly,
             continuity: form.continuity,
             provider: form.provider.clone().unwrap_or_default(),
@@ -925,7 +925,7 @@ impl AgentPanel {
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             let mut input = input;
             if workspace_kind != WorkspaceKind::ChatOnly {
-                let root = host.project(&w)?.root.clone();
+                let root = host.project_root(&w)?;
                 let isolation =
                     if workspace_kind == WorkspaceKind::Worktree { Isolation::Worktree } else { Isolation::Local };
                 input.workspace =
@@ -987,11 +987,8 @@ impl AgentPanel {
         if text.is_empty() {
             return;
         }
-        let input = CreateSessionScheduleInput {
-            task_id: task,
-            prompt: AgentPrompt { text, files: Vec::new(), images: Vec::new() },
-            kind,
-        };
+        let input =
+            CreateSessionScheduleInput { task_id: task, prompt: AgentPrompt { text, ..Default::default() }, kind };
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             ops::agent::agent_session_schedule_create(&host, &w, input).await
         });

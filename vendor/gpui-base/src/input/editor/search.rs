@@ -4,9 +4,7 @@ use gpui::{Context, Window};
 use ropey::Rope;
 use std::{ops::Range, rc::Rc};
 
-use super::{
-    InputBaseState, Replace, RopeExt as _, Search, movement::MoveDirection, state::ScrollPadding,
-};
+use super::{InputBaseState, Replace, RopeExt as _, Search, movement::MoveDirection, state::ScrollPadding};
 
 /// Stateful, presentation-independent search engine used by text inputs.
 #[derive(Debug, Clone)]
@@ -106,21 +104,14 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
         self.search_activation_revision = self.search_activation_revision.wrapping_add(1);
-        self.search_session
-            .open(replace_mode, self.is_replaceable());
+        self.search_session.open(replace_mode, self.is_replaceable());
         let selected = self.selected_text().to_string();
-        let query = if selected.is_empty() {
-            self.search_session.query.clone()
-        } else {
-            selected
-        };
+        let query = if selected.is_empty() { self.search_session.query.clone() } else { selected };
         let query_changed = query != self.search_session.query;
         // A retained query resumes its previous occurrence. Only a new query
         // is anchored to the current viewport.
         self.search_session.anchor_offset = if query_changed {
-            self.last_layout
-                .as_ref()
-                .map(|layout| layout.visible_range_offset.start)
+            self.last_layout.as_ref().map(|layout| layout.visible_range_offset.start)
         } else {
             None
         };
@@ -172,19 +163,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     ///
     /// A changed query or case mode starts at the current viewport. Setting
     /// the same query and case mode again retains the current occurrence.
-    pub fn set_search_query(
-        &mut self,
-        query: impl Into<String>,
-        case_insensitive: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_search_query(&mut self, query: impl Into<String>, case_insensitive: bool, cx: &mut Context<Self>) {
         let query = query.into();
-        let query_changed = query != self.search_session.query
-            || case_insensitive != self.search_session.case_insensitive;
+        let query_changed =
+            query != self.search_session.query || case_insensitive != self.search_session.case_insensitive;
         self.search_session.anchor_offset = if query_changed {
-            self.last_layout
-                .as_ref()
-                .map(|layout| layout.visible_range_offset.start)
+            self.last_layout.as_ref().map(|layout| layout.visible_range_offset.start)
         } else {
             None
         };
@@ -235,17 +219,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.sync_search_matcher();
         let matcher = &mut self.search_session.matcher;
-        let Some(range) = matcher
-            .matched_ranges()
-            .get(matcher.current_match_index())
-            .cloned()
-        else {
+        let Some(range) = matcher.matched_ranges().get(matcher.current_match_index()).cloned() else {
             return false;
         };
         let next = matcher.peek().unwrap_or_else(|| range.clone());
-        let direction = matcher
-            .has_next_without_wrap()
-            .then_some(MoveDirection::Down);
+        let direction = matcher.has_next_without_wrap().then_some(MoveDirection::Down);
         if direction.is_none() {
             matcher.set_current_match_index(0);
         }
@@ -307,12 +285,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.open_search(false, cx);
     }
 
-    pub(super) fn on_action_replace(
-        &mut self,
-        _: &Replace,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn on_action_replace(&mut self, _: &Replace, _: &mut Window, cx: &mut Context<Self>) {
         if !self.searchable {
             cx.propagate();
             return;
@@ -389,8 +362,7 @@ impl SearchMatcher {
     }
 
     fn peek(&self) -> Option<Range<usize>> {
-        self.next_index()
-            .and_then(|ix| self.matched_ranges.get(ix).cloned())
+        self.next_index().and_then(|ix| self.matched_ranges.get(ix).cloned())
     }
 
     fn has_next_without_wrap(&self) -> bool {
@@ -430,9 +402,7 @@ impl SearchMatcher {
         if let Some(query) = &self.query {
             let text = self.text.to_string();
             ranges.extend(
-                query
-                    .stream_find_iter(text.as_bytes())
-                    .map(|result| result.expect("input search match").range()),
+                query.stream_find_iter(text.as_bytes()).map(|result| result.expect("input search match").range()),
             );
         }
         self.matched_ranges = Rc::new(ranges);

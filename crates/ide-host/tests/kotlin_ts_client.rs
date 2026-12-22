@@ -102,7 +102,9 @@ async fn the_client_is_appended_to_a_new_and_then_refused_for_the_same_file() {
     .unwrap();
     ops::lsp::apply_workspace_edit(&host, WINDOW, edit).await.unwrap();
     ops::doc::doc_save_all(&host, WINDOW).await.unwrap();
-    let written = std::fs::read_to_string(root.join("src/api/orders.ts")).unwrap();
+    let on_disk = std::fs::read_to_string(root.join("src/api/orders.ts")).unwrap();
+    // A new file gets the system's line ending, CRLF on Windows.
+    let written = on_disk.replace("\r\n", "\n");
     assert!(written.starts_with("export interface Transport {"), "{written}");
     assert!(written.contains("export interface NewItem {\n  sku: string;\n  qty: number;\n}"), "{written}");
     assert!(written.contains("export async function addItem(transport: Transport, id: number, item: NewItem"));
@@ -118,7 +120,7 @@ async fn the_client_is_appended_to_a_new_and_then_refused_for_the_same_file() {
             .await
             .unwrap_err();
     assert!(error.message.contains("addItem"), "{}", error.message);
-    assert_eq!(std::fs::read_to_string(root.join("src/api/orders.ts")).unwrap(), written, "nothing is replaced");
+    assert_eq!(std::fs::read_to_string(root.join("src/api/orders.ts")).unwrap(), on_disk, "nothing is replaced");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

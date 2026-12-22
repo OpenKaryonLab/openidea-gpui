@@ -45,6 +45,11 @@ fn the_console_opens_from_the_servers_popup_and_traces_when_asked(cx: &mut TestA
         })
     });
 
+    rig.cx.update(|window, _| window.refresh());
+    rig.until("the rows", |cx| cx.debug_bounds("lspconsole-time").is_some());
+    let time = rig.cx.debug_bounds("lspconsole-time").unwrap();
+    assert!(time.size.height <= ide_gpui::theme::metrics::row(), "the time stays on one line: {time:?}");
+
     // Hidden, the window stops reading.
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_tool(ToolId::Problems, window, cx)));
     rig.until("the poll to stop", |cx| {

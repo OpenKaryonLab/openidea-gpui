@@ -3,6 +3,7 @@
 mod config;
 mod detect;
 pub mod dotnet;
+pub mod dotnet_tests;
 pub mod envfile;
 mod external;
 pub mod go;
@@ -20,7 +21,10 @@ pub mod ruby_reporter;
 pub mod scope;
 pub mod simulator;
 pub mod tomcat;
+pub mod trx;
 mod utf8;
+#[cfg(windows)]
+mod windows_console;
 pub mod wrap;
 pub mod xcode;
 pub mod xcode_clean;
@@ -34,7 +38,9 @@ pub use detect::cmake::toolchain as cmake_toolchain;
 pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_file_api, prepare as prepare_cmake};
 pub use detect::meson::{APPLICATION as MESON_APPLICATION, BUILD_DIR as MESON_BUILD_DIR};
 pub use detect::{uses_pytest, uses_rspec};
-pub use process::{DetachedProcessKills, ProcessManager, StartOptions};
+pub use process::{CondaEnvironment, DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
+#[cfg(windows)]
+pub use windows_console::run_interrupt_helper;
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
@@ -126,6 +132,14 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// Replaces both Compose launch fields; an absent pair inherits the target's current values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeOverride {
+    pub ports: Vec<String>,
+    pub run_options: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RunExtras {
@@ -200,6 +214,9 @@ pub struct RunExtras {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub compose_override: Option<ComposeOverride>,
     /// The test framework a test configuration runs when detection recognised one that the
     /// command line doesn't name (a `package.json` script running `playwright test`): picks the
     /// test output parser and how a single test is selected.
@@ -243,6 +260,7 @@ impl Default for RunExtras {
             emulate_terminal: false,
             stop_command: None,
             target: None,
+            compose_override: None,
             test_runner: None,
             watch: false,
             executor: None,
@@ -287,12 +305,17 @@ pub struct RunAttach {
     pub buffered: Vec<OutputChunk>,
 }
 
-pub use external::{EXTERNAL_PREFIX, ExternalDetection, set_external_detection};
+pub use external::{EXTERNAL_PREFIX, ExternalDetection, is_plugin_owned, set_external_detection};
 
 /// Kinds whose command is a Python interpreter (or a runner of one): they get the project
 /// interpreter, `PYTHONUNBUFFERED` and the interpreter paths on `PYTHONPATH`.
 pub fn is_python_kind(kind: &str) -> bool {
     matches!(kind, "python" | "pytest" | "unittest" | "doctest" | "django-test" | "flask" | "fastapi" | "celery")
+}
+
+/// Whether the project at `root` lists no detected configuration of `kind` (see `detect`).
+pub fn hides_detected_kind(root: &Path, kind: &str) -> bool {
+    detect::hides_detected_kind(root, kind)
 }
 
 /// Detects configs from package.json scripts, Cargo.toml targets, build.gradle(.kts),
@@ -324,6 +347,28 @@ pub fn detect_with_cmake(
     toolchains: &[ide_core::settings::Toolchain],
 ) -> Vec<RunConfig> {
     detect::detect_with_cmake(root, excluded_poms, cmake, toolchains)
+}
+
+/// Detects only CMake configurations (avoiding unrelated language detectors).
+pub fn detect_cmake(
+    root: &Path,
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    detect::detect_cmake_only(root, cmake, toolchains, skip_dir)
+}
+
+/// Like [`detect_with_cmake`], skipping subdirectories for which `skip_dir` returns `true`
+/// (user-excluded folders, Project Structure excludes, and detected linked worktrees).
+pub fn detect_with_cmake_skipping(
+    root: &Path,
+    excluded_poms: &[PathBuf],
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    detect::detect_with_cmake_skipping(root, excluded_poms, cmake, toolchains, skip_dir)
 }
 
 /// Saved configurations (and removed ids) of the active CMake profile that still carry the ids

@@ -71,6 +71,8 @@ pub enum Item {
     SourceSet,
     Interpreter,
     Ruby,
+    /// The machine a remote project is on.
+    Remote,
 }
 
 impl Item {
@@ -91,10 +93,12 @@ impl Item {
             Item::SourceSet => 10,
             Item::Interpreter => 58,
             Item::Ruby => 57,
+            Item::Remote => 95,
         }
     }
 
-    const ALL: [Item; 14] = [
+    const ALL: [Item; 15] = [
+        Item::Remote,
         Item::Memory,
         Item::Vim,
         Item::Servers,
@@ -127,6 +131,7 @@ impl Item {
             Item::SourceSet => "source-set",
             Item::Interpreter => "python-interpreter",
             Item::Ruby => "ruby-interpreter",
+            Item::Remote => "remote",
         }
     }
 }
@@ -210,6 +215,7 @@ fn schema_rows(info: &SchemaInfo, query: &str) -> (Vec<SchemaRow>, usize) {
     (rows, more)
 }
 
+#[derive(Clone)]
 struct Task {
     id: TaskId,
     title: String,
@@ -218,17 +224,19 @@ struct Task {
     done: bool,
     cancellable: bool,
     shown: bool,
+    /// The id a plugin's task has with the plugin host.
+    plugin: Option<String>,
 }
 
 pub struct StatusBar {
-    workspace: WeakEntity<Workspace>,
+    pub(crate) workspace: WeakEntity<Workspace>,
     editors: Entity<EditorArea>,
     overlay: Entity<Overlay>,
     intel: Entity<Intel>,
     branch: Entity<GitBar>,
     python: Entity<Interpreters>,
     ruby: Entity<Rubies>,
-    backend: Backend,
+    pub(crate) backend: Backend,
     tasks: Vec<Task>,
     search: Entity<InputState>,
     open: Option<Item>,
@@ -240,6 +248,7 @@ pub struct StatusBar {
     /// The memory indicator: shown, its last reading and the task that keeps reading.
     memory_shown: bool,
     memory: Option<crate::memory::Sample>,
+    machine: crate::memory::Machine,
     memory_poll: Option<gpui_kit::Task<()>>,
     collected: usize,
     /// The status bar menu (right click): where it opened.
@@ -252,10 +261,18 @@ pub struct StatusBar {
     /// Projects the MCP server holds open without a window, and where their menu is open.
     pub background: Vec<ide_host::mcp::McpBackgroundProject>,
     background_menu: Option<Point<Pixels>>,
+    pub(crate) plugins: crate::plugins::status::Items,
     _subscription: Subscription,
+    /// The connection of a remote window.
+    remote: Option<Entity<crate::remote::RemoteSession>>,
 }
 
 impl StatusBar {
+    pub fn set_remote(&mut self, session: Entity<crate::remote::RemoteSession>, cx: &mut Context<Self>) {
+        self.remote = Some(session);
+        cx.notify();
+    }
+
     #[allow(clippy::too_many_arguments, reason = "Keep the existing constructor for workspace-owned views")]
     pub fn new(
         workspace: WeakEntity<Workspace>,
@@ -295,6 +312,7 @@ impl StatusBar {
                         done: *done,
                         cancellable: *cancellable,
                         shown: false,
+                        plugin: None,
                     },
                     cx,
                 );
@@ -360,6 +378,7 @@ impl StatusBar {
             _mcp_poll: poll,
             background: Vec::new(),
             background_menu: None,
+            plugins: Default::default(),
             search,
             workspace,
             editors,
@@ -375,6 +394,7 @@ impl StatusBar {
             venv: None,
             memory_shown: false,
             memory: None,
+            machine: Default::default(),
             memory_poll: None,
             collected: 0,
             menu: None,
@@ -382,6 +402,7 @@ impl StatusBar {
             typescript: None,
             typescript_ask: None,
             _subscription: subscription,
+            remote: None,
         };
         bar.show_memory(memory_shown(cx), cx);
         bar
@@ -394,9 +415,17 @@ impl StatusBar {
             cx.spawn(async move |this, cx| {
                 loop {
                     let sample = cx.background_executor().spawn(async { crate::memory::sample() }).await;
+                    let machine = this.update(cx, |this, cx| {
+                        this.backend.call(cx, |host, window| async move {
+                            ide_host::ops::host_metrics::host_metrics(&host, &window, false).await
+                        })
+                    });
+                    let Ok(machine) = machine else { return };
+                    let machine = machine.await.map(|m| crate::memory::Machine::of(&m)).unwrap_or_default();
                     if this
                         .update(cx, |this, cx| {
                             this.memory = sample;
+                            this.machine = machine;
                             cx.notify();
                         })
                         .is_err()
@@ -509,6 +538,62 @@ impl StatusBar {
         cx.notify();
     }
 
+    /// The items plugins show.
+    pub fn plugin_list(&self) -> &[crate::plugins::status::Item] {
+        self.plugins.list()
+    }
+
+    pub fn cancel_first_task(&self) {
+        if let Some(task) = self.tasks.first() {
+            self.cancel_task(task.id);
+        }
+    }
+
+    fn cancel_task(&self, id: TaskId) {
+        match self.tasks.iter().find(|t| t.id == id).and_then(|t| t.plugin.as_ref()) {
+            Some(task) => {
+                if let Some(host) = self.backend.plugins() {
+                    host.cancel_task(task);
+                }
+            }
+            None => {
+                ide_host::ops::project::cancel_task(id);
+            }
+        }
+    }
+
+    /// A plugin's task began (`title`), moved on or ended.
+    pub(crate) fn plugin_task(&mut self, event: &ide_host::plugins::PluginEvent, cx: &mut Context<Self>) {
+        use ide_host::plugins::PluginEvent::{TaskEnded, TaskProgress, TaskStarted};
+        let (TaskStarted { task_id, .. } | TaskProgress { task_id, .. } | TaskEnded { task_id, .. }) = event else {
+            return;
+        };
+        let known = self.tasks.iter().find(|t| t.plugin.as_ref() == Some(task_id));
+        let mut task = match (event, known) {
+            (TaskStarted { title, cancellable, .. }, _) => Task {
+                id: TaskId::next(),
+                title: title.clone(),
+                message: None,
+                fraction: None,
+                done: false,
+                cancellable: *cancellable,
+                shown: false,
+                plugin: Some(task_id.clone()),
+            },
+            (_, Some(task)) => task.clone(),
+            (_, None) => return,
+        };
+        match event {
+            TaskProgress { done, total, message, .. } => {
+                task.message = message.clone();
+                task.fraction = total.filter(|t| *t > 0).map(|t| (*done as f32 / t as f32).min(1.));
+            }
+            TaskEnded { .. } => task.done = true,
+            _ => {}
+        }
+        self.upsert(task, cx);
+    }
+
     pub fn tasks(&self) -> Vec<(String, bool)> {
         self.tasks.iter().filter(|t| t.shown).map(|t| (t.title.clone(), t.done)).collect()
     }
@@ -522,6 +607,12 @@ impl StatusBar {
         if self.open == Some(Item::Servers) {
             self.ask_typescript_version(cx);
         }
+        cx.notify();
+    }
+
+    /// Opens the interpreter chooser.
+    pub(crate) fn show_interpreters(&mut self, cx: &mut Context<Self>) {
+        self.open = Some(Item::Interpreter);
         cx.notify();
     }
 
@@ -680,7 +771,7 @@ impl StatusBar {
             .project(&self.backend.window)
             .ok()
             .and_then(|p| p.settings.file(ide_workspace::SettingsScope::Project).map(|f| f.to_path_buf()));
-        match file.filter(|f| f.is_file()) {
+        match file.filter(|f| self.backend.is_file(f)) {
             Some(file) => {
                 self.workspace.update(cx, |w, cx| w.open_file(file, None, window, cx)).ok();
             }
@@ -739,7 +830,10 @@ impl StatusBar {
             }
             Item::ReadOnly => v.map(|_| String::new()),
             Item::Servers => Some(String::new()),
-            Item::Memory => self.memory().map(|m| m.label()),
+            Item::Memory => self.memory().map(|m| match self.machine.label() {
+                machine if machine.is_empty() => m.label(),
+                machine => format!("{} \u{b7} {machine}", m.label()),
+            }),
             Item::Vim => crate::vim::status(cx),
             Item::Branch => (self.branch.read(cx).git().read(cx).repo == crate::git::RepoState::Repo).then(String::new),
             Item::SourceSet => v.and_then(|v| crate::kmp::source_set(&v.path)).map(|(_, set)| set),
@@ -748,6 +842,7 @@ impl StatusBar {
                 python.status().map(|s| s.label(&python.hidden()))
             }
             Item::Ruby => self.ruby.read(cx).status().map(|s| s.label()),
+            Item::Remote => self.remote.as_ref().map(|s| s.read(cx).status()),
         }
     }
 
@@ -1117,7 +1212,11 @@ impl StatusBar {
                     .tooltip(theme::tooltip(status.tooltip()))
             })
             .when(!matches!(item, Item::ReadOnly | Item::Tasks | Item::Servers), |d| d.child(label))
-            .when_some(self.memory().filter(|_| item == Item::Memory), |d, m| d.tooltip(theme::tooltip(m.tooltip())))
+            .when_some(self.memory().filter(|_| item == Item::Memory), |d, m| {
+                let machine = self.machine.tooltip();
+                let machine = if machine.is_empty() { machine } else { format!("{machine}\n") };
+                d.tooltip(theme::tooltip(format!("{machine}{}", m.tooltip())))
+            })
             .on_click(cx.listener(move |this, _, window, cx| match item {
                 Item::Caret => {
                     this.close(cx);
@@ -1130,6 +1229,10 @@ impl StatusBar {
                 Item::SourceSet => {}
                 Item::Memory => this.collect_memory(cx),
                 Item::Vim => {}
+                Item::Remote => {
+                    this.close(cx);
+                    this.intel.update(cx, |i, cx| i.show(ToolId::Ports, cx));
+                }
                 Item::Encoding => {
                     this.search.update(cx, |s, cx| {
                         s.set_value("", window, cx);
@@ -1157,7 +1260,7 @@ impl StatusBar {
                 .debug_selector(move || sel.clone())
         };
         Some(match item {
-            Item::Memory | Item::Vim => return None,
+            Item::Memory | Item::Vim | Item::Remote => return None,
             Item::Servers => {
                 let is_typescript = self.view(cx).is_some_and(|v| v.read(cx).is_typescript());
                 let (errors, warnings) = crate::problems::counts(self.intel.read(cx));
@@ -1373,9 +1476,7 @@ impl StatusBar {
                                                 .cursor_pointer()
                                                 .child(icons::icon("stop", px(14.), cx))
                                                 .tooltip(theme::tooltip("Cancel"))
-                                                .on_click(move |_, _, _| {
-                                                    ide_host::ops::project::cancel_task(id);
-                                                }),
+                                                .on_click(cx.listener(move |this, _, _, _| this.cancel_task(id))),
                                         )
                                     }),
                             )
@@ -1663,6 +1764,7 @@ impl Render for StatusBar {
             .text_size(metrics::fs_ui())
             .text_color(p.fg_muted)
             .child(crumb_row)
+            .children(self.plugin_items(crate::plugins::status::Side::Left, cx))
             .child(div().flex_1().min_w_0())
             .children(restricted.then(|| div().px(px(4.)).flex_none().text_color(p.warning).child("Restricted mode")))
             .children(self.agents(cx))
@@ -1692,6 +1794,8 @@ impl Render for StatusBar {
                         this.workspace.update(cx, |w, cx| w.toggle_mcp_server(cx)).ok();
                     }))
             }))
+            .children(self.plugin_items(crate::plugins::status::Side::Right, cx))
+            .children(self.plugin_item_menu(cx))
             .children(more)
             .children(shown)
             .child(bell)

@@ -560,7 +560,7 @@ fn type_hierarchy_lists_the_implementing_classes_and_the_supertypes(cx: &mut Tes
     let mut subtypes = Vec::new();
     wait_for(&mut rig, "the implementing classes", 60, |rig| {
         subtypes = ask(rig, move |host, w| async move {
-            ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, doc, shape, Outgoing).await
+            ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, ide_core::RequestId::next(), doc, shape, Outgoing).await
         })
         .unwrap()
         .into_iter()
@@ -572,13 +572,14 @@ fn type_hierarchy_lists_the_implementing_classes_and_the_supertypes(cx: &mut Tes
     assert_eq!(subtypes, ["Circle", "Square"]);
     let circle = at("Circle extends");
     let supers = ask(&mut rig, move |host, w| async move {
-        ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, doc, circle, Incoming).await
+        ide_host::ops::lsp::lsp_type_hierarchy(&host, &w, ide_core::RequestId::next(), doc, circle, Incoming).await
     })
     .unwrap();
     let names: Vec<_> = supers.iter().map(|i| (i.name.as_str(), i.kind)).collect();
     assert_eq!(names, [("Base", ide_core::SymbolKind::Class), ("Shape", ide_core::SymbolKind::Interface)]);
     let shape_item = &supers[1];
-    let (_, _, area) = ide_gpui::hints::method_in(shape_item, "area").expect("area() in Shape's body");
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    let (_, _, area) = ide_gpui::hints::method_in(&host, shape_item, "area").expect("area() in Shape's body");
     assert_eq!(area, ide_core::Pos::new(1, 2));
 }
 

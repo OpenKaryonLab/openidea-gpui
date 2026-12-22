@@ -107,10 +107,22 @@ pub fn subprojects<'a>(model: &'a GradleModel, path: &str) -> Vec<(usize, &'a Gr
         .collect()
 }
 
-/// Groups in alphabetical order with "other" last, tasks alphabetical (`gradleTaskGroups`).
-pub fn task_groups(project: &GradleProject) -> Vec<(String, Vec<&GradleTask>)> {
+/// The other projects of the build a bare task name typed at `project` reaches: those of the main build, from its root.
+/// The projects of an included build run by their path only.
+fn reached<'a>(model: &'a GradleModel, project: &GradleProject) -> impl Iterator<Item = &'a GradleProject> {
+    let root = project.path == ":";
+    model.projects.iter().filter(move |p| root && p.path != ":" && p.build.is_none())
+}
+
+/// Groups in alphabetical order with "other" last, tasks alphabetical (`gradleTaskGroups`). The root project lists
+/// each task of the whole build once.
+pub fn task_groups<'a>(model: &'a GradleModel, project: &'a GradleProject) -> Vec<(String, Vec<&'a GradleTask>)> {
     let mut groups: BTreeMap<String, Vec<&GradleTask>> = BTreeMap::new();
-    for t in &project.tasks {
+    let mut seen = HashSet::new();
+    for t in project.tasks.iter().chain(reached(model, project).flat_map(|p| &p.tasks)) {
+        if !seen.insert(t.name.as_str()) {
+            continue;
+        }
         let g = if t.group.is_empty() { "other".to_owned() } else { t.group.clone() };
         groups.entry(g).or_default().push(t);
     }
@@ -124,6 +136,22 @@ pub fn task_groups(project: &GradleProject) -> Vec<(String, Vec<&GradleTask>)> {
         tasks.sort_by(|a, b| a.name.cmp(&b.name));
     }
     out
+}
+
+/// Whether a change of `path` can leave the synced builds behind.
+fn is_build_file(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let parent = |dir: &str| path.parent().is_some_and(|p| p.ends_with(dir));
+    name.ends_with(".gradle")
+        || name.ends_with(".gradle.kts")
+        || name == "gradle.properties"
+        || (parent("gradle") && name.ends_with(".versions.toml"))
+}
+
+/// The build and settings scripts of a build, relative to the project's root.
+fn build_scripts(model: &GradleModel) -> impl Iterator<Item = PathBuf> {
+    let settings = ["settings.gradle", "settings.gradle.kts"].map(|name| Path::new(&model.dir).join(name));
+    settings.into_iter().chain(model.projects.iter().filter_map(|p| p.build_file.as_ref()).map(PathBuf::from))
 }
 
 fn root_project(model: &GradleModel) -> Option<usize> {
@@ -219,10 +247,10 @@ fn project_rows(
         label: "Tasks".into(),
         detail: None,
         icon: "folder",
-        expandable: !project.tasks.is_empty(),
+        expandable: !project.tasks.is_empty() || reached(model, project).any(|p| !p.tasks.is_empty()),
     });
     if open.contains(&tasks_key) {
-        for (group, tasks) in task_groups(project) {
+        for (group, tasks) in task_groups(model, project) {
             let group_key = format!("{tasks_key}:{group}");
             out.push(Row {
                 key: group_key.clone(),
@@ -391,6 +419,24 @@ pub fn task_config(
     }
 }
 
+/// The configuration of a task row: a task of the root project that other projects of the build have too runs in all of
+/// them, by its bare name.
+fn row_config(
+    root: &Path,
+    model: &GradleModel,
+    project: &GradleProject,
+    task: String,
+    options: Options,
+    has_test: bool,
+) -> RunConfig {
+    let shared = reached(model, project).any(|p| p.tasks.iter().any(|t| t.name == task));
+    let mut config = task_config(root, model, project, std::slice::from_ref(&task), options, has_test);
+    if shared && let Some(first) = config.args.first_mut() {
+        *first = task;
+    }
+    config
+}
+
 /// A saved configuration started from the tree, with the toggles applied (`withGradleOptions`).
 pub fn with_options(mut config: RunConfig, options: Options, has_test: bool) -> RunConfig {
     if options.offline && !config.args.iter().any(|a| a == "--offline") {
@@ -462,6 +508,8 @@ pub struct GradlePanel {
     options: Options,
     sync: Sync,
     error: Option<String>,
+    output: Entity<crate::syncoutput::SyncOutput>,
+    load_changes: Entity<crate::loadchanges::LoadChanges>,
     menu: Option<(String, Point<Pixels>)>,
     focus: FocusHandle,
     _events: Subscription,
@@ -475,13 +523,26 @@ const MENU_UNLINK: usize = 4;
 const MENU_ANALYZE: usize = 5;
 
 impl GradlePanel {
-    pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace: WeakEntity<Workspace>,
+        backend: Backend,
+        load_changes: Entity<crate::loadchanges::LoadChanges>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let events =
             cx.subscribe(&backend.events.clone(), |this, _, event: &crate::backend::BackendEvent, cx| match event {
                 crate::backend::BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => this.load(cx),
+                crate::backend::BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. })
+                    if created.iter().chain(modified).chain(removed).any(|p| is_build_file(p)) =>
+                {
+                    this.load(cx)
+                }
                 crate::backend::BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => cx.notify(),
                 _ => {}
             });
+        let output = cx.new(|_| crate::syncoutput::SyncOutput::new());
+        // Its close button changes the toolbar.
+        cx.observe(&output, |_, _, cx| cx.notify()).detach();
         Self {
             workspace,
             backend,
@@ -494,6 +555,8 @@ impl GradlePanel {
             options: Options::default(),
             sync: Sync::Idle,
             error: None,
+            output,
+            load_changes,
             menu: None,
             focus: cx.focus_handle(),
             _events: events,
@@ -523,6 +586,11 @@ impl GradlePanel {
 
     pub fn models(&self) -> &[GradleModel] {
         &self.models
+    }
+
+    /// What the build tool printed during the last reload.
+    pub fn output(&self) -> &Entity<crate::syncoutput::SyncOutput> {
+        &self.output
     }
 
     pub fn is_syncing(&self) -> bool {
@@ -571,7 +639,7 @@ impl GradlePanel {
             let found = task.await;
             this.update(cx, |this, cx| {
                 match found {
-                    Ok(model) => this.set_model(model),
+                    Ok(model) => this.set_model(model, cx),
                     Err(e) if this.models.is_empty() => this.error = Some(e.message),
                     Err(_) => {}
                 }
@@ -583,7 +651,16 @@ impl GradlePanel {
         .detach();
     }
 
-    fn set_model(&mut self, model: BuildModel) {
+    /// Tells the editors which build scripts offer Load Gradle Changes.
+    fn publish_stale(&self, cx: &mut Context<Self>) {
+        let Some(root) = &self.root else { return };
+        let idle = !self.is_syncing();
+        let stale = self.models.iter().filter(|m| idle && m.stale && m.synced_at.is_some());
+        let files = stale.flat_map(|m| build_scripts(m).map(|f| (root.join(f), Some(m.dir.clone())))).collect();
+        self.load_changes.update(cx, |c, cx| c.set(BuildTool::Gradle, files, cx));
+    }
+
+    fn set_model(&mut self, model: BuildModel, cx: &mut Context<Self>) {
         let first = self.models.is_empty();
         self.models = model.gradle;
         self.error = self.models.iter().find_map(|m| m.sync_error.clone());
@@ -602,6 +679,7 @@ impl GradlePanel {
                 }
             }
         }
+        self.publish_stale(cx);
     }
 
     /// Reload Gradle Project: Gradle reads the builds again (`gradle.reload`); `build_dir` limits it to one build.
@@ -612,6 +690,8 @@ impl GradlePanel {
         let request = RequestId::next();
         let offline = self.options().offline;
         self.sync = Sync::Running { request, message: "Reloading Gradle project\u{2026}".into() };
+        self.output.update(cx, |o, cx| o.clear(cx));
+        self.publish_stale(cx);
         cx.notify();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<SyncProgress>();
         cx.spawn(async move |this, cx| {
@@ -619,7 +699,9 @@ impl GradlePanel {
             while let Some(p) = rx.next().await {
                 let alive = this
                     .update(cx, |this, cx| {
-                        if let Sync::Running { message, .. } = &mut this.sync {
+                        if let Some(line) = p.line {
+                            this.output.update(cx, |o, cx| o.push(line, cx));
+                        } else if let Sync::Running { message, .. } = &mut this.sync {
                             *message = p.message;
                             cx.notify();
                         }
@@ -644,7 +726,7 @@ impl GradlePanel {
                 this.sync = Sync::Idle;
                 match result {
                     Ok(model) => {
-                        this.set_model(model);
+                        this.set_model(model, cx);
                         if let Some(run) = this.workspace.upgrade().map(|w| w.read(cx).run_bar().read(cx).run().clone())
                         {
                             let models = this.models.clone();
@@ -654,6 +736,7 @@ impl GradlePanel {
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                     Err(e) => this.error = Some(e.message),
                 }
+                this.publish_stale(cx);
                 cx.notify();
             })
             .ok();
@@ -757,7 +840,7 @@ impl GradlePanel {
                 let model = self.models.get(build)?;
                 // `-x test` fails a build without a `test` task, whatever the other linked builds have.
                 let has_test = has_test_task(std::slice::from_ref(model));
-                Some(task_config(&root, model, model.projects.get(project)?, &[task], self.options(), has_test))
+                Some(row_config(&root, model, model.projects.get(project)?, task, self.options(), has_test))
             }
             Node::Run { id } => {
                 let configs = self.configs(cx);
@@ -897,7 +980,7 @@ impl GradlePanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(model) => this.set_model(model),
+                    Ok(model) => this.set_model(model, cx),
                     Err(e) => this.error = Some(e.message),
                 }
                 cx.notify();
@@ -1110,6 +1193,7 @@ impl Render for GradlePanel {
                 .tooltip(theme::tooltip(tip.to_owned()))
         };
         let sep = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(cx.theme().border);
+        let output_open = self.output.read(cx).is_open();
         let toolbar = div()
             .flex_none()
             .h(px(28.))
@@ -1159,7 +1243,13 @@ impl Render for GradlePanel {
             .child(
                 button("gradle-collapse", "collapse-all", "Collapse All", false, true)
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
-            );
+            )
+            .child(button("gradle-output", "toolwindow-build", "Sync Output", output_open, true).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.output.update(cx, |o, cx| o.toggle(cx));
+                    cx.notify();
+                }),
+            ));
         let banner = match &self.sync {
             Sync::Running { message, .. } => Some((message.clone(), false)),
             Sync::Idle => self.error.clone().map(|e| (e, true)),
@@ -1242,6 +1332,7 @@ impl Render for GradlePanel {
             .child(toolbar)
             .children(banner)
             .child(body)
+            .child(self.output.clone())
             .children(menu)
     }
 }
@@ -1265,6 +1356,7 @@ mod tests {
             resolvable_configurations: None,
             build: build.map(Into::into),
             kotlin: None,
+            test_tasks: None,
         }
     }
 
@@ -1325,8 +1417,26 @@ mod tests {
     #[test]
     fn task_groups_are_alphabetical_with_other_last() {
         let m = model();
-        let groups: Vec<String> = task_groups(&m.projects[1]).into_iter().map(|(g, _)| g).collect();
+        let groups: Vec<String> = task_groups(&m, &m.projects[1]).into_iter().map(|(g, _)| g).collect();
         assert_eq!(groups, ["build", "verification", "other"]);
+    }
+
+    #[test]
+    fn the_root_lists_and_runs_the_tasks_of_the_whole_main_build() {
+        let mut m = model();
+        m.projects[0].tasks = vec![task("build setup", "wrapper")];
+        m.projects[3].tasks.push(task("build", "included"));
+        let names = |p: usize| -> Vec<String> {
+            task_groups(&m, &m.projects[p]).into_iter().flat_map(|(_, t)| t).map(|t| t.name.clone()).collect()
+        };
+        assert_eq!(names(0), ["build", "wrapper", "test", "custom"]);
+        assert_eq!(names(1), ["build", "test", "custom"]);
+        let args = |p: usize, task: &str| {
+            row_config(Path::new("/p"), &m, &m.projects[p], task.into(), Options::default(), true).args
+        };
+        assert_eq!(args(0, "build"), ["build"], "in every project that has it");
+        assert_eq!(args(0, "wrapper"), [":wrapper"], "a task of the root alone");
+        assert_eq!(args(1, "build"), [":app:build"]);
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub struct FocusedEditor {
     /// Zero-based lines and UTF-16 columns, end exclusive.
     pub selection: Range,
     pub selected_text: String,
-    /// The window's last text tab while an agent tab is in front: only `get_current_file` answers with it.
+    /// Only get_current_file treats the last text tab as current while an agent tab is active.
     #[serde(default)]
     pub agent_fallback: bool,
 }
@@ -113,7 +113,6 @@ impl Reports {
     pub(crate) fn focused(&self, window: &str) -> Option<FocusedEditor> {
         self.current(window).filter(|e| !e.agent_fallback)
     }
-    /// The focused editor, or the last text tab while an agent tab is in front.
     pub(super) fn current(&self, window: &str) -> Option<FocusedEditor> {
         self.0.read().windows.get(window).and_then(|w| w.current.clone())
     }
@@ -134,14 +133,14 @@ impl Reports {
     }
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_set_open_editors(host: &crate::Host, window: &str, paths: Vec<IpcPath>) -> ide_core::IdeResult<()> {
     host.project(window)?;
     host.mcp_reports.set_open_editors(window, paths.into_iter().map(PathBuf::from).collect());
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_set_focused_editor(
     host: &crate::Host,
     window: &str,
@@ -153,7 +152,7 @@ pub fn mcp_set_focused_editor(
     Ok(())
 }
 
-#[command(trust = trusted)]
+#[command(trust = trusted, remote = queued)]
 pub fn mcp_report_problems(
     host: &crate::Host,
     window: &str,

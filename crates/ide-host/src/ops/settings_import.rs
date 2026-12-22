@@ -286,7 +286,8 @@ fn finish_template(template: &mut Option<Template>, out: &mut Preview) {
     }
 }
 
-fn action_id(action: &str) -> Option<&'static str> {
+/// This app's action (`keymapOverrides` id) for an IDEA action id.
+pub fn action_id(action: &str) -> Option<&'static str> {
     Some(match action {
         "SaveAll" | "SaveDocument" => "file.save",
         "OpenFile" => "file.openProject",
@@ -314,7 +315,14 @@ fn action_id(action: &str) -> Option<&'static str> {
         "CommentByLineComment" => "code.commentLine",
         "CommentByBlockComment" => "code.commentBlock",
         "RenameElement" => "refactor.rename",
+        "EditorDuplicate" => "code.duplicateLine",
+        "EditorJoinLines" => "code.joinLines",
+        "EditorToggleCase" => "code.toggleCase",
+        "EditorIncreaseFontSize" => "editor.increaseFontSize",
+        "EditorDecreaseFontSize" => "editor.decreaseFontSize",
+        "EditorResetFontSize" => "editor.resetFontSize",
         "ActivateTerminalToolWindow" => "toolwindow.terminal",
+        "ConsoleView.ClearAll" => "console.clearAll",
         _ => return None,
     })
 }
@@ -387,7 +395,7 @@ mod tests {
         let file = archive(&[
             (
                 "keymaps/custom.xml",
-                r#"<keymap><action id="GotoFile"><keyboard-shortcut first-keystroke="control shift N"/></action><action id="Unknown"><keyboard-shortcut first-keystroke="alt X"/></action></keymap>"#,
+                r#"<keymap><action id="GotoFile"><keyboard-shortcut first-keystroke="control shift N"/></action><action id="EditorDuplicate"><keyboard-shortcut first-keystroke="control D"/></action><action id="Unknown"><keyboard-shortcut first-keystroke="alt X"/></action></keymap>"#,
             ),
             ("options/editor-font.xml", r#"<application><option name="FONT_SIZE" value="17"/></application>"#),
             (
@@ -398,6 +406,7 @@ mod tests {
         ]);
         let plan = preview(file.path()).unwrap();
         assert_eq!(plan.shortcuts["navigate.gotoFile"], ["Ctrl+Shift+N"]);
+        assert_eq!(plan.shortcuts["code.duplicateLine"], ["Ctrl+D"]);
         assert_eq!(plan.editor["editor.fontSize"], 17.0);
         let t = plan.templates.values().next().unwrap();
         assert_eq!(t.body, "println!(\"$END$\");");

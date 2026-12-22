@@ -614,6 +614,7 @@ fn name_item(id: &str, kind: YamlNameKind, replace: Range) -> CompletionItem {
         command: None,
         data: None,
         server: super::lsp::PLUGIN_SERVER,
+        distance: None,
     }
 }
 

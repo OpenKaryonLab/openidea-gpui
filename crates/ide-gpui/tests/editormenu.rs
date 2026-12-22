@@ -117,14 +117,14 @@ fn generate_and_refactor_items_list_only_their_own_server_actions(cx: &mut TestA
         })
     };
     right_click_text(&mut rig, &view);
-    rig.cx.simulate_keystrokes("g g enter");
+    rig.cx.simulate_keystrokes("g e n e r a t e enter");
     rig.until("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
     assert_eq!(titles(&rig), ["Generate getters"]);
     rig.cx.simulate_keystrokes("escape");
     rig.cx.run_until_parked();
 
     right_click_text(&mut rig, &view);
-    rig.cx.simulate_keystrokes("r r enter enter");
+    rig.cx.simulate_keystrokes("r e f a c enter enter");
     rig.until("the list", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
     assert_eq!(titles(&rig), ["Extract function"]);
 }
@@ -153,4 +153,40 @@ fn safe_delete_removes_an_unused_declaration_and_asks_before_deleting_a_used_one
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Delete Anyway", window, cx)));
     rig.until("the deletion", |cx| !view.read_with(cx, |v, cx| v.text(cx)).contains("beta"));
     assert_eq!(text(&rig), "fn alpha() {}\n");
+}
+
+#[gpui_kit::test]
+fn releasing_the_dragged_right_button_over_a_row_runs_it(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"ab\ncd\n")]);
+    let view = open(&mut rig, "a.txt");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let (row, code) = state.read_with(&rig.cx, |s, _| {
+        let (x, width) = s.gutter_column_span(gpui_kit::component::input::GutterColumn::FoldIcons).unwrap();
+        (s.row_bounds(0).expect("laid out"), x + width)
+    });
+    let at = gpui_kit::point(code + gpui_kit::px(40.), row.center().y);
+    rig.cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("X".into())));
+    let paste = ide_gpui::ctxmenu::entries(false, false, false)
+        .iter()
+        .filter(|e| matches!(e, ide_gpui::ctxmenu::Entry::Item(..)))
+        .position(|e| e.label() == Some("Paste"))
+        .unwrap();
+    let paste: &'static str = Box::leak(format!("editor-menu-{paste}").into_boxed_str());
+    let drag = |rig: &mut Rig, to: Option<&'static str>| {
+        rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        let to = match to {
+            Some(row) => shown(rig, row).expect("the row is drawn").center(),
+            None => {
+                assert!(shown(rig, "editor-menu-0").is_some());
+                gpui_kit::point(at.x - gpui_kit::px(20.), at.y)
+            }
+        };
+        rig.cx.simulate_mouse_move(to, Some(MouseButton::Right), Modifiers::none());
+        rig.cx.simulate_mouse_up(to, MouseButton::Right, Modifiers::none());
+        assert!(shown(rig, "editor-menu-0").is_none(), "the menu is closed");
+    };
+    drag(&mut rig, None);
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "ab\ncd\n", "released outside, nothing runs");
+    drag(&mut rig, Some(paste));
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "abX\ncd\n");
 }

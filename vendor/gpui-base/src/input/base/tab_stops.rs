@@ -43,10 +43,7 @@ pub(crate) fn expanded_width(layout: &LineLayout, text: &str, stop: Pixels) -> P
         return layout.width;
     }
 
-    layout.width
-        + tab_shifts(layout, text, stop, px(0.))
-            .last()
-            .map_or(px(0.), |(_, shift)| shift)
+    layout.width + tab_shifts(layout, text, stop, px(0.)).last().map_or(px(0.), |(_, shift)| shift)
 }
 
 /// Cumulative shifts after each tab, in text order.
@@ -100,12 +97,7 @@ const TAB_STOP_SNAP_MIN: f64 = 0.01;
 const TAB_STOP_SNAP_MAX: f64 = 0.5;
 
 /// `layout` with its tabs widened, or `None` when it has none to widen.
-fn expanded_layout(
-    layout: &LineLayout,
-    text: &str,
-    stop: Pixels,
-    origin: Pixels,
-) -> Option<LineLayout> {
+fn expanded_layout(layout: &LineLayout, text: &str, stop: Pixels, origin: Pixels) -> Option<LineLayout> {
     if stop <= px(0.) || !text.contains('\t') {
         return None;
     }
@@ -115,9 +107,7 @@ fn expanded_layout(
 
     let shift_after = |index: usize| {
         let tabs_before = shifts.partition_point(|&(tab, _)| tab < index);
-        tabs_before
-            .checked_sub(1)
-            .map_or(px(0.), |last| shifts[last].1)
+        tabs_before.checked_sub(1).map_or(px(0.), |last| shifts[last].1)
     };
 
     let runs = layout
@@ -129,10 +119,7 @@ fn expanded_layout(
                 .glyphs
                 .iter()
                 .map(|glyph| ShapedGlyph {
-                    position: gpui::point(
-                        glyph.position.x + shift_after(glyph.index),
-                        glyph.position.y,
-                    ),
+                    position: gpui::point(glyph.position.x + shift_after(glyph.index), glyph.position.y),
                     ..glyph.clone()
                 })
                 .collect(),
@@ -161,12 +148,7 @@ mod tests {
         let glyphs = text
             .char_indices()
             .map(|(index, c)| {
-                let glyph = ShapedGlyph {
-                    id: GlyphId(0),
-                    position: point(px(x), px(0.)),
-                    index,
-                    is_emoji: false,
-                };
+                let glyph = ShapedGlyph { id: GlyphId(0), position: point(px(x), px(0.)), index, is_emoji: false };
                 x += if c == '\t' { tab_advance } else { advance };
                 glyph
             })
@@ -176,20 +158,13 @@ mod tests {
             width: px(x),
             ascent: px(8.),
             descent: px(2.),
-            runs: vec![ShapedRun {
-                font_id: FontId(0),
-                glyphs,
-            }],
+            runs: vec![ShapedRun { font_id: FontId(0), glyphs }],
             len: text.len(),
         }
     }
 
     fn xs(layout: &LineLayout) -> Vec<f32> {
-        layout.runs[0]
-            .glyphs
-            .iter()
-            .map(|glyph| f32::from(glyph.position.x))
-            .collect()
+        layout.runs[0].glyphs.iter().map(|glyph| f32::from(glyph.position.x)).collect()
     }
 
     #[test]
@@ -283,10 +258,7 @@ mod tests {
     #[test]
     fn a_trailing_tab_widens_the_line() {
         let text = "a\t";
-        assert_eq!(
-            expanded_width(&layout(text, 10., 0.), text, px(40.)),
-            px(40.)
-        );
+        assert_eq!(expanded_width(&layout(text, 10., 0.), text, px(40.)), px(40.));
     }
 
     #[test]
@@ -294,18 +266,11 @@ mod tests {
         let text = "é\t中\t\tz\t";
         let mut shaped = layout(text, 10., 28.);
         let remaining = shaped.runs[0].glyphs.split_off(3);
-        shaped.runs.push(ShapedRun {
-            font_id: FontId(1),
-            glyphs: remaining,
-        });
+        shaped.runs.push(ShapedRun { font_id: FontId(1), glyphs: remaining });
 
         let expanded = expanded_layout(&shaped, text, px(40.), px(0.)).unwrap();
-        let positions: Vec<_> = expanded
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .map(|glyph| f32::from(glyph.position.x))
-            .collect();
+        let positions: Vec<_> =
+            expanded.runs.iter().flat_map(|run| &run.glyphs).map(|glyph| f32::from(glyph.position.x)).collect();
         assert_eq!(positions, vec![0., 10., 40., 50., 80., 120., 130.]);
         assert_eq!(expanded.width, px(160.));
         assert_eq!(expanded_width(&shaped, text, px(40.)), expanded.width);

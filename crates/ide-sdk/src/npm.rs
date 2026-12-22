@@ -10,9 +10,52 @@ pub(crate) fn has_ts_api(lib: &Path) -> bool {
     lib.join("typescript.js").is_file()
 }
 
+/// Whether a framework is used at `server_root`: `marks` holds for it or an ancestor (or for
+/// one of `project_root`'s, when that differs), else a package.json below `server_root`
+/// `manifest_uses` it, or a source file there has `extension` (dependencies and build output
+/// skipped). Keeps a framework's tsserver plugins out of other JS/TS projects.
+pub(crate) fn project_uses(
+    server_root: &Path,
+    project_root: &Path,
+    marks: fn(&Path) -> bool,
+    manifest_uses: fn(&Path) -> bool,
+    extension: &str,
+) -> bool {
+    if server_root.ancestors().any(marks) || (server_root != project_root && project_root.ancestors().any(marks)) {
+        return true;
+    }
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES: usize = 50_000;
+    let mut walker = ignore::WalkBuilder::new(server_root);
+    walker
+        .max_depth(Some(MAX_DEPTH))
+        .require_git(ide_core::ignored::inside_git_repo(server_root))
+        .follow_links(false)
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !matches!(e.file_name().to_str(), Some("node_modules" | ".git" | "dist" | "build" | "target"))
+        });
+    walker.build().take(MAX_ENTRIES).flatten().any(|entry| {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            return false;
+        }
+        let path = entry.path();
+        path.extension().and_then(OsStr::to_str) == Some(extension)
+            || (entry.file_name() == "package.json" && manifest_uses(path))
+    })
+}
+
 /// `command` installed in the project: the nearest `node_modules/.bin` from `server_root` up to `root`.
 pub(crate) fn project_bin(command: &str, root: &Path, server_root: &Path) -> Option<PathBuf> {
-    server_root.ancestors().take_while(|dir| dir.starts_with(root)).find_map(|dir| {
+    if server_root.starts_with(root) {
+        return server_root.ancestors().take_while(|dir| dir.starts_with(root)).find_map(|dir| {
+            ide_core::tool_path::find_command(command, dir.join("node_modules/.bin").as_os_str(), server_root)
+        });
+    }
+    let (Ok(canon_root), Ok(canon_server)) = (dunce::canonicalize(root), dunce::canonicalize(server_root)) else {
+        return None;
+    };
+    canon_server.ancestors().take_while(|dir| dir.starts_with(&canon_root)).find_map(|dir| {
         ide_core::tool_path::find_command(command, dir.join("node_modules/.bin").as_os_str(), server_root)
     })
 }
@@ -45,11 +88,19 @@ pub(crate) fn native_typescript(dir: &Path) -> Option<PathBuf> {
         arch => arch,
     };
     let platform = format!("{base}-{os}-{arch}");
-    // Next to the package (`node_modules/@typescript/…`) or nested in it.
-    package
-        .ancestors()
-        .map(|a| a.join("node_modules/@typescript").join(&platform).join("lib").join(crate::exe(bin)))
-        .find(|exe| exe.is_file())
+    // pnpm's global virtual store can put the platform binary next to the symlink's target.
+    let find_executable = |package: &Path| {
+        package
+            .ancestors()
+            .map(|a| a.join("node_modules/@typescript").join(&platform).join("lib").join(crate::exe(bin)))
+            .find(|exe| exe.is_file())
+    };
+    find_executable(package).or_else(|| {
+        dunce::canonicalize(package)
+            .ok()
+            .filter(|resolved| resolved != package)
+            .and_then(|resolved| find_executable(&resolved))
+    })
 }
 
 /// The usable TypeScript library Node resolves from an installed server package.

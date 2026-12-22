@@ -212,6 +212,18 @@ impl ProjectWidget {
     }
 }
 
+/// The name of a recent project; its path when another one has the same name.
+fn recent_label(all: &[RecentProject], r: &RecentProject) -> String {
+    if all.iter().filter(|o| o.name == r.name).count() < 2 {
+        return r.name.clone();
+    }
+    let path = r.path.to_path_buf();
+    match dirs::home_dir().and_then(|home| Some(path.strip_prefix(home).ok()?.to_path_buf())) {
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 impl Render for ProjectWidget {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
@@ -232,7 +244,7 @@ impl Render for ProjectWidget {
             .enumerate()
             .map(|(i, r)| {
                 let path = r.path.to_path_buf();
-                popup_row(("project-recent", i), None, r.name.clone(), r.branch.clone(), cx)
+                popup_row(("project-recent", i), None, recent_label(&self.recent, r), r.branch.clone(), cx)
                     .on_click(cx.listener(move |this, _, window, cx| this.open_recent(path.clone(), window, cx)))
             })
             .collect();
