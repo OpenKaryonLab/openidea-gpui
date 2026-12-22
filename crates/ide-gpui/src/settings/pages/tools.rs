@@ -57,6 +57,13 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                         .hint("Font, size and line height apply when the editor font is off."),
                 ],
             )),
+        PageSpec::new("tools.agents", groups::TOOLS, "Agents")
+            .order(15)
+            .keywords(&["agent", "idle", "timeout", "claude", "codex", "copilot"])
+            .section(Section::plain(vec![
+                Opt::int("agents.idleReleaseMinutes", "Stop idle resumable agents after (minutes)", 0, 1440)
+                    .hint("A stopped agent resumes with your next message. 0 keeps idle agents running."),
+            ])),
         PageSpec::new("tools.externalTools", groups::TOOLS, "External Tools")
             .order(20)
             .keywords(&["external tools", "macros", "program", "arguments", "working directory"])
