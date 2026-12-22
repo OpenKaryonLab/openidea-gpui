@@ -465,6 +465,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         on!(refresh, RefreshUnityAssets, |this, _, cx| {
             this.unity().clone().update(cx, |u, cx| u.run(&RefreshUnityAssets, cx))
         });
+        on!(bar.is_unity(), crate::unitymodel::ShowUnityProjectModel, |this, _, cx| {
+            crate::unitymodel::show(this, cx);
+        });
         on!(package, AddUnityPackage, |this, _, cx| this.unity().clone().update(cx, |u, cx| u.add_package(cx)));
     }
     on!(project.is_some(), crate::profiler::OpenProfilerSnapshot, |this, window, cx| {
@@ -938,6 +941,7 @@ pub fn menus() -> Vec<Menu> {
                     MenuItem::action("Step One Frame in Unity", StepInUnity),
                     MenuItem::action("Refresh Unity Assets", RefreshUnityAssets),
                     MenuItem::separator(),
+                    MenuItem::action("Show Unity Project Model", crate::unitymodel::ShowUnityProjectModel),
                     MenuItem::action("Add or Update OpenIDEA Package", AddUnityPackage),
                 ]
             },

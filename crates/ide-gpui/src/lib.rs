@@ -203,6 +203,8 @@ pub mod tsclient;
 pub mod tsmove;
 pub mod unittests;
 pub mod unity;
+pub mod unitymodel;
+pub mod unitytree;
 pub mod valgrind;
 pub mod venv;
 pub mod viewopts;

@@ -22,6 +22,7 @@ const REFRESH: usize = 0;
 const ATTACH: usize = 1;
 const PACKAGE: usize = 2;
 const SETTINGS: usize = 3;
+const MODEL: usize = 4;
 
 pub struct UnityBar {
     backend: Backend,
@@ -290,6 +291,7 @@ impl Render for UnityBar {
                 Row::item(REFRESH, "Refresh Unity Assets").when(self.connected()),
                 Row::item(ATTACH, "Attach to Process\u{2026}").when(self.trusted()),
                 Row::item(PACKAGE, "Add or Update OpenIDEA Package").when(self.can_add_package()),
+                Row::item(MODEL, "Show Unity Project Model"),
                 Row::Sep,
                 Row::item(SETTINGS, "Unity Settings\u{2026}"),
             ];
@@ -311,6 +313,9 @@ impl Render for UnityBar {
                             }
                         });
                         match id {
+                            MODEL => {
+                                window.dispatch_action(crate::unitymodel::ShowUnityProjectModel.boxed_clone(), cx)
+                            }
                             ATTACH => window.dispatch_action(crate::debug::AttachToProcess.boxed_clone(), cx),
                             SETTINGS => {
                                 let backend = bar.read(cx).backend.clone();

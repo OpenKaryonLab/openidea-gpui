@@ -90,3 +90,44 @@ fn the_title_bar_controls_the_unity_editor(cx: &mut TestAppContext) {
     editor.wait().unwrap();
     rig.until("the Editor to be gone", |cx| bar.read_with(cx, |b, _| !b.connected()));
 }
+
+#[gpui_kit::test]
+fn the_tree_and_the_project_model_show_assemblies_and_missing_meta_files(cx: &mut TestAppContext) {
+    let meta = b"fileFormatVersion: 2\nguid: 11111111111111111111111111111111\n";
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("Assets/Core.meta", b"guid: 22222222222222222222222222222222\n"),
+            ("Assets/Core/Game.asmdef", b"{ \"name\": \"My.Game\", \"references\": [\"Missing\"] }\n"),
+            ("Assets/Core/Game.asmdef.meta", meta),
+            ("Assets/Core/Player.cs", b"class Player {}\n"),
+            ("ProjectSettings/ProjectVersion.txt", b"m_EditorVersion: 6000.7.0f1\n"),
+        ],
+    );
+    let root = rig.project();
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let core = root.join("Assets/Core");
+    let (t, dir) = (tree.clone(), core.clone());
+    rig.cx.update(|window, cx| t.update(cx, |t, cx| t.open_folder(&dir, window, cx)));
+    let (t, asmdef) = (tree.clone(), core.join("Game.asmdef"));
+    rig.until("the assembly's name", |cx| {
+        t.read_with(cx, |t, _| t.unity_marks(&asmdef)) == (false, Some("My.Game".into()))
+    });
+    let player = core.join("Player.cs");
+    assert_eq!(tree.read_with(&rig.cx, |t, _| t.unity_marks(&player)), (true, None));
+    std::fs::write(core.join("Player.cs.meta"), "guid: 33333333333333333333333333333333\n").unwrap();
+    let t = tree.clone();
+    rig.until("the new .meta file", |cx| t.read_with(cx, |t, _| t.unity_marks(&player)) == (false, None));
+
+    let view = rig.ws.update_in(&mut rig.cx, |w, _, cx| ide_gpui::unitymodel::show(w, cx));
+    let v = view.clone();
+    rig.until("the project model", |cx| v.read_with(cx, |v, _| v.model.is_some()));
+    assert!(rig.cx.debug_bounds("unity-model").is_some());
+    let (version, name, wrong) = view.read_with(&rig.cx, |v, _| {
+        let m = v.model.as_ref().unwrap();
+        let wrong: Vec<String> = m.diagnostics.iter().map(ide_gpui::unitymodel::diagnostic_text).collect();
+        (m.editor_version.clone(), m.assemblies[0].name.clone(), wrong)
+    });
+    assert_eq!((version.as_deref(), name.as_str()), (Some("6000.7.0f1"), "My.Game"));
+    assert_eq!(wrong, ["Unresolved reference \"Missing\" in Assets/Core/Game.asmdef"]);
+}

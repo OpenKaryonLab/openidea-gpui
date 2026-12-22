@@ -66,6 +66,18 @@ File operations on assets under `Assets` keep Unity's metadata consistent:
 
 When Git asks whether to add a new file you created in the IDE, the `.meta` file Unity generates for it is added along with it.
 
+The Project tree shows a warning icon beside an asset in `Assets` that has no `.meta` file, and the assembly name beside each `.asmdef`. Turn the warnings off with **Show Missing Meta Warnings** in the tree's options menu.
+
+## Project model
+
+**Show Unity Project Model**, in the menu of the Unity connection icon and in **Find Action…**, opens a tab with:
+
+- the Editor version and the installed packages (from `Packages/packages-lock.json`, or `Packages/manifest.json` without it);
+- every `.asmdef` and `.asmref` file with its references, `GUID:` references resolved through `.meta` files;
+- diagnostics: missing or invalid `.meta` files, invalid assembly definitions, unresolved references and duplicate assembly names.
+
+Only `Assets` and `Packages` are read, without symbolic links and excluded folders. Nothing is changed. **Refresh Unity Project Model** reads the project again; **Copy as JSON** copies the model.
+
 ## Code intelligence
 
 C# in a Unity project uses the same language server as any other C# project (Roslyn, or csharp-ls); see [C# and .NET](/en/languages/csharp) for installation. A Unity project is a workspace root for it even before a solution exists.

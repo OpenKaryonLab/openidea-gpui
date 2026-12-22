@@ -4400,7 +4400,11 @@ impl Workspace {
                         });
                         this.pull_requests().update(cx, |p, cx| p.reset(cx));
                         this.plots().update(cx, |p, cx| p.project_changed(cx));
-                        this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
+                        let unity = this.unity.read(cx).is_unity();
+                        this.tree.update(cx, |t, cx| {
+                            t.set_unity(unity);
+                            t.set_root(Some(root.clone()), window, cx)
+                        });
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
                         this.logcat().update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
                         this.lsp_console().update(cx, |p, cx| p.reset(cx));

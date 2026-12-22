@@ -66,6 +66,18 @@ description: "把 OpenIDEA 设为 Unity 的外部脚本编辑器，浏览 Unity 
 
 在 IDE 中新建文件后，如果 Git 询问是否添加，Unity 为它生成的 `.meta` 文件也会一并添加。
 
+在项目树中，`Assets` 里没有 `.meta` 文件的资源旁会显示警告图标，每个 `.asmdef` 旁会显示程序集名。可以在项目树的选项菜单中关闭**显示缺失 .meta 警告**（Show Missing Meta Warnings）。
+
+## 项目模型
+
+**显示 Unity 项目模型**（Show Unity Project Model）位于 Unity 连接图标的菜单和**查找操作…**中，会打开一个标签页，显示：
+
+- 编辑器版本和已安装的包（来自 `Packages/packages-lock.json`，没有该文件时来自 `Packages/manifest.json`）；
+- 每个 `.asmdef` 和 `.asmref` 文件及其引用，`GUID:` 引用通过 `.meta` 文件解析；
+- 诊断：缺失或无效的 `.meta` 文件、无效的程序集定义、无法解析的引用和重复的程序集名。
+
+只读取 `Assets` 和 `Packages`，不跟随符号链接，也不读取排除的文件夹，不会修改任何内容。**刷新 Unity 项目模型**会重新读取项目；**复制为 JSON** 会复制该模型。
+
 ## 代码智能
 
 Unity 项目中的 C# 和普通 C# 项目使用同一个语言服务器（Roslyn 或 csharp-ls），安装方式见 [C# 与 .NET](/zh/languages/csharp)。即使还没有解决方案文件，Unity 项目也会被当作它的工作区根目录。

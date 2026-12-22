@@ -116,6 +116,7 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
+    pub const UNITY_META: usize = 64;
     /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
     pub const DOTNET: usize = 70;
     pub const LOCAL_HISTORY: usize = 38;
@@ -145,6 +146,7 @@ struct Options {
     compact: bool,
     nesting: bool,
     nesting_rules: nesting::Rules,
+    unity_meta_warnings: bool,
 }
 
 impl Default for Options {
@@ -163,6 +165,7 @@ impl Default for Options {
             compact: true,
             nesting: false,
             nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
+            unity_meta_warnings: true,
         }
     }
 }
@@ -587,6 +590,9 @@ pub struct Tree {
     nested_parents: HashSet<PathBuf>,
     folded_files: HashSet<PathBuf>,
     nesting_rules: nesting::Rules,
+    /// Set while a Unity project is open.
+    unity: Option<crate::unitytree::Marks>,
+    unity_meta_warnings: bool,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -711,6 +717,8 @@ impl Tree {
             compact: o.compact,
             nesting: o.nesting,
             nesting_rules: o.nesting_rules,
+            unity: None,
+            unity_meta_warnings: o.unity_meta_warnings,
             nested_parents: HashSet::new(),
             folded_files: HashSet::new(),
             sort: o.sort,
@@ -896,6 +904,7 @@ impl Tree {
                     match result {
                         Ok(entries) => {
                             this.children.insert(dir.clone(), entries);
+                            this.mark_unity(&dir, cx);
                             this.prefetch(&dir, window, cx);
                         }
                         Err(e) => {
@@ -912,6 +921,38 @@ impl Tree {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether the project that opens next is a Unity project.
+    pub fn set_unity(&mut self, unity: bool) {
+        self.unity = unity.then(Default::default);
+    }
+
+    fn mark_unity(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let (Some(root), Some(marks)) = (self.root.clone(), self.unity.as_mut()) else { return };
+        for path in marks.folder(&root, dir, &self.children) {
+            let file = path.clone();
+            let task =
+                self.backend.call(cx, move |host, w| async move { ops::fs::fs_read_text(&host, &w, file).await });
+            let root = root.clone();
+            cx.spawn(async move |this, cx| {
+                let Ok(text) = task.await else { return };
+                this.update(cx, |this, cx| {
+                    if let Some(marks) = this.unity.as_mut().filter(|_| this.root.as_ref() == Some(&root)) {
+                        marks.set_name(path, &text);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// What the tree shows beside `path` in a Unity project: a missing `.meta` file and its assembly's name.
+    pub fn unity_marks(&self, path: &Path) -> (bool, Option<String>) {
+        let Some(marks) = &self.unity else { return (false, None) };
+        (self.unity_meta_warnings && marks.missing_meta(path), marks.assembly(path).map(str::to_owned))
     }
 
     /// Colours the names of the files git reports as changed.
@@ -2404,7 +2445,7 @@ impl Tree {
     fn option_rows(&self) -> Vec<MenuRow> {
         use cmd::*;
         let mark = |on: bool| if on { "\u{2713}" } else { "" };
-        vec![
+        let mut rows = vec![
             MenuRow::item(AUTOSCROLL, "Always Select Opened File").hint(mark(self.autoscroll)),
             MenuRow::item(FOLDERS_FIRST, "Sort Folders First").hint(mark(self.folders_first)),
             MenuRow::item(SHOW_HIDDEN, "Show Hidden Files").hint(mark(self.show_hidden)),
@@ -2417,11 +2458,17 @@ impl Tree {
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
             MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
             MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
+        ];
+        if self.unity.is_some() {
+            rows.push(MenuRow::item(UNITY_META, "Show Missing Meta Warnings").hint(mark(self.unity_meta_warnings)));
+        }
+        rows.extend([
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
             MenuRow::item(SORT_MODIFIED, "Sort by Modification Time").hint(mark(self.sort == Sort::Modified)),
-        ]
+        ]);
+        rows
     }
 
     /// A folder with a `go.mod` inside the project's `go.work` folder that the workspace does not use yet.
@@ -2729,6 +2776,7 @@ impl Tree {
             SHOW_ROOT_PATHS => self.show_root_paths = !self.show_root_paths,
             FILE_DETAILS => self.file_details = !self.file_details,
             COMPACT => self.compact = !self.compact,
+            UNITY_META => self.unity_meta_warnings = !self.unity_meta_warnings,
             FILE_NESTING => {
                 self.nesting = !self.nesting;
                 self.folded_files.clear();
@@ -2773,7 +2821,7 @@ impl Tree {
         }
         if (AUTOSCROLL..=SORT_MODIFIED).contains(&command)
             || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command)
-            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING)
+            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING | UNITY_META)
         {
             self.save_options();
         }
@@ -2796,6 +2844,7 @@ impl Tree {
             compact: self.compact,
             nesting: self.nesting,
             nesting_rules: self.nesting_rules.clone(),
+            unity_meta_warnings: self.unity_meta_warnings,
         };
         crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
@@ -3128,6 +3177,7 @@ impl Render for Tree {
                                 Some(file_details(entry.size, entry.mtime_ms))
                             })
                             .flatten();
+                        let (no_meta, assembly) = this.unity_marks(&row.path);
                         let lower = row.name.to_lowercase();
                         let hit = (!q.is_empty())
                             .then(|| lower.find(&q))
@@ -3202,6 +3252,27 @@ impl Render for Tree {
                                 icons::file_icon(&row.name, metrics::ICON, cx)
                             })
                             .child(name)
+                            .when(no_meta, |d| {
+                                d.child(
+                                    div()
+                                        .id(("no-meta", i))
+                                        .flex_none()
+                                        .child(icons::icon("warning", metrics::ICON, cx))
+                                        .tooltip(theme::tooltip("This asset has no .meta file")),
+                                )
+                            })
+                            .when_some(assembly, |d, name| {
+                                d.child(
+                                    div()
+                                        .id(("assembly", i))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics::fs_small())
+                                        .text_color(p.fg_subtle)
+                                        .child(name.clone())
+                                        .tooltip(theme::tooltip_raw(name)),
+                                )
+                            })
                             .when_some(row.detail.clone().filter(|_| this.show_root_paths), |d, text| {
                                 d.child(
                                     div()
