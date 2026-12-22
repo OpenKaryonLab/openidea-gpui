@@ -528,7 +528,6 @@ impl Host {
         if let Some(watch) = &project.tsc_watch {
             watch.stop();
         }
-        project.documents.clear_workspace_edit_history();
         project.flutter.stop();
         project.devtools.stop();
         project.widget_preview.stop();
@@ -596,7 +595,12 @@ impl Host {
             // Dropping the project stops its file watcher and index worker, which first finish the
             // batch they are applying (many file events while a build writes its output), so it
             // isn't done on the closing caller's thread (the UI thread for a window close).
-            let retired = work.retired.map(|project| std::thread::spawn(move || drop(project)));
+            let retired = work.retired.map(|project| {
+                std::thread::spawn(move || {
+                    project.documents.clear_workspace_edit_history();
+                    drop(project);
+                })
+            });
             runtime.block_on(async move {
                 for bridge in work.bridges {
                     bridge.shutdown().await;
