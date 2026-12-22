@@ -2,7 +2,6 @@
 //! that blame with the gutter's line diff.
 
 use ide_vcs::Repo;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -53,7 +52,18 @@ impl Fixture {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Windows starts no `#!` script: a batch file hands it to Git's `sh`.
+        #[cfg(windows)]
+        let wrapper = {
+            let batch = tmp.path().join("git.cmd");
+            std::fs::write(&batch, "@sh \"%~dp0git\" %*\r\n").unwrap();
+            batch
+        };
         Self { _tmp: tmp, dir, log, slow, wrapper }
     }
 
