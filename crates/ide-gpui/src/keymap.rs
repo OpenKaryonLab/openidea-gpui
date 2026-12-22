@@ -213,6 +213,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-j", JoinLines, ed),
         KeyBinding::new("cmd-shift-u", ToggleCase, ed),
         KeyBinding::new("shift-enter", StartNewLine, ed),
+        KeyBinding::new("shift-enter", crate::notebook::RunCellAndSelectBelow, Some("Notebook")),
+        KeyBinding::new("shift-enter", crate::notebook::RunCellAndSelectBelow, Some("Notebook > Input")),
         KeyBinding::new("cmd-shift-v", PasteFromHistory, ed),
         // editor.copyReference
         KeyBinding::new("cmd-alt-shift-c", CopyReference, ed),
@@ -566,6 +568,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ReformatWithPrettier>("Code", "code.reformatWithPrettier", "Reformat with Prettier"),
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
         a::<RearrangeCode>("Code", "code.rearrange", "Rearrange Code"),
+        a::<crate::notebook::RunCellAndSelectBelow>(
+            "Code",
+            "notebook.runCellAndSelectBelow",
+            "Run Cell and Select Below",
+        ),
         a::<GenerateCode>("Code", "code.generate", "Generate\u{2026}"),
         a::<crate::kmpactuals::GenerateMissingActuals>(
             "Code",

@@ -1284,6 +1284,7 @@
   "Run a background build for cross-file navigation in sourcekit-lsp.": "Фоновая сборка для навигации между файлами в sourcekit-lsp.",
   "Run and Debug consoles opened from now on start wrapped.": "Консоли запуска и отладки, открытые после этого, переносят строки.",
   "Run Anything": "Запустить команду",
+  "Run Cell and Select Below": "Выполнить ячейку и перейти к следующей",
   "Run configuration templates": "Шаблоны конфигураций запуска",
   "Run Context Configuration": "Запустить текущую конфигурацию",
   "Run Detekt": "Запустить Detekt",
