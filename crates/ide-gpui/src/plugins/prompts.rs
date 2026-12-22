@@ -3,16 +3,24 @@
 //! unanswered counts as dismissed ([`Reply`]), and a call that gave up takes its question away.
 
 use crate::chooser::{Item, Picked};
-use crate::prompt::{Choice, Prompt as Question};
+use crate::prompt::{Choice, Level, Prompt as Question};
 use crate::workspace::Workspace;
 use gpui_kit::*;
 use ide_host::plugins::PluginHost;
-use ide_plugin::Prompt;
+use ide_plugin::{NotificationLevel, Prompt};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+
+pub(super) fn level(level: NotificationLevel) -> Level {
+    match level {
+        NotificationLevel::Error => Level::Error,
+        NotificationLevel::Warning => Level::Warning,
+        _ => Level::Info,
+    }
+}
 
 /// Answers one prompt; dropped without [`Reply::send`] it says that the user dismissed the question.
 struct Reply {
@@ -137,6 +145,11 @@ impl Workspace {
             }
             Prompt::Confirm { title, message } => {
                 self.ask_buttons(title, message, vec![("OK", "ok")], reply, window, cx);
+            }
+            Prompt::Message { level, title, message } => {
+                let ok = self.answering("OK", reply, |_| String::new(), cx).primary();
+                let question = Question { title, body: message, input: None, choices: vec![ok] };
+                self.overlay.update(cx, |o, cx| o.ask_with_level(question, self::level(level), window, cx));
             }
             Prompt::NetPermission { host, session_only } => {
                 let body = format!(

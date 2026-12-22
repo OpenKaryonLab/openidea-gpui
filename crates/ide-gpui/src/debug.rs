@@ -2310,6 +2310,8 @@ impl Debugger {
             workspace.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.save_all(cx))).ok();
         }
         self.tell(Level::Info, "Compiling changed classes\u{2026}".into(), cx);
+        let configs: std::collections::HashMap<DebugSessionId, String> =
+            self.sessions.iter().filter_map(|s| Some((s.id, s.config.as_ref()?.id.clone()))).collect();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let mut built = std::collections::BTreeSet::new();
             for (_, module) in &sessions {
@@ -2318,18 +2320,24 @@ impl Debugger {
                 }
                 match ops::java::java_build_workspace(&host, &w, PathBuf::from(module), None).await? {
                     JavaBuildStatus::Succeeded => {}
-                    JavaBuildStatus::Cancelled => return Ok((Level::Info, "Hot Swap cancelled".to_owned())),
+                    JavaBuildStatus::Cancelled => {
+                        return Ok((Level::Info, "Hot Swap cancelled".to_owned(), Vec::new()));
+                    }
                     _ => {
                         return Ok((
                             Level::Error,
                             "Hot Swap failed: compilation failed, fix the errors and reload again.".into(),
+                            Vec::new(),
                         ));
                     }
                 }
             }
             let (mut changed, mut errors) = (std::collections::BTreeSet::new(), Vec::new());
+            let mut events = Vec::new();
             for (id, _) in sessions {
-                match ops::debug::debug_redefine_classes(&host, id).await {
+                let result = ops::debug::debug_redefine_classes(&host, id).await;
+                events.extend(redefined(id, configs.get(&id), &result));
+                match result {
                     Ok(r) => {
                         changed.extend(r.changed_classes);
                         errors.extend(r.error_message);
@@ -2337,14 +2345,21 @@ impl Debugger {
                     Err(e) => errors.push(e.message),
                 }
             }
-            Ok(hot_swap_message(changed.len(), &errors))
+            let (level, text) = hot_swap_message(changed.len(), &errors);
+            Ok((level, text, events))
         });
         cx.spawn(async move |this, cx| {
-            let (level, text) = match task.await {
+            let (level, text, events) = match task.await {
                 Ok(m) => m,
-                Err(e) => (Level::Error, format!("Hot Swap failed: {}", e.message)),
+                Err(e) => (Level::Error, format!("Hot Swap failed: {}", e.message), Vec::new()),
             };
-            this.update(cx, |this, cx| this.tell(level, text, cx)).ok();
+            this.update(cx, |this, cx| {
+                this.tell(level, text, cx);
+                if let Some(workspace) = this.workspace.clone() {
+                    crate::plugins::events::classes_redefined(&workspace, events, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -3258,6 +3273,25 @@ pub fn hot_swap_after(policy: ide_core::workflow_settings::HotSwapPolicy, capabl
         P::Ask => Some(HotSwapAfter::Ask),
         P::Never => None,
     }
+}
+
+/// What plugins hear of the reload in one session; nothing when it had nothing to reload.
+fn redefined(
+    session: DebugSessionId,
+    config: Option<&String>,
+    result: &IdeResult<ide_dap::HotSwapResult>,
+) -> Option<ide_plugin::JavaClassesRedefined> {
+    let (classes, error) = match result {
+        Ok(r) => (r.changed_classes.clone(), r.error_message.clone()),
+        Err(e) => (Vec::new(), Some(e.message.clone())),
+    };
+    let session = session.0.to_string();
+    (!classes.is_empty() || error.is_some()).then(|| ide_plugin::JavaClassesRedefined {
+        session,
+        config: config.cloned(),
+        classes,
+        error,
+    })
 }
 
 fn hot_swap_message(changed: usize, errors: &[String]) -> (Level, String) {
@@ -5055,6 +5089,22 @@ mod tests {
         use super::thread_title;
         assert_eq!(thread_title("\"main\"@1 in group \"main\": RUNNING"), "\"main\"@1 in group \"main\"");
         assert_eq!(thread_title("worker: pool"), "worker: pool");
+    }
+
+    #[test]
+    fn plugins_hear_of_the_classes_each_session_reloaded() {
+        use super::{DebugSessionId, redefined};
+        let result = |classes: &[&str], error: Option<&str>| {
+            let changed_classes = classes.iter().map(|c| (*c).to_owned()).collect();
+            Ok(ide_dap::HotSwapResult { changed_classes, error_message: error.map(Into::into) })
+        };
+        let (id, config) = (DebugSessionId(3), "orders".to_owned());
+        assert_eq!(redefined(id, Some(&config), &result(&[], None)), None);
+        let event = redefined(id, Some(&config), &result(&["a.App"], None)).unwrap();
+        assert_eq!((event.session.as_str(), event.config.as_deref()), ("3", Some("orders")));
+        assert_eq!((event.classes, event.error), (vec!["a.App".to_owned()], None));
+        let refused = redefined(id, None, &result(&[], Some("add method not implemented"))).unwrap();
+        assert_eq!((refused.config, refused.error.as_deref()), (None, Some("add method not implemented")));
     }
 
     #[test]

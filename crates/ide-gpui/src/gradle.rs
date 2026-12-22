@@ -724,6 +724,7 @@ impl GradlePanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.sync = Sync::Idle;
+                let cancelled = result.as_ref().is_err_and(|e| e.kind == ide_core::error::ErrorKind::Cancelled);
                 match result {
                     Ok(model) => {
                         this.set_model(model, cx);
@@ -733,8 +734,11 @@ impl GradlePanel {
                             run.update(cx, |r, cx| r.set_kotlin(&models, cx));
                         }
                     }
-                    Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
+                    Err(_) if cancelled => {}
                     Err(e) => this.error = Some(e.message),
+                }
+                if !cancelled {
+                    crate::plugins::events::build_synced(&this.workspace, "gradle", this.error.is_none(), cx);
                 }
                 this.publish_stale(cx);
                 cx.notify();

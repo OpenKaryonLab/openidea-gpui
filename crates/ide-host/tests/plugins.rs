@@ -920,6 +920,75 @@ fn background_tasks_scale_and_renew_cpu_fuel_budget() {
 }
 
 #[test]
+fn fs_read_range_reads_large_files_under_the_existing_grants() {
+    use std::fs::{File, OpenOptions};
+    use std::io::{Seek, SeekFrom, Write};
+
+    let f = fixture(Limits { timeout: Duration::from_secs(30), ..Limits::default() });
+    let shared = f._tmp.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let pkg = f._tmp.path().join("private-dir");
+    copy_dir(&sample("private-dir"), &pkg);
+    let manifest = pkg.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let path = shared.to_string_lossy().replace('\\', "/");
+    std::fs::write(&manifest, text.replace("required = []", &format!("required = [\"fs.read:{path}\"]"))).unwrap();
+    f.install(&pkg);
+    let run = |cmd: &str, arg: Option<&str>| f.host.run_command("test.private-dir", cmd, arg, Invocation::default());
+    let dir = PathBuf::from(run("directory", None).unwrap().unwrap());
+    let file = dir.join("events.bin");
+    const SIZE: u64 = 100 << 20;
+    let mut writer = File::create(&file).unwrap();
+    writer.write_all(&[0, 255, 1, 2]).unwrap();
+    writer.seek(SeekFrom::Start(SIZE - 4)).unwrap();
+    writer.write_all(&[3, 4, 5, 6]).unwrap();
+    drop(writer);
+
+    let read = |path: &Path, offset: u64, max: u32| {
+        f.host.run_command(
+            "test.private-dir",
+            "read-range",
+            Some(&format!("{offset}\n{max}\n{}", path.display())),
+            Invocation::default(),
+        )
+    };
+    let oversized = run("read-bytes", file.to_str()).unwrap_err();
+    assert_eq!(oversized.kind, ErrorKind::InvalidInput);
+    assert!(oversized.message.contains("larger than 16 MiB"), "{oversized}");
+    assert_eq!(read(&file, 0, 4).unwrap().unwrap(), format!("0 {SIZE} 4 [0, 255, 1, 2]"));
+    assert_eq!(read(&file, SIZE - 4, 8).unwrap().unwrap(), format!("{} {SIZE} 4 [3, 4, 5, 6]", SIZE - 4));
+    assert_eq!(read(&file, 0, u32::MAX).unwrap().unwrap(), format!("0 {SIZE} {} [0, 255, 1, 2]", 16 << 20));
+    assert_eq!(read(&file, u64::MAX, 4).unwrap().unwrap(), format!("{SIZE} {SIZE} 0 []"));
+
+    let mut writer = OpenOptions::new().append(true).open(&file).unwrap();
+    writer.write_all(&[7, 8]).unwrap();
+    drop(writer);
+    assert_eq!(read(&file, SIZE, 8).unwrap().unwrap(), format!("{SIZE} {} 2 [7, 8]", SIZE + 2));
+
+    OpenOptions::new().write(true).open(&file).unwrap().set_len(2).unwrap();
+    assert_eq!(read(&file, SIZE + 2, 8).unwrap().as_deref(), Some("2 2 0 []"));
+
+    let granted = shared.join("external.bin");
+    std::fs::write(&granted, [1, 2, 3]).unwrap();
+    assert_eq!(read(&granted, 1, 1).unwrap().as_deref(), Some("1 3 1 [2]"));
+    assert_eq!(read(&granted, 1, 0).unwrap().as_deref(), Some("1 3 0 []"));
+
+    let outside = f._tmp.path().join("outside.bin");
+    std::fs::write(&outside, b"ungranted").unwrap();
+    let denied = read(&outside, 0, 4).unwrap_err();
+    assert_eq!(denied.kind, ErrorKind::PermissionDenied);
+    assert!(denied.message.contains("fs.read:"), "{denied}");
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(read(&link, 0, 4).unwrap_err().kind, ErrorKind::PermissionDenied);
+    }
+    assert_eq!(read(&dir.join("missing.bin"), 0, 4).unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(read(&dir, 0, 0).unwrap_err().kind, ErrorKind::InvalidInput);
+}
+
+#[test]
 fn private_directory_is_owned_persistent_and_removed_on_uninstall() {
     let f = fixture(Limits {
         timeout: Duration::from_secs(30),
@@ -1844,7 +1913,7 @@ fn idle_instances_are_reclaimed_and_schedules_reactivate() {
     assert_eq!(f.host.instances(), 0);
     let info = f.host.info_of("misbehave").unwrap();
     assert_eq!((info.status, info.stats.reclaims), (PluginStatus::Inactive, 1));
-    assert_eq!(f.command_titles("misbehave").len(), 26, "contributions stay");
+    assert_eq!(f.command_titles("misbehave").len(), 28, "contributions stay");
     assert_eq!(f.run("misbehave", "echo", Some("y")).unwrap().as_deref(), Some("y"));
     assert_eq!(f.host.info_of("misbehave").unwrap().stats.activations, 2);
 
@@ -4347,6 +4416,91 @@ fn disabling_a_plugin_that_waits_for_an_answer_does_not_hang() {
 }
 
 #[test]
+fn message_commands_preserve_levels_and_distinguish_dismissal_from_host_cancellation() {
+    use ide_plugin::{NotificationLevel, Prompt};
+    for (kind, level, how) in [
+        ("message-info", NotificationLevel::Info, "ok"),
+        ("message-warning", NotificationLevel::Warning, "dismiss"),
+        ("message-error", NotificationLevel::Error, "ok"),
+        ("message-info", NotificationLevel::Info, "cancel"),
+        ("message-error", NotificationLevel::Error, "request-cancel"),
+        ("message-warning", NotificationLevel::Warning, "disable"),
+        ("message-error", NotificationLevel::Error, "close"),
+        ("message-info", NotificationLevel::Info, "close-reopen"),
+    ] {
+        let f = fixture(Limits { timeout: Duration::from_millis(500), ..Limits::default() });
+        f.install(&misbehave_pkg());
+        let cancel = ide_core::CancellationToken::new();
+        std::thread::scope(|scope| {
+            let running = scope
+                .spawn(|| f.host.run_command_with_cancel("misbehave", "message", Some(kind), f.inv(), Some(&cancel)));
+            let (id, prompt) = prompt_in_window(&f, "main");
+            if how == "ok" {
+                std::thread::sleep(Duration::from_millis(650));
+            }
+            let started = Instant::now();
+            match how {
+                "ok" => assert!(f.host.answer_prompt(&id, Some(vec![]))),
+                "dismiss" => assert!(f.host.answer_prompt(&id, None)),
+                "cancel" => f.host.cancel("misbehave"),
+                "request-cancel" => cancel.cancel(),
+                "disable" => f.host.set_enabled("misbehave", false).unwrap(),
+                "close" => f.host.forget_client("main"),
+                "close-reopen" => {
+                    f.host.forget_client("main");
+                    f.host.reopen_client("main");
+                }
+                _ => unreachable!(),
+            }
+            let result = running.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5), "{how}");
+            assert_eq!(
+                prompt,
+                Prompt::Message { level, title: "Plugin message".into(), message: "Message body\nSecond line".into() }
+            );
+            if matches!(how, "ok" | "dismiss") {
+                assert_eq!(result.unwrap().as_deref(), Some("message closed"));
+            } else if how == "cancel" {
+                let error = result.unwrap_err();
+                // A hard interrupt can trap before the guest returns its cancellation error.
+                assert!(
+                    error.kind == ErrorKind::Cancelled
+                        || (error.kind == ErrorKind::Internal && error.message.contains("was cancelled")),
+                    "{error:?}"
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, ErrorKind::Cancelled, "{how}: {error:?}");
+            }
+            if how == "request-cancel" {
+                // The caller stops waiting before the prompt channel finishes closing.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !f
+                    .take_events()
+                    .iter()
+                    .any(|(_, event)| matches!(event, PluginEvent::PromptClosed { prompt_id } if prompt_id == &id))
+                {
+                    assert!(Instant::now() < deadline, "the cancelled prompt was not closed");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(!f.host.answer_prompt(&id, Some(vec![])), "{how}: a late answer is ignored");
+        });
+        if how == "disable" {
+            f.host.set_enabled("misbehave", true).unwrap();
+        }
+        f.host.reopen_client("main");
+        assert_eq!(f.run("misbehave", "echo", Some("ready")).unwrap().as_deref(), Some("ready"));
+        assert_eq!(f.host.info_of("misbehave").unwrap().stats.crashes, 0);
+        f.take_events();
+        let no_window = Invocation { client: None, ..f.inv() };
+        let err = f.host.run_command("misbehave", "message", Some(kind), no_window).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(f.take_events().iter().all(|(_, e)| !matches!(e, PluginEvent::PromptRequested { .. })));
+    }
+}
+
+#[test]
 fn views_can_use_an_svg_icon_from_the_package() {
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
@@ -5165,19 +5319,23 @@ fn interactive_actions_fixture() -> (Fixture, ide_plugin::ProviderDocument) {
     (f, doc)
 }
 
-fn action_prompt(f: &Fixture) -> (String, ide_plugin::Prompt) {
+fn prompt_in_window(f: &Fixture, window: &str) -> (String, ide_plugin::Prompt) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some((client, id, prompt)) = f.take_events().into_iter().find_map(|(client, event)| match event {
             PluginEvent::PromptRequested { prompt_id, prompt, .. } => Some((client, prompt_id, prompt)),
             _ => None,
         }) {
-            assert_eq!(client.as_deref(), Some("editor-window"));
+            assert_eq!(client.as_deref(), Some(window));
             return (id, prompt);
         }
-        assert!(Instant::now() < deadline, "code-action resolution never asked");
+        assert!(Instant::now() < deadline, "the plugin never asked");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn action_prompt(f: &Fixture) -> (String, ide_plugin::Prompt) {
+    prompt_in_window(f, "editor-window")
 }
 
 fn action_invocation() -> Invocation {
@@ -5186,30 +5344,36 @@ fn action_invocation() -> Invocation {
 
 #[test]
 fn code_action_resolution_prompts_in_the_editor_window_under_the_command_budget() {
-    use ide_plugin::Prompt;
+    use ide_plugin::{NotificationLevel, Prompt};
     let (f, doc) = interactive_actions_fixture();
     let actions = f.host.provide_code_actions(&doc, ide_core::Range::default());
-    assert_eq!(actions.len(), 10);
+    assert_eq!(actions.len(), 13);
     for (kind, answer, expected) in [
-        ("pick", vec!["b"], "b"),
-        ("pick-many", vec!["a", "b"], "a,b"),
-        ("input", vec!["Service😀"], "Service😀"),
-        ("confirm", vec![], "confirmed"),
+        ("pick", Some(vec!["b"]), "b"),
+        ("pick-many", Some(vec!["a", "b"]), "a,b"),
+        ("input", Some(vec!["Service😀"]), "Service😀"),
+        ("confirm", Some(vec![]), "confirmed"),
+        ("message-info", Some(vec![]), "message closed"),
+        ("message-warning", None, "message closed"),
+        ("message-error", Some(vec![]), "message closed"),
     ] {
         let action = actions.iter().find(|(_, a)| a.data.as_deref() == Some(kind)).unwrap().1.clone();
         std::thread::scope(|scope| {
             let running = scope.spawn(|| f.host.resolve_code_action("misbehave", &doc, action, action_invocation()));
             let (id, prompt) = action_prompt(&f);
+            // More than the command budget; waiting for the user is excluded.
+            std::thread::sleep(Duration::from_millis(650));
+            assert!(f.host.answer_prompt(&id, answer.map(|a| a.into_iter().map(str::to_owned).collect())));
+            let resolved = running.join().unwrap().unwrap();
             assert!(match kind {
                 "pick" => matches!(prompt, Prompt::QuickPick { multiple: false, .. }),
                 "pick-many" => matches!(prompt, Prompt::QuickPick { multiple: true, .. }),
                 "input" => matches!(prompt, Prompt::Input { multiline: false, .. }),
+                "message-info" => matches!(prompt, Prompt::Message { level: NotificationLevel::Info, .. }),
+                "message-warning" => matches!(prompt, Prompt::Message { level: NotificationLevel::Warning, .. }),
+                "message-error" => matches!(prompt, Prompt::Message { level: NotificationLevel::Error, .. }),
                 _ => matches!(prompt, Prompt::Confirm { .. }),
             });
-            // More than the command budget; waiting for the user is excluded.
-            std::thread::sleep(Duration::from_millis(650));
-            assert!(f.host.answer_prompt(&id, Some(answer.iter().map(|s| (*s).into()).collect())));
-            let resolved = running.join().unwrap().unwrap();
             assert_eq!(resolved.edits[0].1[0].new_text, expected);
         });
     }
@@ -7087,7 +7251,7 @@ fn remote_secret_requests_need_an_enabled_plugin_with_the_secrets_grant() {
     f.host.set_enabled("api14", false).unwrap();
     assert_eq!(f.host.declared_secret("api14", "token"), None);
     assert!(write("other").is_err());
-    let begin = AuthRequest { plugin: "api14".into(), operation: AuthOperation::Begin { path: "/cb".into() } };
+    let begin = AuthRequest { plugin: "api14".into(), operation: AuthOperation::Begin { path: "/cb".into(), port: 0 } };
     assert!(f.host.remote_auth("main", begin).is_err());
 
     f.host.set_enabled("api14", true).unwrap();
@@ -9153,4 +9317,95 @@ fn line_marker_languages_come_from_the_plugins_covering_the_saved_language() {
     languages.sort();
     assert_eq!(languages, ["*", "text"]);
     assert_eq!(f.host.line_marker_languages_with("java"), ["*"]);
+}
+
+/// API 1.23 (`build.run`, `on-event:build-synced`):
+/// validates API version gating and high-risk grant surfacing through installation.
+#[test]
+fn api23_maven_helper_manifest_points_and_gating() {
+    let f = fixture(Limits::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("maven-api23");
+    copy_dir(&misbehave_pkg(), &pkg);
+
+    // Older engines version (`^1.22`) must reject API 1.23 capabilities and events.
+    std::fs::write(
+        pkg.join("plugin.toml"),
+        r#"
+id = "test.api23"
+name = "API 23"
+version = "0.1.0"
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = ["on-event:build-synced"]
+[capabilities]
+required = ["build.run"]
+[capabilities.reasons]
+"build.run" = "Run goals"
+"#,
+    )
+    .unwrap();
+    assert!(f.host.install_from_dir(&pkg, &Consent::all()).is_err());
+
+    // `^1.23` installs cleanly and marks `build.run` high risk.
+    std::fs::write(
+        pkg.join("plugin.toml"),
+        r#"
+id = "test.api23"
+name = "API 23"
+version = "0.1.0"
+engines.openidea = "^1.23"
+wasm = "dist/plugin.wasm"
+activation = ["on-event:build-synced"]
+[capabilities]
+required = ["build.run", "build.read"]
+[capabilities.reasons]
+"build.run" = "Run Maven goals"
+"build.read" = "Read Maven dependencies"
+"#,
+    )
+    .unwrap();
+    let installed = f.install(&pkg);
+    let build_run = installed.capabilities.iter().find(|c| c.id == "build.run").expect("build.run grant");
+    assert!(build_run.granted);
+    assert_eq!(build_run.risk, ide_extension::Risk::High);
+}
+
+#[test]
+fn body_secret_stream_checks_grants_and_masks_the_reflected_value() {
+    use std::io::{Read, Write};
+    let f = fixture(Limits::default());
+    f.host.install_from_dir(&sample("net-secrets"), &Consent::default()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+
+    let run = || f.run("net-secrets", "fetch", Some(&url));
+    let err = run().unwrap_err();
+    assert!(err.contains("net:127.0.0.1"), "{err}");
+    f.host.set_capability("net-secrets", "net:127.0.0.1", true).unwrap();
+    let err = run().unwrap_err();
+    assert!(err.contains("secrets"), "{err}");
+    f.host.set_capability("net-secrets", "secrets", true).unwrap();
+    f.host.set_secret("net-secrets", "refresh", Some("token+/")).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut request = Vec::new();
+        let mut bytes = [0; 1024];
+        while !request.ends_with(b"refresh_token=token%2B%2F") {
+            let n = stream.read(&mut bytes).unwrap();
+            assert_ne!(n, 0);
+            request.extend_from_slice(&bytes[..n]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nX-Echo: token+/\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        stream.write_all(b"6\r\ntoken%\r\n").unwrap();
+        stream.write_all(b"5\r\n2B%2F\r\n0\r\n\r\n").unwrap();
+    });
+    assert_eq!(run().unwrap().as_deref(), Some("{{secret:refresh}}|{{secret:refresh}}"));
+    server.join().unwrap();
+    let events = serde_json::to_string(&f.take_events()).unwrap();
+    assert!(!events.contains("token+/") && !events.contains("token%2B%2F"));
 }
