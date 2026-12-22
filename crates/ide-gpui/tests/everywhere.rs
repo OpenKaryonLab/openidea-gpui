@@ -177,3 +177,26 @@ fn the_endpoints_tab_lists_the_routes_of_the_project_and_enter_opens_the_handler
     let ws = rig.ws.clone();
     rig.until("the handler file", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
 }
+
+#[gpui_kit::test]
+fn a_trailing_slash_lists_only_the_matching_folders(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("app/widgets/needle.txt", b"widgets\n"), ("widgets.txt", b"widgets\n")]);
+    let e = show(&mut rig);
+    let labels = |e: &Everywhere| -> Vec<(String, &'static str)> {
+        e.entries(Sec::Files).iter().map(|f| (f.label.clone(), f.icon)).collect()
+    };
+    rig.cx.simulate_input("widgets");
+    let probe = e.clone();
+    rig.until("the files", |cx| {
+        probe.read_with(cx, |e, _| labels(e).iter().any(|l| l.0 == "widgets.txt") && !e.entries(Sec::Text).is_empty())
+    });
+    rig.cx.simulate_input("/");
+    let probe = e.clone();
+    rig.until("the folder", |cx| probe.read_with(cx, |e, _| labels(e) == [("widgets".to_owned(), "folder")]));
+    assert!(e.read_with(&rig.cx, |e, _| e.entries(Sec::Text).is_empty()), "folders only");
+
+    rig.cx.simulate_keystrokes("enter");
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let folder = rig.project().join("app/widgets");
+    rig.until("the folder in the tree", |cx| tree.read_with(cx, |t, _| t.selected() == Some(folder.as_path())));
+}
