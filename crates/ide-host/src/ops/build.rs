@@ -1609,11 +1609,7 @@ pub async fn build_run(
                     match java {
                         Some(plan) => plan,
                         None if file.is_none() => {
-                            let excludes = crate::project::excluded_dir_matcher(&root, &settings);
-                            let skip = |dir: &Path| {
-                                dir.strip_prefix(&root)
-                                    .is_ok_and(|rel| !rel.as_os_str().is_empty() && excludes.is_match(rel))
-                            };
+                            let skip = crate::project::skipped_dirs(&root, &settings);
                             let plan = compile::go_modules_plan(&root, kind, &skip, &token)?.ok_or(e)?;
                             prepare_plan(plan, &root, &settings)?
                         }

@@ -2815,9 +2815,21 @@ fn exclude_globs(
     globs
 }
 
+/// Whether a scan of `root` leaves a folder out: [`excluded_dir_matcher`] and checkouts of repositories inside `root`.
+pub(crate) fn skipped_dirs<'a>(
+    root: &'a Path,
+    settings: &ide_core::settings::Settings,
+) -> impl Fn(&Path) -> bool + Sync + use<'a> {
+    let excludes = excluded_dir_matcher(root, settings);
+    move |dir| {
+        dir.strip_prefix(root).is_ok_and(|rel| !rel.as_os_str().is_empty() && excludes.is_match(rel))
+            || ide_core::project_roots::is_nested_worktree(root, dir)
+    }
+}
+
 /// Glob matcher for directories excluded below `root` (user `files.exclude`, Project Structure
 /// excludes, agent worktree directories, and auto-detected excluded roots/worktrees).
-pub(crate) fn excluded_dir_matcher(root: &Path, settings: &ide_core::settings::Settings) -> globset::GlobSet {
+fn excluded_dir_matcher(root: &Path, settings: &ide_core::settings::Settings) -> globset::GlobSet {
     let detected = ide_workspace::roots::detect(root);
     let globs = exclude_globs(root, settings, &detected, &BTreeMap::new());
     let mut set = globset::GlobSetBuilder::new();

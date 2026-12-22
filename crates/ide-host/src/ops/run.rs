@@ -88,13 +88,7 @@ pub(super) fn cmake_configs(
         let mut saved = ide_run::load_user_configs(dir)?;
         let mut suppressed = ide_run::load_suppressed_config_ids(dir)?;
         ide_run::upgrade_cmake_profile_ids(dir, &settings.cmake, &mut saved, &mut suppressed);
-        let excludes = crate::project::excluded_dir_matcher(dir, settings);
-        let skip_dir = |sub: &std::path::Path| {
-            sub.strip_prefix(dir)
-                .ok()
-                .filter(|rel| !rel.as_os_str().is_empty())
-                .is_some_and(|rel| excludes.is_match(rel))
-        };
+        let skip_dir = crate::project::skipped_dirs(dir, settings);
         let detected = ide_run::detect_cmake(dir, &settings.cmake, &settings.toolchains, &skip_dir);
         ide_run::refresh_saved_cmake_profiles(&mut saved, &detected);
         let mut all: Vec<RunConfig> = detected
@@ -154,10 +148,7 @@ fn detected_and_saved(
         .map(|_| ide_build::gradle::load_linked(root, &settings.languages.java.gradle));
     let (mut saved, mut suppressed) = (saved.to_vec(), suppressed.to_vec());
     ide_run::upgrade_cmake_profile_ids(root, &settings.cmake, &mut saved, &mut suppressed);
-    let excludes = crate::project::excluded_dir_matcher(root, settings);
-    let skip_dir = |dir: &Path| {
-        dir.strip_prefix(root).ok().filter(|rel| !rel.as_os_str().is_empty()).is_some_and(|rel| excludes.is_match(rel))
-    };
+    let skip_dir = crate::project::skipped_dirs(root, settings);
     let mut detected =
         ide_run::detect_with_cmake_skipping(root, &excluded_poms, &settings.cmake, &settings.toolchains, &skip_dir);
     ide_run::refresh_saved_cmake_profiles(&mut saved, &detected);
