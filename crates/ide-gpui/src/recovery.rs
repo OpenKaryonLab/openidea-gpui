@@ -181,9 +181,16 @@ impl Store {
 }
 
 fn run(dir: PathBuf, rx: Receiver<Cmd>) {
-    for cmd in rx {
+    let mut waiting = std::collections::VecDeque::new();
+    while let Some(cmd) = waiting.pop_front().or_else(|| rx.recv().ok()) {
+        waiting.extend(rx.try_iter());
         match cmd {
             Cmd::Write(file, entry) => {
+                // A disk slower than the typing: only the newest text is worth its time.
+                let overtaken = |c: &Cmd| matches!(c, Cmd::Write(f, _) | Cmd::Delete(f) if *f == file);
+                if waiting.iter().take_while(|c| !matches!(c, Cmd::Sync(_))).any(overtaken) {
+                    continue;
+                }
                 if let Err(e) = write_atomic(&dir, &file, &entry) {
                     tracing::warn!("recovery file {}: {e}", file.display());
                 }
