@@ -275,9 +275,11 @@ fn the_toolbar_filters_hide_covered_and_unmodified_files(cx: &mut TestAppContext
     };
     let click = |rig: &mut Rig, id: &'static str| {
         rig.cx.run_until_parked();
-        let at = rig.cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}")).center();
-        rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+        let before = rig.cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}"));
+        rig.cx.simulate_click(before.center(), gpui_kit::Modifiers::default());
         rig.cx.run_until_parked();
+        let window = rig.cx.update(|window, _| window.viewport_size());
+        eprintln!("clicked {id} at {before:?}, now {:?}, in {window:?}", rig.cx.debug_bounds(id));
     };
     let ws = rig.ws.clone();
     wait_for(&mut rig, "the local changes", |r| ws.read_with(&r.cx, |w, cx| w.git(cx).read(cx).changes.len() == 2));
