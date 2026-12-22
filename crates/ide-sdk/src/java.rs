@@ -98,19 +98,6 @@ fn rt_jar_version(home: &Path) -> Option<u32> {
     text.lines().find_map(|line| line.trim().strip_prefix("Specification-Version:").and_then(parse_version))
 }
 
-/// The JDK at `path`, or in its only subfolder: a folder chosen one level above the JDK home
-/// (vfox's `v-21.0.2/` holding `java-21.0.2/`, an archive unpacked into a folder of its own).
-pub fn jdk_at_or_inside(path: &Path) -> Option<Jdk> {
-    jdk_at(path).or_else(|| {
-        let mut dirs = std::fs::read_dir(path).ok()?.flatten().filter(|e| e.path().is_dir());
-        let only = dirs.next()?;
-        if dirs.next().is_some() {
-            return None;
-        }
-        jdk_at(&only.path())
-    })
-}
-
 struct JavaProbe {
     modified: std::time::SystemTime,
     len: u64,

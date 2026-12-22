@@ -2118,7 +2118,8 @@ impl LspManager {
                 tracing::debug!("{}: didClose: {e}", server.name);
                 continue;
             }
-            if let Err(e) = run.peer.notify("textDocument/didOpen", d.did_open_params()) {
+            let language_id = self.languages.server_language_id(&d.language, &server.name);
+            if let Err(e) = run.peer.notify("textDocument/didOpen", d.did_open_params(&language_id)) {
                 tracing::debug!("{}: didOpen: {e}", server.name);
             }
         }
