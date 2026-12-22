@@ -541,6 +541,8 @@ pub struct Workspace {
     mcp_reported: Option<String>,
     mcp_report: Option<Task<()>>,
     mcp_watch: Option<(EntityId, Subscription)>,
+    /// The text tab used last: the view that showed it and the tab it belongs to.
+    mcp_last_text: Option<(WeakEntity<DocView>, WeakEntity<DocView>)>,
     /// File › New Project, while open.
     new_project: Option<Entity<crate::newproject::NewProjectDialog>>,
     _subscriptions: Vec<Subscription>,
@@ -1391,6 +1393,7 @@ impl Workspace {
             mcp_reported: None,
             mcp_report: None,
             mcp_watch: None,
+            mcp_last_text: None,
             whats_new_pending: false,
             welcome_plugins: None,
             plugins_subscription: None,
@@ -1924,10 +1927,23 @@ impl Workspace {
 
     /// Tells the MCP server the open editors and the focused one's selection, once edits settle.
     fn schedule_mcp_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let area = self.editors.read(cx);
+        if let Some(view) = area.active() {
+            self.mcp_last_text = Some((view.downgrade(), area.tab_of(view, cx).downgrade()));
+        }
         self.mcp_report = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(300)).await;
             this.update_in(cx, |this, window, cx| this.report_mcp_editors(window, cx)).ok();
         }));
+    }
+
+    /// The text tab used last, while an agent's tab is in front of it and it is still open.
+    fn text_behind_agent(&self, cx: &App) -> Option<Entity<DocView>> {
+        let area = self.editors.read(cx);
+        crate::agent::tab::tab_task(&area.front_extra()?)?;
+        let (view, tab) = self.mcp_last_text.as_ref()?;
+        let tab = tab.upgrade().filter(|t| area.tabs().contains(t))?;
+        Some(view.upgrade().unwrap_or(tab))
     }
 
     fn report_mcp_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1944,12 +1960,14 @@ impl Workspace {
             }
         }
         let active = area.active().cloned();
+        let agent_fallback = active.is_none();
+        let active = active.or_else(|| self.text_behind_agent(cx));
         let focused = active.as_ref().map(|view| {
             let v = view.read(cx);
             let state = v.state.read(cx);
             let text = state.text().to_string();
             let sel = crate::actions::selections(state).first().map_or(0..0, |s| s.range());
-            crate::mcp::focused_editor(&v.path, &text, sel)
+            ide_host::mcp::FocusedEditor { agent_fallback, ..crate::mcp::focused_editor(&v.path, &text, sel) }
         });
         match &active {
             Some(view) => {
