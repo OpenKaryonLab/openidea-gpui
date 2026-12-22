@@ -9,6 +9,21 @@ use serde_json::Value as Json;
 
 const THEMES: &[(&str, &str)] = &[("light", "Islands Light"), ("dark", "Islands Dark")];
 
+const FILLS: &[(&str, &str)] =
+    &[("scale", "Fill the window"), ("plain", "Original size"), ("tile", "Repeat over the window")];
+
+const ANCHORS: &[(&str, &str)] = &[
+    ("center", "Center"),
+    ("top-left", "Top left"),
+    ("top", "Top"),
+    ("top-right", "Top right"),
+    ("left", "Left"),
+    ("right", "Right"),
+    ("bottom-left", "Bottom left"),
+    ("bottom", "Bottom"),
+    ("bottom-right", "Bottom right"),
+];
+
 pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
     let font = crate::backend::Backend::appearance(cx).map(|a| a.ui_font_family).unwrap_or_default();
     let fonts = super::font_families(cx, &[crate::theme::UI_FONT, &font]);
@@ -78,6 +93,16 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .into_any_element()
                     }),
                     Opt::toggle("appearance.showStatusBar", "Show status bar"),
+                ],
+            ))
+            .section(Section::new(
+                "Background Image",
+                vec![
+                    Opt::text("appearance.backgroundImage.path", "Image")
+                        .hint("Empty shows the image of the theme, if it has one."),
+                    Opt::int("appearance.backgroundImage.opacity", "Opacity (%)", 0, 100),
+                    Opt::select("appearance.backgroundImage.fill", "Placement", FILLS),
+                    Opt::select("appearance.backgroundImage.anchor", "Position", ANCHORS),
                 ],
             )),
         PageSpec::new("general", groups::APPEARANCE, "System Settings")

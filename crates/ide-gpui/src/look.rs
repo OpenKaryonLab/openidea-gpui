@@ -10,8 +10,7 @@ use std::path::PathBuf;
 /// The layer over the workbench that shows the background image, or `None` when none is set. It takes no
 /// mouse events, and popups and dialogs paint above it (`--z-background-image` of the web). `viewport` is the
 /// window's size, which the copies of the image are laid out in.
-pub fn background(setting: &Setting, viewport: Size<Pixels>) -> Option<Div> {
-    let bg = &setting.background;
+pub fn background(bg: &BackgroundImageSettings, viewport: Size<Pixels>) -> Option<Div> {
     if bg.path.is_empty() || bg.opacity == 0 {
         return None;
     }
@@ -313,10 +312,10 @@ mod tests {
     fn no_image_or_no_opacity_shows_no_layer() {
         let mut s = Setting::default();
         let window = size(px(800.), px(600.));
-        assert!(background(&s, window).is_none());
+        assert!(background(&s.background, window).is_none());
         s.background.path = "/tmp/a.png".into();
-        assert!(background(&s, window).is_some());
+        assert!(background(&s.background, window).is_some());
         s.background.opacity = 0;
-        assert!(background(&s, window).is_none());
+        assert!(background(&s.background, window).is_none());
     }
 }

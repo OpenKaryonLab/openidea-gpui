@@ -151,6 +151,15 @@ fn plugin_theme(plugin: &str, def: ThemeDef) -> theme::PluginTheme {
         name: def.name,
         dark: def.kind != ThemeKind::Light,
         tokens: def.tokens,
+        background: def.background_image.map(|i| {
+            let own = ide_core::settings::BackgroundImageSettings::default();
+            ide_core::settings::BackgroundImageSettings {
+                path: i.path,
+                opacity: i.opacity.unwrap_or(own.opacity),
+                fill: i.fill.unwrap_or(own.fill),
+                anchor: i.anchor.unwrap_or(own.anchor),
+            }
+        }),
     }
 }
 
@@ -378,7 +387,13 @@ pub fn convert_intellij_theme(json: &str) -> IdeResult<ThemeDef> {
         .filter_map(|(token, keys)| keys.iter().find_map(|k| lookup(k)).map(|c| ((*token).to_owned(), c)))
         .collect();
     let dark = src["dark"].as_bool().unwrap_or(true);
-    Ok(ThemeDef { id: slug(&name), name, kind: if dark { ThemeKind::Dark } else { ThemeKind::Light }, tokens })
+    Ok(ThemeDef {
+        id: slug(&name),
+        name,
+        kind: if dark { ThemeKind::Dark } else { ThemeKind::Light },
+        tokens,
+        background_image: None,
+    })
 }
 
 fn toml_string(s: &str) -> String {

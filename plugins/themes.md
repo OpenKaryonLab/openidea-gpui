@@ -76,6 +76,22 @@ manifest fields are described in [`plugins/README.md`](README.md).
   `--font-mono`) can be overridden too, but a theme normally leaves them alone
   so that compact mode and the user's font settings keep working.
 
+### A background image
+
+A theme can bring an image that shows through the window while the theme is selected:
+
+```jsonc
+"backgroundImage": {
+  "path": "images/harbor.jpg", // in the package; png, jpg, gif, webp, svg, bmp or avif, at most 8 MiB
+  "opacity": 40, // percent (default 15)
+  "fill": "scale", // "scale" | "plain" | "tile" (default "scale")
+  "anchor": "center", // "center", "top-left", "top", … "bottom-right" (default "center")
+},
+```
+
+`path` is relative to the package directory and may not leave it; the other values are optional.
+An image the user chooses in _Settings › Appearance › Background Image_ replaces the theme's.
+
 ### The editor colour scheme file
 
 ```jsonc

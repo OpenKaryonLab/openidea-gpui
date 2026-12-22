@@ -247,3 +247,35 @@ fn a_theme_plugin_paints_the_editor_and_offers_its_colours_as_a_scheme(cx: &mut 
     rig.until("the scheme gone", |cx| cx.read(|cx| theme::plugin_schemes(cx).is_empty()));
     assert_eq!(keyword(&rig), islands, "the theme's own scheme while the plugin is off");
 }
+
+/// A theme's image shows while the theme is selected and the user has none of their own.
+#[gpui_kit::test]
+fn a_theme_brings_its_background_image(cx: &mut TestAppContext) {
+    use ide_core::settings::BackgroundImageSettings;
+    let mut rig = rig_with(cx, &[("a.txt", b"x\n")]);
+    let image = |path: &str| BackgroundImageSettings { path: path.into(), ..Default::default() };
+    rig.cx.update(|_, cx| {
+        let of = |theme: &str, own: &str| theme::Setting {
+            theme: theme.into(),
+            background: image(own),
+            ..theme::Setting::default()
+        };
+        theme::set_plugin_theme(
+            Some(theme::PluginTheme {
+                reference: "plugin:p/t".into(),
+                name: "T".into(),
+                dark: true,
+                tokens: Default::default(),
+                background: Some(BackgroundImageSettings { opacity: 40, ..image("/pkg/bg.png") }),
+            }),
+            cx,
+        );
+        theme::set_setting(of("plugin:p/t", ""), true, cx);
+        let shown = theme::background_image(cx);
+        assert_eq!((shown.path.as_str(), shown.opacity), ("/pkg/bg.png", 40));
+        theme::set_setting(of("plugin:p/t", "/me.png"), true, cx);
+        assert_eq!(theme::background_image(cx).path, "/me.png");
+        theme::set_setting(of("dark", ""), true, cx);
+        assert_eq!(theme::background_image(cx).path, "");
+    });
+}

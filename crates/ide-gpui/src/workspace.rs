@@ -6189,7 +6189,7 @@ impl Render for Workspace {
                                 .child(self.editors.clone()),
                         ),
                 )
-                .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+                .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
                 .child(self.quick.clone())
                 .child(self.everywhere.clone())
                 .child(self.find_popup.clone())
@@ -6241,7 +6241,7 @@ impl Render for Workspace {
                     .children(right_strip),
             )
             .when(setting.show_status_bar, |d| d.child(self.status_bar.clone()))
-            .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+            .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
             .children(more_menu)
             .children(gear_menu)
             .children(toolbar_menu)

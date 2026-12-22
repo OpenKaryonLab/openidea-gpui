@@ -70,6 +70,22 @@ editor-scheme = "themes/harbor-night.scheme.json"   # 可选
 - 尺寸（`--fs-*`、`--h-*`、`--radius-*`）和字体（`--font-ui`、`--font-mono`）也能覆盖，但主题通常不动它们，
   以免影响紧凑模式和用户的字体设置。
 
+### 背景图片
+
+主题可以自带一张图片，在选中该主题时透过窗口显示：
+
+```jsonc
+"backgroundImage": {
+  "path": "images/harbor.jpg", // 位于插件包内；png、jpg、gif、webp、svg、bmp 或 avif，最大 8 MiB
+  "opacity": 40, // 百分比（默认 15）
+  "fill": "scale", // "scale" | "plain" | "tile"（默认 "scale"）
+  "anchor": "center", // "center"、"top-left"、"top"、… "bottom-right"（默认 "center"）
+},
+```
+
+`path` 相对于插件包目录，且不能指向包外；其余值均可省略。用户在 _Settings › Appearance › Background Image_
+中选择的图片会取代主题的图片。
+
 ### 编辑器配色方案文件
 
 ```jsonc

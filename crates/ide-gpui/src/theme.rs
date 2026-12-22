@@ -1671,6 +1671,8 @@ pub struct PluginTheme {
     pub name: String,
     pub dark: bool,
     pub tokens: std::collections::BTreeMap<String, String>,
+    /// The image the theme shows through the window while the user has chosen none.
+    pub background: Option<ide_core::settings::BackgroundImageSettings>,
 }
 
 /// The plugin theme the plugin host has selected, if any.
@@ -1720,6 +1722,15 @@ fn plugin_theme(cx: &App) -> Option<PluginTheme> {
     let system_dark = cx.window_appearance() == gpui_kit::WindowAppearance::Dark;
     let wanted = setting.chosen(system_dark);
     cx.try_global::<SelectedPluginTheme>()?.0.clone().filter(|t| t.reference == wanted)
+}
+
+/// The background image in effect: the user's, else the one of the plugin theme.
+pub fn background_image(cx: &App) -> ide_core::settings::BackgroundImageSettings {
+    let own = cx.global::<Setting>().background.clone();
+    if !own.path.is_empty() {
+        return own;
+    }
+    plugin_theme(cx).and_then(|t| t.background).unwrap_or(own)
 }
 
 /// Sets the plugin theme the host selected (or none); every window repaints when it is in effect.
