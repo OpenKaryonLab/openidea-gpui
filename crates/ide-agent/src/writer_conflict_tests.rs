@@ -75,7 +75,6 @@ fn test_manager(dir: &Path, agent: Arc<ConflictAgent>) -> AgentManager {
         store_dir: dir.join("store"),
         worktrees_dir: dir.join("worktrees"),
         models_file: dir.join("models.json"),
-        cli_dir: dir.join("agent-cli"),
         custom_agents_dir: Some(dir.join("agents")),
         home_dir: Some(dir.join("home")),
         env_secrets: None,

@@ -211,7 +211,7 @@ const MAX_CHANGE_READS: usize = 4;
 /// The agent tasks of one project.
 pub struct AgentManager {
     shared: Arc<Shared>,
-    tasks: RwLock<HashMap<String, Arc<Task>>>,
+    tasks: Arc<TaskRegistry>,
 }
 
 pub struct AgentPaths {
@@ -308,7 +308,11 @@ struct CopilotBinaryKey {
     len: Option<u64>,
 }
 
+type TaskRegistry = RwLock<HashMap<String, Arc<Task>>>;
+
 struct Shared {
+    /// The manager's tasks, for one of them to look at the others.
+    all_tasks: std::sync::OnceLock<Weak<TaskRegistry>>,
     _checkpoint_store: Option<checkpoint_retention::StoreLease>,
     paths: AgentPaths,
     runtime: tokio::runtime::Handle,
@@ -1195,6 +1199,7 @@ impl AgentManager {
         let providers = paths.specs_with_env(None);
         let pending = paths.env_secrets.is_some() && providers.iter().any(|p| !p.env.is_empty());
         let shared = Arc::new(Shared {
+            all_tasks: std::sync::OnceLock::new(),
             _checkpoint_store: checkpoint_store,
             paths,
             runtime,
@@ -1240,7 +1245,9 @@ impl AgentManager {
             let task = Task::restore_saved(file, entries, path, shared.clone());
             tasks.insert(task.id.clone(), task);
         }
-        Self { shared, tasks: RwLock::new(tasks) }
+        let tasks = Arc::new(RwLock::new(tasks));
+        let _ = shared.all_tasks.set(Arc::downgrade(&tasks));
+        Self { shared, tasks }
     }
 
     /// Routes events to `sink`, replacing only the sink `subscriber` (a view of the project) had;
@@ -4663,7 +4670,6 @@ impl Task {
         match bytes.map_err(|e| e.to_string()).and_then(|b| write_file(&path, &b)) {
             Ok(()) => {
                 file.saved = asked;
-                self.state.lock().history.set_file(path.clone());
                 remove_subagent_sidecar(&path);
             }
             Err(e) => tracing::warn!("saving agent task {}: {e}", self.id),
@@ -4874,7 +4880,7 @@ impl Task {
             .as_ref()
             .map(|h| h())
             .unwrap_or(ide_core::settings::NewTaskApprovals::Bypass);
-        let (provider, to_apply) = {
+        let provider = {
             let mut s = self.state.lock();
             for choice in extra_choices {
                 if let Some(existing) = s.wanted.iter_mut().find(|c| c.id == choice.id) {
@@ -4884,26 +4890,43 @@ impl Task {
                 }
             }
             let provider = s.task.provider.clone();
-            let mut target_config = s.task.config.clone();
-            let mut target_wanted = s.wanted.clone();
-            config::clamp_automation_permissions(&provider, mode, interactive, &mut target_config, &mut target_wanted);
-            let mut diffs = Vec::new();
-            for next_opt in &target_config {
-                let prev_cur = s.task.config.iter().find(|o| o.id == next_opt.id).and_then(|o| o.current.as_deref());
-                if let Some(next_val) = next_opt.current.as_deref()
-                    && prev_cur != Some(next_val)
-                    && next_opt.values.iter().any(|v| v.value == next_val)
-                {
-                    diffs.push((next_opt.id.clone(), next_val.to_owned()));
-                }
-            }
-            s.wanted = target_wanted;
-            (provider, diffs)
+            let mut config = s.task.config.clone();
+            let mut wanted = s.wanted.clone();
+            config::clamp_automation_permissions(&provider, mode, interactive, &mut config, &mut wanted);
+            s.wanted = wanted;
+            provider
         };
         self.persist();
 
         let live = self.live.lock().clone().filter(|l| !l.peer.is_closed());
         if let Some(live) = live {
+            self.send_scheduled_choices(&live, extra_choices).await;
+            // Computed after the choices: a model switch can change the approval options.
+            let to_apply = {
+                let mut s = self.state.lock();
+                let mut target_config = s.task.config.clone();
+                let mut target_wanted = s.wanted.clone();
+                config::clamp_automation_permissions(
+                    &provider,
+                    mode,
+                    interactive,
+                    &mut target_config,
+                    &mut target_wanted,
+                );
+                let mut diffs = Vec::new();
+                for next_opt in &target_config {
+                    let prev_cur =
+                        s.task.config.iter().find(|o| o.id == next_opt.id).and_then(|o| o.current.as_deref());
+                    if let Some(next_val) = next_opt.current.as_deref()
+                        && prev_cur != Some(next_val)
+                        && next_opt.values.iter().any(|v| v.value == next_val)
+                    {
+                        diffs.push((next_opt.id.clone(), next_val.to_owned()));
+                    }
+                }
+                s.wanted = target_wanted;
+                diffs
+            };
             for (opt_id, val) in to_apply {
                 let Some(target_opt) = self.state.lock().task.config.iter().find(|o| o.id == opt_id).cloned() else {
                     continue;
@@ -4936,6 +4959,52 @@ impl Task {
             self.emit_task();
         }
         Ok(())
+    }
+
+    /// Sends a scheduled turn's settings other than approvals (model, effort…) to the running
+    /// agent. One it refuses or doesn't answer is logged: the turn still runs.
+    async fn send_scheduled_choices(&self, live: &Live, choices: &[AgentConfigChoice]) {
+        // The model first: its reply lists the options the other choices belong to.
+        let mut choices = choices.to_vec();
+        {
+            let s = self.state.lock();
+            choices.sort_by_key(|c| {
+                s.task.config.iter().find(|o| o.id == c.id).is_none_or(|o| o.category.as_deref() != Some("model"))
+            });
+        }
+        for choice in choices {
+            let Some(option) = self.state.lock().task.config.iter().find(|o| o.id == choice.id).cloned() else {
+                continue;
+            };
+            if config::is_approval_option(&option)
+                || option.current.as_deref() == Some(choice.value.as_str())
+                || !option.values.iter().any(|v| v.value == choice.value)
+            {
+                continue;
+            }
+            let (method, mut params) = config::set_request(&option, &choice.value);
+            params["sessionId"] = json!(live.session);
+            let reply =
+                tokio::time::timeout(SCHEDULED_CONFIG_TIMEOUT, live.peer.request::<_, Value>(method, params, None));
+            match reply.await.unwrap_or(Err(ide_jsonrpc::RpcError::Timeout)) {
+                Ok(reply) => {
+                    let mut s = self.state.lock();
+                    if let Some(options) = reply.get("configOptions") {
+                        config::merge_update(&mut s.task.config, options);
+                    } else if let Some(o) = s.task.config.iter_mut().find(|o| o.id == choice.id) {
+                        o.current = Some(choice.value);
+                    }
+                    s.task.model = model_of(&s.task.config).or(s.task.model.take());
+                }
+                Err(e) => tracing::warn!(
+                    "agent task {}: setting {} to {} for a scheduled turn failed: {}",
+                    self.id,
+                    choice.id,
+                    choice.value,
+                    self.describe(e)
+                ),
+            }
+        }
     }
 
     async fn check_scheduled_dispatch_guard(self: &Arc<Self>, meta: &ScheduledTurnMeta) -> Result<(), String> {
@@ -5891,7 +5960,7 @@ impl Task {
         for other in others {
             let stale = {
                 let mut live = other.live.lock();
-                let mut state = other.state.lock();
+                let state = other.state.lock();
                 if state.busy
                     || !state.background_tasks.is_empty()
                     || !other.permissions.lock().is_empty()
@@ -5904,7 +5973,6 @@ impl Task {
                 {
                     None
                 } else {
-                    state.idle_since = None;
                     live.take()
                 }
             };

@@ -919,7 +919,6 @@ async fn junie_discovery_advertises_jetbrains_air_capabilities_and_flattens_grou
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
-            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: Some(custom_agents),
             home_dir: None,
             env_secrets: None,

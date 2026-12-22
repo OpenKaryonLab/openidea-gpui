@@ -9400,7 +9400,7 @@ async fn restoring_tasks_does_not_read_provider_secrets() {
         tokio::runtime::Handle::current(),
     );
     assert!(restored.has_task(&task.id));
-    assert!(restored.has_provider("claude"));
+    assert!(restored.shared.provider_metadata("claude").is_some());
     assert_eq!(reads.0.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(restored.shared.spec("claude").unwrap().env.contains(&("EXAMPLE".into(), "resolved".into())));
 }

@@ -218,7 +218,7 @@ impl Timeline {
                 .any(|key| raw.and_then(|r| r.get(*key)).is_some());
             if let Some(file) = file {
                 *kind = if writes { "edit" } else { "read" }.into();
-                let path = crate::tool_diff::agent_path(file);
+                let path = agent_path(file);
                 if !locs.contains(&path) {
                     locs.push(path);
                 }
@@ -469,7 +469,7 @@ fn merge_content(
                 let old = item.get("oldText").and_then(Value::as_str).unwrap_or_default();
                 let new = item.get("newText").and_then(Value::as_str).unwrap_or_default();
                 let (added, removed) = line_stats(old, new);
-                new_diffs.push(AgentToolDiff { path: IpcPath(str_field(item, "path").into()), added, removed });
+                new_diffs.push(AgentToolDiff { path: agent_path(&str_field(item, "path")), added, removed });
             }
             _ => {}
         }
@@ -510,9 +510,23 @@ fn tool_status(v: Option<&Value>) -> Option<AgentToolStatus> {
     })
 }
 
+/// A file path from an agent's tool call. On Windows some adapters (Antigravity's `agy acp`) send
+/// a `file://` URL's pathname, `/C:/a/b`, which Windows can't open: the drive path drops the `/`.
+fn agent_path(p: &str) -> IpcPath {
+    IpcPath(if cfg!(windows) { without_url_slash(p) } else { p }.into())
+}
+
+/// `/C:/a` and `/C:\a` without the slash before the drive letter; anything else unchanged.
+fn without_url_slash(p: &str) -> &str {
+    match p.as_bytes() {
+        [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &p[1..],
+        _ => p,
+    }
+}
+
 fn locations(v: Option<&Value>) -> Vec<IpcPath> {
     v.and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|l| l.get("path")?.as_str()).map(crate::tool_diff::agent_path).collect())
+        .map(|a| a.iter().filter_map(|l| l.get("path")?.as_str()).map(agent_path).collect())
         .unwrap_or_default()
 }
 
@@ -540,6 +554,15 @@ fn tail(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_the_url_slash_before_a_drive_letter() {
+        assert_eq!(without_url_slash("/C:/p/src/A.java"), "C:/p/src/A.java");
+        assert_eq!(without_url_slash("/d:\\p\\a.rs"), "d:\\p\\a.rs");
+        for kept in ["/p/a.rs", "C:/p/a.rs", "/C:", "/C:a", "/1:/a", "//C:/a", "a"] {
+            assert_eq!(without_url_slash(kept), kept);
+        }
+    }
     use crate::model::AgentImage;
     use serde_json::json;
 

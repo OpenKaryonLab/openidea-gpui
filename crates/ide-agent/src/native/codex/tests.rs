@@ -266,7 +266,6 @@ fn configured_values_fill_the_discovery_defaults() {
     assert_eq!(s.effort.as_deref(), Some("xhigh"));
     assert_eq!(s.mode, Mode::FullAccess);
     assert_eq!(s.service_tier, None);
-    assert!(!s.reports_reviewer);
     let s = read(json!({"service_tier": "priority"}));
     assert_eq!(s.service_tier.as_deref(), Some("priority"));
 
@@ -291,7 +290,6 @@ fn configured_values_fill_the_discovery_defaults() {
     assert_eq!(s.effort.as_deref(), Some("low"));
     assert_eq!(s.mode, Mode::Auto);
     assert_eq!(s.service_tier, None);
-    assert!(!s.reports_reviewer);
 }
 
 fn models() -> Vec<ModelInfo> {

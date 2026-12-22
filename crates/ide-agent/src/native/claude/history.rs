@@ -351,8 +351,6 @@ mod tests {
         ];
         let c = chain(&entries, None);
         assert_eq!(c[1]["uuid"], "s1", "the summary stays in the conversation");
-        assert_eq!(keep(&c, 1), Some(Some("a1".into())));
-        assert_eq!(keep(&c, 3), None);
         assert_eq!(cut(&c, 2), Ok(Some("s1".into())));
         assert!(cut(&c, 3).is_err(), "never drops the summary");
         assert_eq!(title_source(&entries).as_deref(), Some("one\nfirst\ntwo\nsecond"));

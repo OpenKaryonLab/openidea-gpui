@@ -246,13 +246,7 @@ fn probe_versions(candidates: &[(PathBuf, PathBuf)]) -> Vec<Option<Vec<u64>>> {
     std::thread::scope(|s| {
         let handles: Vec<_> = candidates.iter().map(|(p, real)| s.spawn(|| cached_version_of(p, real))).collect();
         handles.into_iter().map(|h| h.join().ok().flatten()).collect()
-    });
-    candidates
-        .into_iter()
-        .zip(versions)
-        .filter_map(|((p, _), v)| v.map(|v| (v, p)))
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map_or_else(|| command.to_owned(), |(_, p)| p.to_string_lossy().into_owned())
+    })
 }
 
 fn cached_version_of(program: &Path, real: &Path) -> Option<Vec<u64>> {

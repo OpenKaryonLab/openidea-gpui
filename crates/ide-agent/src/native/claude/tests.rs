@@ -8,9 +8,9 @@
 //! signed-in `claude`; uses Haiku).
 
 use super::*;
+use crate::AgentEntry;
 use crate::conversation::Conversation;
 use crate::model::AgentSubagentStatus;
-use crate::{AgentEntry, AgentToolStatus, timeline::Timeline};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -2203,15 +2203,11 @@ for line in sys.stdin:
         name: "Claude Code".into(),
         driver: crate::provider::Driver::Claude,
         command: script.to_string_lossy().into_owned(),
-        managed_cli: None,
         args: Vec::new(),
         additional_args_len: 0,
-        service: None,
         env: Vec::new(),
         login_hint: String::new(),
         source: crate::AgentSource::Builtin,
-        base: None,
-        icon: Default::default(),
     };
     let found = discover(spec, tmp.path().to_path_buf()).await.unwrap();
     assert_eq!(found.commands.len(), 1, "{:?}", found.commands);
@@ -2311,14 +2307,11 @@ for line in sys.stdin:
         name: "Claude Code".into(),
         driver: crate::provider::Driver::Claude,
         command: script.to_string_lossy().into_owned(),
-        managed_cli: None,
         args: Vec::new(),
         additional_args_len: 0,
-        service: None,
         env: Vec::new(),
         login_hint: String::new(),
         source: crate::AgentSource::Builtin,
-        base: None,
     };
     let found = discover(spec, tmp.path().to_path_buf()).await.unwrap();
     assert_eq!(found.commands.len(), 1, "{:?}", found.commands);
