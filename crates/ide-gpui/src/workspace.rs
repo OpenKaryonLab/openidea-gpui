@@ -4345,7 +4345,7 @@ impl Workspace {
                         if let Err(e) = this.backend.recent.touch(&root, None) {
                             tracing::warn!("recent projects: {e}");
                         }
-                        window.set_window_title(&format!("{} \u{2014} OpenIDEA GPUI", info.name));
+                        crate::wintabs::update_dock(&this.backend.recent, cx);
                         crate::filecolor::invalidate(&this.backend.window, cx);
                         this.project = Some(ProjectState {
                             root: root.clone(),

@@ -466,6 +466,10 @@ impl Backend {
         cx.global::<Shared>().core.clone()
     }
 
+    pub fn recent_projects(cx: &App) -> Arc<RecentProjects> {
+        cx.global::<Shared>().recent.clone()
+    }
+
     /// The global appearance settings, or `None` before [`Backend::init`].
     pub fn appearance(cx: &App) -> Option<ide_core::settings::AppearanceSettings> {
         let shared = cx.try_global::<Shared>()?;

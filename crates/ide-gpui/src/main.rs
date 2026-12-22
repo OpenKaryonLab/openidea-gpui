@@ -108,6 +108,8 @@ fn main() {
             tracing::warn!("cannot handle SIGTERM: {e}");
         }
         cx.set_menus(ide_gpui::menus::menus());
+        ide_gpui::wintabs::init(cx);
+        ide_gpui::wintabs::update_dock(&Backend::recent_projects(cx), cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 Workspace::shutdown_and_quit(cx);
