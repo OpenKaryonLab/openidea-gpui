@@ -5317,6 +5317,20 @@ impl EditorArea {
         }
     }
 
+    /// Selects the tab at `position` (0-based) of the focused group as its strip shows them, or its last one.
+    pub fn go_to_tab(&mut self, position: Option<usize>, cx: &mut Context<Self>) {
+        let g = self.cur();
+        let (files, diff) = (g.tabs.len(), usize::from(g.diff.is_some()));
+        let count = files + diff + g.extras.len();
+        let Some(at) = position.or(count.checked_sub(1)).filter(|at| *at < count) else { return };
+        if at < files {
+            return self.activate(at, cx);
+        }
+        let g = self.cur_mut();
+        (g.diff_front, g.extra_front) = (at < files + diff, (at - files).checked_sub(diff));
+        self.changed(cx);
+    }
+
     /// Gives the keyboard to group `id`.
     pub fn focus_group(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.at(id).is_none() {

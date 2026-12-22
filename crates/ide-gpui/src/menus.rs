@@ -1011,6 +1011,22 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
+                MenuItem::Submenu(Menu {
+                    name: "Select Tab".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Select Tab 1", crate::workspace::GoToTab1),
+                        MenuItem::action("Select Tab 2", crate::workspace::GoToTab2),
+                        MenuItem::action("Select Tab 3", crate::workspace::GoToTab3),
+                        MenuItem::action("Select Tab 4", crate::workspace::GoToTab4),
+                        MenuItem::action("Select Tab 5", crate::workspace::GoToTab5),
+                        MenuItem::action("Select Tab 6", crate::workspace::GoToTab6),
+                        MenuItem::action("Select Tab 7", crate::workspace::GoToTab7),
+                        MenuItem::action("Select Tab 8", crate::workspace::GoToTab8),
+                        MenuItem::action("Select Tab 9", crate::workspace::GoToTab9),
+                        MenuItem::action("Select Last Tab", crate::workspace::GoToLastTab),
+                    ],
+                }),
             ],
         ),
         menu(
