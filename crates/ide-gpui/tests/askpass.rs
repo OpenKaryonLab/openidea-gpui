@@ -11,13 +11,18 @@ use std::thread::JoinHandle;
 
 /// Asks `prompt` as the askpass helper does; the thread ends with the answer the app sent back.
 fn ask(env: &[(String, String)], prompt: &str) -> JoinHandle<Option<String>> {
+    ask_for(env, prompt, None)
+}
+
+/// [`ask`] for the git command `command`.
+fn ask_for(env: &[(String, String)], prompt: &str, command: Option<u64>) -> JoinHandle<Option<String>> {
     let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect(name);
     let port: u16 = var(ide_ssh::askpass::PORT_ENV).parse().unwrap();
     let token = var(ide_ssh::askpass::TOKEN_ENV);
     let prompt = prompt.to_owned();
     std::thread::spawn(move || {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        writeln!(stream, "{}", json!({ "token": token, "prompt": prompt })).unwrap();
+        writeln!(stream, "{}", json!({ "token": token, "prompt": prompt, "command_id": command })).unwrap();
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         serde_json::from_str::<Value>(&line).unwrap()["answer"].as_str().map(str::to_owned)
@@ -45,6 +50,7 @@ fn prompt_text(rig: &common::Rig) -> Option<String> {
 
 #[gpui_kit::test]
 fn credential_prompts_are_answered_in_the_window(cx: &mut gpui_kit::TestAppContext) {
+    ide_ssh::secrets::testing::use_memory_store();
     let mut rig = common::rig(cx);
     rig.cx.update(|window, _| window.activate_window());
     let env = rig.ws.read_with(&rig.cx, |w, _| w.backend().askpass_env());
@@ -75,4 +81,28 @@ fn credential_prompts_are_answered_in_the_window(cx: &mut gpui_kit::TestAppConte
     click(&mut rig.cx, "askpass-cancel");
     assert_eq!(second.join().unwrap(), None);
     assert!(!shown(&mut rig.cx, "askpass"));
+
+    // The passphrase of a key a git command needs: saved once the command succeeded, then not asked again.
+    let ssh = "Enter passphrase for key '/u/.ssh/id_ed25519': ";
+    let asked = ask_for(&env, ssh, Some(901));
+    rig.until("the passphrase prompt", |cx| shown(cx, "askpass-remember"));
+    rig.cx.simulate_input("open sesame");
+    click(&mut rig.cx, "askpass-ok");
+    assert_eq!(asked.join().unwrap().as_deref(), Some("open sesame"));
+    ide_ssh::git_creds::get().unwrap().command_finished(901, true, "");
+    assert_eq!(ask_for(&env, ssh, Some(902)).join().unwrap().as_deref(), Some("open sesame"));
+    assert!(!shown(&mut rig.cx, "askpass"));
+
+    // Settings lists it; Forget takes effect at once.
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|window, cx| ide_gpui::settings::open(backend, Some("vcs.git"), window, cx));
+    assert!(shown(&mut rig.cx, "git-password-forget-0"));
+    // The list is at the end of the page.
+    let at = rig.cx.debug_bounds("git-password-forget-0").expect("the saved passphrase").center();
+    let delta = gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.)));
+    let position = point(at.x, rig.cx.update(|window, _| window.viewport_size().height / 2.));
+    rig.cx.simulate_event(gpui_kit::ScrollWheelEvent { position, delta, ..Default::default() });
+    click(&mut rig.cx, "git-password-forget-0");
+    assert!(!shown(&mut rig.cx, "git-password-forget-0"));
+    assert!(ide_ssh::git_creds::get().unwrap().list().is_empty());
 }
