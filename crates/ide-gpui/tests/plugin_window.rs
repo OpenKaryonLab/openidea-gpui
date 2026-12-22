@@ -313,7 +313,11 @@ fn a_plugin_hears_what_happens_in_the_window(cx: &mut TestAppContext) {
     let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selections(&[(5..5, false)], cx)));
-    rig.settle(std::time::Duration::from_millis(900));
+    // By the clock: on a slow machine `settle` moves it by less than its span.
+    for _ in 0..10 {
+        rig.settle(std::time::Duration::from_millis(50));
+        rig.cx.executor().advance_clock(std::time::Duration::from_millis(100));
+    }
     rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("x", window, cx)));
     rig.settle(std::time::Duration::from_millis(300));
     rig.cx.update(|_, cx| view.update(cx, |v, cx| v.save(cx)));

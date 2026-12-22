@@ -333,8 +333,14 @@ fn the_unit_tests_window_lists_and_runs_tests(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.unit_tests());
     let p = panel.clone();
+    let (started, mut last) = (std::time::Instant::now(), Vec::new());
     rig.until("the listed tests", |cx| {
         cx.update(|window, _| window.refresh());
+        let now = p.read_with(cx, |p, _| p.row_names());
+        if now != last {
+            eprintln!("after {:?}: {now:?}", started.elapsed());
+            last = now;
+        }
         p.read_with(cx, |p, _| p.projects().len() == 2 && !p.discovering())
     });
     let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.row_names());

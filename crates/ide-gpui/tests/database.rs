@@ -143,7 +143,8 @@ fn console_on(rig: &mut common::Rig, panel: &Entity<DatabasePanel>) -> Entity<Co
     let file = rig.project().join("app.db");
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.add_sqlite(file, cx)));
     let p = panel.clone();
-    rig.until("the connection", |cx| p.read_with(cx, |p, _| !p.connected.is_empty()));
+    // Connected and listed by two answers, in either order.
+    rig.until("the connection", |cx| p.read_with(cx, |p, _| !p.connected.is_empty() && !p.sources.is_empty()));
     let id = panel.read_with(&rig.cx, |p, _| p.sources[0].id.clone());
     click(rig, "db-console", 1);
     rig.ws

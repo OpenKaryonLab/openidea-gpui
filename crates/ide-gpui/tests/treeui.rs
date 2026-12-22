@@ -1182,7 +1182,13 @@ fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mu
     rig.until("the setting", |_| {
         ide_host::ops::project::settings_get_global(&store.host).appearance.tree_sticky_scroll
     });
-    scroll(&mut rig, -40.);
+    // The tree reads the setting when it hears of the change, after the host has stored it.
+    rig.until("the folder over the list", |r| {
+        scroll(r, -40.);
+        r.cx.update(|window, _| window.refresh());
+        r.cx.run_until_parked();
+        r.cx.debug_bounds("tree-sticky-0").is_some()
+    });
     let pinned = rig.bounds("tree-sticky-0");
     rig.click("tree-sticky-0");
     assert_eq!(rig.selection(), ["big"]);
