@@ -2214,7 +2214,6 @@ impl Render for AgentPanel {
                                     .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
                             )
                         })
-                        .children(self.turns_button(cx))
                         .child(self.view_button(cx))
                         .child(
                             Button::new("agent-changes-toggle")
