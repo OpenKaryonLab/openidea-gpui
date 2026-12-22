@@ -3842,7 +3842,7 @@ mod maven_linkage_tests {
         let mut settings = ide_core::settings::Settings::default();
         settings.project_structure.excluded.push("scratch".into());
         let folders = super::java_import_exclusions(root, &settings, &ide_workspace::roots::detect(root), true);
-        assert_eq!(folders, ["scratch", "sub/wt"]);
+        assert_eq!(folders, [".worktrees", ".claude/worktrees", "scratch", "sub/wt"]);
         let uri = |path: &str| ide_lsp::path_to_uri_string(&root.join(path));
         settings.languages.java.gradle.linked_projects = Some(vec![]);
         assert_eq!(super::jdtls_maven_import(root, &settings).1.unwrap(), [uri("app/pom.xml")]);
