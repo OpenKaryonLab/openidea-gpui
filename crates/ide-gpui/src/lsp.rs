@@ -350,6 +350,14 @@ impl Provider {
         self.view.clone()
     }
 
+    pub fn doc(&self) -> DocId {
+        self.doc
+    }
+
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
     /// Whether the document is C, C++ or Objective-C.
     pub fn is_c_family(&self, cx: &App) -> bool {
         self.view.upgrade().is_some_and(|v| is_c_family(&v.read(cx).path))

@@ -139,7 +139,9 @@ def handle(req):
             "workspace": {"fileOperations": {"willRename": {"filters": [
                 {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
             ]}}},
-            "executeCommandProvider": {"commands": ["fake.apply"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
+            # gopls' protocol for commands that ask before they run; the host uses it for a server named gopls.
+            "experimental": {"interactiveResolveProvider": {"kinds": ["command"]}},
+            "executeCommandProvider": {"commands": ["fake.apply", "fake.form"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
         }})
     elif method == "workspace/willRenameFiles":
         if not log or not os.path.isfile(log.name + ".ready"):
@@ -242,7 +244,10 @@ def handle(req):
         reply(req, [{"title": "Prefix with underscore", "kind": "quickfix", "isPreferred": True,
                      "edit": {"changes": {uri: [{"range": at, "newText": "_"}]}}},
                     {"title": "Generate getters", "kind": "source.generate.accessors",
-                     "edit": {"changes": {uri: [{"range": at, "newText": "get()\n"}]}}}])
+                     "edit": {"changes": {uri: [{"range": at, "newText": "get()\n"}]}}}]
+              + ([{"title": "Ask first", "kind": "refactor.rewrite",
+                   "command": {"title": "Ask first", "command": "fake.form", "arguments": [uri]}}]
+                 if lines_of(uri)[0].startswith("ask ") else []))
     elif method == "textDocument/codeLens":
         reply(req, lenses(params["textDocument"]["uri"]))
     elif method == "codeLens/resolve":
@@ -332,6 +337,25 @@ def handle(req):
         reply(req, [{"name": name, "kind": 5, "uri": uri, "data": uri,
                      "range": {"start": {"line": n, "character": 0}, "end": {"line": n, "character": 1}},
                      "selectionRange": {"start": {"line": n, "character": 6}, "end": {"line": n, "character": 7}}}])
+    elif method == "command/resolve":
+        given = {a["id"]: a["value"] for a in params.get("formAnswers") or []}
+        fields = [
+            {"id": "style", "description": "Naming", "required": True,
+             "type": {"kind": "enum", "entries": [{"value": "snake", "description": "snake_case"}, {"value": "camel", "description": "camelCase"}]}},
+            {"id": "interface", "description": "Interface", "required": True, "type": {"kind": "lazyEnum", "source": "workspaceSymbol", "config": {"kinds": [11]}}},
+            {"id": "to", "description": "Destination", "required": True, "type": {"kind": "file", "existence": 3, "type": 1, "filters": ["fk"]}},
+            {"id": "name", "description": "New name", "required": True, "type": {"kind": "string"}, "default": "old"},
+        ]
+        if given.get("name") == "taken":
+            fields[3]["error"] = "the name is taken"
+        done = len(given) == len(fields) and given["name"] != "taken"
+        reply(req, {"command": params["command"], "arguments": params.get("arguments"),
+                    "formFields": [] if done else fields, "formAnswers": params.get("formAnswers")})
+    elif method == "interactive/listEnum":
+        names = ["io.Reader", "io.Writer"]
+        reply(req, [{"value": n, "description": "interface " + n} for n in names if params["query"].lower() in n.lower()])
+    elif method == "workspace/executeCommand" and params.get("command") == "fake.form":
+        reply(req, None)
     elif method == "workspace/executeCommand" and params.get("command") == "fake.apply":
         uri, pos = asked["at"]
         at = {"line": pos["line"], "character": pos["character"]}

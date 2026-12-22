@@ -482,8 +482,20 @@ impl CodeActionProvider for Fixes {
         let naming = [Only::Variable, Only::Constant, Only::Method].into_iter().any(|o| o.keeps(&wanted));
         let view = self.provider.view();
         let suppressed = crate::golint::suppressing(&wanted);
+        let handle = window.window_handle();
         // The kit calls this inside `state.update`, so the state is read only once the task runs.
         cx.spawn(async move |cx| {
+            match crate::cmdform::run(&provider, &slot, &state, &wanted, handle, cx).await {
+                Ok(None) => {}
+                Ok(Some(_)) => return Ok(()),
+                Err(e) => {
+                    let cancelled = e.downcast_ref::<ide_core::IdeError>().is_some_and(|e| e.kind == ide_core::error::ErrorKind::Cancelled);
+                    if !cancelled {
+                        view.update(cx, |v, cx| v.say(crate::prompt::Level::Error, e.to_string(), cx)).ok();
+                    }
+                    return Ok(());
+                }
+            }
             let (ask, before) = cx.update(|cx| {
                 let text = state.read(cx).text();
                 let (len, before) = (text.len(), naming.then(|| text.to_string()));
