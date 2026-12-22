@@ -860,6 +860,16 @@ fn path_segment(id: &str) -> String {
     out
 }
 
+/// Docker sends `null` for an empty list or map, such as `"Labels": null` on a volume
+/// created without labels; read it as empty rather than failing the whole listing.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct ApiContainer {
@@ -871,8 +881,11 @@ struct ApiContainer {
     created: i64,
     state: String,
     status: String,
+    #[serde(deserialize_with = "null_default")]
     ports: Vec<ApiPort>,
+    #[serde(deserialize_with = "null_default")]
     labels: BTreeMap<String, String>,
+    #[serde(deserialize_with = "null_default")]
     mounts: Vec<ApiMount>,
     network_settings: ApiNetworkSettings,
 }
@@ -956,6 +969,7 @@ fn mount_text(m: &ApiMount) -> Option<String> {
 struct ApiImage {
     #[serde(rename = "Id")]
     id: String,
+    #[serde(deserialize_with = "null_default")]
     repo_tags: Vec<String>,
     created: i64,
     size: i64,
@@ -994,6 +1008,7 @@ fn map_images(body: &str) -> Vec<DockerImage> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct ApiVolumes {
+    #[serde(deserialize_with = "null_default")]
     volumes: Vec<ApiVolume>,
 }
 
@@ -1004,6 +1019,7 @@ struct ApiVolume {
     driver: String,
     mountpoint: String,
     scope: String,
+    #[serde(deserialize_with = "null_default")]
     labels: BTreeMap<String, String>,
 }
 
@@ -1038,6 +1054,7 @@ struct ApiNetwork {
     #[serde(rename = "EnableIPv6")]
     ipv6: bool,
     internal: bool,
+    #[serde(deserialize_with = "null_default")]
     labels: BTreeMap<String, String>,
 }
 
@@ -1408,6 +1425,25 @@ mod tests {
         assert!(!networks[0].ipv6);
         let webnet = &networks[1];
         assert!(webnet.ipv6 && webnet.internal);
+    }
+
+    #[test]
+    fn null_lists_and_labels_read_as_empty() {
+        let volumes = map_volumes(
+            r#"{"Volumes":[{"Name":"plain","Driver":"local","Labels":null,"Options":null,"Scope":"local"},
+                           {"Name":"app_data","Driver":"local","Labels":{"com.docker.compose.project":"app"}}]}"#,
+        );
+        assert_eq!(volumes.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["app_data", "plain"]);
+        assert!(volumes[1].labels.is_empty());
+        assert!(map_volumes(r#"{"Volumes":null}"#).is_empty());
+        let networks = map_networks(r#"[{"Name":"bridge","Id":"n1","Driver":"bridge","Labels":null}]"#);
+        assert_eq!(networks.len(), 1);
+        let containers = map_containers(
+            r#"[{"Id":"c1","Names":["/web"],"State":"exited","Labels":null,"Ports":null,"Mounts":null}]"#,
+        );
+        assert_eq!(containers.len(), 1);
+        let images = map_images(r#"[{"Id":"sha256:abc","RepoTags":null,"Size":1,"Created":0}]"#);
+        assert_eq!(images.len(), 1);
     }
 
     #[test]
