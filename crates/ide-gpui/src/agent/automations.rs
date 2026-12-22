@@ -769,7 +769,7 @@ impl AgentPanel {
     fn automation_load_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(provider) = self.automation_form().and_then(|f| f.provider.clone()) else { return };
         let call = self.backend.call_trusted(cx, move |host, w| async move {
-            ops::agent::agent_refresh_models(&host, &w, provider, false, None)
+            ops::agent::agent_refresh_models(&host, &w, provider, false, None).await
         });
         cx.spawn(async move |this, cx| {
             let Ok(catalog) = call.await else { return };

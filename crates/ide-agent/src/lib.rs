@@ -1515,10 +1515,18 @@ impl AgentManager {
         // Commands the agent implements itself and never lists (its CLI builtins):
         // merged without duplicating what `availableCommands` or the disk offer.
         let mut offered = offered;
-        if task.is_none()
-            && let Some(spec) = self.shared.paths.provider_specs().into_iter().find(|spec| spec.id == provider)
-        {
-            let (_, flight) = self.shared.paths.catalogs.request(&self.shared, spec, false, None);
+        if task.is_none() {
+            let shared = self.shared.clone();
+            let provider_id = provider.clone();
+            let flight = blocking(move || {
+                Ok(shared
+                    .paths
+                    .provider_specs()
+                    .into_iter()
+                    .find(|spec| spec.id == provider_id)
+                    .and_then(|spec| shared.paths.catalogs.request(&shared, spec, false, None).1))
+            })
+            .await?;
             if let Some(mut ready) = flight {
                 while !*ready.borrow_and_update() {
                     if ready.changed().await.is_err() {

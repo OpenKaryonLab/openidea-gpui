@@ -277,7 +277,7 @@ impl AgentPanel {
         }
         self.catalog_for = Some(provider.clone());
         let call = self.backend.call_trusted(cx, move |host, w| async move {
-            ops::agent::agent_refresh_models(&host, &w, provider, false, None)
+            ops::agent::agent_refresh_models(&host, &w, provider, false, None).await
         });
         self.after(call, |this, catalog: AgentModelCatalog, cx| this.set_catalog(catalog, cx), cx);
     }
