@@ -84,6 +84,11 @@ fn open_in_find_window_and_usages_make_tabs_and_excluded_rows_stay(cx: &mut Test
     let file = rig.project().join("a.txt");
     rig.until("the replacement", move |_| std::fs::read_to_string(&file).unwrap() == "one pin\ntwo needle\n");
     assert_eq!(std::fs::read_to_string(rig.project().join("sub/b.txt")).unwrap(), "needle\n");
+    // The list is searched again after the replace; usages asked for before it has a result take its place.
+    let p = main.clone();
+    rig.until("the list after the replace", move |cx| {
+        p.read_with(cx, |p, _| p.excluded_count() == 0 && p.groups().len() == 2 && !p.is_running())
+    });
 
     let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
     let places =
@@ -91,6 +96,40 @@ fn open_in_find_window_and_usages_make_tabs_and_excluded_rows_stay(cx: &mut Test
     rig.cx.update(|_, cx| intel.update(cx, |i, cx| i.references("Usages of x".into(), places, cx)));
     rig.until("a second tab", |cx| main.read_with(cx, |p, _| p.tab_labels().len() == 2));
     assert_eq!(main.read_with(&rig.cx, |p, _| p.tab_labels()[0].clone()), "Find");
+}
+
+/// The end of a replace searches again; it must not do so in the usages the user opened while it ran.
+#[gpui_kit::test]
+fn usages_opened_while_a_replace_runs_stay(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one needle\n"), ("b.txt", b"x\n")]);
+    rig.trust();
+    let main = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
+    let (query, replace) = main.read_with(&rig.cx, |p, _| (p.query_input().clone(), p.replace_input().clone()));
+    rig.cx.update(|window, cx| {
+        query.update(cx, |i, cx| i.set_value("needle", window, cx));
+        replace.update(cx, |i, cx| i.set_value("pin", window, cx));
+        main.update(cx, |p, cx| p.start(window, cx));
+    });
+    let p = main.clone();
+    rig.until("the search", move |cx| p.read_with(cx, |p, _| p.groups().len() == 1 && !p.is_running()));
+
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let places =
+        vec![(rig.project().join("b.txt"), ide_core::Range::new(ide_core::Pos::new(0, 0), ide_core::Pos::new(0, 1)))];
+    rig.cx.update(|window, cx| main.update(cx, |p, cx| p.replace_all(window, cx)));
+    rig.cx.update(|window, cx| {
+        overlay.update(cx, |o, cx| o.choose("Replace", window, cx));
+        intel.update(cx, |i, cx| i.references("Usages of x".into(), places, cx));
+    });
+    let o = overlay.clone();
+    rig.until("the end of the replace", move |cx| {
+        o.read_with(cx, |o, _| o.notice().is_some_and(|(_, text)| text.starts_with("Replaced 1")))
+    });
+    let p = main.clone();
+    rig.until("the usages", move |cx| p.read_with(cx, |p, _| p.groups().len() == 1 && !p.is_running()));
+    assert_eq!(main.read_with(&rig.cx, |p, _| p.title().map(str::to_owned)).as_deref(), Some("Usages of x"));
+    assert_eq!(main.read_with(&rig.cx, |p, _| p.tab_count()), 2);
 }
 
 #[gpui_kit::test]

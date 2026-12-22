@@ -629,8 +629,7 @@ impl SearchPanel {
 
     /// The list was not made by what the fields hold now, or is still being made.
     fn stale(&self, cx: &App) -> bool {
-        let same = |a: &SearchQuery, b: &SearchQuery| serde_json::to_value(a).ok() == serde_json::to_value(b).ok();
-        self.running || self.dirty || self.listed.as_ref().is_none_or(|q| !same(q, &self.query_for(cx)))
+        self.running || self.dirty || !same(self.listed.as_ref(), &self.query_for(cx))
     }
 
     pub fn cancel(&mut self) {
@@ -985,6 +984,7 @@ impl SearchPanel {
             .collect();
         let all = self.limit_hit && self.excluded.is_empty();
         let preserve_case = self.preserve_case;
+        let replaced = query.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             let sink = Channel::new(move |event| {
@@ -1018,7 +1018,14 @@ impl SearchPanel {
                     (Ok(()), None) => "Replace finished".into(),
                 };
                 this.overlay.update(cx, |o, cx| o.notify(Level::Info, text, cx));
-                this.start(window, cx);
+                let live = this.listed.as_ref();
+                if same(live, &replaced) || same(live, &this.query_for(cx)) {
+                    this.start(window, cx);
+                }
+                // A list opened meanwhile (usages, another tab) stays. The replaced one then waits in a tab of its own
+                // and no longer matches the files: it asks for a new search before another replace.
+                let old = this.tabs.iter_mut().filter(|t| same(t.results.listed.as_ref(), &replaced));
+                old.for_each(|t| t.results.listed = None);
             })
             .ok();
         })
@@ -1035,6 +1042,11 @@ impl SearchPanel {
             },
         ))
     }
+}
+
+/// Whether the list `listed` was made by `query`.
+fn same(listed: Option<&SearchQuery>, query: &SearchQuery) -> bool {
+    listed.is_some_and(|q| serde_json::to_value(q).ok() == serde_json::to_value(query).ok())
 }
 
 /// The text of each reference's line, grouped by file.
