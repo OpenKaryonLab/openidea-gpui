@@ -8,6 +8,10 @@ use tree_sitter::Language;
 /// Parts of the node kinds that call a function.
 const CALLS: &[&str] = &["call", "expression", "application", "apply", "selector"];
 
+/// Captures that tell an editor something else than a colour. The first name on a node wins, so one of
+/// these before `@comment` would leave the comment plain.
+const NO_COLOUR: &[&str] = &["spell", "nospell"];
+
 /// A bundled grammar and the query that colours it in the editor.
 pub struct EditorGrammar {
     /// Grammar name, as `tree-sitter = "<name>"` in `languages/*.toml` names it.
@@ -204,6 +208,7 @@ fn rewrite(pattern: Vec<Token<'_>>) -> Option<String> {
                 out.push_str(&format!("\"{}\"", regex.replace('\\', "\\\\")));
             }
             Token::Str(text) => out.push_str(text),
+            Token::Capture(name) if NO_COLOUR.contains(&name) => {}
             Token::Capture(name) => {
                 let to = renamed.iter().find(|(own, _)| *own == name).map_or(name, |(_, to)| *to);
                 out.push('@');
@@ -230,6 +235,11 @@ fn rewrite(pattern: Vec<Token<'_>>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_that_name_no_colour_are_dropped() {
+        assert_eq!(editor_query("(line_comment) @spell @comment", true).trim(), "(line_comment)  @comment");
+    }
 
     #[test]
     fn patterns_are_reversed_renamed_and_freed_of_foreign_predicates() {

@@ -9,6 +9,7 @@ mod chooser;
 pub(crate) mod devices;
 mod flutter;
 mod imports;
+mod target;
 pub(crate) mod xcode;
 mod xcode_debug;
 pub(crate) mod xcresult;
@@ -316,8 +317,12 @@ pub struct Run {
     find: Option<(Entity<FindBar>, Subscription)>,
     find_open: bool,
     more_at: Option<Point<Pixels>>,
+    /// Where the console's context menu is open.
+    console_at: Option<Point<Pixels>>,
     /// Bumped by each `schedule_reload`; only the last one of a burst reloads.
     reload_serial: u64,
+    /// The last reload asked of the host; an older answer is dropped.
+    reload_request: u64,
     cmake_serial: u64,
     /// When a CMake configure last ended: the files it wrote do not configure again.
     configure_ended: Option<std::time::Instant>,
@@ -465,7 +470,9 @@ impl Run {
             find: None,
             find_open: false,
             more_at: None,
+            console_at: None,
             reload_serial: 0,
+            reload_request: 0,
             cmake_serial: 0,
             configure_ended: None,
             configured: Default::default(),
@@ -1019,6 +1026,8 @@ impl Run {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.reload_request += 1;
+        let request = self.reload_request;
         if !self.trusted(cx) {
             self.configs.clear();
             self.kotlin.clear();
@@ -1048,7 +1057,7 @@ impl Run {
             let result = task.await;
             let android = android.await;
             this.update(cx, |this, cx| {
-                if this.key != asked {
+                if this.key != asked || this.reload_request != request {
                     return;
                 }
                 match result {
@@ -1341,13 +1350,22 @@ impl Run {
             Some(slot) => *slot = config.clone(),
             None => user.push(config.clone()),
         }
-        self.selected = Some(config.id);
+        let id = config.id;
+        self.selected = Some(id.clone());
+        let asked = self.key.clone();
         let task = self
             .backend
             .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
         cx.spawn(async move |this, cx| {
             task.await?;
-            this.update(cx, |this, cx| this.reload(cx)).ok();
+            this.update(cx, |this, cx| {
+                // A reload asked before the save answers without this configuration and selects another one.
+                if this.key == asked {
+                    this.selected = Some(id);
+                }
+                this.reload(cx)
+            })
+            .ok();
             Ok(())
         })
     }
@@ -3005,6 +3023,55 @@ impl Run {
             )
     }
 
+    /// The context menu of the console shown.
+    fn console_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const COPY: usize = 0;
+        const SELECT_ALL: usize = 1;
+        const COMPARE: usize = 2;
+        const CLEAR: usize = 3;
+        use crate::ctxpop::Row;
+        let at = self.console_at?;
+        let view = self.tabs.get(self.active)?.view.clone();
+        let selection = view.read(cx).selection();
+        let rows = [
+            Row::item(COPY, "Copy").when(selection.is_some()),
+            Row::item(SELECT_ALL, "Select All"),
+            Row::Sep,
+            Row::item(COMPARE, "Compare with Clipboard").when(crate::compare::clipboard_has_text(cx)),
+            Row::Sep,
+            Row::item(CLEAR, "Clear All"),
+        ];
+        let (run, close) = (cx.entity(), cx.entity());
+        let pick = move |id: usize| -> crate::ctxpop::Pick {
+            let (run, view, selection) = (run.clone(), view.clone(), selection.clone());
+            Box::new(move |_, window, cx| {
+                let workspace = run.update(cx, |r, cx| {
+                    r.console_at = None;
+                    cx.notify();
+                    r.workspace.clone()
+                });
+                window.focus(&view.focus_handle(cx), cx);
+                match id {
+                    COPY => view.update(cx, |v, cx| v.copy(cx)),
+                    SELECT_ALL => view.update(cx, |v, cx| v.select_all(cx)),
+                    COMPARE => {
+                        let selected = selection.is_some();
+                        let output = selection.clone().unwrap_or_else(|| view.read(cx).text().trim_end().to_owned());
+                        workspace.update(cx, |w, cx| w.compare_output(output, selected, window, cx)).ok();
+                    }
+                    _ => run.update(cx, |r, cx| r.clear(r.active, cx)),
+                }
+            })
+        };
+        let close = move |_: &mut Window, cx: &mut App| {
+            close.update(cx, |r, cx| {
+                r.console_at = None;
+                cx.notify()
+            })
+        };
+        Some(crate::ctxpop::menu("run-console-menu", at, &rows, pick, close, cx).into_any_element())
+    }
+
     fn find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<FindBar>> {
         let view = self.tabs.get(self.active)?.view.clone();
         if !self.find.as_ref().is_some_and(|(bar, _)| bar.read(cx).view_id() == view.entity_id()) {
@@ -3027,6 +3094,7 @@ impl Render for Run {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
         let wrap = self.soft_wrap;
+        let console_menu = self.console_menu(cx);
         self.window.set(Some(window.window_handle()));
         if let Some(tab) = self.tabs.get(self.active) {
             tab.view.update(cx, |v, cx| v.set_soft_wrap(wrap, cx));
@@ -3319,12 +3387,25 @@ impl Render for Run {
                             .child(div().flex_1().min_h_0().p_1().map(|d| match active {
                                 Some(tab) if showing_reports => d.child(tab.sanitizers.1.clone()),
                                 Some(_) if output_el.is_some() => d.child(output_el.unwrap()),
-                                Some(tab) => d.child(tab.view.clone()),
+                                Some(tab) => {
+                                    let view = tab.view.clone();
+                                    d.debug_selector(|| "run-console".into()).child(view.clone()).on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                            // A program that tracks the mouse gets the click, unless Shift is held.
+                                            if e.modifiers.shift || !view.read(cx).takes_mouse() {
+                                                this.console_at = Some(e.position);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                }
                                 None => d.text_color(theme.muted_foreground).child(empty),
                             })),
                     ),
             )
             .children(more_menu)
+            .children(console_menu)
     }
 }
 
@@ -4370,6 +4451,7 @@ pub struct ConfigForm {
     pub env_editor: Option<Entity<EnvEditor>>,
     backend: Backend,
     pub stop_command: Entity<InputState>,
+    pub on: target::RunOn,
     pub launch_target: Entity<InputState>,
     typed: bool,
     launch_kind: &'static str,
@@ -4445,6 +4527,7 @@ impl ConfigForm {
             cx,
         );
         let launch_target = text(String::new(), "Target of the new step", window, cx);
+        let on = target::RunOn::new(b, &backend, window, cx);
         name.update(cx, |s, cx| s.focus(window, cx));
         let kind = b.map_or_else(|| "shell".to_owned(), |c| c.kind.clone());
         let ty = runtypes::type_for(&kind);
@@ -4493,6 +4576,7 @@ impl ConfigForm {
             output_file,
             adapter,
             stop_command,
+            on,
             launch_target,
         };
         form.load_params(typed, window, cx);
@@ -4653,6 +4737,7 @@ impl ConfigForm {
         set(&self.stdin_file, x.stdin_file.clone().unwrap_or_default(), window, cx);
         set(&self.output_file, x.output_file.clone().unwrap_or_default(), window, cx);
         set(&self.stop_command, x.stop_command.clone().unwrap_or_default(), window, cx);
+        self.on.load(t, window, cx);
         self.before_launch = x.before_launch.clone();
         self.allow_parallel = t.allow_parallel;
         self.emulate_terminal = x.emulate_terminal;
@@ -4993,6 +5078,7 @@ impl ConfigForm {
         x.watch = self.watch;
         x.local = self.local;
         x.stop_command = optional(&self.stop_command);
+        self.on.write(&mut config, cx);
         config.is_test = self.is_test;
         config.debug_adapter = self.adapter.read(cx).selected_value().cloned().filter(|a| !a.is_empty());
         match runtypes::type_for(&config.kind).filter(|_| self.typed) {
@@ -5191,6 +5277,7 @@ impl Render for ConfigForm {
                 div().flex().flex_col().gap_1().child(body).children(error(key))
             })
             .collect::<Vec<_>>();
+        let target_rows = self.target_rows(cx);
         let cwd_row = browse_row("Working dir", &self.cwd, Browse::Cwd, cx);
         let env_files_row = browse_row("Env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
@@ -5258,6 +5345,7 @@ impl Render for ConfigForm {
                     .children(kinds),
             )
             .when(!self.template, |d| d.child(row("Name", &self.name)).children(error("name")))
+            .children(target_rows)
             .when(!compound && self.typed, |d| {
                 d.children(typed_rows).child(
                     div()

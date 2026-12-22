@@ -6937,7 +6937,7 @@ impl Task {
         })
         .await
         .map_err(|e| SessionOpenError::no_fallback(e.to_string()))?
-        .map_err(|e| SessionOpenError::no_fallback(e))?;
+        .map_err(SessionOpenError::no_fallback)?;
         if self.shared.shut_down_since(epoch) {
             return Err(SessionOpenError::no_fallback("The agent manager shut down."));
         }

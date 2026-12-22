@@ -1900,7 +1900,7 @@ mod tests {
             Some(run(t, &o))
         };
         assert_eq!(at("/p/tsconfig.json", false).unwrap(), "{\n//  \"a\": 1\n}");
-        assert_eq!(at("/p/A.JSON", true).unwrap(), "{\n  /*\"a\": 1*/\n}");
+        assert_eq!(at("/p/A.JSON", true).unwrap(), "{\n  /* \"a\": 1 */\n}");
         assert_eq!(at("/p/log.jsonl", false), None);
     }
 
