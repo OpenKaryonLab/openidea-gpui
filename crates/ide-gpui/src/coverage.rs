@@ -67,6 +67,9 @@ pub fn supports(config: &RunConfig) -> bool {
                 || a == "--tests"
         })
     };
+    if ide_coverage::is_php_test(config) {
+        return true;
+    }
     match program_name(&config.command).as_str() {
         "cargo" => {
             args.iter().find(|a| !a.starts_with('+')).is_some_and(|s| matches!(s.as_str(), "test" | "run" | "nextest"))
@@ -1112,6 +1115,10 @@ mod tests {
     #[test]
     fn coverage_runs_tests_of_known_runners() {
         assert!(supports(&config("/p/gradlew", &["test"])));
+        let php = |kind: &str, command: &str, args: &[&str]| RunConfig { kind: kind.into(), ..config(command, args) };
+        assert!(supports(&php("phpunit", "/p/vendor/bin/phpunit", &["tests"])));
+        assert!(supports(&php("phpunit", "php", &["/p/vendor/bin/pest"])));
+        assert!(!supports(&php("php", "php", &["index.php"])));
         assert!(supports(&config("gradle", &[":app:test", "--tests", "x"])));
         assert!(!supports(&config("gradle", &["build"])));
         assert!(supports(&config("cargo", &["+nightly", "test"])));

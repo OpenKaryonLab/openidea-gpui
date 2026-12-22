@@ -9,6 +9,7 @@
 //! | Rust (`cargo test` / `run` / `nextest`) | `cargo llvm-cov` | lcov |
 //! | JS / TS (vitest, jest scripts) | the runner's `--coverage` | lcov |
 //! | Node.js scripts | `c8` | lcov |
+//! | PHP (PHPUnit, Pest) | Xdebug or PCOV | Cobertura XML |
 //! | Python (pytest, scripts) | coverage.py (`coverage run`, then `coverage lcov`) | lcov |
 //! | Ruby (rspec, minitest, rake, scripts) | SimpleCov (`coverage/.resultset.json`) | SimpleCov resultset |
 //! | Go (`go test`) | `-coverprofile` | Go cover profile |
@@ -33,7 +34,7 @@ mod xccov;
 pub use coveragepy::is_data_file;
 pub use goprofile::{PackageCoverage, packages as go_packages};
 pub use import::{import, import_data};
-pub use plan::prepare;
+pub use plan::{is_php_test, prepare};
 pub use pytest::{CoveringTest, TestLines};
 
 use ide_core::{IdeError, IdeResult, IpcPath};
@@ -102,6 +103,9 @@ pub enum CoverageReportSpec {
     SimpleCov { path: IpcPath, base: IpcPath },
     /// Every JaCoCo XML report (Maven `target/site/jacoco`, Gradle `build/reports/jacoco`) under `dir`.
     Jacoco { dir: IpcPath },
+    /// The Cobertura reports (`*.cobertura.xml`) a run left in its own directory `dir`. `hint` explains why there
+    /// might be none.
+    Cobertura { runner: String, dir: IpcPath, base: IpcPath, hint: String },
     /// The tool's raw data is exported to lcov by `argv` first (coverage.py: `… -m coverage lcov -o <lcov>`).
     Exported { runner: String, argv: Vec<String>, cwd: IpcPath, env: BTreeMap<String, String>, lcov: IpcPath },
     /// An Xcode result bundle, read with `xcrun xccov`; only files under `root` are kept.
@@ -236,6 +240,21 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
                     .map_err(|e| IdeError::invalid(format!("{}: {e}", report.display())))?;
             }
             Ok(acc.finish("JaCoCo"))
+        }
+        CoverageReportSpec::Cobertura { runner, dir, base, hint } => {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+            let mut reports: Vec<_> = entries.filter(|p| p.to_string_lossy().ends_with(".cobertura.xml")).collect();
+            if reports.is_empty() {
+                return Err(IdeError::not_found(format!("the run produced no coverage report. {hint}")));
+            }
+            reports.sort();
+            let mut acc = Accumulator::default();
+            for report in reports {
+                let xml = std::fs::read_to_string(&report)?;
+                cobertura::parse_into(&xml, base, &mut acc)
+                    .map_err(|e| IdeError::invalid(format!("{}: {e}", report.display())))?;
+            }
+            Ok(acc.finish(runner))
         }
         CoverageReportSpec::Exported { runner, argv, cwd, env, lcov } => {
             let (program, args) =
