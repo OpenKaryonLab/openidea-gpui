@@ -673,7 +673,8 @@ impl Host {
                                     &effective,
                                     &members,
                                 ),
-                                [exclude_globs(&root, &effective, &fresh, &members), internal_excludes.clone()].concat(),
+                                [exclude_globs(&root, &effective, &fresh, &members), internal_excludes.clone()]
+                                    .concat(),
                             );
                             *detected_roots.write() = fresh;
                             sink.emit(IdeEvent::ProjectRootsChanged { root: root.clone().into() });
@@ -2211,8 +2212,12 @@ impl Project {
 
     /// `files.exclude`, the ignored names and the effective excluded roots (user-marked and detected).
     pub fn exclude_globs(&self) -> Vec<String> {
-        let mut globs =
-            exclude_globs(&self.root, &self.settings.effective(), &self.detected_roots.read(), &self.member_excludes.read());
+        let mut globs = exclude_globs(
+            &self.root,
+            &self.settings.effective(),
+            &self.detected_roots.read(),
+            &self.member_excludes.read(),
+        );
         globs.extend(internal_exclude_globs(&self.root, &self.internal_dirs));
         globs
     }
