@@ -7,7 +7,7 @@ use gpui_kit::{
     point, px,
 };
 use ide_gpui::backend::{Backend, Dirs};
-use ide_gpui::tree::Tree;
+use ide_gpui::tree::{Tree, cmd};
 use ide_gpui::workspace::Workspace;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1117,8 +1117,8 @@ fn pick_mark(rig: &mut Rig, row: &str, id: usize) -> bool {
 
 #[gpui_kit::test]
 fn mark_as_excluded_leaves_files_and_folders_out_and_cancel_exclusion_brings_them_back(cx: &mut TestAppContext) {
-    const EXCLUDED: usize = 68;
-    const UNMARK: usize = 69;
+    const EXCLUDED: usize = cmd::MARK + 4;
+    const UNMARK: usize = cmd::UNMARK;
     let mut rig = rig(cx);
     let globs = |r: &mut Rig| {
         let project = r.ws.read_with(&r.cx, |w, _| w.backend().host.project(&w.backend().window)).unwrap();
@@ -1176,7 +1176,7 @@ fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mu
     assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "off by default");
     scroll_top(&mut rig);
 
-    run_command(&mut rig, 70);
+    run_command(&mut rig, cmd::STICKY);
     let store = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     rig.until("the setting", |_| {
         ide_host::ops::project::settings_get_global(&store.host).appearance.tree_sticky_scroll
