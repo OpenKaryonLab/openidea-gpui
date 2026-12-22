@@ -272,7 +272,8 @@ pub fn argfile_text(args: &[String]) -> String {
 /// Classpath entries as absolute paths: relative ones against `cwd`, `*` and `dir/*` expanded to jars.
 pub fn classpath_entries(classpath: &str, cwd: &Path, windows: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for e in classpath.split(if windows { ';' } else { ':' }).filter(|e| !e.is_empty()) {
+    // Java treats an empty classpath entry as the working directory, including at either end.
+    for e in classpath.split(if windows { ';' } else { ':' }) {
         let wildcard = match e {
             "*" => Some(""),
             _ => e.strip_suffix("/*").or_else(|| e.strip_suffix("\\*")),
@@ -550,6 +551,19 @@ mod tests {
         assert_eq!(s.args, ["-Xmx1g".to_owned(), format!("@{}", s.file.display()), "a.Main".into(), "x".into()]);
         let text = std::fs::read_to_string(&s.file).unwrap();
         assert_eq!(text, format!("\"--module-path\"\n\"/r/mods\"\n\"-cp\"\n\"{cp}\"\n"));
+    }
+
+    #[test]
+    fn empty_classpath_entries_keep_the_working_directory_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        for (cp, windows) in [(":lib::out:", false), (";lib;;out;", true)] {
+            assert_eq!(
+                classpath_entries(cp, cwd, windows),
+                [cwd.to_owned(), cwd.join("lib"), cwd.to_owned(), cwd.join("out"), cwd.to_owned()]
+            );
+        }
+        assert_eq!(classpath_entries("", cwd, false), [cwd]);
     }
 
     #[test]
