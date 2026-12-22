@@ -1,4 +1,5 @@
 {
+  "Output truncated: this cell printed more than the notebook keeps. The kernel keeps running and its variables are intact.": "Вывод обрезан: ячейка вывела больше, чем хранит блокнот. Ядро продолжает работать, его переменные сохранены.",
   "\"{name}\" is running": "«{name}» уже выполняется",
   "$NAME$ is a variable the expansion asks for; $END$ is where the caret ends; $SELECTION$ is the surrounded text.": "$NAME$ — переменная, значение которой запрашивается при раскрытии; $END$ — конечное положение курсора; $SELECTION$ — окружаемый текст.",
   "'{name}' has {count} usage(s) outside its declaration.": "У «{name}» есть использования вне объявления: {count}.",

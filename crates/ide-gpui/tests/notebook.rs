@@ -865,3 +865,49 @@ fn restart_sends_the_text_and_a_refused_restart_does_not_stop_later_edits(cx: &m
         advance(&mut rig, "the later edit", |cx| held(&view, cx) == "x = 6");
     }
 }
+
+#[gpui_kit::test]
+fn a_notebook_another_program_changed_is_reloaded_unless_it_has_unsaved_edits(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    rig.trust();
+    let (path, view) = open_notebook(&mut rig, "sums.ipynb");
+    let text = |view: &Entity<NotebookView>, cx: &gpui_kit::VisualTestContext| {
+        view.read_with(cx, |v, cx| v.editor("sum").unwrap().read(cx).value().to_string())
+    };
+    std::fs::write(&path, NOTEBOOK.replace("x = 41", "x = 77")).unwrap();
+    let v = view.clone();
+    rig.until("the new source", |cx| text(&v, cx).starts_with("x = 77"));
+    assert!(!view.read_with(&rig.cx, |v, cx| v.is_dirty(cx)));
+
+    // With unsaved edits the file is left alone.
+    set_text(&view, "sum", "mine = 1", &mut rig);
+    assert!(view.read_with(&rig.cx, |v, cx| v.is_dirty(cx)));
+    std::fs::write(&path, NOTEBOOK.replace("# Sums", "# Theirs")).unwrap();
+    rig.settle(Duration::from_millis(1500));
+    assert_eq!(text(&view, &rig.cx), "mine = 1");
+    let intro = view.read_with(&rig.cx, |v, cx| v.editor("intro").unwrap().read(cx).value().to_string());
+    assert_eq!(intro, "# Sums");
+}
+
+#[gpui_kit::test]
+fn output_past_the_limit_is_cut_with_a_notice_and_the_kernel_keeps_its_variables(cx: &mut TestAppContext) {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python with ipykernel");
+        return;
+    };
+    let noisy = "import sys\\nkept = 5\\nfor i in range(12000):\\n    print(i, flush=True); sys.stderr.write('e'); sys.stderr.flush()";
+    let text = NOTEBOOK.replace("x = 41\\n\", \"print(x + 1)", noisy).replace("1 / 0", "print(kept)");
+    let mut rig = rig_with(cx, &[("noisy.ipynb", text.as_bytes())]);
+    rig.trust();
+    let (_, view) = open_notebook(&mut rig, "noisy.ipynb");
+    view.update(&mut rig.cx, |v, _| v.python = Some(python));
+    click(&mut rig, "nb-run");
+    let v = view.clone();
+    rig.until("the end of the run", |cx| !v.read_with(cx, |v, _| v.running));
+    assert!(view.read_with(&rig.cx, |v, _| v.truncated.contains("sum")));
+    assert!(on_screen(&mut rig, "nb-truncated-1"));
+    click(&mut rig, "nb-run");
+    rig.until("the kept variable", |cx| {
+        cell_outputs(&v, "boom", cx).contains(&Output::Text { text: "5\n".into(), error: false })
+    });
+}
