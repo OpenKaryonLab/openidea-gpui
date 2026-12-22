@@ -80,17 +80,17 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
         assert!(t.iter().any(|t| t == want), "{want} in {t:?}");
     }
     pick(&mut rig, &view, "Derive `Clone`");
-    rig.until("the derive", |cx| text(cx).contains("#[derive(Clone)]\nstruct Square {"));
+    rig.until_clocked("the derive", |cx| text(cx).contains("#[derive(Clone)]\nstruct Square {"));
 
     let t = list_at(&mut rig, &view, 6, 8, "generate", "Derive `Copy`");
     assert!(!t.iter().any(|t| t == "Derive `Clone`"), "Clone is derived already: {t:?}");
     pick(&mut rig, &view, "Derive `Copy`");
-    rig.until("the grown derive", |cx| text(cx).contains("#[derive(Clone, Copy)]\nstruct Square {"));
+    rig.until_clocked("the grown derive", |cx| text(cx).contains("#[derive(Clone, Copy)]\nstruct Square {"));
 
     let t = list_at(&mut rig, &view, 10, 16, "generate", "Implement missing members");
     assert!(!t.iter().any(|t| t.starts_with("Derive")), "no derive on an impl: {t:?}");
     pick(&mut rig, &view, "Implement missing members");
-    rig.until("the stubs", |cx| {
+    rig.until_clocked("the stubs", |cx| {
         let t = text(cx);
         t.contains("fn area(&self) -> f64 {") && t.contains("fn name(&self) -> String {")
     });
@@ -98,7 +98,7 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
     let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");
     assert!(t.iter().any(|t| t == "Generate a setter method"), "{t:?}");
     pick(&mut rig, &view, "Generate a getter method");
-    rig.until("the getter", |cx| text(cx).contains("fn side(&self) -> f64 {"));
+    rig.until_clocked("the getter", |cx| text(cx).contains("fn side(&self) -> f64 {"));
 }
 
 const IMPORTS: &str = concat!(
