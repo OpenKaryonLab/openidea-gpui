@@ -424,6 +424,43 @@ fn an_edited_live_template_expands_with_its_new_text_after_apply(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_folded_live_template_group_hides_its_rows_until_a_template_is_saved_into_it(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::templates::LiveTemplatesView;
+    let mut rig = common::rig_with(cx, &[("a.txt", b"a\n")]);
+    let draft = draft(&mut rig);
+    let (view, window) = {
+        let draft = draft.clone();
+        rig.cx.update(|_, cx| {
+            let mut made = None;
+            let handle = gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| LiveTemplatesView::new(draft, window, cx));
+                made = Some(view.clone());
+                view
+            });
+            (made.unwrap(), handle.unwrap())
+        })
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(window.0, &rig.cx);
+    let first = view.read_with(&cx, |v, cx| v.templates(cx)).remove(0);
+    let row = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("live-template-0").is_some()
+    };
+    assert!(row(&mut cx));
+    view.update(&mut cx, |v, cx| v.toggle_group(&first.group, cx));
+    assert!(!row(&mut cx), "the rows of the folded group are gone");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.select(&first, window, cx);
+            v.save(cx);
+        })
+    });
+    assert!(row(&mut cx), "saving a template into the group opens it");
+}
+
+#[gpui_kit::test]
 fn switching_tabs_saves_the_edited_file_only_with_save_on_tab_switch(cx: &mut TestAppContext) {
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n"), ("b.txt", b"b\n"), ("c.txt", b"c\n")]);
     let edit = |rig: &mut common::Rig, view: &Entity<ide_gpui::editor::DocView>| {
