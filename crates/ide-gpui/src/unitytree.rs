@@ -147,7 +147,7 @@ mod tests {
 
         // A package's files are read for names only.
         let asmdef = PathBuf::from("/g/Packages/P.asmdef");
-        assert_eq!(marks.folder(root, Path::new("/g/Packages"), &read), [asmdef.clone()]);
+        assert_eq!(marks.folder(root, Path::new("/g/Packages"), &read), std::slice::from_ref(&asmdef));
         assert!(!marks.missing_meta(&asmdef));
         marks.set_name(asmdef.clone(), "\u{feff}{ // the game\n \"name\": \"Game\", }");
         assert_eq!(marks.assembly(&asmdef), Some("Game"));
