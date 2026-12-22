@@ -27,6 +27,7 @@
   "Copy the changes to 1 file into the project's checkout, uncommitted?": "Скопировать изменения 1 файла в рабочую копию проекта без коммита?",
   "Copy the changes to {count} files into the project's checkout, uncommitted?": "Скопировать изменения в рабочую копию проекта без коммита? Файлов: {count}",
   "Expand Tool Output": "Разворачивать вывод инструментов",
+  "Go to Turn": "Перейти к сообщению",
   "Open Diff": "Открыть сравнение",
   "Open at line {line}": "Открыть строку {line}",
   "Open the changes of the last turn": "Открыть изменения последнего хода",

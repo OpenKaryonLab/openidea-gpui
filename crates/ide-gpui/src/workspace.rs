@@ -3060,13 +3060,19 @@ impl Workspace {
             E::Counts => cx.notify(),
             E::OpenDiff { path, sides, names } => self.open_texts_diff(path.clone(), sides.clone(), names.clone(), cx),
             E::Recovered { interrupted, resumed } => self.agent_recovered(interrupted.clone(), resumed.clone(), cx),
+            E::PickTurn { panel, task, turns } => {
+                let items = turns.iter().map(|(_, text)| crate::chooser::Item::new(text.as_str())).collect();
                 let (panel, task) = (panel.clone(), task.clone());
+                let at: Vec<usize> = turns.iter().map(|(i, _)| *i).collect();
                 self.chooser.update(cx, |c, cx| {
                     c.show(
+                        "Go to Turn",
                         "Message",
                         items,
                         false,
                         move |picked, _, cx| {
+                            let crate::chooser::Picked::Item(i) = picked else { return };
+                            panel.update(cx, |p, cx| p.show_turn(&task, at[i], cx)).ok();
                         },
                         window,
                         cx,

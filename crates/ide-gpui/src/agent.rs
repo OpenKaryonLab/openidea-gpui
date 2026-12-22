@@ -65,6 +65,7 @@ actions!(
         NewTask,
         SendPrompt,
         FindInConversation,
+        GoToTurn,
         TaskUp,
         TaskDown,
         OpenTask,
@@ -94,6 +95,8 @@ pub enum AgentPanelEvent {
     OpenDiff { path: PathBuf, sides: (String, String), names: (String, String) },
     /// Show the task in an editor tab.
     OpenInEditor { task: String },
+    /// Offer the turns of a conversation (their entries and first lines) to go to.
+    PickTurn { panel: WeakEntity<AgentPanel>, task: String, turns: Vec<(usize, String)> },
     /// A task was deleted.
     Removed { task: String },
     /// Tasks found interrupted when the project opened, and those the recovery policy resumed.
@@ -101,15 +104,6 @@ pub enum AgentPanelEvent {
     /// Run the agent's sign-in in a Terminal tab.
     SignIn { agent: String, name: String },
 }
-
-/// Image types the composer attaches as images rather than as file references.
-const IMAGE_TYPES: &[(&str, &str)] = &[
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("jpeg", "image/jpeg"),
-    ("gif", "image/gif"),
-    ("webp", "image/webp"),
-];
 
 /// Longest tool output shown under a tool call.
 const MAX_TOOL_OUTPUT: usize = 4000;
@@ -2157,6 +2151,7 @@ impl Render for AgentPanel {
                                     .on_click(cx.listener(|this, _, window, cx| this.review_attempt(window, cx))),
                             )
                         })
+                        .children(self.turns_button(cx))
                         .child(self.view_button(cx))
                         .child(
                             Button::new("agent-changes-toggle")
@@ -2493,6 +2488,7 @@ impl Render for AgentPanel {
             .key_context("AgentPanel")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FindInConversation, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &GoToTurn, _, cx| this.pick_turn(cx)))
             .on_action(
                 cx.listener(|this, _: &FocusComposer, window, cx| {
                     this.composer.update(cx, |c, cx| c.focus(window, cx))
@@ -2569,15 +2565,5 @@ mod tests {
         assert_eq!(append(&mut entries, 0, 5, "👋", Some(5)), Some(7), "a known length is trusted");
         assert_eq!(entries[0], AgentEntry::Agent { text: "Hello👋".into() });
         assert_eq!(append(&mut entries, 1, 0, "x", None), None);
-    }
-
-    #[test]
-    fn images_attach_by_type() {
-        let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("shot.PNG");
-        std::fs::write(&png, [1u8, 2, 3]).unwrap();
-        let image = image_of(&png).unwrap().unwrap();
-        assert_eq!((image.mime_type.as_str(), image.data.as_str()), ("image/png", "AQID"));
-        assert!(image_of(&dir.path().join("main.rs")).is_none());
     }
 }
