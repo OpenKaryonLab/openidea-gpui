@@ -404,7 +404,7 @@ impl Console {
         cx.notify();
         let task = self
             .backend
-            .call_trusted(cx, move |host, w| async move { ops::db::db_statements(&host, &w, id, text, from, to) });
+            .call_trusted(cx, move |host, w| async move { ops::db::db_statements(&host, &w, id, text, from, to, None).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
