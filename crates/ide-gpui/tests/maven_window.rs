@@ -234,3 +234,16 @@ fn a_separate_pom_is_added_from_the_tree_and_unlinked_again(cx: &mut TestAppCont
     count(&mut rig, 2);
     assert_eq!(settings(&rig), (vec![], vec![]));
 }
+
+#[gpui_kit::test]
+fn trusting_in_the_first_open_question_fills_the_window(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, FILES);
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.maven().clone());
+    rig.until("the refusal", |cx| panel.read_with(cx, |p, _| p.error().is_some()));
+    let root = rig.ws.read_with(&rig.cx, |w, _| w.project().unwrap().root.clone());
+    let trust = ide_gpui::trust::Decision::TrustProject;
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.decide_trust(root, trust, cx)));
+    rig.until("the POMs", |cx| {
+        panel.read_with(cx, |p, _| p.error().is_none() && p.model().is_some_and(|m| m.projects.len() == 2))
+    });
+}

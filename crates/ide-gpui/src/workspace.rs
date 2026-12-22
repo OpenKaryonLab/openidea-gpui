@@ -4537,11 +4537,7 @@ impl Workspace {
                     if !trusted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
                     }
-                    // The build model is read for a trusted project only.
-                    this.gradle.update(cx, |g, cx| g.trusted(cx));
-                    this.maven.update(cx, |m, cx| m.trusted(cx));
-                    this.gitlab.update(cx, |g, cx| g.reload(cx));
-                    this.check_npm_install(None, cx);
+                    this.trust_granted(cx);
                     cx.notify();
                 }
                 Err(e) => this.notify(Level::Error, format!("Cannot trust the project: {}", e.message), cx),
@@ -4586,6 +4582,14 @@ impl Workspace {
         .detach();
     }
 
+    /// Reads what only a trusted project may be asked for.
+    fn trust_granted(&mut self, cx: &mut Context<Self>) {
+        self.gradle.update(cx, |g, cx| g.trusted(cx));
+        self.maven.update(cx, |m, cx| m.trusted(cx));
+        self.gitlab.update(cx, |g, cx| g.reload(cx));
+        self.check_npm_install(None, cx);
+    }
+
     pub fn decide_trust(&mut self, root: PathBuf, decision: crate::trust::Decision, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, {
             let root = root.clone();
@@ -4604,6 +4608,9 @@ impl Workspace {
                     }
                     if !trusted && decision != crate::trust::Decision::Restricted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
+                    }
+                    if trusted {
+                        this.trust_granted(cx);
                     }
                     cx.notify();
                 }
