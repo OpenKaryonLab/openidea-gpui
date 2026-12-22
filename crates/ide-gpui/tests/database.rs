@@ -525,3 +525,462 @@ fn reload_reads_foreign_keys_added_since_the_table_opened(cx: &mut TestAppContex
     rig.until("the reload", |cx| t.read_with(cx, |t, _| !t.loading && !t.relations_loading()));
     assert!(on_screen(&mut rig, "db-link-1-1"), "the new foreign key is listed");
 }
+
+/// A trusted project with `app.db`, its panel, a console on it and the statements of `sql` run.
+fn prepared(cx: &mut TestAppContext, sql: &[&str]) -> (common::Rig, Entity<DatabasePanel>, Entity<Console>) {
+    let mut rig = rig_with(cx, &[("app.db", b"")]);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Database, window, cx)));
+    let panel = ws.read_with(&rig.cx, |w, _| w.database_panel());
+    let console = console_on(&mut rig, &panel);
+    for sql in sql {
+        run(&mut rig, &console, sql);
+        let error = console.read_with(&rig.cx, |c, _| c.outcomes.first().and_then(|o| o.error.clone()));
+        assert_eq!(error, None, "{sql}");
+    }
+    (rig, panel, console)
+}
+
+fn source_id(rig: &common::Rig, panel: &Entity<DatabasePanel>) -> String {
+    panel.read_with(&rig.cx, |p, _| p.sources[0].id.clone())
+}
+
+fn rows_of(rig: &common::Rig, table: &Entity<TableView>) -> Vec<Vec<Option<String>>> {
+    table.read_with(&rig.cx, |t, cx| t.grid().read(cx).rows.clone())
+}
+
+fn loaded(rig: &mut common::Rig, table: &Entity<TableView>) {
+    let t = table.clone();
+    rig.until("the rows", |cx| t.read_with(cx, |t, _| !t.loading && !t.relations_loading()));
+    rig.cx.run_until_parked();
+}
+
+fn press(rig: &mut common::Rig, keys: &str) {
+    rig.cx.simulate_keystrokes(keys);
+    rig.cx.run_until_parked();
+}
+
+const NUMBERS: [&str; 2] = [
+    "create table n(id integer primary key, v integer, t text)",
+    "insert into n values (1, 0, 'a'), (2, 50, 'b'), (3, 100, 'c')",
+];
+
+#[gpui_kit::test]
+fn row_stripes_and_table_color_mapping_are_picked_from_the_grid(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "n");
+    let heat = |rig: &common::Rig, row| table.read_with(&rig.cx, |t, cx| t.grid().read(cx).heat_of(row, 1));
+    assert!(!on_screen(&mut rig, "db-stripe-1"), "the grid is plain until asked");
+    assert_eq!(heat(&rig, 0), None);
+    click(&mut rig, "db-cell-0-0", 1);
+    assert!(on_screen(&mut rig, "db-current-row-0"));
+
+    click(&mut rig, "db-table-coloring", 1);
+    click(&mut rig, "db-coloring-6", 1);
+    rig.until("the stripes", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("db-stripe-1").is_some()
+    });
+    assert!(!on_screen(&mut rig, "db-stripe-0"));
+
+    click(&mut rig, "db-table-coloring", 1);
+    click(&mut rig, "db-coloring-2", 1);
+    let t = table.clone();
+    rig.until("the shades", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        t.read_with(cx, |t, cx| t.grid().read(cx).heat_of(0, 1).is_some())
+    });
+    let (low, high) = (heat(&rig, 0).unwrap(), heat(&rig, 2).unwrap());
+    assert!(!low.high && high.high && low.intensity > 0.9 && high.intensity > 0.9, "{low:?} {high:?}");
+    assert_eq!(table.read_with(&rig.cx, |t, cx| t.grid().read(cx).heat_of(0, 2)), None, "text has no shade");
+}
+
+#[gpui_kit::test]
+fn the_details_panel_shows_the_record_the_value_and_the_aggregates(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    open_table(&mut rig, &panel, &id, "n");
+    assert!(!on_screen(&mut rig, "db-details"));
+    click(&mut rig, "db-table-details", 1);
+    click(&mut rig, "db-cell-1-1", 1);
+    assert!(on_screen(&mut rig, "db-value"));
+    click(&mut rig, "db-details-Record", 1);
+    assert!(on_screen(&mut rig, "db-record-2"));
+    click(&mut rig, "db-details-Aggregates", 1);
+    assert!(on_screen(&mut rig, "db-aggregates"));
+
+    // Its edge is dragged, and it moves below the grid.
+    let before = rig.cx.debug_bounds("db-details").unwrap();
+    let from = rig.cx.debug_bounds("db-details-resize").unwrap().center();
+    drag(&mut rig, from, gpui_kit::point(from.x - gpui_kit::px(60.), from.y));
+    assert!(on_screen(&mut rig, "db-details"));
+    let after = rig.cx.debug_bounds("db-details").unwrap();
+    assert!(after.size.width > before.size.width + gpui_kit::px(40.), "{before:?} {after:?}");
+    // At the top right, where no balloon covers the button.
+    click(&mut rig, "db-details-close", 1);
+    assert!(!on_screen(&mut rig, "db-details"));
+    click(&mut rig, "db-table-details", 1);
+    click(&mut rig, "db-details-move", 1);
+    assert!(on_screen(&mut rig, "db-details"));
+    let below = rig.cx.debug_bounds("db-details").unwrap();
+    let cell = rig.cx.debug_bounds("db-cell-1-1").unwrap();
+    assert!(below.top() >= cell.bottom() && below.size.width > after.size.width);
+}
+
+fn drag(rig: &mut common::Rig, from: gpui_kit::Point<gpui_kit::Pixels>, to: gpui_kit::Point<gpui_kit::Pixels>) {
+    let none = Modifiers::none();
+    rig.cx.simulate_mouse_down(from, MouseButton::Left, none);
+    let step = gpui_kit::point(from.x + (to.x - from.x) * 0.5, from.y + (to.y - from.y) * 0.5);
+    rig.cx.simulate_mouse_move(step, MouseButton::Left, none);
+    rig.cx.simulate_mouse_move(to, MouseButton::Left, none);
+    rig.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn selected_rows_are_deleted_after_a_confirmation(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "n");
+    click(&mut rig, "db-delete-rows", 1);
+    assert!(!on_screen(&mut rig, "db-delete-question"), "nothing is selected");
+    click(&mut rig, "db-cell-1-0", 1);
+    press(&mut rig, "shift-down");
+    click(&mut rig, "db-delete-rows", 1);
+    assert!(on_screen(&mut rig, "db-delete-question"));
+    press(&mut rig, "escape");
+    assert!(!on_screen(&mut rig, "db-delete-question"));
+    assert_eq!(rows_of(&rig, &table).len(), 3, "Escape keeps the rows");
+
+    if cfg!(target_os = "macos") {
+        click(&mut rig, "db-delete-rows", 1);
+    } else {
+        press(&mut rig, "ctrl-y");
+    }
+    assert!(on_screen(&mut rig, "db-delete-question"));
+    press(&mut rig, "enter");
+    loaded(&mut rig, &table);
+    assert_eq!(rows_of(&rig, &table), [[Some("1".into()), Some("0".into()), Some("a".into())]]);
+    assert!(table.read_with(&rig.cx, |t, _| t.error.is_none()));
+}
+
+#[gpui_kit::test]
+fn where_and_order_by_filter_the_rows_and_come_back_from_the_history(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "n");
+    let ids = |rig: &common::Rig| -> Vec<String> {
+        rows_of(rig, &table).into_iter().map(|r| r[0].clone().unwrap()).collect()
+    };
+    click(&mut rig, "db-cell-0-0", 1);
+    rig.cx.dispatch_action(ide_gpui::db::EditFilterCriteria);
+    // Escape goes back to the grid, where the arrow keys move the selection.
+    press(&mut rig, "escape");
+    press(&mut rig, "down");
+    assert_eq!(table.read_with(&rig.cx, |t, cx| t.grid().read(cx).selected), Some((1, 0)));
+    rig.cx.dispatch_action(ide_gpui::db::EditFilterCriteria);
+    rig.cx.simulate_input("v >= 50");
+    press(&mut rig, "enter");
+    loaded(&mut rig, &table);
+    assert_eq!(ids(&rig), ["2", "3"]);
+    rig.cx.dispatch_action(ide_gpui::db::EditOrdering);
+    rig.cx.simulate_input("v desc");
+    press(&mut rig, "enter");
+    loaded(&mut rig, &table);
+    assert_eq!(ids(&rig), ["3", "2"]);
+
+    // A condition the database refuses leaves the rows and is not remembered.
+    let set = |rig: &mut common::Rig, field, text: &str| {
+        rig.cx.update(|window, cx| table.update(cx, |t, cx| t.set_filter(field, text, window, cx)));
+        loaded(rig, &table);
+    };
+    set(&mut rig, ide_gpui::db::Field::Where, "nope = 1");
+    assert!(on_screen(&mut rig, "db-table-error"));
+    assert_eq!(ids(&rig), ["3", "2"]);
+    set(&mut rig, ide_gpui::db::Field::Where, "");
+    assert_eq!(ids(&rig), ["3", "2", "1"]);
+    set(&mut rig, ide_gpui::db::Field::OrderBy, "v; drop table n");
+    assert!(on_screen(&mut rig, "db-table-error"));
+    set(&mut rig, ide_gpui::db::Field::OrderBy, "");
+    assert_eq!(ids(&rig), ["1", "2", "3"]);
+
+    // The history holds the one condition that worked, also in a tab opened anew.
+    let ws = rig.ws.clone();
+    let source = panel.read_with(&rig.cx, |p, _| p.sources[0].clone());
+    let backend = ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let again = rig.cx.update(|window, cx| {
+        gpui_kit::AppContext::new(cx, |cx| TableView::new(backend, source, "main".into(), "n".into(), window, cx))
+    });
+    drop(again);
+    click(&mut rig, "db-where-history", 1);
+    assert!(on_screen(&mut rig, "db-history-0") && !on_screen(&mut rig, "db-history-2"));
+    click(&mut rig, "db-history-0", 1);
+    loaded(&mut rig, &table);
+    assert_eq!(ids(&rig), ["2", "3"]);
+    click(&mut rig, "db-where-history", 1);
+    click(&mut rig, "db-history-1", 1);
+    click(&mut rig, "db-where-history", 1);
+    assert!(!on_screen(&mut rig, "db-history-1"), "the history is cleared");
+}
+
+#[gpui_kit::test]
+fn go_to_related_rows_follows_the_only_link_and_asks_between_several(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(
+        cx,
+        &[
+            "create table a(id integer primary key)",
+            "create table b(id integer primary key, a integer references a(id))",
+            "create table c(id integer primary key, a integer references a(id))",
+            "insert into a values (1), (2)",
+            "insert into b values (7, 2)",
+            "insert into c values (8, 2), (9, 2)",
+        ],
+    );
+    let id = source_id(&rig, &panel);
+    let b = open_table(&mut rig, &panel, &id, "b");
+    click(&mut rig, "db-cell-0-0", 1);
+    rig.cx.dispatch_action(ide_gpui::db::GoToRelatedRows);
+    loaded(&mut rig, &b);
+    assert_eq!(rows_of(&rig, &b), [[Some("2".into())]], "the row of a that b refers to");
+    let a = open_table(&mut rig, &panel, &id, "a");
+    click(&mut rig, "db-cell-1-0", 1);
+    rig.cx.dispatch_action(ide_gpui::db::GoToRelatedRows);
+    rig.cx.run_until_parked();
+    assert!(on_screen(&mut rig, "db-related-0") && on_screen(&mut rig, "db-related-1"));
+    click(&mut rig, "db-related-1", 1);
+    loaded(&mut rig, &a);
+    assert_eq!(rows_of(&rig, &a).len(), 2);
+}
+
+fn text_of(rig: &common::Rig, console: &Entity<Console>) -> String {
+    console.read_with(&rig.cx, |c, cx| c.editor().read(cx).value().to_string())
+}
+
+#[gpui_kit::test]
+fn a_table_unfolds_into_columns_that_open_the_table_and_drop_into_the_console(cx: &mut TestAppContext) {
+    let (mut rig, panel, console) = prepared(
+        cx,
+        &[
+            "create table n(id integer primary key, \"Full Name\" text default 'x', v integer)",
+            "insert into n(v) values (5)",
+        ],
+    );
+    let id = source_id(&rig, &panel);
+    click(&mut rig, "db-refresh", 1);
+    panel.update(&mut rig.cx, |p, cx| p.toggle(ide_gpui::db::Node::Source(id.clone()), cx));
+    let (p, i) = (panel.clone(), id.clone());
+    rig.until("the tables", |cx| p.read_with(cx, |p, _| p.tables(&i, "main").is_some()));
+    // The arrow keys unfold the table.
+    click(&mut rig, "db-node-app.db/main/n", 1);
+    press(&mut rig, "right");
+    rig.until("the columns", |cx| p.read_with(cx, |p, _| p.columns(&i, "main", "n").is_some()));
+    let columns = panel.read_with(&rig.cx, |p, _| p.columns(&id, "main", "n").unwrap());
+    assert_eq!(columns[1].0, "Full Name");
+    assert_eq!(columns[1].1.to_lowercase(), "text = 'x'");
+
+    // Both columns dragged onto the console are written at the pointer.
+    rig.cx.update(|window, cx| console.update(cx, |c, cx| c.set_text("select ", window, cx)));
+    click(&mut rig, "db-node-app.db/main/n/id", 1);
+    press(&mut rig, "shift-down");
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.selection().len()), 2);
+    let from = rig.cx.debug_bounds("db-node-app.db/main/n/id").unwrap().center();
+    let to = rig.cx.debug_bounds("db-console-editor").unwrap().center();
+    drag(&mut rig, from, to);
+    assert_eq!(text_of(&rig, &console), "select id, `Full Name`".replace('`', "\""));
+
+    // A double-click on a column opens the table at it.
+    click(&mut rig, "db-node-app.db/main/n/v", 2);
+    let key = ide_gpui::db::table_key(&id, "main", "n");
+    let table: Entity<TableView> =
+        rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).extra(&key)).expect("the table tab").downcast().unwrap();
+    loaded(&mut rig, &table);
+    assert_eq!(table.read_with(&rig.cx, |t, cx| t.grid().read(cx).selected), Some((0, 2)));
+}
+
+#[gpui_kit::test]
+fn the_console_expands_a_star_and_names_the_values_of_an_insert(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(cx, &NUMBERS);
+    rig.cx.update(|window, cx| {
+        console.update(cx, |c, cx| {
+            c.set_text("select * from n", window, cx);
+            c.focus_editor(window, cx);
+        })
+    });
+    press(&mut rig, "home");
+    for _ in 0..8 {
+        press(&mut rig, "right");
+    }
+    press(&mut rig, "alt-enter");
+    let c = console.clone();
+    rig.until("the columns", |cx| {
+        c.read_with(cx, |c, cx| c.editor().read(cx).value().as_ref() == "select id, v, t from n")
+    });
+    let hints = |rig: &common::Rig| -> Vec<String> {
+        console
+            .read_with(&rig.cx, |c, cx| c.editor().read(cx).inlay_hints().iter().map(|h| h.label.to_string()).collect())
+    };
+    assert!(hints(&rig).is_empty());
+    rig.cx.update(|window, cx| console.update(cx, |c, cx| c.set_text("", window, cx)));
+    rig.cx.simulate_input("insert into n values (4, 5, 'd')");
+    rig.cx.run_until_parked();
+    assert_eq!(hints(&rig), ["id: ", "v: ", "t: "]);
+}
+
+#[gpui_kit::test]
+fn selected_tables_and_views_are_dropped_together_views_first(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(
+        cx,
+        &["create table a(id integer)", "create table b(id integer)", "create view w as select id from b"],
+    );
+    let id = source_id(&rig, &panel);
+    click(&mut rig, "db-refresh", 1);
+    panel.update(&mut rig.cx, |p, cx| p.toggle(ide_gpui::db::Node::Source(id.clone()), cx));
+    let p = panel.clone();
+    rig.until("the tables", |cx| p.read_with(cx, |p, _| p.tables(&id, "main").is_some_and(|t| t.len() == 3)));
+    click(&mut rig, "db-node-app.db/main/b", 1);
+    panel.update(&mut rig.cx, |p, cx| {
+        p.pick(ide_gpui::db::Node::Table(id.clone(), "main".into(), "w".into()), true, false, cx)
+    });
+    press(&mut rig, "delete");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let body = overlay.read_with(&rig.cx, |o, _| o.body().map(str::to_owned)).expect("the question");
+    let (view, table) = (body.find("DROP VIEW").unwrap(), body.find("DROP TABLE").unwrap());
+    assert!(view < table, "{body}");
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Drop", window, cx)));
+    rig.until("the drop", |cx| p.read_with(cx, |p, _| p.tables(&id, "main").is_some_and(|t| t == ["a"])));
+}
+
+#[gpui_kit::test]
+fn a_script_runs_on_every_selected_source_and_closes_what_it_opened(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &["create table t(id integer)"]);
+    let file = rig.project().join("other.db");
+    std::fs::write(&file, b"").unwrap();
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.add_sqlite(file, cx)));
+    let p = panel.clone();
+    rig.until("the second source", |cx| p.read_with(cx, |p, _| p.connected.len() == 2));
+    let ids: Vec<String> = panel.read_with(&rig.cx, |p, _| p.sources.iter().map(|s| s.id.clone()).collect());
+    let other = ids.iter().find(|i| i.contains("other")).unwrap().clone();
+    rig.until("the tables", |cx| p.read_with(cx, |p, _| ids.iter().all(|i| p.tables(i, "main").is_some())));
+    panel.update(&mut rig.cx, |p, cx| {
+        p.pick(ide_gpui::db::Node::Source(other.clone()), false, false, cx);
+        p.disconnect_selected(cx);
+    });
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let connected = || ide_host::ops::db::db_connected(&backend.host, &backend.window).unwrap();
+    rig.until("the disconnect", |_| connected().len() == 1);
+
+    // The first source already has the table, so its run fails; the second one still runs.
+    let script = rig.dir.path().join("setup.sql");
+    std::fs::write(&script, "create table t(id integer);\ninsert into t values (1);\ninsert into t values (2);\n")
+        .unwrap();
+    panel.update(&mut rig.cx, |p, cx| {
+        let first = ids.iter().find(|i| **i != other).unwrap().clone();
+        p.pick(ide_gpui::db::Node::Source(first), false, false, cx);
+        p.pick(ide_gpui::db::Node::Source(other.clone()), true, false, cx);
+    });
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.ask_script(window, cx)));
+    rig.cx.simulate_path_prompt_response(move |_| Some(vec![script]));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the summary", |cx| {
+        overlay.read_with(cx, |o, _| o.notice().is_some_and(|n| n.1.starts_with("Script finished")))
+    });
+    assert!(p.read_with(&rig.cx, |p, _| p.script().is_none()));
+    let text = overlay.read_with(&rig.cx, |o, _| o.notice().unwrap().1.clone());
+    assert!(text.starts_with("Script finished: 3 statements on 2 databases"), "{text}");
+    assert!(text.contains("Failed: 1") && text.contains("app.db"), "{text}");
+    assert_eq!(connected().len(), 1, "the connection the run opened is closed");
+}
+
+const IDEA: &str = r#"<project version="4"><component name="DataSourceManagerImpl">
+<data-source name="orders" uuid="AA"><jdbc-url>jdbc:sqlite:$PROJECT_DIR$/app.db</jdbc-url></data-source>
+</component></project>"#;
+
+#[gpui_kit::test]
+fn data_sources_of_the_idea_folder_are_offered_once_the_project_is_trusted(cx: &mut TestAppContext) {
+    let mut rig = common::rig_undecided(cx, &[("app.db", b""), (".idea/dataSources.xml", IDEA.as_bytes())]);
+    let ws = rig.ws.clone();
+    // The answer of the question a project's first open asks.
+    let root = ws.read_with(&rig.cx, |w, _| w.project().unwrap().root.clone());
+    ws.update(&mut rig.cx, |w, cx| w.decide_trust(root, ide_gpui::trust::Decision::TrustProject, cx));
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let offer = |cx: &mut gpui_kit::VisualTestContext| {
+        overlay.read_with(cx, |o, _| o.notice().is_some_and(|n| n.1.contains("orders")))
+    };
+    rig.until("the offer", offer);
+    let action = |rig: &mut common::Rig, name: &str| {
+        let run = overlay.read_with(&rig.cx, |o, _| {
+            let entry = o.log().iter().rev().find(|e| e.text.contains("orders")).unwrap();
+            entry.actions.iter().find(|(label, _)| *label == name).unwrap().1.clone()
+        });
+        rig.cx.update(|window, cx| run(window, cx));
+        rig.cx.run_until_parked();
+    };
+    let panel = ws.read_with(&rig.cx, |w, _| w.database_panel());
+    action(&mut rig, "Import");
+    let p = panel.clone();
+    rig.until("the source", |cx| p.read_with(cx, |p, _| p.sources.iter().any(|s| s.id == "jetbrains-aa")));
+
+    // Removed again and ignored, it is not offered any more.
+    panel.update(&mut rig.cx, |p, cx| {
+        p.pick(ide_gpui::db::Node::Source("jetbrains-aa".into()), false, false, cx);
+        p.remove_selected(cx);
+    });
+    let backend = ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.until("the removal", |_| ide_host::ops::db::db_sources(&backend.host, &backend.window).unwrap().is_empty());
+    let again = |rig: &mut common::Rig| {
+        overlay.update(&mut rig.cx, |o, cx| o.clear_notice(cx));
+        panel.update(&mut rig.cx, |p, cx| p.offer_idea_sources(cx));
+    };
+    again(&mut rig);
+    rig.until("the second offer", offer);
+    action(&mut rig, "Ignore");
+    again(&mut rig);
+    rig.settle(std::time::Duration::from_millis(500));
+    assert!(!offer(&mut rig.cx));
+}
+
+#[gpui_kit::test]
+fn export_starts_in_the_folder_of_the_last_export(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(cx, &["select 1 as a"]);
+    let folder = rig.dir.path().join("exports");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("one.csv");
+    let target = file.clone();
+    rig.cx.update(|window, cx| console.update(cx, |c, cx| c.export_csv(window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_new_path_selection(move |_| Some(target));
+    rig.until("the export", |_| file.exists());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| console.update(cx, |c, cx| c.export_csv(window, cx)));
+    rig.cx.run_until_parked();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = asked.clone();
+    rig.cx.simulate_new_path_selection(move |dir| {
+        *seen.borrow_mut() = Some(dir.to_path_buf());
+        None
+    });
+    assert_eq!(asked.borrow().as_deref(), Some(folder.as_path()));
+}
+
+#[gpui_kit::test]
+fn sql_folds_statements_and_their_subqueries(cx: &mut TestAppContext) {
+    let sql = "SELECT a\nFROM t\nWHERE x IN (\n  SELECT y FROM s\n  WHERE z > 1\n);\n\nINSERT INTO t (a)\nSELECT x\nFROM s;\n";
+    let mut rig = rig_with(cx, &[("q.sql", sql.as_bytes())]);
+    let ws = rig.ws.clone();
+    let file = rig.project().join("q.sql");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let starts = |cx: &mut gpui_kit::VisualTestContext| -> Vec<usize> {
+        let view = ws.read_with(cx, |w, cx| w.active_editor(cx));
+        view.map(|v| v.read_with(cx, |v, cx| v.state.read(cx).fold_candidates().iter().map(|f| f.start_line).collect()))
+            .unwrap_or_default()
+    };
+    rig.until("the folds", |cx| !starts(cx).is_empty());
+    let starts = starts(&mut rig.cx);
+    // The parentheses of `IN (`, and the INSERT with its SELECT.
+    assert!(starts.contains(&2) && starts.contains(&7), "{starts:?}");
+}

@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
-actions!(everywhere, [SearchEverywhere, SearchActions]);
+actions!(everywhere, [SearchEverywhere, SearchActions, ToggleNonProject]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sec {
@@ -123,6 +123,12 @@ pub fn split_command(query: &str) -> Option<(Tab, &str)> {
 }
 
 /// `/` or `/fi` lists the scope commands that start with the typed word (the All tab has none).
+/// `src/` in All or Files looks for folders only: the name to look for. A lone `/` lists the commands.
+pub fn directories(tab: Tab, query: &str) -> Option<&str> {
+    let name = query.trim().strip_suffix('/')?;
+    (matches!(tab, Tab::All | Tab::Files) && !name.is_empty()).then_some(name)
+}
+
 pub fn command_list(query: &str) -> Vec<(String, &'static str)> {
     let Some(word) = query.strip_prefix('/').filter(|w| !w.contains(char::is_whitespace)) else { return Vec::new() };
     let word = word.to_lowercase();
@@ -383,6 +389,9 @@ pub struct Everywhere {
     filters: Filters,
     mask: Entity<InputState>,
     filter_open: bool,
+    /// Files lists the entries of the library archives too.
+    non_project: bool,
+    libraries: Vec<PathBuf>,
     seen: BTreeSet<String>,
     input: Entity<InputState>,
     tab: Tab,
@@ -429,6 +438,8 @@ impl Everywhere {
             preview_key: None,
             preview_task: None,
             filters: Filters::default(),
+            non_project: false,
+            libraries: Vec::new(),
             mask,
             filter_open: false,
             seen: BTreeSet::new(),
@@ -470,7 +481,7 @@ impl Everywhere {
             _ => None,
         };
         let key = entry
-            .filter(|e| e.action.is_none() && e.path.is_file())
+            .filter(|e| e.action.is_none() && (self.backend.is_remote() || e.path.is_file()))
             .map(|e| (e.path.clone(), e.pos.map_or(0, |p| p.line)));
         if key == self.preview_key {
             return;
@@ -482,9 +493,9 @@ impl Everywhere {
         };
         let first = line.saturating_sub(PREVIEW_BEFORE);
         let read = cx.background_spawn({
-            let path = path.clone();
+            let (path, host) = (path.clone(), self.backend.host.clone());
             async move {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
+                let text = crate::backend::read_text(&host, &path).unwrap_or_default();
                 text.lines()
                     .skip(first as usize)
                     .take((line - first + PREVIEW_AFTER) as usize)
@@ -531,6 +542,18 @@ impl Everywhere {
                 .border_color(theme.border)
                 .children(lines),
         )
+    }
+
+    /// The archives "Include non-project items" searches.
+    pub fn set_libraries(&mut self, libraries: Vec<PathBuf>) {
+        self.libraries = libraries;
+    }
+
+    pub fn toggle_non_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Files {
+            self.non_project = !self.non_project;
+            self.query_changed(window, cx);
+        }
     }
 
     /// Whether the funnel of the shown tab leaves something out.
@@ -650,7 +673,13 @@ impl Everywhere {
             })
             .collect();
         let listing = !section.entries.is_empty();
-        let wanted = if listing { Vec::new() } else { sections_for(self.tab, query.trim().is_empty()) };
+        let wanted = if listing {
+            Vec::new()
+        } else if directories(self.tab, &query).is_some() {
+            vec![Sec::Files]
+        } else {
+            sections_for(self.tab, query.trim().is_empty())
+        };
         for sec in SECTIONS.into_iter().filter(|s| *s != Sec::Commands) {
             let section = &mut self.sections[sec.index()];
             if !wanted.contains(&sec) {
@@ -737,7 +766,19 @@ impl Everywhere {
                         }
                     }
                 }
-                hits.extend(crate::plugins::commands(cx).into_iter().filter_map(|c| {
+                for list in crate::quicklists::lists(cx) {
+                    let title = format!("{} · {}", crate::locale::text("Quick List"), list.name);
+                    if let Some((score, at)) = match_text(&title, &query) {
+                        let marks = marks_of(&title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
+                        let action = crate::quicklists::ShowQuickList { id: list.id };
+                        let mut entry = action_entry(&title, action.name(), marks);
+                        entry.args = serde_json::to_value(action).ok();
+                        hits.push((score, entry));
+                    }
+                }
+                let facts = crate::plugins::ui::facts(&backend, cx);
+                let offered = |c: &crate::plugins::PluginCommand| crate::plugins::ui::offered(c, &facts);
+                hits.extend(crate::plugins::commands(cx).into_iter().filter(offered).filter_map(|c| {
                     let title = c.title();
                     match_text(&title, &query).map(|(score, at)| {
                         let marks = marks_of(&title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
@@ -754,7 +795,7 @@ impl Everywhere {
                 let want = limit + 1;
                 let call = move |cx: &App| {
                     backend.call_trusted(cx, move |host, w| async move {
-                        let root = host.project(&w)?.root.clone();
+                        let root = host.project_root(&w)?;
                         let found = ops::routes::routes_search(&host, &w, query, want).await?;
                         Ok(found
                             .into_iter()
@@ -843,9 +884,33 @@ impl Everywhere {
                     call.await.ok();
                 }));
             }
-            Sec::Recent | Sec::Files | Sec::Classes | Sec::Symbols => {
+            Sec::Files if let Some(name) = directories(self.tab, &query).map(str::to_owned) => {
                 let call = backend.call(cx, move |host, w| async move {
                     let root = host.project(&w)?.root.clone();
+                    let found = ops::nav::find_dirs(&host, &w, name, limit + 1).await?;
+                    let entry = |m: ide_index::FileMatch| Entry {
+                        icon: "folder",
+                        ..file_entry(m.path.to_path_buf(), m.rel_path, &m.indices, &root)
+                    };
+                    Ok(found.into_iter().map(entry).collect::<Vec<_>>())
+                });
+                self.tasks[i] = Some(cx.spawn_in(window, async move |this, cx| {
+                    let found = call.await.unwrap_or_default();
+                    this.update(cx, |this, cx| publish(this, found, cx)).ok();
+                }));
+            }
+            Sec::Recent | Sec::Files | Sec::Classes | Sec::Symbols => {
+                let outside = sec == Sec::Files && self.tab == Tab::Files && self.non_project && !query.is_empty();
+                let libraries = if outside { self.libraries.clone() } else { Vec::new() };
+                let (query, pos) = match sec {
+                    Sec::Files => {
+                        let (name, pos) = crate::quick::split_location(&query);
+                        (name.to_owned(), pos)
+                    }
+                    _ => (query, None),
+                };
+                let call = backend.call(cx, move |host, w| async move {
+                    let root = host.project_root(&w)?;
                     let want = limit as usize + 1;
                     let want_files = if sec == Sec::Files { want * 2 } else { want };
                     Ok(match sec {
@@ -854,11 +919,19 @@ impl Everywhere {
                             .take(RECENT_LIMIT)
                             .map(|p| file_entry(p.to_path_buf(), String::new(), &[], &root))
                             .collect(),
-                        Sec::Files => ops::nav::find_files(&host, &w, query, want_files as u32)
-                            .await?
-                            .into_iter()
-                            .map(|m| file_entry(m.path.to_path_buf(), m.rel_path, &m.indices, &root))
-                            .collect(),
+                        Sec::Files => {
+                            let mut found = ops::nav::find_files(&host, &w, query.clone(), want_files as u32).await?;
+                            if !libraries.is_empty() {
+                                let roots = libraries.into_iter().map(Into::into).collect();
+                                let entries =
+                                    ops::nav::find_library_files(&host, &w, roots, query, want_files as u32).await?;
+                                found.extend(entries);
+                            }
+                            found
+                        }
+                        .into_iter()
+                        .map(|m| Entry { pos, ..file_entry(m.path.to_path_buf(), m.rel_path, &m.indices, &root) })
+                        .collect(),
                         _ => {
                             let filter = if sec == Sec::Classes { SymbolFilter::Types } else { SymbolFilter::All };
                             let over = if sec == Sec::Symbols { want * 2 } else { want };
@@ -1025,6 +1098,11 @@ impl Entry {
         let name = self.action?;
         if name == crate::recorder::NamedMacro::name_for_type() {
             return Some(Box::new(serde_json::from_value::<crate::recorder::NamedMacro>(self.args.clone()?).ok()?));
+        }
+        if name == crate::quicklists::ShowQuickList::name_for_type() {
+            return Some(Box::new(
+                serde_json::from_value::<crate::quicklists::ShowQuickList>(self.args.clone()?).ok()?,
+            ));
         }
         cx.build_action(name, None).ok()
     }
@@ -1209,6 +1287,7 @@ impl Render for Everywhere {
         .h(px(height));
         div()
             .key_context("QuickOpen")
+            .on_action(cx.listener(|this, _: &ToggleNonProject, window, cx| this.toggle_non_project(window, cx)))
             .on_action(cx.listener(|this, _: &QuickUp, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &QuickDown, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &QuickClose, window, cx| this.close(window, cx)))
@@ -1254,6 +1333,24 @@ impl Render for Everywhere {
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                            .when(self.tab == Tab::Files, |d| {
+                                d.child(
+                                    div()
+                                        .id("se-non-project")
+                                        .debug_selector(|| "se-non-project".to_owned())
+                                        .flex_none()
+                                        .tooltip(theme::tooltip("\u{2325}N"))
+                                        .child(
+                                            Checkbox::new("se-non-project-box")
+                                                .label(crate::locale::text("Include non-project items"))
+                                                .checked(self.non_project),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| this.toggle_non_project(window, cx)),
+                                        ),
+                                )
+                            })
                             .when(self.tab == Tab::All, |d| {
                                 d.child(
                                     div()

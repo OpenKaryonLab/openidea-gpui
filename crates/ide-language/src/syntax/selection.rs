@@ -33,6 +33,7 @@ pub(crate) fn selection_ranges(tree: &Tree, text: &str, offset_utf16: u32) -> Ve
             spans.push(inner);
         }
         spans.push((node.start_byte(), node.end_byte()));
+        spans.extend(statement_group(&node, text));
         match node.parent() {
             Some(p) => node = p,
             None => break,
@@ -77,6 +78,38 @@ fn finish(idx: &LineIndex, spans: Vec<(usize, usize)>) -> Vec<Range> {
         }
     }
     chain.into_iter().map(|(s, e)| idx.range(s, e)).collect()
+}
+
+/// The statements and comments around `node` in its block, up to a blank line or a switch label.
+fn statement_group(node: &Node, text: &str) -> Option<(usize, usize)> {
+    const BLOCKS: [&str; 7] = [
+        "block",
+        "statement_block",
+        "compound_statement",
+        "constructor_body",
+        "statement_list",
+        "statements",
+        "switch_block_statement_group",
+    ];
+    let member = |n: &Node| {
+        let doc = is_comment(n.kind()) && text.get(n.byte_range()).is_some_and(|s| s.starts_with("/**"));
+        n.is_named() && !n.kind().contains("label") && !doc
+    };
+    if !member(node) || !BLOCKS.contains(&node.parent()?.kind()) {
+        return None;
+    }
+    let joined = |from: &Node, to: &Node| {
+        let gap = text.get(from.start_byte()..to.start_byte()).unwrap_or_default();
+        gap[gap.trim_end().len()..].matches('\n').count() < 2
+    };
+    let (mut first, mut last) = (*node, *node);
+    while let Some(prev) = first.prev_sibling().filter(|p| member(p) && joined(p, &first)) {
+        first = prev;
+    }
+    while let Some(next) = last.next_sibling().filter(|n| member(n) && joined(&last, n)) {
+        last = next;
+    }
+    (first != last).then(|| trimmed(text, first.start_byte(), last.end_byte())).flatten()
 }
 
 /// Contents of a bracketed node, without the brackets and surrounding whitespace.

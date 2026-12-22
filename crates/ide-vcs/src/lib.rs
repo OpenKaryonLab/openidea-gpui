@@ -267,6 +267,11 @@ pub struct Commit {
     /// Reachability from HEAD, computed independently of the visible filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_current_branch: Option<bool>,
+    /// Local and remote branches whose tip reaches this commit, computed without the visible
+    /// filters. The graph colours a commit by the highest-priority branch here, so a stretch two
+    /// branches share takes the colour of the branch that outranks the other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containing_branches: Vec<String>,
     pub author: String,
     pub email: String,
     #[serde(default)]
@@ -1089,7 +1094,7 @@ pub use submodules::SubmoduleRollbackSource;
 mod text_encoding;
 mod write;
 
-pub use backend::{Backend, BackendProvider};
+pub use backend::{Backend, BackendProvider, ExternalUpdate, UpdateSummary, UpdatedItem};
 pub use cherry_pick_plan::CherryPickOptions;
 pub use cli::{
     GitCommandObserver, askpass_env, detected_git_executable, filter_overrides_from, git_version, restrict,
@@ -1322,6 +1327,16 @@ pub fn committer_identity_known(dir: &Path) -> bool {
     cli::run_raw(dir, &["var", "GIT_COMMITTER_IDENT"], None).is_ok_and(|o| o.code == Some(0))
 }
 
+/// Checks a complete reference name using Git's reference naming rules.
+pub fn is_valid_reference_name(reference: &str) -> bool {
+    gix::validate::reference::name(reference.into()).is_ok()
+}
+
+/// Whether `id` is a complete hexadecimal Git object ID.
+pub fn is_full_commit_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Line hunks of `new_text` against `old_text` (CRLF-normalised, Histogram diff), in the
 /// order [`build_partial_patch`] indexes them.
 pub fn diff_hunks(old_text: &str, new_text: &str) -> Vec<LineHunk> {
@@ -1383,6 +1398,12 @@ impl Repo {
     /// Whether this repository's worktree or git directory has been detected as missing/invalid.
     pub fn is_stale(&self) -> bool {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Whether the full object ID identifies a commit in this repository.
+    pub fn contains_commit_id(&self, id: &str) -> IdeResult<bool> {
+        let _scope = self.execution_scope();
+        let id = gix::ObjectId::from_hex(id.as_bytes()).map_err(repo::gx)?;
+        Ok(self.gix()?.try_find_header(id).map_err(repo::gx)?.is_some_and(|h| h.kind() == gix::object::Kind::Commit))
     }
     /// git's own folders for this worktree: its git dir and the common one (they differ for a
     /// linked worktree, whose `.git` file points into the main repository).
@@ -1991,6 +2012,11 @@ impl Repo {
     pub fn restore_unstaged(&self, paths: &[PathBuf]) -> IdeResult<()> {
         let _scope = self.execution_scope();
         write::restore_unstaged(self, paths)
+    }
+    /// Replaces the selected worktree files with their content in `source`.
+    pub fn restore_from(&self, source: &str, paths: &[PathBuf]) -> IdeResult<()> {
+        let _scope = self.execution_scope();
+        write::restore_from(self, source, paths)
     }
     /// Applies a unified-diff patch to the index (partial staging of hunks/lines).
     /// Zero-context patches (see [`build_partial_patch`]) are accepted.

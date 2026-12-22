@@ -245,3 +245,74 @@ async fn mark_directory_as_excluded_writes_the_attached_projects_settings() {
     );
     host.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_excluded_file_is_left_out_of_find_in_files_and_the_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(temp.path()).unwrap();
+    let (app, lib) = (base.join("app"), base.join("lib"));
+    // Both projects have a `package-lock.json` at their root.
+    for root in [&app, &lib] {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["package-lock.json", "package.json", "src/a.ts"] {
+            std::fs::write(root.join(file), "needle\n").unwrap();
+        }
+    }
+    ide_workspace::workspace::Workspace::attach(&app, "app", vec![app.clone(), lib.clone()]).unwrap();
+
+    let host = host(&base);
+    host.trust.decide(&app, true, false).unwrap();
+    host.trust.decide(&lib, true, false).unwrap();
+    host.open_project("main", &app).unwrap();
+    // Mark File as › Excluded on `app/package-lock.json`.
+    ops::project::set_settings(
+        &host,
+        "main",
+        SettingsScope::Project,
+        "projectStructure.excluded",
+        r#"["package-lock.json"]"#,
+    )
+    .unwrap();
+    host.project("main").unwrap().refresh_index_scope();
+
+    let expect = |paths: &[&str]| paths.iter().map(|p| base.join(p)).collect::<Vec<_>>();
+    // Only that file: `package.json` beside it and the other project's lock file are searched.
+    assert_eq!(
+        found(&host).await,
+        expect(&["app/package.json", "app/src/a.ts", "lib/package-lock.json", "lib/package.json", "lib/src/a.ts"])
+    );
+    assert_eq!(excluded(&host, &app).await, ["package-lock.json"]);
+    assert!(excluded(&host, &lib).await.is_empty());
+    assert_eq!(indexed(&host, "package-lock.json"), expect(&["lib/package-lock.json"]));
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_folder_keeps_its_mark_and_undo_brings_it_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(temp.path()).unwrap();
+    let root = base.join("project");
+    std::fs::create_dir_all(root.join("gen/deep")).unwrap();
+    std::fs::write(root.join("gen/deep/a.txt"), "a\n").unwrap();
+    let host = Arc::new(Host::new(common::host_config(&base)));
+    host.trust.decide(&root, true, false).unwrap();
+    host.open_project("main", &root).unwrap();
+    let project = host.project("main").unwrap();
+    let scope = SettingsScope::Project;
+    ops::project::settings_set(
+        &host,
+        "main",
+        scope,
+        "projectStructure.excluded".into(),
+        r#"["gen/deep","gen"]"#.into(),
+    )
+    .unwrap();
+    let excluded = || project.settings.effective().project_structure.excluded.clone();
+    let moves = vec![ide_core::FileMove { from: root.join("gen").into(), to: root.join("out").into() }];
+    let id =
+        ops::refactor::refactor_move_files(&host, "main", moves, Default::default(), "Rename".into()).await.unwrap();
+    assert_eq!(excluded(), ["out/deep", "out"]);
+    ops::refactor::refactor_undo_file_move(&host, "main", id).await.unwrap();
+    assert_eq!(excluded(), ["gen/deep", "gen"]);
+    host.close_project("main");
+}

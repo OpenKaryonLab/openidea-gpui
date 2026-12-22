@@ -75,7 +75,7 @@ pub fn close_project(host: &Host, window: &str) {
 }
 
 /// Effective settings for the window's project, or global settings without one.
-#[command(trust = always, desktop_body = sync)]
+#[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_get(host: &Host, window: &str) -> Settings {
     host.with_proxy_password(match host.project(window) {
         Ok(p) => p.settings.effective(),
@@ -85,9 +85,18 @@ pub fn settings_get(host: &Host, window: &str) -> Settings {
 
 /// Defaults plus the global layer, without any project's values: what new
 /// projects (and projects without their own value) get.
-#[command(trust = always)]
+#[command(trust = always, remote = local)]
 pub fn settings_get_global(host: &Host) -> Settings {
     host.with_proxy_password(host.global_settings.effective())
+}
+
+/// The blocked agent commands the project's own settings file adds, without the user's and the
+/// built-in ones it is merged with. Fails when the file can't be read, so that an unknown list
+/// is never edited as an empty one.
+#[command(trust = always)]
+pub async fn settings_project_blocked_commands(host: &Arc<Host>, window: &str) -> IdeResult<Vec<String>> {
+    let project = host.project(window)?;
+    host.blocking(move || project.settings.project_blocked_commands()).await
 }
 
 /// Read the same host-wide value for the close dialog and the idle timer: another project's
@@ -114,7 +123,7 @@ pub fn settings_take_warnings(host: &Host, window: &str) -> IdeResult<Vec<Settin
 /// The removed built-in theme id a settings file of this window still names, if any:
 /// `settings_get` reports the built-in that stands in for it, so the notice about
 /// a theme that moved to a plugin can address the installs it concerns.
-#[command(trust = always, desktop_body = sync)]
+#[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_removed_theme(host: &Host, window: &str) -> Option<String> {
     match host.project(window) {
         Ok(p) => p.settings.named_removed_theme().or_else(|| host.global_settings.named_removed_theme()),
@@ -153,7 +162,7 @@ pub fn apply_setting(host: &Arc<Host>, window: &str, key: &str) {
 /// `value` is JSON text, e.g. `14` or `"dark"`. Every window (for a project
 /// value: that project's windows) is told (`IdeEvent::SettingsChanged`) so it
 /// re-reads its effective settings.
-#[command(trust = always, desktop_body = sync)]
+#[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_set(
     host: &Arc<Host>,
     window: &str,
@@ -161,6 +170,14 @@ pub fn settings_set(
     key: String,
     value: String,
 ) -> IdeResult<Settings> {
+    // A remote window keeps this machine's own settings; those of the project are on its host.
+    if let Some(link) = host.remote_link().filter(|_| scope == SettingsScope::Project) {
+        let mut call = link.call("settings_set");
+        call.arg("scope", &scope);
+        call.arg("key", &key);
+        call.arg("value", &value);
+        return call.wait();
+    }
     let applied = set_settings(host, window, scope, &key, &value)?;
     apply_setting(host, window, &key);
     let sink = host.window_sink(window);
@@ -180,7 +197,7 @@ pub fn project_roots(host: &Host, window: &str) -> IdeResult<ide_workspace::Proj
 }
 
 /// A project attached to the window's project, with its own Project Structure.
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceMember {
     pub root: ide_core::IpcPath,
@@ -247,7 +264,7 @@ pub fn project_workspace_member_set(
     Ok(())
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn cancel_request(host: &Host, id: RequestId) {
     host.cancel_request(id);
 }
@@ -404,7 +421,6 @@ pub fn set_settings(
     let current = host.project(window).ok();
     // A LightEdit window has no project layer: its values are global.
     let project_scope = matches!(scope, SettingsScope::Project) && current.as_ref().is_some_and(|p| !p.light);
-    let is_proxy = key == "proxy" || key.starts_with("proxy.");
     let sync_url = match key {
         "settingsSync.repository" => value.as_str(),
         "settingsSync" => value.get("repository").and_then(|v| v.as_str()),
@@ -445,8 +461,82 @@ pub fn set_settings(
         None => host.global_settings.set(SettingsScope::Global, key, value)?,
     };
     if let Some(p) = &current {
-        p.documents.set_file_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
+        p.documents.set_settings_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
     }
+    let roots_changed = apply_written(host, current, project_scope, key);
+    Ok(SettingsApplied { settings: host.with_proxy_password(settings), project_scope, roots_changed })
+}
+
+/// The keys two effective settings differ in, one level below the top (`editor.fontSize`, `languages.java`).
+pub fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
+    use serde_json::Value;
+    let object = |s: &Settings| serde_json::to_value(s).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let (old, new) = (object(before), object(after));
+    let mut keys = Vec::new();
+    for (key, value) in &new {
+        match (old.get(key), value) {
+            (Some(was), now) if was == now => {}
+            (Some(Value::Object(was)), Value::Object(now)) => {
+                let inner: std::collections::BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+                keys.extend(inner.into_iter().filter(|k| was.get(*k) != now.get(*k)).map(|k| format!("{key}.{k}")));
+            }
+            _ => keys.push(key.clone()),
+        }
+    }
+    keys
+}
+
+/// Applies what an edit of a settings file outside the app changed for `window`'s project, as [`set_settings`] does
+/// for its key. The files are already read again.
+pub fn apply_file_edit(host: &Host, window: &str, before: &Settings, after: &Settings) {
+    let current = host.project(window).ok();
+    for key in changed_keys(before, after) {
+        if let Some(root) = apply_written(host, current.clone(), current.is_some(), &key) {
+            host.window_sink(window).emit(IdeEvent::ProjectRootsChanged { root });
+        }
+    }
+}
+
+/// Whether the setting `key` reaches the language servers as code style or another setting of theirs.
+fn styles_servers(key: &str) -> bool {
+    key == "editor"
+        || key == "editor.codeStyle"
+        || key.starts_with("editor.codeStyle.")
+        || key == "editor.inlay"
+        || key.starts_with("editor.inlay.")
+        || key == "inspections"
+        || key.starts_with("inspections.")
+        || key == "files"
+        || key == "files.composeFileOverrides"
+        || key.starts_with("files.composeFileOverrides.")
+        || key == "files.schemaOverrides"
+        || key.starts_with("files.schemaOverrides.")
+        // JSON Schema Mappings reach the JSON and YAML servers as settings.
+        || key == "jsonSchemas"
+        || key.starts_with("jsonSchemas.")
+}
+
+/// Whether `key` holds an interpreter, a toolchain or a server's own settings.
+fn sets_toolchain(key: &str) -> bool {
+    ["languages", "tools", "languageServers", "projectStructure"]
+        .iter()
+        .any(|k| key == *k || key.starts_with(&format!("{k}.")))
+}
+
+/// Whether a change of `key` makes the language servers read their settings again.
+pub fn reaches_servers(key: &str) -> bool {
+    styles_servers(key) || sets_toolchain(key)
+}
+
+/// Applies `key`, just written to `current`'s project file (`project_scope`) or the user file, to the open projects.
+/// The root whose content roots changed, if it did.
+fn apply_written(
+    host: &Host,
+    current: Option<Arc<Project>>,
+    project_scope: bool,
+    key: &str,
+) -> Option<ide_core::IpcPath> {
+    let is_proxy = key == "proxy" || key.starts_with("proxy.");
     // A global value reaches every other open project too.
     if !project_scope {
         for project in host.projects() {
@@ -456,7 +546,7 @@ pub fn set_settings(
             let effective = project.settings.reload();
             project
                 .documents
-                .set_file_defaults(ide_workspace::FileDefaults::from_settings(&effective, Some(&project.root)));
+                .set_settings_defaults(ide_workspace::FileDefaults::from_settings(&effective, Some(&project.root)));
         }
     }
     let affected = || if project_scope { current.iter().cloned().collect() } else { host.projects() };
@@ -524,6 +614,9 @@ pub fn set_settings(
     if is_proxy {
         host.apply_proxy();
     }
+    if !project_scope && (key == "agents" || key == "agents.idleReleaseMinutes") {
+        host.notify_agent_idle_release_changed();
+    }
     if key == "agents" || key == "agents.mcpServers" || key.starts_with("agents.mcpServers.") {
         for project in affected() {
             project.agents.notify_mcp_servers_changed();
@@ -544,24 +637,7 @@ pub fn set_settings(
     }
     // A new interpreter / toolchain / server executable restarts the language servers it affects.
     // So do inspections that are compiler options (`ide-sdk` `configure_java_compiler`).
-    let code_style = key == "editor"
-        || key == "editor.codeStyle"
-        || key.starts_with("editor.codeStyle.")
-        || key == "editor.inlay"
-        || key.starts_with("editor.inlay.")
-        || key == "inspections"
-        || key.starts_with("inspections.")
-        || key == "files"
-        || key == "files.composeFileOverrides"
-        || key.starts_with("files.composeFileOverrides.")
-        || key == "files.schemaOverrides"
-        || key.starts_with("files.schemaOverrides.")
-        // JSON Schema Mappings reach the JSON and YAML servers as settings.
-        || key == "jsonSchemas"
-        || key.starts_with("jsonSchemas.");
-    let toolchain = ["languages", "tools", "languageServers", "projectStructure"]
-        .iter()
-        .any(|k| key == *k || key.starts_with(&format!("{k}.")));
+    let (code_style, toolchain) = (styles_servers(key), sets_toolchain(key));
     // Changing the UI language restarts running language servers so they re-initialize with the new locale.
     let appearance_locale = key == "appearance" || key == "appearance.locale";
     // A run target chosen as the Python interpreter (or changed) needs a snapshot of its libraries.
@@ -604,8 +680,7 @@ pub fn set_settings(
             }
         });
     }
-    let roots_changed = current.as_ref().filter(|_| roots_changed && project_scope).map(|p| p.root.clone().into());
-    Ok(SettingsApplied { settings: host.with_proxy_password(settings), project_scope, roots_changed })
+    current.as_ref().filter(|_| roots_changed && project_scope).map(|p| p.root.clone().into())
 }
 
 /// Reads the GitHub CLI (`gh`) keyring accounts and which account applies to `window`'s project.
@@ -670,6 +745,7 @@ ide_command::domain!(
     remote_idle_timeout_minutes,
     settings_get,
     settings_get_global,
+    settings_project_blocked_commands,
     settings_removed_theme,
     settings_set,
     settings_take_warnings,
@@ -699,5 +775,65 @@ mod tests {
             assert!(settings_take_warnings(&host, "main").unwrap().is_empty());
             close_project(&host, "main");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_idle_release_setting_updates_project_agents_and_is_global_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = crate::HostConfig::for_test(tmp.path());
+        std::fs::create_dir_all(&config.config_dir).unwrap();
+        let root1 = tmp.path().join("proj1");
+        let root2 = tmp.path().join("proj2");
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+        let host = Arc::new(Host::new(config));
+        open_project(&host, "main", root1.clone()).await.unwrap();
+        open_project(&host, "second", root2).await.unwrap();
+
+        let project1 = host.project("main").unwrap();
+        let project2 = host.project("second").unwrap();
+        assert_eq!(project1.agents.idle_release_delay(), Some(std::time::Duration::from_secs(5 * 60)));
+        assert_eq!(project2.agents.idle_release_delay(), Some(std::time::Duration::from_secs(5 * 60)));
+
+        // Project scope is rejected (USER_ONLY).
+        assert!(
+            settings_set(&host, "main", SettingsScope::Project, "agents.idleReleaseMinutes".into(), "0".into())
+                .is_err()
+        );
+        assert_eq!(project1.agents.idle_release_delay(), Some(std::time::Duration::from_secs(5 * 60)));
+
+        // Global scope updates every open project window immediately, including 0 (off) and clamping.
+        settings_set(&host, "main", SettingsScope::Global, "agents.idleReleaseMinutes".into(), "0".into()).unwrap();
+        assert_eq!(project1.agents.idle_release_delay(), None);
+        assert_eq!(project2.agents.idle_release_delay(), None);
+
+        settings_set(&host, "main", SettingsScope::Global, "agents.idleReleaseMinutes".into(), "30".into()).unwrap();
+        assert_eq!(project1.agents.idle_release_delay(), Some(std::time::Duration::from_secs(30 * 60)));
+        assert_eq!(project2.agents.idle_release_delay(), Some(std::time::Duration::from_secs(30 * 60)));
+
+        settings_set(&host, "main", SettingsScope::Global, "agents.idleReleaseMinutes".into(), "5000".into()).unwrap();
+        assert_eq!(project1.agents.idle_release_delay(), Some(std::time::Duration::from_secs(1440 * 60)));
+        assert_eq!(project2.agents.idle_release_delay(), Some(std::time::Duration::from_secs(1440 * 60)));
+
+        // Headless and chat automation managers also pick up global changes and survive adoption into a window.
+        let headless_root = tmp.path().join("headless");
+        std::fs::create_dir_all(&headless_root).unwrap();
+        let headless_mgr = host.automations.test_headless_agents(&host, &headless_root).unwrap();
+        let chat_mgr = host.automations.test_chat_agents(&host).unwrap();
+        assert_eq!(headless_mgr.idle_release_delay(), Some(std::time::Duration::from_secs(1440 * 60)));
+        assert_eq!(chat_mgr.idle_release_delay(), Some(std::time::Duration::from_secs(1440 * 60)));
+        settings_set(&host, "main", SettingsScope::Global, "agents.idleReleaseMinutes".into(), "15".into()).unwrap();
+        assert_eq!(headless_mgr.idle_release_delay(), Some(std::time::Duration::from_secs(15 * 60)));
+        assert_eq!(chat_mgr.idle_release_delay(), Some(std::time::Duration::from_secs(15 * 60)));
+
+        open_project(&host, "third", headless_root).await.unwrap();
+        let project3 = host.project("third").unwrap();
+        assert_eq!(project3.agents.idle_release_delay(), Some(std::time::Duration::from_secs(15 * 60)));
+        settings_set(&host, "main", SettingsScope::Global, "agents.idleReleaseMinutes".into(), "0".into()).unwrap();
+        assert_eq!(project3.agents.idle_release_delay(), None);
+
+        close_project(&host, "third");
+        close_project(&host, "second");
+        close_project(&host, "main");
     }
 }

@@ -5,17 +5,20 @@ use crate::ops::Channel;
 use ide_command::command;
 
 use ide_core::{IdeError, IdeResult, RequestId};
+use ide_sdk::dotnet::DotnetStatus;
 use ide_sdk::python::PythonPackage;
 use ide_sdk::{Sdk, SdkKind};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub mod container_php;
 pub mod container_python;
+pub use container_php::{ContainerPhp, sdk_container_php};
 pub use container_python::{ContainerPython, sdk_container_python, sdk_container_python_refresh, sdk_wsl_pythons};
 
 /// Executables found for "run this file", and where single files are compiled to.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LocatedTools {
     pub tools: Vec<ide_sdk::locate::LocatedTool>,
@@ -23,7 +26,7 @@ pub struct LocatedTools {
 }
 
 /// An interpreter another project uses: the project root and the SDK itself.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInterpreter {
     pub project: ide_core::IpcPath,
@@ -56,6 +59,56 @@ pub async fn sdk_detect(host: &Host, window: &str, kind: SdkKind) -> IdeResult<V
         sdks
     })
     .await
+}
+
+/// The .NET SDK `dotnet` resolves in the project, the installed ones and the `global.json` that
+/// applies. Runs `dotnet` in the project folder, where `global.json` may name SDK folders inside it.
+#[command(trust = outside_restricted)]
+pub async fn sdk_dotnet_status(host: &Host, window: &str) -> IdeResult<DotnetStatus> {
+    host.require_trust_if_project(window)?;
+    let root = host.project(window)?.root.clone();
+    blocking(move || Ok(ide_sdk::dotnet::status(&root))).await
+}
+
+/// Writes `sdk.version` to the project's `global.json`, creating the file if needed.
+#[command(trust = outside_restricted)]
+pub async fn sdk_dotnet_pin(host: &Host, window: &str, version: String) -> IdeResult<()> {
+    host.require_trust_if_project(window)?;
+    let root = host.project(window)?.root.clone();
+    blocking(move || {
+        ide_sdk::dotnet::pin(&root, &version).map_err(|e| IdeError::invalid(format!("Cannot write global.json: {e}")))
+    })
+    .await
+}
+
+/// Manage User Secrets: the `secrets.json` of a `UserSecretsId`, created with `{}` when missing.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_user_secrets(host: &Host, window: &str, id: String) -> IdeResult<ide_core::IpcPath> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::user_secrets(&id).map(Into::into).map_err(IdeError::invalid)).await
+}
+
+/// The `UserSecretsId` of a project file, `None` without one; `init` adds one to the file first.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_user_secrets_id(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    init: bool,
+) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::user_secrets_id(&file, init).map_err(IdeError::invalid)).await
+}
+
+/// Why `dotnet ef` cannot run for a project file: the tool is not installed, or not restored.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_ef_problem(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+) -> IdeResult<Option<ide_sdk::dotnet::EfProblem>> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::ef_problem(file.parent().unwrap_or(&file)).map_err(IdeError::invalid)).await
 }
 
 /// The Python interpreters of the recently opened projects, each with its project.
@@ -219,7 +272,7 @@ pub async fn sdk_php_xdebug(
 
 /// The PHP language level of the project `path` belongs to (a workspace member, by path, as
 /// the language server configuration picks it).
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PhpLanguageLevels {
     /// The one Intelephense checks against; `None`: its default.
@@ -247,7 +300,7 @@ pub async fn sdk_php_language_level(host: &Host, window: &str, path: PathBuf) ->
         };
         PhpLanguageLevels {
             effective: ide_sdk::php::language_level(root, &settings),
-            auto: ide_sdk::php::composer_level(root),
+            auto: ide_sdk::php::composer_level_with_settings(root, &settings),
             member: member.map(ide_core::IpcPath),
         }
     })
@@ -255,7 +308,7 @@ pub async fn sdk_php_language_level(host: &Host, window: &str, path: PathBuf) ->
 }
 
 /// The Composer project `path` belongs to, when its dependencies need `composer install`.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposerInstallState {
     pub root: ide_core::IpcPath,
@@ -274,9 +327,9 @@ pub async fn sdk_php_composer_install(
     if !project.is_trusted() {
         return Ok(None);
     }
-    let root = project.root.clone();
+    let (root, settings) = (project.root.clone(), project.settings.effective());
     blocking_value(move || {
-        ide_sdk::php::composer_install(&path, &root)
+        ide_sdk::php::composer_install_with_settings(&path, &root, &settings)
             .map(|(root, reason)| ComposerInstallState { root: ide_core::IpcPath::from(root), reason })
     })
     .await
@@ -478,6 +531,45 @@ pub async fn sdk_python_pip(
     result
 }
 
+/// Installs package `name`, which an unresolved import in the file `path` names, for the interpreter
+/// that file uses (`uv add` in a uv project, else pip); output streams through `on_output`.
+/// The project's Python type checkers then restart: they read installed packages when they start.
+#[command(trust = trusted)]
+pub async fn sdk_python_add_package(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    name: String,
+    request: RequestId,
+    on_output: Channel<String>,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let config_dir = host.config_dir.clone();
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking({
+        let project = project.clone();
+        move || {
+            let python = effective_python(&config_dir, &project, Some(&path))
+                .ok_or_else(|| IdeError::unavailable("no Python interpreter is selected for this project"))?;
+            let dir = path.parent().unwrap_or(&project.root);
+            ide_sdk::python::add_package(&python, &name, dir, &project.root, &cancel, &|line| {
+                let _ = on_output.send(line);
+            })
+        }
+    })
+    .await;
+    host.end_request(request);
+    result?;
+    let checkers = ["basedpyright", "pyright", "ty", "pyrefly"];
+    for server in project.lsp.servers().into_iter().filter(|s| checkers.contains(&s.name.as_str())) {
+        if let Err(e) = project.lsp.restart(server.id).await {
+            tracing::debug!("{}: restart after installing a package: {e}", server.name);
+        }
+    }
+    Ok(())
+}
+
 /// The JDK whose home is `path`, as the SDK list shows it; `None` when it is no JDK home. SDKs
 /// are IDE-wide, so Add JDK from Disk works from the Welcome screen as well (#7361).
 #[command(trust = outside_restricted)]
@@ -664,6 +756,11 @@ mod tests {
 ide_command::domain!(
     sdk:
     sdk_detect,
+    sdk_dotnet_pin,
+    sdk_dotnet_status,
+    sdk_dotnet_ef_problem,
+    sdk_dotnet_user_secrets,
+    sdk_dotnet_user_secrets_id,
     sdk_flutter_at,
     sdk_jdk_at,
     sdk_locate_tools,
@@ -679,6 +776,7 @@ ide_command::domain!(
     sdk_python_packages,
     sdk_python_package_index,
     sdk_python_pip,
+    sdk_python_add_package,
     sdk_python_project_interpreters,
     sdk_python_sys_path,
     sdk_python_user_path_problems,

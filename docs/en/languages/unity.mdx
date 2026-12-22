@@ -88,19 +88,29 @@ The IDE notices when Unity writes those files and picks them up without reopenin
 
 ## Debugging
 
-OpenIDEA attaches to a running Unity Editor with the [Unity debugger](https://github.com/Unity-Technologies/vscode-unity-debug) (`unity-debug`).
+OpenIDEA picks the debugger from the editor version in `ProjectSettings/ProjectVersion.txt`:
 
-1. In Unity, enable **Editor Attaching** (in **External Tools**) and switch the editor to **Debug Mode**.
-2. In OpenIDEA, choose the **Unity Editor** run configuration, which appears in every Unity project, and click **Debug**. Or run **Attach to Unity Process** from **Find Action…**.
-3. Pick the editor process in the list that opens (**Refresh** if it is empty) and click **Attach**.
+- **Unity 7 (`7000` and later, CoreCLR)**: `netcoredbg`, the .NET debugger used for C# projects.
+- **Unity 6 and earlier (Mono)**: the [Unity debugger](https://github.com/Unity-Technologies/vscode-unity-debug) (`unity-debug`). Outside Windows it needs [Mono](https://www.mono-project.com) with `mono` on `PATH`.
 
-If the Unity debugger is missing, the popup offers **Install Unity Debugger**; you can also install it in **Settings › Languages & Frameworks › Language Servers**. Outside Windows it needs [Mono](https://www.mono-project.com) with `mono` on `PATH`.
+To attach:
 
-Breakpoints in your C# scripts work as in any other debug session. Stopping the session disconnects without closing Unity. Only Unity Editor processes are listed; Unity Hub and player builds are not.
+1. In Unity, switch the editor to **Debug Mode**; for Unity 6 and earlier also enable **Editor Attaching** (in **External Tools**).
+2. In OpenIDEA, open **Run › Attach to Process**. The running Unity Editor is at the top of the list.
+3. Click it, or press `Enter`.
+
+Install a missing debugger in **Settings › Languages & Frameworks › Language Servers**.
+
+Breakpoints in your C# scripts work as in any other debug session. Stopping the session disconnects without closing Unity. Unity Hub and player builds are not listed as Unity Editors.
+
+## Templates
+
+In the C# scripts of a Unity project, live templates write Unity's messages: type `awake`, `start`, `update`, `ontriggerenter` and so on, or `serializefield`, `debuglog` and `ifnull`, then press `Tab`. In a new `.asmdef` or `.asmref` file, `asmdef` or `asmref` writes the standard fields. **New › Unity Assembly Definition** and **New › Unity Assembly Reference** create these files.
 
 ## Limitations
 
 - OpenIDEA does not generate Unity's C# project files; Unity has to.
 - The debugger attaches to a running Unity Editor only (see above). Attaching to a player build is not supported.
-- There are no Unity-specific inspections, run configurations or ShaderLab support.
+- There are no Unity-specific inspections beyond those analyzers, and no Unity-specific run configurations.
+- ShaderLab (`.shader`) and HLSL (`.hlsl`, `.cginc`, `.compute`) files get syntax highlighting, completion and hover for ShaderLab's and Unity's own names, and navigation to `#include` files. There is no language server for them, so no error checking.
 - Opening files from Unity works for local projects only, not projects in WSL.

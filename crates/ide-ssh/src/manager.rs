@@ -447,6 +447,7 @@ mod tests {
             user: "me".into(),
             auth: SshAuth::Password,
             key_file: String::new(),
+            start_directory: String::new(),
             save_secret: true,
         };
 

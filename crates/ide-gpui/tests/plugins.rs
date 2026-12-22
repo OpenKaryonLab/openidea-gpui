@@ -207,3 +207,75 @@ fn a_plugin_command_does_not_run_in_a_restricted_project(cx: &mut TestAppContext
         ws.read_with(cx, |w, cx| w.overlay().read(cx).notice().is_some_and(|(_, t)| t.contains("Restricted Mode")))
     });
 }
+
+/// A theme plugin's editor colours come with its theme, and stay when they are chosen as the colour scheme.
+#[gpui_kit::test]
+fn a_theme_plugin_paints_the_editor_and_offers_its_colours_as_a_scheme(cx: &mut TestAppContext) {
+    const SCHEME: &str = "plugin-scheme:openidea.harbor-night/harbor-night";
+    let mut rig = rig_with(cx, &[("a.txt", b"x\n")]);
+    rig.trust();
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().plugins()).expect("a plugin host");
+    let keyword = |rig: &Rig| {
+        rig.cx.read(|cx| theme::highlight(cx).style.syntax.style_in("java", "keyword").and_then(|s| s.color))
+    };
+    let own = theme::css_color("#e0a46e");
+    let islands = keyword(&rig);
+    assert_ne!(islands, own);
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/official/harbor-night");
+    host.install_from_dir(&dir, &ide_host::plugins::Consent::all()).unwrap();
+    rig.until("the scheme", |cx| {
+        cx.read(|cx| theme::plugin_schemes(cx).contains(&(SCHEME.into(), "Harbor Night".into())))
+    });
+    assert_eq!(keyword(&rig), islands, "installing a theme changes nothing yet");
+
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|_, cx| plugins::use_theme(&backend, "openidea.harbor-night", "harbor-night", cx));
+    rig.until("the theme's syntax colours", |cx| {
+        cx.read(|cx| theme::highlight(cx).style.syntax.style_in("java", "keyword").and_then(|s| s.color) == own)
+    });
+
+    let set = |rig: &mut Rig, theme: &str, scheme: &str| {
+        let setting = theme::Setting { theme: theme.into(), color_scheme: scheme.into(), ..theme::Setting::default() };
+        rig.cx.update(|_, cx| theme::set_setting(setting, false, cx));
+    };
+    set(&mut rig, "light", "theme-default");
+    assert_eq!(keyword(&rig), islands);
+    set(&mut rig, "light", SCHEME);
+    assert_eq!(keyword(&rig), own, "the scheme under another theme");
+    host.set_enabled("openidea.harbor-night", false).unwrap();
+    rig.until("the scheme gone", |cx| cx.read(|cx| theme::plugin_schemes(cx).is_empty()));
+    assert_eq!(keyword(&rig), islands, "the theme's own scheme while the plugin is off");
+}
+
+/// A theme's image shows while the theme is selected and the user has none of their own.
+#[gpui_kit::test]
+fn a_theme_brings_its_background_image(cx: &mut TestAppContext) {
+    use ide_core::settings::BackgroundImageSettings;
+    let mut rig = rig_with(cx, &[("a.txt", b"x\n")]);
+    let image = |path: &str| BackgroundImageSettings { path: path.into(), ..Default::default() };
+    rig.cx.update(|_, cx| {
+        let of = |theme: &str, own: &str| theme::Setting {
+            theme: theme.into(),
+            background: image(own),
+            ..theme::Setting::default()
+        };
+        theme::set_plugin_theme(
+            Some(theme::PluginTheme {
+                reference: "plugin:p/t".into(),
+                name: "T".into(),
+                dark: true,
+                tokens: Default::default(),
+                background: Some(BackgroundImageSettings { opacity: 40, ..image("/pkg/bg.png") }),
+            }),
+            cx,
+        );
+        theme::set_setting(of("plugin:p/t", ""), true, cx);
+        let shown = theme::background_image(cx);
+        assert_eq!((shown.path.as_str(), shown.opacity), ("/pkg/bg.png", 40));
+        theme::set_setting(of("plugin:p/t", "/me.png"), true, cx);
+        assert_eq!(theme::background_image(cx).path, "/me.png");
+        theme::set_setting(of("dark", ""), true, cx);
+        assert_eq!(theme::background_image(cx).path, "");
+    });
+}

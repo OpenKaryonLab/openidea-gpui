@@ -25,9 +25,9 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-actions!(notebook, [RunCell, RunAllCells, InterruptKernel, RestartKernel, ShowJupyterVariables]);
+actions!(notebook, [RunCell, RunCellAndSelectBelow, RunAllCells, InterruptKernel, RestartKernel, ShowJupyterVariables]);
 
 /// Whether `path` opens in the notebook editor.
 pub fn is_notebook(path: &Path) -> bool {
@@ -139,6 +139,23 @@ fn next_code_cell(snapshot: &NotebookSnapshot, cell: &str) -> Option<String> {
     snapshot.cells[at + 1..].iter().find(|c| c.cell_type == "code").map(|c| c.id.clone())
 }
 
+/// How long the last run recorded in a cell's `metadata.execution` took (ms), and when it ended (by the kernel's
+/// clock); `None` for a run that never got its reply, or times that make no sense.
+pub fn last_run(metadata: &Value) -> Option<(f64, jiff::Timestamp)> {
+    let execution = metadata.get("execution")?;
+    let time = |key: &str| execution.get(key)?.as_str()?.parse::<jiff::Timestamp>().ok();
+    let start = time("iopub.status.busy").or_else(|| time("iopub.execute_input"))?;
+    let end = time("shell.execute_reply")?;
+    (end >= start).then(|| ((end.as_microsecond() - start.as_microsecond()) as f64 / 1000., end))
+}
+
+/// The live timer: `00:12`, `1:02:03`.
+fn clock(time: Duration) -> String {
+    let s = time.as_secs();
+    let clock = format!("{:02}:{:02}", s / 60 % 60, s % 60);
+    if s >= 3600 { format!("{}:{clock}", s / 3600) } else { clock }
+}
+
 /// Sends the changed sources `edits` against the live version, then returns the notebook as it stands.
 async fn send_edits(host: &Host, window: &str, id: &str, edits: Vec<(String, String)>) -> IdeResult<NotebookSnapshot> {
     let mut snapshot = ops::notebook::notebook_get(host, window, id.to_owned())?;
@@ -178,6 +195,11 @@ pub struct NotebookView {
     pub running: bool,
     /// The cells of the run in flight.
     pub queued: Vec<String>,
+    /// The cell the kernel runs now and since when.
+    pub executing: Option<(String, Instant)>,
+    _clock: Option<Task<()>>,
+    /// Whether the last reply this view saw for a cell was a success, with the reply's time in its metadata.
+    replies: HashMap<String, (String, bool)>,
     pub error: Option<String>,
     /// The interpreter the kernel runs on; the project's when `None`.
     pub python: Option<String>,
@@ -234,6 +256,9 @@ impl NotebookView {
             selected: None,
             running: false,
             queued: Vec::new(),
+            executing: None,
+            _clock: None,
+            replies: HashMap::new(),
             error: None,
             python: None,
             request: None,
@@ -347,7 +372,7 @@ impl NotebookView {
             InputEvent::Focus => this.select(id.clone(), cx),
             InputEvent::PressEnter { secondary: true, .. } => {
                 this.selected = Some(id.clone());
-                this.run_selected(window, cx);
+                this.run(this.selected_code().into_iter().collect(), window, cx);
             }
             _ => {}
         })
@@ -592,6 +617,60 @@ impl NotebookView {
         self.run(vec![cell], window, cx);
     }
 
+    /// Shift+Enter: runs the selected cell and moves the keyboard to the one below, which it adds after the last.
+    pub fn run_and_select_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.snapshot.as_ref().and_then(|s| {
+            let selected = self.selected.as_ref()?;
+            s.cells.iter().position(|c| c.id == *selected)
+        }) else {
+            return;
+        };
+        let run = self.selected_code();
+        if run.is_some() && self.running {
+            return;
+        }
+        let below = self.snapshot.as_ref().and_then(|s| s.cells.get(at + 1)).map(|c| c.id.clone());
+        let Some(below) = below else {
+            let edit = NotebookEdit::InsertCell { after: self.selected.clone(), cell_type: "code".into() };
+            return self.change_then(edit, true, run, window, cx);
+        };
+        self.selected = Some(below.clone());
+        if let Some(editor) = self.editors.get(&below) {
+            editor.update(cx, |e, cx| e.focus(window, cx));
+        }
+        self.run(run.into_iter().collect(), window, cx);
+        cx.notify();
+    }
+
+    /// Follows the kernel through the cells of a run: which one it runs, and how each ended.
+    fn follow(&mut self, event: &ops::notebook::NotebookOutputEvent, cx: &mut Context<Self>) {
+        if event.kind != "execution_timing" || !self.running {
+            return;
+        }
+        let field = |name: &str| event.content.get(name).and_then(Value::as_str).unwrap_or_default();
+        match field("key") {
+            "iopub.status.busy" => {
+                self.executing = Some((event.cell.clone(), Instant::now()));
+                self._clock = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(500)).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }));
+            }
+            "shell.execute_reply" => {
+                self.executing = None;
+                self._clock = None;
+                self.queued.retain(|c| *c != event.cell);
+                self.replies.insert(event.cell.clone(), (field("date").to_owned(), field("status") == "ok"));
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     /// Run All: every code cell in order.
     pub fn run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(snapshot) = &self.snapshot else { return };
@@ -616,12 +695,15 @@ impl NotebookView {
         let flushed = self.enqueue(After::Flush, cx);
         // Outputs stream in: the notebook is read again after each burst of them.
         self._events = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(cell) = rx.next().await {
-                let mut done = vec![cell];
-                while let Ok(cell) = rx.try_recv() {
-                    done.push(cell);
+            while let Some(event) = rx.next().await {
+                let mut events = vec![event];
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
                 }
                 let Ok(task) = this.update(cx, |this, cx| {
+                    for event in &events {
+                        this.follow(event, cx);
+                    }
                     let id = this.id()?;
                     Some(
                         this.backend.call(cx, move |host, w| async move { ops::notebook::notebook_get(&host, &w, id) }),
@@ -651,7 +733,7 @@ impl NotebookView {
                     let Ok(task) = this.update(cx, |this, cx| {
                         this.backend.call_trusted(cx, move |host, w| async move {
                             let channel = ops::Channel::new(move |event: ops::notebook::NotebookOutputEvent| {
-                                tx.unbounded_send(event.cell).ok();
+                                tx.unbounded_send(event).ok();
                             });
                             ops::notebook::notebook_execute(&host, &w, id, cells, python, request, channel).await
                         })
@@ -665,6 +747,8 @@ impl NotebookView {
                 this.running = false;
                 this.request = None;
                 this.queued.clear();
+                this.executing = None;
+                this._clock = None;
                 this._events = None;
                 match result {
                     Ok(snapshot) => {
@@ -758,6 +842,18 @@ impl NotebookView {
 
     /// Applies a structural `edit` after the pending sources; `select_new` selects the cell it adds.
     fn change(&mut self, edit: NotebookEdit, select_new: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_then(edit, select_new, None, window, cx);
+    }
+
+    /// [`Self::change`], then runs the cell `run`.
+    fn change_then(
+        &mut self,
+        edit: NotebookEdit,
+        select_new: bool,
+        run: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.id().is_none() || self.running {
             return;
         }
@@ -775,6 +871,7 @@ impl NotebookView {
                             editor.update(cx, |e, cx| e.focus(window, cx));
                         }
                     }
+                    this.run(run.into_iter().collect(), window, cx);
                 }
                 Err(_) => cx.notify(),
             })
@@ -807,6 +904,43 @@ impl NotebookView {
             })
             .unwrap_or(false)
         })
+    }
+
+    /// The line under a code cell's source: waiting, running, or how long its last run took.
+    fn timing(&self, cell: &ide_notebook::NotebookCell, cx: &App) -> Option<AnyElement> {
+        let p = *theme::palette(cx);
+        let (icon, text, tip) = if let Some((_, since)) = self.executing.as_ref().filter(|(id, _)| *id == cell.id) {
+            (None, format!("{}: {}", crate::locale::text("Running"), clock(since.elapsed())), None)
+        } else if self.queued.contains(&cell.id) {
+            (Some("clock"), crate::locale::text("Queued").to_string(), None)
+        } else {
+            let (ms, ended) = last_run(&cell.metadata)?;
+            let reply = cell.metadata["execution"]["shell.execute_reply"].as_str();
+            // A saved notebook can show that a run failed, never that it succeeded: then there is no icon.
+            let seen = self.replies.get(&cell.id).filter(|(date, _)| Some(date.as_str()) == reply).map(|(_, ok)| *ok);
+            let failed = seen == Some(false)
+                || cell.outputs.iter().any(|o| o.get("output_type").and_then(Value::as_str) == Some("error"));
+            let icon = if failed { Some("error") } else { seen.map(|_| "success") };
+            let ended = ended.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S");
+            let label = crate::locale::text(if failed { "Failed at" } else { "Executed at" });
+            (icon, crate::testtree::format_duration(ms), Some(format!("{label} {ended}")))
+        };
+        let selector = format!("nb-time-{}", cell.id);
+        Some(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_size(metrics::fs_small())
+                .text_color(p.fg_muted)
+                .children(icon.map(|i| crate::icons::icon(i, metrics::fs_small(), cx)))
+                .child(text)
+                .when_some(tip, |d, tip| d.tooltip(theme::tooltip(tip)))
+                .into_any_element(),
+        )
     }
 
     fn cell(&self, at: usize, cell: &ide_notebook::NotebookCell, cx: &mut Context<Self>) -> AnyElement {
@@ -873,6 +1007,7 @@ impl NotebookView {
                                 .aria_label(if code { "Code cell" } else { "Markdown cell" }),
                         )
                     }))
+                    .children(code.then(|| self.timing(cell, cx)).flatten())
                     .when(has_outputs, |d| {
                         d.child(
                             div()
@@ -1072,6 +1207,7 @@ impl Render for NotebookView {
             .text_color(p.fg)
             .on_action(cx.listener(|this, _: &crate::workspace::Save, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &RunCell, window, cx| this.run_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &RunCellAndSelectBelow, window, cx| this.run_and_select_below(window, cx)))
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| this.run_all(window, cx)))
             .on_action(cx.listener(|this, _: &InterruptKernel, _, cx| this.interrupt(cx)))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| this.restart(window, cx)))
@@ -1236,6 +1372,20 @@ mod tests {
     fn strips_terminal_colours() {
         assert_eq!(strip_ansi("\u{1b}[0;31mZeroDivisionError\u{1b}[0m: x"), "ZeroDivisionError: x");
         assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[test]
+    fn the_last_run_is_read_from_nbformats_metadata() {
+        let run = |busy: &str, reply: &str| {
+            last_run(&serde_json::json!({ "execution": { "iopub.status.busy": busy, "shell.execute_reply": reply } }))
+                .map(|(ms, _)| ms)
+        };
+        assert_eq!(run("2026-01-01T00:00:00.500Z", "2026-01-01T00:00:02.750000Z"), Some(2250.));
+        assert_eq!(run("2026-01-01T00:00:03Z", "2026-01-01T00:00:02Z"), None, "ended before it began");
+        assert_eq!(run("2026-01-01T00:00:03Z", ""), None);
+        assert_eq!(last_run(&serde_json::json!({})), None);
+        assert_eq!(clock(Duration::from_secs(12)), "00:12");
+        assert_eq!(clock(Duration::from_secs(3723)), "1:02:03");
     }
 
     #[test]

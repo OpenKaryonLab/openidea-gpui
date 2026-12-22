@@ -1,6 +1,6 @@
 //! Credential prompts of `ssh`, `git` and `svn` child processes (`IdeEvent::Askpass`), shown one at a time in the
 //! active window; prompts that arrive meanwhile wait in order. A password or text field, or Yes / No for a host
-//! key; "Remember for this host" for git's HTTPS passwords.
+//! key; "Remember for this host" for git's HTTPS passwords, "Save passphrase" for its SSH keys.
 
 use crate::backend::Backend;
 use crate::dialog;
@@ -18,7 +18,7 @@ pub struct Prompt {
     pub id: u64,
     pub prompt: String,
     pub kind: AskpassKind,
-    /// The dialog offers "Remember for this host" (git HTTPS passwords).
+    /// The dialog offers to keep the answer (git HTTPS passwords and SSH key passphrases).
     pub remember: bool,
 }
 
@@ -38,12 +38,18 @@ pub fn title(kind: AskpassKind, prompt: &str) -> &'static str {
     let https = lower.contains("https://") || lower.contains("http://");
     match kind {
         AskpassKind::Secret if https || svn => "Password",
+        AskpassKind::Secret if is_passphrase(prompt) => "SSH Key Passphrase",
         AskpassKind::Secret => "SSH Password",
         _ if svn && kind == AskpassKind::Text && prompt.starts_with("Subversion username") => "Username",
         _ if svn => "Subversion",
         _ if https => "Username",
         _ => "SSH",
     }
+}
+
+/// `ssh` asks for the passphrase of a private key.
+fn is_passphrase(prompt: &str) -> bool {
+    ide_ssh::git_creds::prompt_key(prompt).is_some_and(|k| k.starts_with(ide_ssh::git_creds::SSH_KEY))
 }
 
 /// The prompts of a window and the field of the one shown.
@@ -57,11 +63,6 @@ pub struct Askpass {
     focus: FocusHandle,
     /// Where the focus was before the first prompt, given back when the last one is answered.
     restore: Option<FocusHandle>,
-}
-
-/// `Enter passphrase for key '…':` as ssh and the app's own SSH connections ask.
-fn is_key_passphrase(prompt: &str) -> bool {
-    prompt.trim_start().to_ascii_lowercase().starts_with("enter passphrase for")
 }
 
 impl Askpass {
@@ -201,7 +202,7 @@ impl Render for Askpass {
                     d.child(
                         div().debug_selector(|| "askpass-remember".to_owned()).child(
                             Checkbox::new("askpass-remember")
-                                .label(crate::locale::text(if is_key_passphrase(&p.prompt) {
+                                .label(crate::locale::text(if is_passphrase(&p.prompt) {
                                     "Save passphrase"
                                 } else {
                                     "Remember for this host"
@@ -239,6 +240,7 @@ mod tests {
     #[test]
     fn the_title_says_who_asks() {
         assert_eq!(title(AskpassKind::Secret, "git@github.com's password: "), "SSH Password");
+        assert_eq!(title(AskpassKind::Secret, "Enter passphrase for key '/u/.ssh/id': "), "SSH Key Passphrase");
         assert_eq!(title(AskpassKind::Secret, "Password for 'https://me@github.com': "), "Password");
         assert_eq!(title(AskpassKind::Text, "Username for 'https://github.com': "), "Username");
         assert_eq!(title(AskpassKind::Confirm, "Are you sure you want to continue connecting (yes/no)? "), "SSH");

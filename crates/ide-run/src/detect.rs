@@ -12,6 +12,7 @@ mod xcode_test;
 mod zig;
 
 use crate::RunConfig;
+pub use dotnet::project_files as dotnet_project_files;
 use ide_core::project_roots::expand_members;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -94,6 +95,7 @@ fn detect_with_cmake_settings(
     detect_projects_matching(root, ruby_project, detect_ruby, skip_dir, &mut out);
     detect_projects(root, &["rebar.config"], detect_rebar, skip_dir, &mut out);
     detect_projects(root, &["mix.exs"], detect_mix, skip_dir, &mut out);
+    detect_projects(root, &["gleam.toml"], detect_gleam, skip_dir, &mut out);
     // A project's own `build.sbt` belongs to the build above it.
     detect_projects_matching(
         root,
@@ -1538,6 +1540,17 @@ fn detect_php(root: &Path, out: &mut Vec<RunConfig>) {
     if root.join("artisan").is_file() {
         out.push(config("php:artisan-serve", "artisan serve", "php", "php", &["artisan", "serve"]).debug("php-debug"));
     }
+    // A Symfony application: PHP's own web server on the front controller's folder. The
+    // Symfony CLI's `symfony serve` is not required, and cannot be given Xdebug's options.
+    if requires("symfony/framework-bundle")
+        && root.join("bin/console").is_file()
+        && root.join("public/index.php").is_file()
+    {
+        out.push(
+            config("php:symfony-serve", "Symfony server", "php", "php", &["-S", "127.0.0.1:8000", "-t", "public"])
+                .debug("php-debug"),
+        );
+    }
     let scripts = composer.as_ref().and_then(|c| c.get("scripts")).and_then(Json::as_object);
     // serde_json's map order depends on feature unification with the front end.
     let mut names: Vec<_> = scripts.into_iter().flat_map(|m| m.keys()).collect();
@@ -1911,7 +1924,7 @@ fn unreal_configs(project: &Path, editor: &str) -> Vec<RunConfig> {
     .collect()
 }
 
-// ---------------------------------------------------------------- rebar3 / mix
+// ---------------------------------------------------------------- rebar3 / mix / gleam
 
 /// rebar3 (Erlang): the shell with the applications started, the EUnit tests and, with
 /// `*_SUITE.erl` suites, Common Test. A `rebar3` script in the project wins over the PATH.
@@ -1943,6 +1956,23 @@ fn detect_mix(root: &Path, out: &mut Vec<RunConfig>) {
         out.push(config("mix:iex", "iex -S mix", "mix", "iex", &["-S", "mix"]));
     }
     out.push(config("mix:test", "mix test", "mix", "mix", &["test"]).test());
+}
+
+/// Gleam: `gleam run` when the main module (`src/<name>.gleam`) defines `pub fn main`, and
+/// `gleam test`.
+fn detect_gleam(root: &Path, out: &mut Vec<RunConfig>) {
+    static MAIN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^pub\s+fn\s+main\s*\(").unwrap());
+    let name = read_toml(&root.join("gleam.toml")).and_then(|t| t.get("name")?.as_str().map(str::to_owned));
+    if let Some(name) = name {
+        let source = format!("src/{name}.gleam");
+        if read(&root.join(&source)).is_some_and(|src| MAIN.is_match(&src)) {
+            let mut run = config("gleam:run", "gleam run", "gleam", "gleam", &["run"]);
+            run.extras.params.insert("source".into(), source);
+            out.push(run);
+        }
+    }
+    out.push(config("gleam:test", "gleam test", "gleam", "gleam", &["test"]).test());
 }
 
 /// sbt (Scala): `sbt run` and `sbt test` on the build's root project, with the build's
@@ -1977,10 +2007,22 @@ fn detect_godot(root: &Path, skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<Run
 }
 
 /// A Flutter app: depends on the SDK and has the conventional entry point (packages have none).
-fn detect_flutter(root: &Path, out: &mut Vec<RunConfig>) {
-    if root.join("lib/main.dart").is_file()
+fn is_flutter_app(root: &Path) -> bool {
+    root.join("lib/main.dart").is_file()
         && read(&root.join("pubspec.yaml")).is_some_and(|pubspec| pubspec.contains("sdk: flutter"))
-    {
+}
+
+/// Whether the project at `root` lists no detected configuration of `kind`: like IDEA, a project
+/// shows the defaults of its type. A Flutter app has `android/` Gradle builds, CMake projects in
+/// `linux/` and `windows/`, Xcode projects in `ios/` and `macos/`, and often a `justfile` or
+/// `Makefile`, that are not its run configurations; they stay available to add.
+pub(crate) fn hides_detected_kind(root: &Path, kind: &str) -> bool {
+    (matches!(kind, "gradle" | "just" | "make" | "xcode") || kind == "cmake" || kind.starts_with("cmake-"))
+        && is_flutter_app(root)
+}
+
+fn detect_flutter(root: &Path, out: &mut Vec<RunConfig>) {
+    if is_flutter_app(root) {
         out.push(
             config("flutter:run", "flutter run", "flutter", "flutter", &["run", "-t", "lib/main.dart"]).debug("dart"),
         );
@@ -2108,5 +2150,44 @@ mod tests {
             ids,
             ["swiftpm:run:tool:Packages/Tool", "xcode:run:App.xcodeproj:App", "xcode:test:App.xcodeproj:App"]
         );
+    }
+
+    #[test]
+    fn a_flutter_app_hides_the_detected_gradle_just_and_make_configurations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("pubspec.yaml", "dependencies:\n  flutter:\n    sdk: flutter\n");
+        write("lib/main.dart", "void main() {}\n");
+        write("android/settings.gradle", "include ':app'\n");
+        write("android/build.gradle", "// android\n");
+        write("justfile", "build:\n\ttrue\n");
+        write("Makefile", "all:\n\ttrue\n");
+        write(
+            "linux/CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.10)\nproject(runner LANGUAGES CXX)\nadd_executable(app main.cc)\n",
+        );
+        let detected: Vec<_> = detect(root);
+        assert!(detected.iter().any(|c| c.kind.starts_with("cmake")));
+        assert!(detected.iter().any(|c| c.kind == "gradle"));
+        assert!(detected.iter().any(|c| c.kind == "just"));
+        assert!(detected.iter().any(|c| c.kind == "make"));
+        let listed: Vec<_> =
+            detected.iter().filter(|c| !hides_detected_kind(root, &c.kind)).map(|c| c.id.as_str()).collect();
+        assert_eq!(listed, ["flutter:run"]);
+    }
+
+    #[test]
+    fn other_projects_keep_their_gradle_just_and_make_configurations() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Makefile"), "all:\n\ttrue\n").unwrap();
+        assert!(!hides_detected_kind(dir.path(), "make"));
+        // A Dart package has no `lib/main.dart` entry point, so it is not a Flutter app.
+        fs::write(dir.path().join("pubspec.yaml"), "dependencies:\n  flutter:\n    sdk: flutter\n").unwrap();
+        assert!(!hides_detected_kind(dir.path(), "make"));
     }
 }

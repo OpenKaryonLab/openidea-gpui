@@ -1360,6 +1360,41 @@ fn php_pest_project() {
 }
 
 #[test]
+fn php_framework_servers() {
+    // Laravel: `artisan` at the root.
+    let dir = project(&[("composer.json", r#"{"require":{"laravel/framework":"^12"}}"#), ("artisan", "")]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["php:artisan-serve"]);
+    let serve = find(&c, "php:artisan-serve");
+    assert_eq!((serve.kind.as_str(), cmdline(serve).as_str()), ("php", "php artisan serve"));
+    assert_eq!(serve.debug_adapter.as_deref(), Some("php-debug"));
+    assert!(!serve.is_test);
+
+    // Symfony: the framework bundle, its console and a front controller.
+    let symfony = r#"{"require":{"symfony/framework-bundle":"^7.2"}}"#;
+    let dir = project(&[("composer.json", symfony), ("bin/console", ""), ("public/index.php", "<?php")]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["php:symfony-serve"]);
+    let serve = find(&c, "php:symfony-serve");
+    assert_eq!(serve.name, "Symfony server");
+    assert_eq!((serve.kind.as_str(), cmdline(serve).as_str()), ("php", "php -S 127.0.0.1:8000 -t public"));
+    assert_eq!(serve.debug_adapter.as_deref(), Some("php-debug"));
+
+    // A library that uses the bundle, or a console tool without a front controller, serves nothing.
+    for files in [
+        &[("composer.json", symfony), ("public/index.php", "<?php")][..],
+        &[("composer.json", symfony), ("bin/console", "")][..],
+        &[
+            ("composer.json", r#"{"require":{"symfony/console":"^7.2"}}"#),
+            ("bin/console", ""),
+            ("public/index.php", ""),
+        ][..],
+    ] {
+        assert!(detect(project(files).path()).is_empty(), "{files:?}");
+    }
+}
+
+#[test]
 fn php_detection_needs_a_marker() {
     let dir = project(&[("index.php", "<?php")]);
     assert!(detect(dir.path()).is_empty());
@@ -1492,6 +1527,7 @@ fn all_builtin_families_find_independent_nested_projects_and_keep_owners() {
         ("Makefile", "test:\n\techo ok", "make"),
         ("justfile", "test:\n    echo ok", "just"),
         ("project.godot", "[application]\nrun/main_scene=\"res://main.tscn\"", "godot"),
+        ("gleam.toml", "name = \"demo\"", "gleam"),
     ];
     for (marker, text, kind) in cases {
         let dir = project(&[
@@ -1586,6 +1622,60 @@ fn mix_projects() {
 
     let dir = project(&[("mix.exs", "defp deps do\n  [{:phoenix, \"~> 1.7\"}]\nend\n")]);
     assert_eq!(cmdline(&detect(dir.path())[0]), "iex -S mix phx.server");
+}
+
+#[test]
+fn gleam_projects_run_the_main_module_and_the_tests() {
+    let main = "import gleam/io\n\npub fn main() {\n  io.println(\"hi\")\n}\n";
+    let dir = project(&[("gleam.toml", "name = \"app\"\nversion = \"1.0.0\"\n"), ("src/app.gleam", main)]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["gleam:run", "gleam:test"]);
+    assert_eq!((c[0].name.as_str(), c[0].kind.as_str(), cmdline(&c[0]).as_str()), ("gleam run", "gleam", "gleam run"));
+    assert_eq!(c[0].extras.params.get("source").map(String::as_str), Some("src/app.gleam"));
+    assert!(!c[0].is_test);
+    assert_eq!((c[1].name.as_str(), cmdline(&c[1]).as_str()), ("gleam test", "gleam test"));
+    assert!(c[1].is_test);
+
+    let library = "pub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n";
+    let commented = "// pub fn main() {\n//   todo\n// }\n";
+    for files in [
+        &[("gleam.toml", "name = \"app\"\n"), ("src/app.gleam", library)][..],
+        &[("gleam.toml", "name = \"app\"\n"), ("src/app.gleam", commented)],
+        &[("gleam.toml", "name = \"app\"\n"), ("src/app.gleam", library), ("src/other.gleam", main)],
+        &[("gleam.toml", "version = \"1.0.0\"\n"), ("src/app.gleam", main)],
+        &[("gleam.toml", "name = \"app\n"), ("src/app.gleam", main)],
+    ] {
+        assert_eq!(ids(&detect(project(files).path())), ["gleam:test"], "{files:?}");
+    }
+}
+
+#[test]
+fn nested_gleam_projects_are_named_by_folder() {
+    let dir = project(&[
+        ("mise.toml", "[tools]\nerlang = \"27.3.2\"\n"),
+        ("lasagna/gleam.toml", "name = \"lasagna\"\n"),
+        ("lasagna/src/lasagna.gleam", "pub fn alarm() -> String {\n  \"Ding!\"\n}\n"),
+        ("lasagna/build/packages/gleeunit/gleam.toml", "name = \"gleeunit\"\n"),
+        ("accumulate/gleam.toml", "name = \"accumulate\"\n"),
+        ("rna-transcription/gleam.toml", "name = \"rna_transcription\"\n"),
+        ("rna-transcription/src/rna_transcription.gleam", "pub fn main() {\n  Nil\n}\n"),
+    ]);
+    let c = detect(dir.path());
+    let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "accumulate: gleam test",
+            "lasagna: gleam test",
+            "rna-transcription: gleam run",
+            "rna-transcription: gleam test"
+        ]
+    );
+    assert_eq!(find(&c, "gleam:test:lasagna").cwd.as_deref(), Some(Path::new("lasagna")));
+    assert_eq!(find(&c, "gleam:test:accumulate").cwd.as_deref(), Some(Path::new("accumulate")));
+    let run = find(&c, "gleam:run:rna-transcription");
+    assert_eq!(run.cwd.as_deref(), Some(Path::new("rna-transcription")));
+    assert_eq!(run.extras.params.get("source").map(String::as_str), Some("src/rna_transcription.gleam"));
 }
 
 #[test]

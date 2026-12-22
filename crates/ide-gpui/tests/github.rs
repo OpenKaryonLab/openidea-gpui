@@ -3,24 +3,12 @@
 mod common;
 
 use common::gh::fake_gh;
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::TestAppContext;
 use gpui_kit::component::WindowExt as _;
 use ide_gpui::forge::{Account, AccountStatus, Forge, GitHub};
 use std::path::Path;
 use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 /// A trusted project whose `origin` is `github.com/me/app`.
 fn github_project(cx: &mut TestAppContext) -> Rig {

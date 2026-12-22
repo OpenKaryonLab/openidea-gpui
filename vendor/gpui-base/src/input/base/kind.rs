@@ -31,8 +31,8 @@ use super::line_decorations::LineDecorationProviders;
 use super::lsp::{ContextMenuContent, HoverDefinition, InlineCompletion};
 use super::spacers::SpacerProvider;
 use crate::input::{
-    GutterDecoration, HighlightStyleResolver, InputEdit, InputHighlighter, LineDecoration,
-    OverviewRulerDecoration, RangeDecoration, SyntaxContext, TextDecoration,
+    GutterDecoration, HighlightStyleResolver, InputEdit, InputHighlighter, LineDecoration, OverviewRulerDecoration,
+    RangeDecoration, SyntaxContext, TextDecoration,
 };
 use crate::input::{HoverPopoverState, Lsp};
 use gpui::Task;
@@ -120,11 +120,7 @@ pub trait InputExtras: Default + 'static {
     }
 
     /// Line decorations for the visible buffer rows, in collection order.
-    fn line_decorations(
-        &self,
-        _rows: std::ops::Range<usize>,
-        _cx: &gpui::App,
-    ) -> Vec<LineDecoration> {
+    fn line_decorations(&self, _rows: std::ops::Range<usize>, _cx: &gpui::App) -> Vec<LineDecoration> {
         Vec::new()
     }
 
@@ -153,6 +149,7 @@ pub trait InputExtras: Default + 'static {
         &self,
         _text: &Rope,
         _range: &std::ops::Range<usize>,
+        _language: &str,
         _resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
         Vec::new()
@@ -325,11 +322,7 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
     }
 
     /// Drops hover state when the pointer leaves or focus moves.
-    fn clear_hover_state(
-        _state: &mut InputBaseState<Self>,
-        _cx: &mut gpui::Context<InputBaseState<Self>>,
-    ) {
-    }
+    fn clear_hover_state(_state: &mut InputBaseState<Self>, _cx: &mut gpui::Context<InputBaseState<Self>>) {}
 
     /// Offers freshly typed text to the completion engine.
     fn on_text_typed(
@@ -342,18 +335,10 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
     }
 
     /// Drops any inline completion after the text or cursor moved.
-    fn clear_inline_completion(
-        _state: &mut InputBaseState<Self>,
-        _cx: &mut gpui::Context<InputBaseState<Self>>,
-    ) {
-    }
+    fn clear_inline_completion(_state: &mut InputBaseState<Self>, _cx: &mut gpui::Context<InputBaseState<Self>>) {}
 
     /// Closes any open completion or code-action menu.
-    fn hide_context_menu(
-        _state: &mut InputBaseState<Self>,
-        _cx: &mut gpui::Context<InputBaseState<Self>>,
-    ) {
-    }
+    fn hide_context_menu(_state: &mut InputBaseState<Self>, _cx: &mut gpui::Context<InputBaseState<Self>>) {}
 
     /// Whether a completion or code-action menu is currently open.
     fn is_context_menu_open(_state: &InputBaseState<Self>, _cx: &gpui::App) -> bool {
@@ -457,11 +442,7 @@ pub struct TextareaExtras {
 
 impl InputExtras for TextareaExtras {
     fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
-        if self.decorations.is_empty() {
-            Vec::new()
-        } else {
-            vec![&self.decorations[..]]
-        }
+        if self.decorations.is_empty() { Vec::new() } else { vec![&self.decorations[..]] }
     }
 
     fn decorations_revision(&self) -> u64 {

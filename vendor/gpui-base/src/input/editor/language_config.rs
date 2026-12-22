@@ -16,10 +16,7 @@ pub struct BracketPair {
 
 impl BracketPair {
     pub fn new(open: impl Into<SharedString>, close: impl Into<SharedString>) -> Self {
-        Self {
-            open: open.into(),
-            close: close.into(),
-        }
+        Self { open: open.into(), close: close.into() }
     }
 }
 
@@ -35,11 +32,7 @@ pub struct AutoClosingPair {
 
 impl AutoClosingPair {
     pub fn new(open: impl Into<SharedString>, close: impl Into<SharedString>) -> Self {
-        Self {
-            open: open.into(),
-            close: close.into(),
-            not_in: Vec::new(),
-        }
+        Self { open: open.into(), close: close.into(), not_in: Vec::new() }
     }
 
     pub fn not_in(mut self, contexts: impl IntoIterator<Item = SyntaxContext>) -> Self {
@@ -61,10 +54,7 @@ pub struct IndentationRules {
 
 impl IndentationRules {
     pub fn new(increase: Regex, decrease: Regex) -> Self {
-        Self {
-            increase_indent_pattern: Some(Arc::new(increase)),
-            decrease_indent_pattern: Some(Arc::new(decrease)),
-        }
+        Self { increase_indent_pattern: Some(Arc::new(increase)), decrease_indent_pattern: Some(Arc::new(decrease)) }
     }
 }
 
@@ -83,15 +73,15 @@ pub struct LanguageConfig {
     /// Automatic insertion is allowed before these characters, whitespace, or EOF.
     pub auto_close_before: SharedString,
     pub indentation_rules: Option<IndentationRules>,
+    /// OpenIDEA: a line matching this ends a block: Enter after it goes back one level.
+    pub dedent_after: Option<Arc<Regex>>,
+    /// OpenIDEA: words that may stand right before a quote that is closed automatically (`r`, `b`).
+    pub quote_prefixes: Vec<SharedString>,
 }
 
 impl Default for LanguageConfig {
     fn default() -> Self {
-        let brackets = vec![
-            BracketPair::new("(", ")"),
-            BracketPair::new("[", "]"),
-            BracketPair::new("{", "}"),
-        ];
+        let brackets = vec![BracketPair::new("(", ")"), BracketPair::new("[", "]"), BracketPair::new("{", "}")];
         let mut pairs: Vec<_> = brackets
             .iter()
             .map(|p| {
@@ -100,18 +90,17 @@ impl Default for LanguageConfig {
             })
             .collect();
         pairs.extend(
-            [
-                AutoClosingPair::new("\"", "\""),
-                AutoClosingPair::new("'", "'"),
-            ]
-            .into_iter()
-            .map(|p| p.not_in([SyntaxContext::String, SyntaxContext::Comment])),
+            [AutoClosingPair::new("\"", "\""), AutoClosingPair::new("'", "'")]
+                .into_iter()
+                .map(|p| p.not_in([SyntaxContext::String, SyntaxContext::Comment])),
         );
         Self {
             brackets,
             auto_closing_pairs: Some(pairs),
             auto_close_before: ";:.,=}])>".into(),
             indentation_rules: None,
+            dedent_after: None,
+            quote_prefixes: Vec::new(),
         }
     }
 }
@@ -133,6 +122,16 @@ impl LanguageConfig {
         self.indentation_rules = Some(rules);
         self
     }
+    /// OpenIDEA: see [`Self::dedent_after`].
+    pub fn dedent_after(mut self, line: Regex) -> Self {
+        self.dedent_after = Some(Arc::new(line));
+        self
+    }
+    /// OpenIDEA: see [`Self::quote_prefixes`].
+    pub fn quote_prefixes(mut self, prefixes: impl IntoIterator<Item = impl Into<SharedString>>) -> Self {
+        self.quote_prefixes = prefixes.into_iter().map(Into::into).collect();
+        self
+    }
 
     pub(crate) fn closing_pairs(&self) -> impl Iterator<Item = (&str, &str, &[SyntaxContext])> {
         let configured = self
@@ -146,23 +145,14 @@ impl LanguageConfig {
             .iter()
             .filter(|_| self.auto_closing_pairs.is_none())
             .map(|p| (p.open.as_ref(), p.close.as_ref(), &[][..]));
-        configured
-            .chain(fallback)
-            .filter(|(open, close, _)| !open.is_empty() && !close.is_empty())
+        configured.chain(fallback).filter(|(open, close, _)| !open.is_empty() && !close.is_empty())
     }
 
     pub(crate) fn opens_indent(&self, text: &str) -> bool {
-        self.indentation_rules
-            .as_ref()
-            .and_then(|r| r.increase_indent_pattern.as_ref())
-            .map_or_else(
-                || {
-                    self.brackets
-                        .iter()
-                        .any(|p| !p.open.is_empty() && text.trim_end().ends_with(p.open.as_ref()))
-                },
-                |r| r.is_match(text),
-            )
+        self.indentation_rules.as_ref().and_then(|r| r.increase_indent_pattern.as_ref()).map_or_else(
+            || self.brackets.iter().any(|p| !p.open.is_empty() && text.trim_end().ends_with(p.open.as_ref())),
+            |r| r.is_match(text),
+        )
     }
 
     pub(crate) fn closes_indent(&self, text: &str) -> bool {

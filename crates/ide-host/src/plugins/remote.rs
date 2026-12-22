@@ -162,7 +162,6 @@ mod tests {
     use super::*;
     use ide_core::LanguageId;
     use ide_language::LanguageRegistry;
-    use std::os::unix::fs::PermissionsExt;
 
     fn toy(granted: &[&str]) -> RemoteLanguage {
         let language = ide_language::plugin_point::parse_definition(
@@ -193,8 +192,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("toylsp"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(bin.join("toylsp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin.join("toylsp"), "#!/bin/sh\n");
         let path = bin.clone().into_os_string();
         let remote = RemotePluginLanguages::with_path(Some(tmp.path()), Arc::new(move || Some(path.clone())));
         let registry = LanguageRegistry::load(None).unwrap();

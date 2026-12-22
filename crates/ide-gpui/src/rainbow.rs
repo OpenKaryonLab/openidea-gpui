@@ -21,6 +21,8 @@ const MAX_SCAN: usize = 2 * 1024 * 1024;
 pub struct Look {
     pub brackets: bool,
     pub guides: bool,
+    /// The levels between the rainbow guides are tinted too.
+    pub fill: bool,
     pub separators: bool,
     /// Round, square, curly and angle brackets coloured (`editor.rainbowBracketKinds`); angle ones only where the
     /// syntax tree makes them delimiters.
@@ -31,8 +33,14 @@ pub struct Look {
 
 impl Look {
     /// The options before any settings are read: all off.
-    pub const OFF: Look =
-        Look { brackets: false, guides: false, separators: false, kinds: [true, true, true, false], colors: 3 };
+    pub const OFF: Look = Look {
+        brackets: false,
+        guides: false,
+        fill: false,
+        separators: false,
+        kinds: [true, true, true, false],
+        colors: 3,
+    };
 
     pub fn of(settings: &Settings) -> Look {
         let e = &settings.editor;
@@ -40,12 +48,16 @@ impl Look {
         Look {
             brackets: e.rainbow_brackets,
             guides: e.appearance.rainbow_indent_guides && e.appearance.indent_guides,
+            fill: e.appearance.rainbow_indent_guides_fill,
             separators: e.appearance.method_separators,
             kinds: [k.round, k.square, k.curly, k.angle],
             colors: (e.rainbow_bracket_colors as usize).clamp(2, 5),
         }
     }
 }
+
+/// How much of its colour a filled indent level takes: faint, under the text.
+const FILL: f32 = 0.15;
 
 thread_local! {
     static LOOK: std::cell::Cell<Look> = const { std::cell::Cell::new(Look::OFF) };
@@ -143,7 +155,11 @@ pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
     view.decor.rainbow_seen = Some(key);
     let p = *crate::theme::palette(cx);
     let guides = if look.guides { p.rainbow().to_vec() } else { Vec::new() };
-    view.state.update(cx, |s, cx| s.set_indent_guide_colors(guides, cx));
+    let fills = if look.fill { guides.iter().map(|c: &gpui_kit::Hsla| c.opacity(FILL)).collect() } else { Vec::new() };
+    view.state.update(cx, |s, cx| {
+        s.set_indent_guide_colors(guides, cx);
+        s.set_indent_level_fills(fills, cx);
+    });
     let colors = p.brackets();
     let marks = if look.brackets {
         let state = view.state.read(cx);

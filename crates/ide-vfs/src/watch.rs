@@ -139,9 +139,18 @@ impl Watcher {
 
     /// Replaces the exclude globs (Settings › Project Structure / File Types
     /// changed): later events below newly excluded folders are dropped. In
-    /// per-directory mode, folders no longer excluded are watched once they change.
+    /// per-directory mode, newly excluded directories are unwatched immediately,
+    /// and folders no longer excluded are watched once they change.
     pub fn set_excludes(&self, excludes: &[String]) {
         *self.excludes.write() = ExcludeMatcher::new(excludes);
+        if self.inner.state.mode == WatchMode::PerDirectory {
+            let watched: Vec<PathBuf> = self.inner.state.watched.lock().iter().cloned().collect();
+            for dir in watched {
+                if dir != self.root && !self.inner.state.filter.should_watch_dir(&dir) {
+                    self.inner.state.remove_watch(&dir);
+                }
+            }
+        }
     }
 
     /// Explicit refresh for writes to Git common metadata outside the watched root.

@@ -422,6 +422,19 @@ fn normalize_file_query(q: &str, root: Option<&Path>) -> String {
     q.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// Runs `find` for a query; when nothing matches it as typed, again without its `*` wildcards. The search
+/// matches a subsequence already, so `*` needs no character of its own, and a name that really holds one
+/// is still found first.
+pub(crate) fn with_wildcards<T>(query: &str, root: Option<&Path>, find: impl Fn(&str) -> Vec<T>) -> Vec<T> {
+    let found = find(query);
+    if !found.is_empty() || !query.contains('*') {
+        return found;
+    }
+    let bare = query.replace('*', "");
+    // An empty query lists recent files instead.
+    if normalize_file_query(&bare, root).is_empty() { found } else { find(&bare) }
+}
+
 /// Path a `\\?\` / `\\.\` verbatim prefix points at, for a `/`-separated path.
 fn verbatim_target(q: &str) -> Option<&str> {
     q.strip_prefix("//?/").or_else(|| q.strip_prefix("//./"))

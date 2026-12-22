@@ -229,3 +229,63 @@ fn covering_tests_open_the_test_definition_and_new_suites_replace_the_list(cx: &
     assert!(rig.cx.debug_bounds("cov-tests-unavailable").is_some());
     assert!(rig.cx.debug_bounds("cov-test-0").is_none());
 }
+
+fn covered(path: std::path::PathBuf, covered: u32) -> ide_coverage::FileCoverage {
+    ide_coverage::FileCoverage {
+        path: path.into(),
+        lines: Vec::new(),
+        lines_covered: covered,
+        lines_total: 4,
+        branches_covered: 0,
+        branches_total: 0,
+    }
+}
+
+#[gpui_kit::test]
+fn the_toolbar_filters_hide_covered_and_unmodified_files(cx: &mut TestAppContext) {
+    let files: &[(&str, &[u8])] = &[("done.rs", b"one\n"), ("half.rs", b"one\n"), ("old.rs", b"one\n")];
+    let mut rig = common::rig_prepared(cx, files, false, |root| {
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "first"],
+        ] {
+            common::git_cli(root, args);
+        }
+        std::fs::write(root.join("done.rs"), "two\n").unwrap();
+        std::fs::write(root.join("half.rs"), "two\n").unwrap();
+    });
+    rig.trust();
+    let panel: Entity<CoveragePanel> = rig.ws.read_with(&rig.cx, |w, _| w.coverage());
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Coverage, cx)));
+    let root = rig.project();
+    let suite = ide_coverage::CoverageSuite {
+        runner: "t".into(),
+        has_branches: false,
+        files: vec![
+            covered(root.join("done.rs"), 4),
+            covered(root.join("half.rs"), 2),
+            covered(root.join("old.rs"), 1),
+        ],
+        tests: Vec::new(),
+    };
+    panel.update(&mut rig.cx, |p, cx| p.add_suite("tests".into(), suite, cx));
+    let names = |rig: &Rig| -> Vec<String> {
+        panel.read_with(&rig.cx, |p, _| p.visible_rows().into_iter().map(|r| r.name).collect())
+    };
+    let click = |rig: &mut Rig, id: &'static str| {
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}")).center();
+        rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+        rig.cx.run_until_parked();
+    };
+    let ws = rig.ws.clone();
+    wait_for(&mut rig, "the local changes", |r| ws.read_with(&r.cx, |w, cx| w.git(cx).read(cx).changes.len() == 2));
+    assert_eq!(names(&rig), ["done.rs", "half.rs", "old.rs"]);
+    click(&mut rig, "coverage-only-modified");
+    assert_eq!(names(&rig), ["done.rs", "half.rs"]);
+    click(&mut rig, "coverage-hide-covered");
+    assert_eq!(names(&rig), ["half.rs"]);
+    click(&mut rig, "coverage-only-modified");
+    assert_eq!(names(&rig), ["half.rs", "old.rs"]);
+}

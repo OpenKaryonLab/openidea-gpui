@@ -69,11 +69,13 @@ fn rank(s: Severity) -> u8 {
     }
 }
 
-/// Files with messages (errors first, then by path) and the indexes of the messages that name no file.
-fn group(messages: &[BuildMessage]) -> (Vec<Group>, Vec<usize>) {
+/// Files with messages (errors first, then by path) and the indexes of the messages that name no file. Without
+/// `show_warnings` the warnings are left out, and with them the files that have nothing else.
+fn group(messages: &[BuildMessage], show_warnings: bool) -> (Vec<Group>, Vec<usize>) {
     let mut by_file: Vec<Group> = Vec::new();
     let mut general = Vec::new();
-    for (i, m) in messages.iter().enumerate() {
+    let shown = |m: &BuildMessage| show_warnings || m.severity != Severity::Warning;
+    for (i, m) in messages.iter().enumerate().filter(|(_, m)| shown(m)) {
         let Some(path) = &m.path else {
             general.push(i);
             continue;
@@ -116,6 +118,8 @@ fn counts(errors: usize, warnings: usize) -> String {
     [word(errors, "error"), word(warnings, "warning")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
+const SHOW_WARNINGS_KEY: &str = "build-show-warnings";
+
 /// Whether `when`, a value of the Compiler settings (`always` | `onError` | `never`), covers this moment.
 fn covers(when: &str, failed: bool) -> bool {
     when == "always" || (when == "onError" && failed)
@@ -124,20 +128,22 @@ fn covers(when: &str, failed: bool) -> bool {
 /// The build in the status bar's background tasks, which can stop it there.
 struct Progress {
     id: TaskId,
+    title: &'static str,
     sink: ide_core::SharedSink,
     _cancel: ide_core::task::CancelHandle,
 }
 
 impl Progress {
-    fn begin(kind: BuildKind, request: RequestId, backend: &Backend) -> Self {
+    fn begin(job: &Job, request: RequestId, backend: &Backend) -> Self {
         let id = TaskId::next();
         let host = backend.host.clone();
         let this = Self {
             id,
+            title: job.title(),
             sink: backend.host.window_sink(&backend.window),
             _cancel: ide_core::task::on_cancel(id, move || ops::project::cancel_request(&host, request)),
         };
-        this.say(if kind == BuildKind::Rebuild { "Rebuild Project" } else { "Build Project" }, None, false);
+        this.say(this.title, None, false);
         this
     }
 
@@ -155,7 +161,71 @@ impl Progress {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        self.say("Build Project", None, true);
+        self.say(self.title, None, true);
+    }
+}
+
+/// What the Build window runs, and runs again with Rebuild Last.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    /// Builds the project; `cmake` names a CMake build configuration (a target's), else everything builds.
+    Project {
+        kind: BuildKind,
+        cmake: Option<String>,
+    },
+    /// `dotnet format` of a solution or project; `verify` only reports what it would change.
+    DotnetFormat {
+        file: PathBuf,
+        verify: bool,
+    },
+    /// `dotnet build` of the project a run configuration starts.
+    DotnetBuild {
+        file: PathBuf,
+        options: Vec<String>,
+    },
+    DotnetPublish {
+        file: PathBuf,
+        options: Vec<String>,
+    },
+    DotnetEf {
+        file: PathBuf,
+        startup: PathBuf,
+        framework: String,
+        configuration: String,
+        build: bool,
+        args: Vec<String>,
+    },
+    T4 {
+        file: PathBuf,
+    },
+}
+
+impl Job {
+    /// The job leaves compiled classes behind: HotSwap and run configurations look at them.
+    fn compiles(&self) -> bool {
+        matches!(self, Job::Project { .. } | Job::DotnetBuild { .. })
+    }
+
+    /// Its name among the background tasks.
+    fn title(&self) -> &'static str {
+        match self {
+            Job::Project { kind: BuildKind::Rebuild, .. } => "Rebuild Project",
+            Job::Project { .. } | Job::DotnetBuild { .. } => "Build Project",
+            Job::DotnetFormat { .. } => "dotnet format",
+            Job::DotnetPublish { .. } => "dotnet publish",
+            Job::DotnetEf { .. } => "dotnet ef",
+            Job::T4 { .. } => "T4 template",
+        }
+    }
+
+    fn running(&self) -> &'static str {
+        match self {
+            Job::Project { .. } | Job::DotnetBuild { .. } => "Building\u{2026}",
+            Job::DotnetFormat { .. } => "Formatting\u{2026}",
+            Job::DotnetPublish { .. } => "Publishing\u{2026}",
+            Job::DotnetEf { .. } => "Running dotnet ef\u{2026}",
+            Job::T4 { .. } => "Running T4 template\u{2026}",
+        }
     }
 }
 
@@ -169,6 +239,7 @@ pub struct BuildPanel {
     groups: Vec<Group>,
     general: Vec<usize>,
     stale: bool,
+    show_warnings: bool,
     collapsed: std::collections::HashSet<PathBuf>,
     rows: Vec<Row>,
     status: Option<String>,
@@ -177,9 +248,7 @@ pub struct BuildPanel {
     duration_ms: Option<f64>,
     request: Option<RequestId>,
     cancelling: bool,
-    last: BuildKind,
-    /// The CMake build configuration the last build ran (a target), for Rebuild Last.
-    last_cmake: Option<String>,
+    last: Job,
     /// The files of the last build's messages: the next build clears their problems first.
     files: Vec<PathBuf>,
     then: Option<BuildCallback>,
@@ -195,6 +264,7 @@ pub struct BuildPanel {
 
 impl BuildPanel {
     pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
+        let show_warnings = crate::session::ui_load(&backend.dirs.data, SHOW_WARNINGS_KEY).unwrap_or(true);
         Self {
             workspace,
             backend,
@@ -203,6 +273,7 @@ impl BuildPanel {
             groups: Vec::new(),
             general: Vec::new(),
             stale: false,
+            show_warnings,
             collapsed: Default::default(),
             rows: Vec::new(),
             status: None,
@@ -211,8 +282,7 @@ impl BuildPanel {
             duration_ms: None,
             request: None,
             cancelling: false,
-            last: BuildKind::Build,
-            last_cmake: None,
+            last: Job::Project { kind: BuildKind::Build, cmake: None },
             files: Vec::new(),
             then: None,
             window: None,
@@ -231,6 +301,18 @@ impl BuildPanel {
     /// The files of the tree with their message counts (errors, warnings), in the order shown.
     pub fn files(&self) -> Vec<(&std::path::Path, usize, usize)> {
         self.groups.iter().map(|g| (g.path.as_path(), g.errors, g.warnings)).collect()
+    }
+
+    pub fn show_warnings(&self) -> bool {
+        self.show_warnings
+    }
+
+    /// Show Warnings, on by default: off, the tree holds the errors only. Kept across builds and restarts.
+    pub fn set_show_warnings(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_warnings = on;
+        self.stale = true;
+        crate::session::ui_store(&self.backend.dirs.data, SHOW_WARNINGS_KEY, &on);
+        cx.notify();
     }
 
     pub fn is_running(&self) -> bool {
@@ -273,7 +355,7 @@ impl BuildPanel {
             }
             BuildEvent::Progress { message, .. } => {
                 if let Some(p) = &self.progress {
-                    p.say(self.title.as_deref().unwrap_or("Build Project"), Some(message.clone()), false);
+                    p.say(self.title.as_deref().unwrap_or(p.title), Some(message.clone()), false);
                 }
                 self.status = Some(message);
             }
@@ -320,24 +402,27 @@ impl BuildPanel {
     /// Build / Rebuild Project: `cmake` names the CMake build configuration to run (the selected target's, see
     /// [`Workspace::selected_cmake_build`]), else the whole project builds.
     pub fn start(&mut self, kind: BuildKind, cmake: Option<String>, cx: &mut Context<Self>) {
-        self.begin(kind, cmake, None, true, cx);
+        self.begin(Job::Project { kind, cmake }, None, true, cx);
     }
 
     /// Starts a build and tells `then` whether it succeeded (false when one is running already). `cmake` names the
     /// CMake build configuration to run (a target's), else the whole project builds. The window stays closed until
     /// the build fails.
     pub fn start_then(&mut self, kind: BuildKind, cmake: Option<String>, then: BuildCallback, cx: &mut Context<Self>) {
-        self.begin(kind, cmake, Some(then), false, cx);
+        self.begin(Job::Project { kind, cmake }, Some(then), false, cx);
     }
 
-    fn begin(
-        &mut self,
-        kind: BuildKind,
-        cmake: Option<String>,
-        then: Option<BuildCallback>,
-        requested: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// Runs `job` and tells `then` whether it succeeded; the caller says what came of it.
+    pub fn run_job(&mut self, job: Job, then: BuildCallback, cx: &mut Context<Self>) {
+        self.begin(job, Some(then), false, cx);
+    }
+
+    /// What runs now or ran last.
+    pub fn last_job(&self) -> &Job {
+        &self.last
+    }
+
+    fn begin(&mut self, job: Job, then: Option<BuildCallback>, requested: bool, cx: &mut Context<Self>) {
         if self.running {
             if let Some(then) = then {
                 then(false, cx);
@@ -348,15 +433,15 @@ impl BuildPanel {
         self.running = true;
         self.requested = requested;
         self.cancelling = false;
-        self.last = kind;
-        self.last_cmake = cmake.clone();
+        self.last = job.clone();
+        let compiles = job.compiles();
         let clear = std::mem::take(&mut self.files);
         self.outcome = Some(Outcome::Running);
         self.duration_ms = None;
         let request = RequestId::next();
         self.request = Some(request);
-        self.status = Some("Building\u{2026}".into());
-        self.progress = Some(Progress::begin(kind, request, &self.backend));
+        self.status = Some(crate::locale::text(job.running()).to_string());
+        self.progress = Some(Progress::begin(&job, request, &self.backend));
         if requested {
             self.show_by_settings(false, cx);
         }
@@ -365,7 +450,38 @@ impl BuildPanel {
             let channel = Channel::new(move |e: BuildEvent| {
                 tx.unbounded_send(e).ok();
             });
-            ops::build::build_run(&host, &w, kind, None, cmake, request, clear, channel).await
+            use ops::build as b;
+            match job {
+                Job::Project { kind, cmake } => {
+                    b::build_run(&host, &w, kind, None, cmake, request, clear, channel).await
+                }
+                Job::DotnetFormat { file, verify } => {
+                    b::build_dotnet_format(&host, &w, file, verify, request, clear, channel).await
+                }
+                Job::DotnetBuild { file, options } => {
+                    b::build_dotnet_project(&host, &w, file, options, request, clear, channel).await
+                }
+                Job::DotnetPublish { file, options } => {
+                    b::build_dotnet_publish(&host, &w, file, options, request, clear, channel).await
+                }
+                Job::DotnetEf { file, startup, framework, configuration, build, args } => {
+                    b::build_dotnet_ef(
+                        &host,
+                        &w,
+                        file,
+                        startup,
+                        framework,
+                        configuration,
+                        build,
+                        args,
+                        request,
+                        clear,
+                        channel,
+                    )
+                    .await
+                }
+                Job::T4 { file } => b::build_dotnet_t4(&host, &w, file, request, clear, channel).await,
+            }
         });
         self._events = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
@@ -429,12 +545,15 @@ impl BuildPanel {
                 if let Some(then) = this.then.take() {
                     then(ok, cx);
                 }
-                if ok && let Some(ws) = this.workspace.upgrade() {
+                if ok
+                    && compiles
+                    && let Some(ws) = this.workspace.upgrade()
+                {
                     let debugger = ws.read(cx).debugger().clone();
                     debugger.update(cx, |d, cx| d.after_compile(cx));
                 }
                 // A build can configure a project (CMake) or generate sources: what it can run may have changed.
-                if let Some(ws) = this.workspace.upgrade() {
+                if compiles && let Some(ws) = this.workspace.upgrade() {
                     let run = ws.read(cx).run_bar().read(cx).run().clone();
                     run.update(cx, |r, cx| r.schedule_reload(cx));
                 }
@@ -448,7 +567,7 @@ impl BuildPanel {
 
     fn regroup(&mut self) {
         if self.stale {
-            (self.groups, self.general) = group(&self.messages);
+            (self.groups, self.general) = group(&self.messages, self.show_warnings);
             self.stale = false;
         }
         self.rows.clear();
@@ -494,7 +613,7 @@ impl Render for BuildPanel {
         }
         self.regroup();
         let p = *theme::palette(cx);
-        let (running, last, last_cmake) = (self.running, self.last, self.last_cmake.clone());
+        let (running, last) = (self.running, self.last.clone());
         let button = |id: &'static str, icon: &'static str, tip: &'static str, enabled: bool, cx: &App| {
             div()
                 .id(id)
@@ -520,11 +639,16 @@ impl Render for BuildPanel {
             .border_b_1()
             .border_color(cx.theme().border)
             .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| this.begin(last, last_cmake.clone(), None, true, cx)))
+                d.on_click(cx.listener(move |this, _, _, cx| this.begin(last.clone(), None, true, cx)))
             }))
             .child(
                 button("build-stop", "stop", "Stop Build", running, cx)
                     .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
+            )
+            .child(
+                button("build-warnings", "warning", "Show Warnings", true, cx)
+                    .when(self.show_warnings, |d| d.bg(p.selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_show_warnings(!this.show_warnings, cx))),
             )
             .child(
                 div()
@@ -650,6 +774,32 @@ mod tests {
         assert!(covers("always", false) && covers("always", true));
         assert!(!covers("onError", false) && covers("onError", true));
         assert!(!covers("never", false) && !covers("never", true));
+    }
+
+    #[test]
+    fn without_warnings_a_file_that_has_only_warnings_is_left_out() {
+        let message = |path: Option<&str>, severity| BuildMessage {
+            severity,
+            text: "m".into(),
+            path: path.map(|p| PathBuf::from(p).into()),
+            range: None,
+            code: None,
+        };
+        let messages = [
+            message(Some("/a"), Severity::Warning),
+            message(Some("/b"), Severity::Warning),
+            message(Some("/b"), Severity::Error),
+            message(None, Severity::Warning),
+            message(None, Severity::Error),
+        ];
+        let (files, general) = group(&messages, true);
+        assert_eq!((files.len(), general.len()), (2, 2));
+        let (files, general) = group(&messages, false);
+        assert_eq!(
+            files.iter().map(|g| (g.path.clone(), g.msgs.clone())).collect::<Vec<_>>(),
+            [("/b".into(), vec![2])]
+        );
+        assert_eq!(general, [4]);
     }
 
     #[test]

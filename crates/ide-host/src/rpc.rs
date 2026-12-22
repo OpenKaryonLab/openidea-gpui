@@ -9,7 +9,7 @@
 //! * server → client notification `event` `{ window, event }` (an `IdeEvent`
 //!   for that window, or every window when `window` is null);
 //! * server → client notification `channel` `{ id, data }`: one value of a
-//!   streaming argument;
+//!   streaming argument, and `channel_end` `{ id }` once no more can follow;
 //! * server → client notification `plugin` `{ window, event }` and request
 //!   `plugin_secret` `{ plugin, name }` → `string | null`: code plugins of the
 //!   remote project (`plugins::remote_host`).
@@ -35,6 +35,8 @@ use std::sync::{Arc, OnceLock};
 /// of another version would highlight the wrong characters of non-ASCII names.
 pub const PROTOCOL_VERSION: u32 = 6;
 pub const SESSION_REPLACED: &str = "session_replaced";
+/// The server dropped a streaming argument; a client that doesn't know it keeps the receiver.
+pub const CHANNEL_END: &str = "channel_end";
 /// What `openidea-server --attach` reports when another build's backend keeps the project
 /// (clients match it to offer stopping that backend).
 pub const OTHER_BUILD_BUSY: &str = "Another build of OpenIDEA still has this project open, is running tasks, or has \
@@ -205,11 +207,12 @@ impl Call {
 
 fn peer_channel_sink(peer: Arc<dyn PeerHandle>) -> ChannelSink {
     Arc::new(move |signal: ChannelSignal| {
-        if let ChannelSignal::Data(msg) = signal
-            && let Some(peer) = peer.current()
-        {
-            let _ = peer.notify("channel", msg);
-        }
+        let Some(peer) = peer.current() else { return };
+        let _ = match signal {
+            ChannelSignal::Opened(_) => return,
+            ChannelSignal::Data(msg) => peer.notify("channel", msg),
+            ChannelSignal::End(id) => peer.notify(CHANNEL_END, serde_json::json!({ "id": id })),
+        };
     })
 }
 
@@ -386,6 +389,7 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
         | IdeEvent::MailmapChanged { .. }
+        | IdeEvent::VcsLogFilterChanged { .. }
         | IdeEvent::LanguageServer { .. }
         | IdeEvent::LanguageServerWarning { .. }
         | IdeEvent::LanguageServerRemoved { .. }
@@ -557,6 +561,7 @@ mod tests {
                 ignore_rules: vec![],
             },
             IdeEvent::VcsChanged { root: "/srv/app".into() },
+            IdeEvent::VcsLogFilterChanged { root: "/srv/app".into(), branches: Some(vec!["main".into()]), paths: None },
             IdeEvent::Notify { level: NotifyLevel::Info, title: "Build".into(), body: None },
             IdeEvent::Askpass { id: 1, prompt: "Password".into(), kind: AskpassKind::Secret, remember: false },
             IdeEvent::ProjectTrustChanged { root: "/srv/app".into(), trusted: true },

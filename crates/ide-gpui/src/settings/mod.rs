@@ -417,6 +417,9 @@ impl Draft {
                     d.reload();
                     cx.notify();
                 });
+                if written.iter().any(|k| k.starts_with("debugger.builtInServer")) {
+                    crate::filelinks::apply(cx);
+                }
                 if !written.is_empty() {
                     draft.read(cx).backend.emit(IdeEvent::SettingsChanged { key: "settings.toml".into() });
                     let hooks = cx.default_global::<Registry>().applied.clone();

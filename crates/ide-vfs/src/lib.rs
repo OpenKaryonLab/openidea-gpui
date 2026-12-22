@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use archive::{
-    ARCHIVE_EXTENSIONS, archive_entry_path, archive_root, is_archive_file, is_archive_path, read_archive_dir,
-    read_archive_entry, split_archive_path,
+    ARCHIVE_EXTENSIONS, archive_entry_path, archive_file_names, archive_root, is_archive_file, is_archive_path,
+    read_archive_dir, read_archive_entry, split_archive_path,
 };
 pub use bytes::{
     ByteRange, FileProbe, MAX_IMAGE_SIZE, MAX_RANGE_LEN, base64, content_path_allowed, image_mime, on_local_drive,
@@ -30,6 +30,7 @@ pub use bytes::{
 pub use compare::{
     DirectoryCompareEntry, DirectoryCompareMode, DirectoryCompareProgress, DirectoryCompareStatus, DirectorySyncAction,
     DirectorySyncFailure, DirectorySyncOperation, DirectorySyncProgress, compare_directories, copy_merge,
+    is_archive_comparison_root,
 };
 pub use decode_stream::{DecodedReader, decode_stream};
 use encoding::SNIFF_LEN;
@@ -137,6 +138,7 @@ pub fn read_dir_in(dir: &Path, root: &Path, excludes: &[String]) -> IdeResult<Ve
 
 /// [`read_dir`] matching `.gitignore` / `.ignore` with `shared` rules (a watcher's, kept current by its
 /// events) instead of rules looked up afresh: on a network share each lookup is several round trips.
+/// When the directory has no enclosing repository, `exclude_base` anchors root-relative excludes.
 pub(crate) fn read_dir_with(
     dir: &Path,
     excludes: &[String],

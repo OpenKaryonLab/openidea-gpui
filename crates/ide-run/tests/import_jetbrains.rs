@@ -1462,3 +1462,24 @@ fn a_compound_in_each_project_runs_its_own_member_even_when_declared_later() {
         assert_eq!(compound.config.extras.compound.as_slice(), std::slice::from_ref(&child.config.id));
     }
 }
+
+#[test]
+fn configurations_in_folders_of_the_run_directories_are_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let script = |name: &str| {
+        let xml = format!(
+            r#"<configuration default="false" name="{name}" type="PythonConfigurationType">
+                 <option name="SCRIPT_NAME" value="$PROJECT_DIR$/main.py"/>
+               </configuration>"#
+        );
+        run_file(name, &xml)
+    };
+    write(root, ".run/team/api/Serve.run.xml", &script("Serve"));
+    assert_eq!(available(root), vec![RunImportSource::Jetbrains], "a file in a folder is enough");
+    write(root, ".idea/runConfigurations/team/Check.xml", &script("Check"));
+    write(root, ".run/.hidden/Skipped.run.xml", &script("Skipped"));
+    let found = import_from(root, &[]);
+    let names: Vec<&str> = found.imported.iter().map(|i| i.config.name.as_str()).collect();
+    assert_eq!(names, ["Serve", "Check"], "{found:#?}");
+}

@@ -1369,17 +1369,28 @@ fn line_stats(old: Option<&[u8]>, new: Option<&[u8]>) -> (u32, u32) {
         .fold((0, 0), |(added, removed), h| (added + h.lines, removed + h.old_lines))
 }
 
-/// The files among `changed` that differ from how they were as the turn `start` began.
+/// The files among `changed` that differ from how they were as the turn `start` began. With `budget`, the bytes that
+/// may be compared: the files beyond it are listed without line counts, and unread when they are larger than all of it.
 pub(crate) fn turn_changes(
     cwd: &Path,
     start: &TurnStart,
     dir: &Path,
     changed: &BTreeSet<String>,
+    budget: Option<usize>,
 ) -> IdeResult<Vec<AgentChange>> {
     let Some(at) = TurnRepos::of(cwd)? else { return Ok(Vec::new()) };
     let mut out = Vec::new();
+    let mut left = budget.unwrap_or(usize::MAX);
     for rel in changed {
         let path = at.base.join(rel);
+        let repo = at.nested.then(|| at.owner(&path).map(|r| IpcPath(r.root().to_path_buf()))).flatten();
+        if budget.is_some_and(|b| std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > b as u64)) {
+            let path = IpcPath(path);
+            let kind =
+                if matches!(start.before.get(rel), Some(None)) { ChangeKind::Added } else { ChangeKind::Modified };
+            out.push(AgentChange { rel_path: rel.clone(), kind, added: 0, removed: 0, old_path: None, repo, path });
+            continue;
+        }
         // A folder (a submodule, say) or a file that can't be read has nothing to compare.
         let Some(now) = existing(&path) else { continue };
         let (kind, (added, removed)) = match at_turn_start(&at, rel, start, dir) {
@@ -1390,7 +1401,10 @@ pub(crate) fn turn_changes(
                     (_, None) => ChangeKind::Deleted,
                     _ => ChangeKind::Modified,
                 };
-                (kind, line_stats(then.as_deref(), now.as_deref()))
+                let bytes = [&then, &now].into_iter().flatten().map(Vec::len).sum::<usize>();
+                let counts = if bytes <= left { line_stats(then.as_deref(), now.as_deref()) } else { (0, 0) };
+                left = left.saturating_sub(bytes);
+                (kind, counts)
             }
             // Its start wasn't saved: listed, without counts.
             Err(_) => (ChangeKind::Modified, (0, 0)),
@@ -1401,7 +1415,7 @@ pub(crate) fn turn_changes(
             added,
             removed,
             old_path: None,
-            repo: at.nested.then(|| at.owner(&path).map(|r| IpcPath(r.root().to_path_buf()))).flatten(),
+            repo,
             path: IpcPath(path),
         });
     }

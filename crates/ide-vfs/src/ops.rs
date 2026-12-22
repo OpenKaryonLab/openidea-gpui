@@ -111,7 +111,15 @@ fn is_same_entry(from: &Path, to: &Path) -> bool {
                 && fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() != new))))
 }
 
-/// Unlike [`is_same_entry`], follows links: a link and its target are the same file.
+/// Whether two paths reach one file or folder: a link and its target do.
+#[cfg(unix)]
+pub(crate) fn reach_same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (fs::metadata(a)?, fs::metadata(b)?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
 pub(crate) fn reach_same_file(a: &Path, b: &Path) -> IdeResult<bool> {
     Ok(fs::canonicalize(a)? == fs::canonicalize(b)?)
 }

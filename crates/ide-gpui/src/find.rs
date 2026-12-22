@@ -450,6 +450,14 @@ pub fn step(view: &mut DocView, forward: bool, cx: &mut Context<DocView>) {
     }
 }
 
+/// Why Replace cannot insert what its field holds, such as a group the expression does not have.
+pub fn replacement_error(o: &Options) -> Option<String> {
+    if !o.regex || o.search.is_empty() || ide_search::validate_query(&search_query(o)).is_err() {
+        return None;
+    }
+    ide_search::validate_replacement(&search_query(o), &o.replace).err().map(|e| e.message)
+}
+
 fn edit_for(view: &DocView, only: Option<&Range<usize>>, cx: &App) -> Vec<(Range<usize>, String)> {
     let rope = view.state.read(cx).text().clone();
     let text = rope.to_string();
@@ -617,6 +625,8 @@ pub fn bar(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
             icon_button("find-close", "close", "Close (\u{238b})".into(), false, cx)
                 .on_click(cx.listener(|this, _, window, cx| close(this, window, cx))),
         );
+    let bad = if replace_open { replacement_error(&o) } else { None };
+    let can = can && bad.is_none();
     let second = replace_open.then(|| {
         div()
             .flex()
@@ -625,12 +635,16 @@ pub fn bar(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
             .gap(px(4.))
             .pl(px(26.))
             .child(
-                div().w(px(300.)).min_w(px(160.)).child(
-                    Input::new(&view.find.replace).small().suffix(
-                        icon_button("find-preserve", "preserve-case", "Preserve Case".into(), o.preserve, cx)
-                            .on_click(cx.listener(|this, _, _, cx| toggle(this, |o| &mut o.preserve, cx))),
+                div()
+                    .w(px(300.))
+                    .min_w(px(160.))
+                    .when(bad.is_some(), |d| d.border_1().border_color(p.danger).rounded(px(4.)))
+                    .child(
+                        Input::new(&view.find.replace).small().suffix(
+                            icon_button("find-preserve", "preserve-case", "Preserve Case".into(), o.preserve, cx)
+                                .on_click(cx.listener(|this, _, _, cx| toggle(this, |o| &mut o.preserve, cx))),
+                        ),
                     ),
-                ),
             )
             .child(
                 small_button("replace-one", "Replace", "Replace (\u{2325}P)".into(), !can || !has)
@@ -649,6 +663,15 @@ pub fn bar(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                 )
                 .on_click(cx.listener(|this, _, _, cx| exclude(this, cx))),
             )
+            .children(bad.map(|error| {
+                div()
+                    .debug_selector(|| "find-replace-error".to_owned())
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::metrics::fs_small())
+                    .text_color(p.danger)
+                    .child(error)
+            }))
     });
     Some(
         div()

@@ -8,7 +8,7 @@ use futures::stream::StreamExt;
 use ide_core::{IdeError, IdeResult};
 use jupyter_protocol::JupyterMessage;
 use reqwest::Method;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
 use std::sync::Arc;
@@ -35,7 +35,7 @@ const RECONNECT_DELAYS: [Duration; 5] = [
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A kernel spec a Jupyter server offers.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct KernelSpec {
     pub name: String,
@@ -326,11 +326,12 @@ fn frame(text: &str, queued: &Arc<Semaphore>, debug: &DebugPort) -> IdeResult<Op
         return Err(IdeError::unavailable("the kernel on the Jupyter server died"));
     }
     let parent = value["parent_header"]["msg_id"].as_str().unwrap_or_default().to_owned();
+    let date = value["header"]["date"].as_str().map(str::to_owned);
     let permit = queued
         .clone()
         .try_acquire_many_owned(bytes as u32)
         .map_err(|_| IdeError::unavailable("kernel output queue exceeds 16 MiB; execution stopped"))?;
-    Ok(Some(Frame { channel, parent, kind, content: value["content"].take(), bytes, _permit: Some(permit) }))
+    Ok(Some(Frame { channel, parent, kind, content: value["content"].take(), date, bytes, _permit: Some(permit) }))
 }
 
 /// A message as the channels socket carries it: JSON text naming its channel.

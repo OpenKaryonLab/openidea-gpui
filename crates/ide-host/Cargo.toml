@@ -79,6 +79,7 @@ tracing.workspace = true
 url = "2"
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
+rayon.workspace = true
 notify.workspace = true
 dunce.workspace = true
 dirs.workspace = true
@@ -86,7 +87,6 @@ uuid.workspace = true
 tempfile.workspace = true
 zip.workspace = true
 quick-xml = "0.42"
-rayon.workspace = true
 
 [dev-dependencies]
 ide-core = { workspace = true, features = ["testing"] }

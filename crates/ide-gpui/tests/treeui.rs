@@ -1094,3 +1094,106 @@ fn converting_a_python_module_leaves_unsaved_edits_alone(cx: &mut TestAppContext
     assert_eq!(rig.prompt(), None, "unsaved text blocks the conversion, as it does a rename");
     assert!(job.is_file() && !rig.project.join("sub/job").exists());
 }
+
+/// Opens the Mark as submenu of the row by typing and picks its entry `id`; false when it is not offered.
+fn pick_mark(rig: &mut Rig, row: &str, id: usize) -> bool {
+    let name = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let at = rig.visible().iter().position(|n| n == row).unwrap();
+    right_click(rig, name(format!("tree-row-{at}")));
+    assert_eq!(rig.selection(), [row]);
+    rig.cx.simulate_keystrokes("m enter");
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    if !(0..60).any(|sub| rig.cx.debug_bounds(name(format!("tree-menu-{sub}-{id}"))).is_some()) {
+        rig.cx.simulate_keystrokes("escape");
+        rig.cx.run_until_parked();
+        return false;
+    }
+    rig.cx.simulate_keystrokes("escape");
+    run_command(rig, id);
+    true
+}
+
+#[gpui_kit::test]
+fn mark_as_excluded_leaves_files_and_folders_out_and_cancel_exclusion_brings_them_back(cx: &mut TestAppContext) {
+    const EXCLUDED: usize = 68;
+    const UNMARK: usize = 69;
+    let mut rig = rig(cx);
+    let globs = |r: &mut Rig| {
+        let project = r.ws.read_with(&r.cx, |w, _| w.backend().host.project(&w.backend().window)).unwrap();
+        project.search_excludes()
+    };
+    let has = |r: &mut Rig, glob: &str| globs(r).iter().any(|g| g == glob);
+    assert!(pick_mark(&mut rig, "a.txt", EXCLUDED));
+    rig.until("the excluded file", |r| has(r, "/a.txt"));
+    assert!(!has(&mut rig, "/b.txt"));
+    // The settings the mark is stored in are a new row at the top.
+    rig.until("the settings folder", |r| r.visible().iter().any(|n| n == ".openidea"));
+    assert!(pick_mark(&mut rig, "sub", EXCLUDED));
+    rig.until("the excluded folder", |r| has(r, "/sub"));
+    // Find in Files from the excluded folder searches it; elsewhere it stays out.
+    rig.focus_tree();
+    let tree = rig.tree();
+    rig.until("the tree has the new roots", |r| {
+        r.cx.update(|window, cx| tree.read(cx).excluded_folder(window, cx).is_some())
+    });
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.find_in_files(false, window, cx)));
+    let popup = rig.ws.read_with(&rig.cx, |w, _| w.find_popup().clone());
+    let asked = popup.read_with(&rig.cx, |p, cx| p.panel().read(cx).directory_input().read(cx).value().to_string());
+    assert_eq!(asked, rig.project.join("sub").display().to_string());
+    rig.cx.update(|window, cx| popup.update(cx, |p, cx| p.close(window, cx)));
+    // The row offers Cancel Exclusion once the tree has read the new roots.
+    rig.until("Cancel Exclusion", |r| pick_mark(r, "sub", UNMARK));
+    rig.until("the folder is back", |r| !has(r, "/sub"));
+    assert!(has(&mut rig, "/a.txt"), "the other mark stays");
+}
+
+#[gpui_kit::test]
+fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| {
+        std::fs::create_dir_all(project.join("big")).unwrap();
+        for i in 0..120 {
+            std::fs::write(project.join(format!("big/f{i:03}.txt")), "").unwrap();
+        }
+    });
+    let big = rig.project.join("big");
+    let tree = rig.tree();
+    rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.open_folder(&big, window, cx)));
+    rig.until("the big folder", |r| r.visible().iter().any(|n| n == "f119.txt"));
+    let scroll = |rig: &mut Rig, lines: f32| {
+        let at = rig.bounds("tree-row-1").center();
+        rig.cx.simulate_event(gpui_kit::ScrollEvent {
+            position: at,
+            delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+        rig.cx.run_until_parked();
+    };
+    scroll(&mut rig, -40.);
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "off by default");
+    scroll_top(&mut rig);
+
+    run_command(&mut rig, 70);
+    let store = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.until("the setting", |_| {
+        ide_host::ops::project::settings_get_global(&store.host).appearance.tree_sticky_scroll
+    });
+    scroll(&mut rig, -40.);
+    let pinned = rig.bounds("tree-sticky-0");
+    rig.click("tree-sticky-0");
+    assert_eq!(rig.selection(), ["big"]);
+    assert!(rig.cx.debug_bounds("tree-sticky-0").is_none(), "the folder is back in its own place");
+    assert_eq!(rig.bounds("tree-row-0").top(), pinned.top());
+
+    scroll(&mut rig, -40.);
+    rig.click("tree-sticky-toggle-0");
+    assert!(!rig.visible().iter().any(|n| n == "f119.txt"), "the chevron folds it");
+}
+
+fn scroll_top(rig: &mut Rig) {
+    rig.focus_tree();
+    rig.cx.simulate_keystrokes("home");
+}

@@ -157,6 +157,9 @@ pub fn discover_matching_skipping(
         if cancel.is_cancelled() {
             break;
         }
+        if dir != root && skip_dir(&dir) {
+            continue;
+        }
         if marked(&dir) {
             found.push(dir.clone());
             if stop_at_match {

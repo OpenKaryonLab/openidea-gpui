@@ -127,6 +127,22 @@ fn a_versioned_folder_replaced_by_a_link_is_restored_without_writing_through_it(
 }
 
 #[test]
+fn cleaning_up_unversioned_files_removes_the_link_alone() {
+    let Some(r) = common::repo() else { return };
+    let wc = r.checkout("wc");
+    let out = outside(&r);
+    symlink(&out, wc.root().join("link")).unwrap();
+    wc.cleanup_with_options(
+        &ide_svn::CleanupOptions { remove_unversioned: true, ..Default::default() },
+        &ide_core::CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(wc.root().join("link").symlink_metadata().is_err());
+    assert!(kept(&out));
+}
+
+/// Staging, unstaging, committing and rolling back the link itself, never what it points to.
+#[test]
 fn a_link_to_a_folder_can_be_added_committed_and_rolled_back() {
     for place in ["outside", "inside"] {
         let Some(r) = common::repo() else { return };

@@ -3,8 +3,11 @@
 //! marks the file resolved.
 
 use super::{Git, RepoState};
+use crate::decor::BraceMarks;
+use crate::indent::Indent;
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Editor, EditorState, GutterColumn, InputEditsEvent, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle,
@@ -13,6 +16,7 @@ use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_host::ops::doc;
+use ide_host::ops::lsp::lsp_format_text;
 use ide_host::ops::vcs::commands as vcs;
 use ide_vcs::{ChangeKind, ConflictSide, MergeVersions};
 use std::collections::HashMap;
@@ -124,8 +128,15 @@ struct Loaded {
     start: String,
     tint: RangeDecorationCollection,
     tinted: Vec<Range<usize>>,
+    java: bool,
+    indent: Indent,
+    /// Of your version, the result and their version.
+    braces: [BraceMarks; 3],
     _edits: Subscription,
+    _carets: [Subscription; 3],
 }
+
+const RESOLVE_IMPORTS: &str = "merge-resolve-imports";
 
 pub struct ConflictsDialog {
     git: Entity<Git>,
@@ -137,6 +148,10 @@ pub struct ConflictsDialog {
     focus: FocusHandle,
     task: Option<Task<()>>,
     kept: HashMap<PathBuf, String>,
+    /// Resolve Conflicts in Import Statements: conflicts of Java imports alone resolve when a file opens.
+    resolve_imports: bool,
+    /// What Reformat Code said last.
+    notice: Option<String>,
 }
 
 /// The language of the file, which the kit takes from its extension.
@@ -168,6 +183,8 @@ fn editor(
 impl ConflictsDialog {
     pub fn new(git: Entity<Git>, cx: &mut Context<Self>) -> Self {
         cx.observe(&git, |_, _, cx| cx.notify()).detach();
+        let data = git.read(cx).backend().dirs.data.clone();
+        let resolve_imports = crate::session::ui_load(&data, RESOLVE_IMPORTS).unwrap_or(false);
         Self {
             git,
             open: false,
@@ -178,6 +195,8 @@ impl ConflictsDialog {
             focus: cx.focus_handle(),
             task: None,
             kept: HashMap::new(),
+            resolve_imports,
+            notice: None,
         }
     }
 
@@ -253,6 +272,7 @@ impl ConflictsDialog {
         self.selected = Some(path.clone());
         self.loaded = None;
         self.error = None;
+        self.notice = None;
         self.generation += 1;
         let generation = self.generation;
         let task = self.git.read(cx).backend.call_trusted(cx, {
@@ -262,7 +282,7 @@ impl ConflictsDialog {
                 let own = match doc::doc_open(&host, &w, path).await {
                     Ok(info) => {
                         doc::doc_close(&host, &w, info.id).await.ok();
-                        Some(info.text)
+                        Some((info.text, info.language, info.editorconfig))
                     }
                     Err(_) => None,
                 };
@@ -277,6 +297,18 @@ impl ConflictsDialog {
                 }
                 match result {
                     Ok((versions, own)) => {
+                        let (own, language, editorconfig) = match own {
+                            Some((text, language, editorconfig)) => (Some(text), Some(language), editorconfig),
+                            None => (None, None, None),
+                        };
+                        let indent = {
+                            let backend = this.git.read(cx).backend();
+                            let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+                            let language = language.as_ref().map_or("plaintext", |l| l.as_str());
+                            let known = crate::indent::convention(&backend.host, language);
+                            crate::indent::effective(&settings, language, known, editorconfig.as_ref(), None)
+                        };
+                        let java = path.extension().is_some_and(|e| e == "java");
                         let own = own.filter(|t| versions.merged.is_some() && parse(t).is_empty());
                         let start = match (&this.kept.get(&path), own, &versions.merged) {
                             (Some(kept), ..) => (*kept).clone(),
@@ -286,12 +318,30 @@ impl ConflictsDialog {
                                 versions.ours.clone().or_else(|| versions.theirs.clone()).unwrap_or_default()
                             }
                         };
+                        let start = match java && this.resolve_imports {
+                            true => super::javaimports::resolve(&start).unwrap_or(start),
+                            false => start,
+                        };
                         let lang = language_of(&path);
                         let yours = editor(versions.ours.as_deref().unwrap_or(""), &lang, true, window, cx);
                         let theirs = editor(versions.theirs.as_deref().unwrap_or(""), &lang, true, window, cx);
                         let result = editor(&start, &lang, false, window, cx);
                         let tint = result.update(cx, |r, cx| r.create_range_decorations_collection(Vec::new(), cx));
-                        let edits = cx.subscribe(&result, |_, _, _: &InputEditsEvent, cx| cx.notify());
+                        let edits = cx.subscribe(&result, |this, _, _: &InputEditsEvent, cx| {
+                            if let Some(l) = &mut this.loaded {
+                                l.braces[1].reset();
+                            }
+                            cx.notify();
+                        });
+                        let panes = [&yours, &result, &theirs];
+                        let braces = panes.map(|s| s.update(cx, BraceMarks::new));
+                        let carets = [0, 1, 2].map(|i| {
+                            cx.observe(panes[i], move |this, state, cx| {
+                                if let Some(l) = &mut this.loaded {
+                                    l.braces[i].follow(&state, cx);
+                                }
+                            })
+                        });
                         this.loaded = Some(Loaded {
                             path,
                             versions,
@@ -301,7 +351,11 @@ impl ConflictsDialog {
                             start,
                             tint,
                             tinted: Vec::new(),
+                            java,
+                            indent,
+                            braces,
                             _edits: edits,
+                            _carets: carets,
                         });
                     }
                     Err(e) => this.error = Some(e.message),
@@ -319,6 +373,7 @@ impl ConflictsDialog {
 
     /// Resolves one block (`Some`) or every block of the result the way `how` says.
     pub fn resolve(&mut self, block: Option<usize>, how: How, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
         let Some(loaded) = &self.loaded else { return };
         let text = self.text(cx);
         let next = match block {
@@ -330,6 +385,79 @@ impl ConflictsDialog {
         };
         loaded.result.update(cx, |r, cx| r.set_value(next, window, cx));
         cx.notify();
+    }
+
+    pub fn resolves_imports(&self) -> bool {
+        self.resolve_imports
+    }
+
+    /// Resolve Conflicts in Import Statements, remembered for the next files; on, the shown one follows at once.
+    pub fn set_resolve_imports(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.resolve_imports = on;
+        crate::session::ui_store(&self.git.read(cx).backend().dirs.data, RESOLVE_IMPORTS, &on);
+        let next = on.then(|| super::javaimports::resolve(&self.text(cx))).flatten();
+        if let (Some(next), Some(l)) = (next, self.loaded.as_ref().filter(|l| l.java)) {
+            l.result.update(cx, |r, cx| r.set_value(next, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The braces marked in your version, the result and their version.
+    pub fn brace_ranges(&self, cx: &App) -> [Vec<Range<usize>>; 3] {
+        self.loaded.as_ref().map(|l| l.braces.each_ref().map(|b| b.ranges(cx))).unwrap_or_default()
+    }
+
+    /// Reformat Code: the result as the file it will be written to, or only its selected lines.
+    pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(l) = &self.loaded else { return };
+        let text = self.text(cx);
+        if !parse(&text).is_empty() {
+            self.notice = Some(crate::locale::text("Resolve the conflicts to reformat the result.").to_string());
+            return cx.notify();
+        }
+        let (path, result, generation) = (l.path.clone(), l.result.clone(), self.generation);
+        let options = ide_lsp::types::FormatOptions {
+            tab_size: if l.indent.insert_spaces { l.indent.width() } else { l.indent.tab_size } as u32,
+            insert_spaces: l.indent.insert_spaces,
+            on_save: false,
+            tool: None,
+        };
+        let sent = text.clone();
+        let task = self
+            .git
+            .read(cx)
+            .backend
+            .call_trusted(cx, move |host, w| async move { lsp_format_text(&host, &w, path, sent, options).await });
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let found = task.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.generation != generation || this.text(cx) != text {
+                    return;
+                }
+                let message = match found {
+                    Ok(mut edits) => {
+                        result.update(cx, |state, cx| {
+                            let selected = state.selected_range();
+                            let at = |pos| crate::lsp::offset_of(state.text(), pos);
+                            if !selected.is_empty() {
+                                edits
+                                    .retain(|e| at(e.range.start) >= selected.start && at(e.range.end) <= selected.end);
+                            }
+                            crate::editor::apply_text_edits(state, &edits, &[], window, cx);
+                        });
+                        crate::editor::formatted_message(crate::editor::formatted_lines(&edits))
+                    }
+                    Err(e) => e.message,
+                };
+                this.notice = Some(message);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// Writes the result, then marks the file resolved.
@@ -558,6 +686,7 @@ impl Render for ConflictsDialog {
             .bg(p.scrim)
             .track_focus(&self.focus)
             .occlude()
+            .on_action(cx.listener(|this, _: &crate::lsp::FormatDocument, window, cx| this.format(window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     this.close(cx);
@@ -600,6 +729,23 @@ impl Render for ConflictsDialog {
                                     .filter(|_| self.loaded.is_some())
                                     .map(|e| div().text_color(p.danger).child(crate::locale::text(&e))),
                             )
+                            .children(
+                                self.notice
+                                    .clone()
+                                    .map(|n| div().text_color(p.fg_muted).child(crate::locale::text(&n))),
+                            )
+                            .when(self.loaded.as_ref().is_some_and(|l| l.java), |d| {
+                                d.child(
+                                    div().debug_selector(|| "conflict-imports".to_owned()).child(
+                                        Checkbox::new("conflict-imports")
+                                            .label(crate::locale::text("Resolve Conflicts in Import Statements"))
+                                            .checked(self.resolve_imports)
+                                            .on_click(cx.listener(|this, on: &bool, window, cx| {
+                                                this.set_resolve_imports(*on, window, cx)
+                                            })),
+                                    ),
+                                )
+                            })
                             .child(whole("conflict-accept-yours", "Accept Yours", ConflictSide::Ours, cx))
                             .child(whole("conflict-accept-theirs", "Accept Theirs", ConflictSide::Theirs, cx))
                             .child(

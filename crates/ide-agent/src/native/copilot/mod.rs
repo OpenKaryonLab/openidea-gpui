@@ -37,12 +37,13 @@ const DISCOVER_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(5) } else
 const EARLY_CANCEL: Duration = Duration::from_secs(2);
 const EXIT_GRACE: Duration = Duration::from_millis(100);
 
-/// Copilot's configuration directory (`COPILOT_HOME`, otherwise `<home>/.copilot`).
+/// Copilot's configuration directory (`COPILOT_HOME`, otherwise `<home>/.copilot`); an empty value counts as
+/// unset, and a leading `~` is the user's home.
 pub(crate) fn config_dir(env: &[(String, String)], home: Option<&Path>) -> Option<PathBuf> {
     env.iter()
-        .find(|(key, _)| key == "COPILOT_HOME")
-        .map(|(_, value)| PathBuf::from(value))
-        .or_else(|| std::env::var_os("COPILOT_HOME").map(PathBuf::from))
+        .find(|(key, value)| key == "COPILOT_HOME" && !value.is_empty())
+        .map(|(_, value)| PathBuf::from(crate::provider::expand_home(value)))
+        .or_else(|| std::env::var_os("COPILOT_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
         .or_else(|| home.map(|home| home.join(".copilot")))
 }
 
@@ -68,9 +69,8 @@ pub(crate) fn connect(
 ) -> std::io::Result<Peer> {
     let launch_args = spec.args.clone();
     attach_with_args(client, launch_args, |events| {
-        let command = super::newest_install(&spec.command);
         let args = headless_args(&spec.args);
-        Peer::spawn_framed(&command, &args, cwd, &spec.env, events, on_stderr, Framing::ContentLength)
+        Peer::spawn_framed(spec.executable(), &args, cwd, &spec.env, events, on_stderr, Framing::ContentLength)
     })
 }
 
@@ -147,10 +147,14 @@ pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discove
     })?
 }
 
+fn resolve_launch(spec: ProviderSpec, cwd: &Path, strip_ambient: bool) -> Result<ProviderSpec, String> {
+    spec.resolve_for_launch_with_copilot_env(cwd, strip_ambient)?.prepare_node(cwd).map_err(|error| error.message)
+}
+
 async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) -> Result<Discovered, DiscoverError> {
     let launch = tokio::task::spawn_blocking({
         let cwd = cwd.clone();
-        move || spec.resolve_for_launch_with_copilot_env(&cwd, strip_ambient)
+        move || resolve_launch(spec, &cwd, strip_ambient)
     })
     .await
     .map_err(|e| DiscoverError { message: e.to_string(), allow_acp_fallback: false })?
@@ -230,7 +234,7 @@ pub(crate) async fn probe_auth_status(mut spec: ProviderSpec, cwd: PathBuf) -> O
 async fn probe_auth_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) -> Option<CliAuthStatus> {
     let launch = tokio::task::spawn_blocking({
         let cwd = cwd.clone();
-        move || spec.resolve_for_launch_with_copilot_env(&cwd, strip_ambient)
+        move || resolve_launch(spec, &cwd, strip_ambient)
     })
     .await
     .ok()?
@@ -580,7 +584,7 @@ impl CopilotShim {
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": true, "sse": true, "stdio": true },
                 "sessionCapabilities": { "fork": {}, "close": {}, "list": {} },
-                "_meta": { "openidea": { "steer": true, "backgroundTasks": true, "contextUsage": true } },
+                "_meta": { "openidea": { "steer": true, "backgroundTasks": true, "contextUsage": true, "documents": true } },
             },
             "agentInfo": {
                 "name": "copilot",
@@ -1346,7 +1350,23 @@ fn build_prompt_payload(session_id: &str, blocks: &[Value]) -> (String, Vec<Valu
                 }
             }
             Some("resource") => {
-                if let Some(uri) = block.pointer("/resource/uri").and_then(Value::as_str)
+                if let (Some(blob), Some(mime)) = (
+                    block.pointer("/resource/blob").and_then(Value::as_str).filter(|b| !b.is_empty()),
+                    block.pointer("/resource/mimeType").and_then(Value::as_str).filter(|m| !m.is_empty()),
+                ) {
+                    let display_name = block
+                        .pointer("/resource/uri")
+                        .and_then(Value::as_str)
+                        .and_then(file_path_from_uri)
+                        .and_then(|p| Path::new(&p).file_name().and_then(|n| n.to_str()).map(str::to_owned))
+                        .unwrap_or_else(|| "attachment".to_owned());
+                    attachments.push(json!({
+                        "type": "blob",
+                        "data": blob,
+                        "mimeType": mime,
+                        "displayName": display_name,
+                    }));
+                } else if let Some(uri) = block.pointer("/resource/uri").and_then(Value::as_str)
                     && let Some(path) = file_path_from_uri(uri)
                 {
                     let kind = if Path::new(&path).is_dir() { "directory" } else { "file" };

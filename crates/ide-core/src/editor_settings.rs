@@ -79,6 +79,8 @@ pub struct EditorAppearanceSettings {
     /// Gutter numbering: `absolute` | `relative` | `hybrid` (absolute on the caret line, distances elsewhere).
     pub line_number_mode: String,
     pub method_separators: bool,
+    /// Paint color values in style sheets with their own color behind the text.
+    pub color_preview_background: bool,
     /// Sub-options of `editor.showWhitespace`.
     pub whitespace_leading: bool,
     pub whitespace_inner: bool,
@@ -86,6 +88,8 @@ pub struct EditorAppearanceSettings {
     pub indent_guides: bool,
     /// Colour indent guides by depth (`--syn-rainbow-*`), while `indent_guides` is on.
     pub rainbow_indent_guides: bool,
+    /// Also tint each indent level's whitespace in its rainbow colour, while `rainbow_indent_guides` is on.
+    pub rainbow_indent_guides_fill: bool,
     /// Right margin and visual guides from Code Style.
     pub hard_wrap_guides: bool,
     pub intention_bulb: bool,
@@ -109,11 +113,13 @@ impl Default for EditorAppearanceSettings {
             line_numbers: true,
             line_number_mode: "absolute".into(),
             method_separators: false,
+            color_preview_background: false,
             whitespace_leading: true,
             whitespace_inner: true,
             whitespace_trailing: true,
             indent_guides: true,
             rainbow_indent_guides: false,
+            rainbow_indent_guides_fill: false,
             hard_wrap_guides: true,
             intention_bulb: true,
             render_doc_comments: false,
@@ -203,6 +209,8 @@ pub enum ImportsOnPaste {
 #[serde(default, rename_all = "camelCase")]
 pub struct FoldingSettings {
     pub show_outline: bool,
+    /// An arrow at the last line of a block, which collapses the block from there.
+    pub show_bottom_arrows: bool,
     pub outline_visibility: FoldingOutlineVisibility,
     pub file_header: bool,
     pub imports: bool,
@@ -214,6 +222,7 @@ impl Default for FoldingSettings {
     fn default() -> Self {
         Self {
             show_outline: true,
+            show_bottom_arrows: true,
             outline_visibility: FoldingOutlineVisibility::Hover,
             file_header: true,
             imports: true,
@@ -418,6 +427,8 @@ pub struct InlayHintsSettings {
     pub code_vision_usages: bool,
     /// Code vision: last author of a declaration (VCS blame) beside its usages.
     pub code_vision_author: bool,
+    /// Code vision: how many types or methods implement, extend or override a declaration.
+    pub code_vision_inheritors: bool,
     /// Code vision: "no usages" on declarations nothing uses (IDEA shows it; clicking searches everywhere).
     pub code_vision_no_usages: bool,
     /// Code vision: where the usages go, above the declaration or at the end of its line.
@@ -449,6 +460,7 @@ impl Default for InlayHintsSettings {
             code_vision: true,
             code_vision_usages: true,
             code_vision_author: true,
+            code_vision_inheritors: true,
             code_vision_no_usages: true,
             code_vision_usages_position: CodeVisionPosition::Top,
             code_vision_author_position: CodeVisionPosition::Top,

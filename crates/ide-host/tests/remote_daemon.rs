@@ -988,8 +988,6 @@ async fn compose_service_survives_disconnect_and_is_removed_on_stop() {
 
 #[tokio::test]
 async fn remote_daemon_preserves_agent_across_disconnect_and_records_backend_stop_for_resume() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let base = tmp.path().join("server");
@@ -1028,8 +1026,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-    std::fs::write(&agent_script, script).unwrap();
-    std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&agent_script, script);
     std::fs::write(
         agents_dir.join("mock.toml"),
         format!("name = \"Mock Remote\"\ncommand = {:?}\nargs = []\n", agent_script.to_string_lossy()),

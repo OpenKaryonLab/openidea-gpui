@@ -1,4 +1,3 @@
-use super::blocking;
 use super::pydantic_fields::{PydanticFieldAt, check as pydantic_check, field_at as pydantic_field_at};
 use super::pytest_fixtures::{
     PytestFixtureAt, PytestFixtureRename, PytestFixtureTarget, PytestFixtureUsages, fixture_at, fixture_target,
@@ -8,6 +7,7 @@ use super::python_stubs::{
     PythonStubLinks, counterpart_candidates, interpreter_site_packages, match_declarations, module_name, site_packages,
     stub_path,
 };
+use super::{blocking, library_files};
 use crate::Host;
 use crate::Project;
 use ide_command::command;
@@ -109,6 +109,25 @@ pub async fn find_files(host: &Host, window: &str, query: String, limit: u32) ->
     blocking(move || Ok(project.index.find_files(&query, limit as usize))).await
 }
 
+/// Entries of the library archives among `roots` (`<archive>!`, or a folder inside one such as the
+/// JDK's `src.zip!/java.base`) matching a Files query, scored like project files: up to `limit` other
+/// files, then up to `limit` `.class` entries.
+#[command(trust = always)]
+pub async fn find_library_files(
+    host: &Host,
+    window: &str,
+    roots: Vec<IpcPath>,
+    query: String,
+    limit: u32,
+) -> IdeResult<Vec<FileMatch>> {
+    let project = host.project(window)?;
+    blocking(move || {
+        let roots: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+        Ok(library_files::find(&project.library_files, &roots, &query, limit as usize))
+    })
+    .await
+}
+
 #[command(trust = always)]
 pub async fn find_files_named(host: &Host, window: &str, name: String) -> IdeResult<Vec<IpcPath>> {
     let project = host.project(window)?;
@@ -173,13 +192,13 @@ pub async fn find_symbols_named(
     blocking(move || Ok(project.index.symbols_named_any(&names, &PathBuf::from(within), SYMBOLS_PER_NAME))).await
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn mark_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.mark_recent(&path);
     Ok(())
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn remove_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.remove_recent(&path);
     Ok(())
@@ -694,6 +713,7 @@ ide_command::domain!(
     find_dirs,
     find_files,
     find_files_named,
+    find_library_files,
     find_symbols,
     find_symbols_named,
     fs_resolve_reference,

@@ -114,6 +114,16 @@ pub(super) fn pages() -> Vec<PageSpec> {
                 ],
             ))
             .section(Section::new(
+                "Built-in Server",
+                vec![
+                    Opt::toggle("debugger.builtInServer", "Open files from links to this computer").hint(
+                        "http://localhost:63342/api/file/<path>:<line> opens the file in its project; a web page asks first.",
+                    ),
+                    Opt::int("debugger.builtInServerPort", "Port", 1024, 65_535)
+                        .hint("The next free port when it is taken."),
+                ],
+            ))
+            .section(Section::new(
                 "HotSwap",
                 vec![
                     Opt::select(

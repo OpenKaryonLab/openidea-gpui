@@ -88,19 +88,29 @@ Unity 写出这些文件后，IDE 会自动感知并加载，无需重新打开�
 
 ## 调试
 
-OpenIDEA 通过 [Unity 调试器](https://github.com/Unity-Technologies/vscode-unity-debug)（`unity-debug`）附加到正在运行的 Unity 编辑器。
+OpenIDEA 根据 `ProjectSettings/ProjectVersion.txt` 中的编辑器版本选择调试器：
 
-1. 在 Unity 中启用 **Editor Attaching**（位于 **External Tools**），并把编辑器切换到 **Debug Mode**。
-2. 在 OpenIDEA 中选择 **Unity 编辑器** 运行配置（每个 Unity 项目都会有）并点击 **调试**；或在 **查找操作…** 中执行 **附加到 Unity 进程**。
-3. 在弹出的列表中选择编辑器进程（列表为空时点 **刷新**），点击 **附加**。
+- **Unity 7（`7000` 及以上，CoreCLR）**：`netcoredbg`，即 C# 项目使用的 .NET 调试器。
+- **Unity 6 及更早版本（Mono）**：[Unity 调试器](https://github.com/Unity-Technologies/vscode-unity-debug)（`unity-debug`）。在 Windows 以外的系统上还需要 [Mono](https://www.mono-project.com)，并确保 `mono` 在 `PATH` 上。
 
-缺少 Unity 调试器时，弹窗会提供 **安装 Unity 调试器**，也可以在 **设置 › 语言与框架 › 语言服务器** 中安装。在 Windows 以外的系统上还需要 [Mono](https://www.mono-project.com)，并确保 `mono` 在 `PATH` 上。
+附加步骤：
 
-C# 脚本中的断点与其他调试会话一样工作。停止会话只会断开连接，不会关闭 Unity。列表只包含 Unity 编辑器进程，不包含 Unity Hub 和播放器构建。
+1. 在 Unity 中把编辑器切换到 **Debug Mode**；Unity 6 及更早版本还要启用 **Editor Attaching**（位于 **External Tools**）。
+2. 在 OpenIDEA 中打开 **运行 › 附加到进程**。正在运行的 Unity 编辑器排在列表最前面。
+3. 点击它，或按 `Enter`。
+
+缺少调试器时，在 **设置 › 语言与框架 › 语言服务器** 中安装。
+
+C# 脚本中的断点与其他调试会话一样工作。停止会话只会断开连接，不会关闭 Unity。Unity Hub 和 Player 构建不会作为 Unity 编辑器列出。
+
+## 模板
+
+在 Unity 项目的 C# 脚本中，实时模板可以写出 Unity 的消息方法：输入 `awake`、`start`、`update`、`ontriggerenter` 等，或 `serializefield`、`debuglog`、`ifnull`，然后按 `Tab`。在新的 `.asmdef` 或 `.asmref` 文件中，`asmdef` 或 `asmref` 会写出标准字段。**新建 › Unity Assembly Definition** 和 **新建 › Unity Assembly Reference** 用于创建这两种文件。
 
 ## 限制
 
 - OpenIDEA 不会生成 Unity 的 C# 项目文件，需要由 Unity 生成。
 - 调试器只能附加到正在运行的 Unity 编辑器（见上文），不支持附加到播放器构建。
-- 没有 Unity 专用的检查、运行配置，也不支持 ShaderLab。
+- 除上述分析器外没有 Unity 专用的检查，也没有专用的运行配置。
+- ShaderLab（`.shader`）和 HLSL（`.hlsl`、`.cginc`、`.compute`）文件提供语法高亮、ShaderLab 和 Unity 自带名称的补全与悬停提示，以及到 `#include` 文件的跳转；没有接入语言服务器，因此没有错误检查。
 - 从 Unity 打开文件只支持本地项目，不支持 WSL 中的项目。

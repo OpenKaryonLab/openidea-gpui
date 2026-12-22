@@ -38,6 +38,30 @@ pub fn dir_name(url: &str) -> String {
     name.trim_start_matches(['.', '-']).to_owned()
 }
 
+/// The HTTPS address of an SSH `url` on a hosting service that serves both.
+pub fn https_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (host, path) = match url.split_at_checked(6) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("ssh://") => {
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            (host.split_once(':').map_or(host, |(h, _)| h), path)
+        }
+        _ => url.split_once('@')?.1.split_once(':')?,
+    };
+    let (host, path) = (host.to_ascii_lowercase(), path.trim_start_matches('/'));
+    let known = ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"].contains(&host.as_str());
+    (known && !path.is_empty()).then(|| format!("https://{host}/{path}"))
+}
+
+/// Whether git's `message` says the SSH key it used was refused or cannot see the repository.
+pub fn is_ssh_access_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    ["repository not found", "permission denied (publickey", "could not read from remote repository"]
+        .iter()
+        .any(|part| m.contains(part))
+}
+
 /// Why the form cannot be submitted, if it cannot.
 pub fn clone_problem(url: &str, dir: &str, depth: Option<&str>) -> Option<&'static str> {
     let u = url.trim();
@@ -121,9 +145,13 @@ pub struct CloneDialog {
     derived: String,
     shallow: bool,
     submodules: bool,
+    /// Repository URL names a Subversion repository, checked out instead of cloned.
+    subversion: bool,
     request: Option<RequestId>,
     progress: String,
     error: Option<String>,
+    /// The SSH address whose clone failed because its key was refused.
+    ssh_refused: Option<String>,
     cloned: Option<PathBuf>,
     task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -207,9 +235,11 @@ impl CloneDialog {
             derived: String::new(),
             shallow: false,
             submodules,
+            subversion: false,
             request: None,
             progress: String::new(),
             error: None,
+            ssh_refused: None,
             cloned: None,
             task: None,
             _subscriptions: subscriptions,
@@ -298,11 +328,24 @@ impl CloneDialog {
         cx.notify();
     }
 
+    /// Whether the URL is checked out with Subversion; the forges are Git's.
+    pub fn is_subversion(&self) -> bool {
+        self.subversion && self.tab == 0
+    }
+
+    pub fn set_subversion(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.subversion = on;
+        let hint = crate::locale::text(if on { "Latest revision" } else { "Default branch" });
+        self.branch.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        let url = self.url(cx);
+        self.follow_url(&url, window, cx);
+    }
+
     /// The directory follows the URL until it is edited by hand.
     fn follow_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.dir.read(cx).value().to_string();
         if current.is_empty() || current == self.derived {
-            let name = dir_name(url);
+            let name = if self.is_subversion() { line_dir_name(url) } else { dir_name(url) };
             let next = if name.is_empty() { self.parent.clone() } else { self.parent.join(name) };
             self.derived = next.to_string_lossy().into_owned();
             let value = self.derived.clone();
@@ -389,16 +432,27 @@ impl CloneDialog {
     }
 
     fn problem(&self, cx: &App) -> Option<&'static str> {
-        let depth = self.shallow.then(|| self.depth.read(cx).value().to_string());
+        let depth = (self.shallow && !self.is_subversion()).then(|| self.depth.read(cx).value().to_string());
         clone_problem(&self.url(cx), &self.dir(cx), depth.as_deref())
     }
 
     /// Clones; [`CloneEvent::Cloned`] when done.
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        let url = self.url(cx).trim().to_owned();
+        self.start_from(url, cx);
+    }
+
+    /// The address Clone with HTTPS offers after the SSH key could not reach the repository of the URL field.
+    pub fn https_retry(&self, cx: &App) -> Option<String> {
+        self.ssh_refused.as_ref().filter(|u| **u == self.url(cx).trim()).and_then(|u| https_url(u))
+    }
+
+    fn start_from(&mut self, url: String, cx: &mut Context<Self>) {
         if self.running() || self.problem(cx).is_some() {
             return;
         }
-        let url = self.url(cx).trim().to_owned();
+        self.ssh_refused = None;
+        let asked = url.clone();
         let dest = PathBuf::from(self.dir(cx).trim());
         let branch = self.branch.read(cx).value().trim().to_owned();
         let options = ide_vcs::CloneOptions {
@@ -411,13 +465,20 @@ impl CloneDialog {
         }
         let account = self.clone_account(cx);
         let id = RequestId::next();
-        (self.request, self.error, self.progress) = (Some(id), None, "Cloning\u{2026}".into());
+        let subversion = self.is_subversion();
+        let revision = options.branch.clone();
+        let progress = if subversion { "Checking out\u{2026}" } else { "Cloning\u{2026}" };
+        (self.request, self.error, self.progress) = (Some(id), None, progress.into());
         let (tx, mut lines) = futures::channel::mpsc::unbounded::<String>();
         let target = dest.clone();
-        let task = self.backend.call(cx, move |host, _| async move {
+        let task = self.backend.call(cx, move |host, w| async move {
             let out = Channel::new(move |line: String| {
                 tx.unbounded_send(line).ok();
             });
+            if subversion {
+                return ide_host::ops::svn::svn_checkout(&host, &w, id, url, target, out, revision, None, None, None)
+                    .await;
+            }
             let env = match account {
                 Some((forge, account)) => ide_host::ops::blocking(move || Ok(forge.git_env(&account))).await?,
                 None => Vec::new(),
@@ -453,7 +514,10 @@ impl CloneDialog {
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {
                         this.error = Some("Clone cancelled".into())
                     }
-                    Err(e) => this.error = Some(e.message),
+                    Err(e) => {
+                        this.ssh_refused = is_ssh_access_error(&e.message).then_some(asked);
+                        this.error = Some(e.message);
+                    }
                 }
                 cx.notify();
             })
@@ -603,6 +667,16 @@ impl CloneDialog {
     }
 }
 
+/// The folder for a checkout of `url`: the project's name, not that of its trunk or of the folder of its branches.
+fn line_dir_name(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let project = ["/trunk", "/branches/", "/tags/"].iter().find_map(|line| match line.ends_with('/') {
+        true => url.rfind(line).map(|i| &url[..i]),
+        false => url.strip_suffix(line),
+    });
+    dir_name(project.unwrap_or(url))
+}
+
 /// Every character of `query` in order in `text`.
 fn fuzzy(text: &str, query: &str) -> bool {
     let mut chars = text.chars();
@@ -614,6 +688,7 @@ impl Render for CloneDialog {
         let p = *theme::palette(cx);
         let busy = self.running();
         let problem = self.problem(cx);
+        let retry = if busy { None } else { self.https_retry(cx) };
         let tabs = std::iter::once(crate::locale::text("Repository URL").to_string())
             .chain(self.sources.iter().map(|s| s.forge.name().to_owned()));
         let sidebar =
@@ -632,9 +707,20 @@ impl Render for CloneDialog {
                     .when(!busy, |d| d.on_click(cx.listener(move |this, _, window, cx| this.select_tab(i, window, cx))))
             }));
         let label = |text: &'static str| {
-            div().w(px(90.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(text))
+            div().w(px(110.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(text))
         };
         let row = || div().flex().flex_row().items_center().gap_2();
+        let subversion = self.is_subversion();
+        let system = (self.tab == 0).then(|| {
+            row().child(label("Version control:")).child(
+                RadioGroup::horizontal("clone-system")
+                    .child(Radio::new("clone-git").label("Git"))
+                    .child(Radio::new("clone-svn").label("Subversion"))
+                    .selected_index(Some(usize::from(subversion)))
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, i: &usize, window, cx| this.set_subversion(*i == 1, window, cx))),
+            )
+        });
         let source = match self.tab.checked_sub(1) {
             Some(i) if i < self.sources.len() => self.render_source(i, cx),
             _ => row()
@@ -648,6 +734,7 @@ impl Render for CloneDialog {
             .flex()
             .flex_col()
             .gap_2()
+            .children(system)
             .child(source)
             .child(
                 row()
@@ -663,10 +750,10 @@ impl Render for CloneDialog {
             )
             .child(
                 row()
-                    .child(label("Branch:"))
+                    .child(label(if subversion { "Revision:" } else { "Branch:" }))
                     .child(div().flex_1().child(Input::new(&self.branch).small().disabled(busy))),
             )
-            .child(
+            .children((!subversion).then(|| {
                 row()
                     .child(
                         Checkbox::new("clone-shallow")
@@ -679,15 +766,15 @@ impl Render for CloneDialog {
                             })),
                     )
                     .child(div().w(px(64.)).child(Input::new(&self.depth).small().disabled(busy || !self.shallow)))
-                    .child(crate::locale::text("commits")),
-            )
-            .child(
+                    .child(crate::locale::text("commits"))
+            }))
+            .children((!subversion).then(|| {
                 Checkbox::new("clone-submodules")
                     .label(crate::locale::text("Clone submodules"))
                     .checked(self.submodules)
                     .disabled(busy)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| this.set_submodules(*on, cx))),
-            )
+                    .on_click(cx.listener(|this, on: &bool, _, cx| this.set_submodules(*on, cx)))
+            }))
             .child(
                 div()
                     .min_h(px(20.))
@@ -701,6 +788,23 @@ impl Render for CloneDialog {
                         _ => d,
                     }),
             )
+            .children(retry.map(|url| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(crate::locale::text(
+                        "The SSH key may belong to another account. HTTPS uses the credentials of your Git credential helper, such as GitHub CLI.",
+                    )))
+                    .child(
+                        Button::new("clone-https")
+                            .debug_selector(|| "clone-https".to_owned())
+                            .small()
+                            .label(crate::locale::text("Clone with HTTPS"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.start_from(url.clone(), cx))),
+                    )
+            }))
             .child(
                 row()
                     .justify_end()
@@ -717,7 +821,7 @@ impl Render for CloneDialog {
                         Button::new("clone-run")
                             .small()
                             .primary()
-                            .label(crate::locale::text("Clone"))
+                            .label(crate::locale::text(if subversion { "Check Out" } else { "Clone" }))
                             .disabled(busy || problem.is_some())
                             .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
                     ),
@@ -728,7 +832,23 @@ impl Render for CloneDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{clone_problem, dir_name, fuzzy};
+    use super::{clone_problem, dir_name, fuzzy, https_url, is_ssh_access_error, line_dir_name};
+
+    #[test]
+    fn https_addresses_of_ssh_urls_on_hosting_services() {
+        let url = |u| https_url(u);
+        assert_eq!(url("git@github.com:12345/repo.git").as_deref(), Some("https://github.com/12345/repo.git"));
+        assert_eq!(url("ssh://git@gitlab.com/g/sub/a.git").as_deref(), Some("https://gitlab.com/g/sub/a.git"));
+        assert_eq!(url("ssh://git@github.com:22/1/r.git").as_deref(), Some("https://github.com/1/r.git"));
+        for other in
+            ["https://github.com/o/r.git", "git@git.example.com:o/r.git", "git@github.com/o/r", "git@github.com:"]
+        {
+            assert_eq!(url(other), None, "{other}");
+        }
+        assert!(is_ssh_access_error("git@github.com: Permission denied (publickey)."));
+        assert!(is_ssh_access_error("ERROR: Repository not found.\nfatal: Could not read from remote repository."));
+        assert!(!is_ssh_access_error("fatal: destination path 'x' already exists"));
+    }
 
     #[test]
     fn folder_names_of_urls() {
@@ -737,6 +857,13 @@ mod tests {
         assert_eq!(dir_name("https://h/o/my repo?x=1"), "my-repo");
         assert_eq!(dir_name("/srv/git/.hidden.git"), "hidden");
         assert_eq!(dir_name(""), "");
+    }
+
+    #[test]
+    fn folder_names_of_subversion_urls_are_the_projects() {
+        assert_eq!(line_dir_name("https://svn.example.com/tool/trunk/"), "tool");
+        assert_eq!(line_dir_name("https://svn.example.com/tool/branches/1.x"), "tool");
+        assert_eq!(line_dir_name("svn://example.com/repo/plain"), "plain");
     }
 
     #[test]

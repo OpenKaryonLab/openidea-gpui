@@ -110,18 +110,26 @@ pub(crate) fn is_python(program: &str) -> bool {
     matches!(name, "python" | "python2" | "python2.7") || name.starts_with("python3")
 }
 
+/// `php`, or a versioned CLI such as `php8.3` or `php83`; not `phpunit` or `phpstan`.
+fn is_php(name: &str) -> bool {
+    name.strip_prefix("php").is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
 /// The target's interpreter for a local interpreter executable, if it is one.
 fn interpreter<'a>(program: &str, target: &'a RunTarget) -> Option<&'a str> {
-    let name = file_name(program).trim_end_matches(".exe").to_ascii_lowercase();
+    let name = file_name(program).to_ascii_lowercase();
+    let name = name.trim_end_matches(".exe");
     let pick = |configured: &'a str, default: &'a str| {
         Some(if configured.trim().is_empty() { default } else { configured.trim() })
     };
-    if is_python(&name) {
+    if is_python(name) {
         pick(&target.python, "python3")
     } else if name == "node" {
         pick(&target.node, "node")
     } else if name == "java" {
         pick(&target.java, "java")
+    } else if is_php(name) {
+        pick(&target.php, "php")
     } else {
         None
     }
@@ -713,6 +721,19 @@ PATH="$LOGIN_BIN:$PATH" exec /bin/sh -c "$2"
         assert_eq!((c.program.as_str(), c.cwd.as_str()), ("node", "/srv"));
         let c = remote_command(&config("/usr/bin/make", &["test"], None), &RunTarget::default(), root, "/srv");
         assert_eq!(c.program, "make");
+    }
+
+    #[test]
+    fn a_local_php_becomes_the_targets_php() {
+        let target = RunTarget { php: " /usr/local/bin/php ".into(), ..Default::default() };
+        for local in ["php", "php8.3", "php83", "/opt/homebrew/opt/php@8.3/bin/php", r"C:\xampp\php\PHP.EXE"] {
+            assert_eq!(interpreter(local, &target), Some("/usr/local/bin/php"), "{local}");
+            assert_eq!(interpreter(local, &RunTarget::default()), Some("php"), "{local}");
+        }
+        // Tools written in PHP are not the interpreter.
+        for tool in ["phpunit", "phpstan", "php-cs-fixer", "composer"] {
+            assert_eq!(interpreter(tool, &target), None, "{tool}");
+        }
     }
 
     #[cfg(unix)]

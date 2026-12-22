@@ -1,5 +1,4 @@
-//! Replacement templates of regex queries. The editor's Replace reads the same
-//! grammar (`src/editor/core/cm/replacement.ts`).
+//! Replacement templates of regex queries, of Replace in Files and of the editor's Replace.
 
 use crate::query::Compiled;
 use grep_matcher::{Captures, Matcher};

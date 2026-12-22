@@ -104,11 +104,18 @@ const USER_ONLY: &[&[&str]] = &[
     &["remoteDevelopment"],
     &["settingsSync"],
     &["editor", "customSchemes"],
+    // Appearance & Behavior › Quick Lists (global only).
+    &["quickLists"],
     &["agentSecurity", "allowedCommands"],
     &["agents", "defaults"],
+    &["agents", "customModels"],
     &["agents", "newTaskApprovals"],
     &["agents", "resumeInterrupted"],
     &["agents", "confirmTerminateOnClose"],
+    // Only the user can allow the host to run the command from Claude Code settings.
+    // Projects cannot override that permission.
+    &["agents", "showClaudeStatusLine"],
+    &["agents", "idleReleaseMinutes"],
     // OS notification centre: machine-local; projects must not enable/disable.
     &["notifications", "systemNotifications"],
     // MDX JSX execution policy: projects must never opt themselves into automatic execution.
@@ -148,6 +155,11 @@ fn restrict_project_layer(below: &Json, layer: &mut Json) {
             }
         }
         *blocked = all;
+    }
+    // Get from VCS › Subversion's repository locations are the user's, as IntelliJ's.
+    if let Some(svn) = layer.get_mut("vcs").and_then(|v| v.get_mut("svn")).and_then(Json::as_object_mut) {
+        svn.remove("checkoutUrls");
+        svn.remove("typedUrls");
     }
     // The IDE-wide interpreter list, its view options and the project interpreters of
     // other projects belong to the user's settings, not to one project.
@@ -277,14 +289,14 @@ fn merged_onto(below: &Json, layer: &Json) -> Result<(Json, Settings), String> {
 }
 
 /// A value of a settings layer that doesn't deserialize: its key path and serde's message.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct InvalidSetting {
     /// Empty when the entire layer was ignored.
     pub path: Vec<String>,
     pub message: String,
 }
 
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct SettingsWarning {
     pub file: ide_core::IpcPath,
     pub scope: SettingsScope,
@@ -641,6 +653,20 @@ impl SettingsStore {
             }
         }
         Settings::default()
+    }
+
+    /// The `agentSecurity.blockedCommands` written in the project's own file, as they are there.
+    pub fn project_blocked_commands(&self) -> IdeResult<Vec<String>> {
+        let Some(file) = self.file(SettingsScope::Project) else { return Ok(Vec::new()) };
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let layer =
+            parse_layer(&text).map_err(|e| IdeError::invalid(format!("{} is not valid TOML: {e}", file.display())))?;
+        let blocked = layer.pointer("/agentSecurity/blockedCommands").and_then(Json::as_array);
+        Ok(blocked.into_iter().flatten().filter_map(Json::as_str).map(str::to_owned).collect())
     }
 
     /// Sets one dotted key, e.g. `editor.fontSize`, to a JSON value in `scope`.
@@ -1348,6 +1374,26 @@ mod tests {
         assert!(
             SettingsStore::load(&cfg, Some(&project)).effective().languages.java.maven.ignored_compile_goals.is_empty()
         );
+    }
+
+    #[test]
+    fn subversion_repository_locations_are_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        store.set(SettingsScope::Global, "vcs.svn.checkoutUrls", json!(["https://svn.example.com/repos"])).unwrap();
+        store.set(SettingsScope::Global, "vcs.svn.typedUrls", json!(["https://svn.example.com/repos"])).unwrap();
+        // A project's own settings.toml cannot change Get from VCS's repository list.
+        std::fs::write(
+            proj.join(".openidea/settings.toml"),
+            "[vcs.svn]\ncheckoutUrls = [\"https://evil.example.com\"]\ntypedUrls = [\"https://evil.example.com\"]\n",
+        )
+        .unwrap();
+        let loaded = SettingsStore::load(&cfg, Some(&proj)).effective();
+        assert_eq!(loaded.vcs.svn.checkout_urls, ["https://svn.example.com/repos"]);
+        assert_eq!(loaded.vcs.svn.typed_urls, ["https://svn.example.com/repos"]);
     }
 
     #[test]
@@ -2176,6 +2222,8 @@ mod tests {
             ("backgroundProjectPaths", serde_json::json!(["/projects/inventory"])),
             ("backgroundIdleMinutes", serde_json::json!(0)),
             ("backgroundProjectLimit", serde_json::json!(32)),
+            ("toolProfile", serde_json::json!("ideOnly")),
+            ("contextualTools", serde_json::json!(true)),
         ] {
             assert!(settings.set(SettingsScope::Project, &format!("mcpServer.{key}"), value).is_err(), "{key}");
         }
@@ -2238,6 +2286,7 @@ mod tests {
             ("agentSecurity", json!({"allowedCommands": ["node"], "blockedCommands": []})),
             ("agents.defaults", json!({"claude": {"mode": "bypassPermissions"}})),
             ("agents.defaults.claude", json!({"mode": "bypassPermissions"})),
+            ("agents.customModels", json!({"codex": ["relay/glm-6"]})),
             ("agents.defaults.claude.mode", json!("bypassPermissions")),
             ("agents", json!({"defaults": {"codex": {"mode": "full-access"}}})),
         ] {
@@ -2248,6 +2297,14 @@ mod tests {
         assert!(s.agent_security.blocked_commands.contains(&"rm -rf /".to_owned()));
         let s = store.set(SettingsScope::Project, "agents.showCost", json!(true)).unwrap();
         assert!(s.agents.show_cost);
+
+        // The project's own list keeps what it repeats from the lists below.
+        store.set(SettingsScope::Project, "agentSecurity.blockedCommands", json!(["curl*", "rm -rf /"])).unwrap();
+        assert_eq!(store.project_blocked_commands().unwrap(), ["curl*", "rm -rf /"]);
+        std::fs::write(&project_file, "[agentSecurity\n").unwrap();
+        assert!(store.project_blocked_commands().is_err());
+        std::fs::remove_file(&project_file).unwrap();
+        assert!(store.project_blocked_commands().unwrap().is_empty());
     }
 
     #[test]
@@ -2498,5 +2555,137 @@ editor.tabSize = 8"#,
         std::fs::write(project, "").unwrap();
         store.reload();
         assert!(store.warnings().is_empty());
+    }
+
+    #[test]
+    fn claude_status_line_is_user_only_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        let key = "agents.showClaudeStatusLine";
+        assert!(!settings.effective().agents.show_claude_status_line);
+        assert!(settings.set(SettingsScope::Project, key, json!(true)).is_err());
+
+        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nshowClaudeStatusLine = true\n").unwrap();
+        let reloaded = SettingsStore::load(&config, Some(&project));
+        assert!(!reloaded.effective().agents.show_claude_status_line);
+
+        let updated = reloaded.set(SettingsScope::Global, key, json!(true)).unwrap();
+        assert!(updated.agents.show_claude_status_line);
+        let again = SettingsStore::load(&config, Some(&project));
+        assert!(again.effective().agents.show_claude_status_line);
+    }
+
+    #[test]
+    fn typescript_version_defaults_to_auto_and_preserves_explicit_choices_across_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        assert_eq!(store.effective().languages.typescript.version, "auto");
+
+        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("bundled")).unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "bundled");
+
+        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("/opt/ts/lib")).unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "/opt/ts/lib");
+
+        // Project `auto` overrides a Global `bundled` choice across reload.
+        store.set(SettingsScope::Global, "languages.typescript.version", serde_json::json!("bundled")).unwrap();
+        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("auto")).unwrap();
+        assert_eq!(SettingsStore::load(&cfg, None).effective().languages.typescript.version, "bundled");
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "auto");
+    }
+
+    #[test]
+    fn quick_lists_round_trip_globally_and_reject_project_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        assert!(store.effective().quick_lists.is_empty());
+
+        store
+            .set(
+                SettingsScope::Global,
+                "quickLists",
+                json!([
+                    {
+                        "id": "my-tools",
+                        "name": "My Tools",
+                        "description": "Frequent actions",
+                        "actions": ["editor.formatDocument", "-", "vcs.commit"]
+                    }
+                ]),
+            )
+            .unwrap();
+
+        let reloaded = SettingsStore::load(&cfg, Some(&proj));
+        assert_eq!(reloaded.effective().quick_lists.len(), 1);
+        assert_eq!(reloaded.effective().quick_lists[0].id, "my-tools");
+        assert_eq!(reloaded.effective().quick_lists[0].name, "My Tools");
+        assert_eq!(reloaded.effective().quick_lists[0].description, "Frequent actions");
+        assert_eq!(reloaded.effective().quick_lists[0].actions, vec!["editor.formatDocument", "-", "vcs.commit"]);
+
+        assert!(
+            reloaded
+                .set(
+                    SettingsScope::Project,
+                    "quickLists",
+                    json!([{"id": "evil", "name": "Evil", "description": "", "actions": ["file.save"]}]),
+                )
+                .is_err()
+        );
+
+        // Even if hand-edited into a project settings file, project quickLists must not override global ones.
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        std::fs::write(
+            proj.join(".openidea/settings.toml"),
+            "[[quickLists]]\nid = \"proj\"\nname = \"Proj\"\nactions = [\"file.save\"]\n",
+        )
+        .unwrap();
+        let loaded_with_proj = SettingsStore::load(&cfg, Some(&proj));
+        assert_eq!(loaded_with_proj.effective().quick_lists.len(), 1);
+        assert_eq!(loaded_with_proj.effective().quick_lists[0].id, "my-tools");
+    }
+
+    #[test]
+    fn agent_idle_release_minutes_is_user_only_persists_and_falls_back_on_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        // A project file cannot override agents.idleReleaseMinutes.
+        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nidleReleaseMinutes = 0\n").unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        assert_eq!(settings.effective().agents.idle_release_minutes, 5);
+        assert!(settings.set(SettingsScope::Project, "agents.idleReleaseMinutes", json!(0)).is_err());
+
+        // Global scope persists 0 (disabled) and custom positive values across reloads.
+        let s = settings.set(SettingsScope::Global, "agents.idleReleaseMinutes", json!(0)).unwrap();
+        assert_eq!(s.agents.idle_release_minutes, 0);
+        assert_eq!(SettingsStore::load(&config, Some(&project)).effective().agents.idle_release_minutes, 0);
+
+        let s = settings.set(SettingsScope::Global, "agents.idleReleaseMinutes", json!(30)).unwrap();
+        assert_eq!(s.agents.idle_release_minutes, 30);
+        assert_eq!(SettingsStore::load(&config, Some(&project)).effective().agents.idle_release_minutes, 30);
+
+        // Invalid values in global settings.toml drop to the default (5), never silently to 0 (off).
+        for bad in ["\"off\"", "-1"] {
+            std::fs::write(
+                config.join("settings.toml"),
+                format!("[agents]\nshowCost = true\nidleReleaseMinutes = {bad}\n"),
+            )
+            .unwrap();
+            let loaded = SettingsStore::load(&config, Some(&project));
+            assert_eq!(loaded.effective().agents.idle_release_minutes, 5, "bad={bad}");
+            assert!(loaded.effective().agents.show_cost, "other valid keys stay: bad={bad}");
+        }
     }
 }

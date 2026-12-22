@@ -17,21 +17,21 @@ pub enum RebaseEditorOperation {
     Skip,
 }
 
-#[derive(Clone, Copy, Serialize, Type)]
+#[derive(Clone, Copy, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum RebaseEditKind {
     Plan,
     Message,
 }
 
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 pub struct RebaseEdit {
     pub kind: RebaseEditKind,
     pub text: String,
     pub plan: Option<Vec<RebaseTodoRow>>,
 }
 
-#[derive(Deserialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 pub struct RebaseEditorReply {
     pub text: String,
     #[serde(default)]
@@ -44,14 +44,14 @@ impl From<String> for RebaseEditorReply {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Type)]
+#[derive(Clone, Copy, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum RebaseFixupMessage {
     Replace,
     Edit,
 }
 
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RebaseTodoRow {
     Commit {

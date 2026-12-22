@@ -24,8 +24,8 @@ fn init(root: &Path) {
     git(root, &["config", "commit.gpgsign", "false"]);
 }
 
-async fn open(base: &Path, root: &Path, repos: usize) -> (Host, Arc<Project>) {
-    let host = Host::new(common::host_config(base));
+async fn open(base: &Path, root: &Path, repos: usize) -> (Arc<Host>, Arc<Project>) {
+    let host = Arc::new(Host::new(common::host_config(base)));
     host.trust.decide(root, true, false).unwrap();
     let project = host.open_project("main", root).unwrap();
     wait_for_repositories(&project, repos).await;
@@ -51,7 +51,7 @@ async fn restricted_mode_renames_on_disk_without_writing_the_git_index() {
     git(&root, &["add", "old.txt"]);
     let index = root.join(".git/index");
     let before = std::fs::read(&index).unwrap();
-    let host = Host::new(common::host_config(&base));
+    let host = Arc::new(Host::new(common::host_config(&base)));
     host.trust.decide(&root, false, false).unwrap();
     let project = host.open_project("main", &root).unwrap();
     wait_for_repositories(&project, 1).await;
@@ -78,7 +78,7 @@ async fn a_failed_index_move_notifies_without_losing_the_file_move_or_its_undo()
     let before = std::fs::read(&index).unwrap();
     let notifications = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let received = notifications.clone();
-    let host = Host::new(ide_host::HostConfig {
+    let host = Arc::new(Host::new(ide_host::HostConfig {
         sink_for: Box::new(move |_| {
             let received = received.clone();
             Arc::new(move |event| {
@@ -88,7 +88,7 @@ async fn a_failed_index_move_notifies_without_losing_the_file_move_or_its_undo()
             })
         }),
         ..common::host_config(&base)
-    });
+    }));
     host.trust.decide(&root, true, false).unwrap();
     let project = host.open_project("main", &root).unwrap();
     wait_for_repositories(&project, 1).await;

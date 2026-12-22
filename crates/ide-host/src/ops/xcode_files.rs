@@ -6,7 +6,7 @@
 use crate::Host;
 use ide_command::command;
 use ide_core::IdeResult;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const SOURCE_EXTENSIONS: [&str; 9] = ["swift", "m", "mm", "h", "c", "cc", "cpp", "hpp", "metal"];
 
 /// What the changed files need in their Xcode project.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum XcodeFileSync {
     /// The project is generated from `project.yml` (`xcodegen`) or `Project.swift` (`tuist`) in `dir`.

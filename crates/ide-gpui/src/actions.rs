@@ -52,6 +52,13 @@ actions!(
         StartNewLine,
         PasteFromHistory,
         CopyReference,
+        CopyPathWithLineNumber,
+        CopyAbsolutePathWithLineNumber,
+        EscapeEntities,
+        TextStart,
+        TextEnd,
+        TextStartWithSelection,
+        TextEndWithSelection,
     ]
 );
 
@@ -1092,6 +1099,16 @@ fn home(view: &mut DocView, select: bool, window: &mut Window, cx: &mut Context<
     true
 }
 
+/// Move Caret to Text Start / End: one caret there, or (`select`) every selection extended to it from its anchor.
+fn text_boundary(view: &mut DocView, end: bool, select: bool, cx: &mut Context<DocView>) {
+    view.state.update(cx, |s, cx| {
+        let head = if end { s.text().len() } else { 0 };
+        let list: Vec<Sel> =
+            if select { selections(s).iter().map(|s| Sel { head, ..*s }).collect() } else { vec![Sel::caret(head)] };
+        set_selections(s, &list, cx)
+    });
+}
+
 fn edit(
     view: &mut DocView,
     window: &mut Window,
@@ -1526,6 +1543,17 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &CopyReference, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(this.reference(cx)));
     }))
+    .on_action(cx.listener(|this, _: &CopyPathWithLineNumber, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(this.path_with_line(false, cx)));
+    }))
+    .on_action(cx.listener(|this, _: &CopyAbsolutePathWithLineNumber, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(this.path_with_line(true, cx)));
+    }))
+    .on_action(cx.listener(|this, _: &EscapeEntities, w, cx| edit(this, w, cx, crate::entities::encode)))
+    .on_action(cx.listener(|this, _: &TextStart, _, cx| text_boundary(this, false, false, cx)))
+    .on_action(cx.listener(|this, _: &TextEnd, _, cx| text_boundary(this, true, false, cx)))
+    .on_action(cx.listener(|this, _: &TextStartWithSelection, _, cx| text_boundary(this, false, true, cx)))
+    .on_action(cx.listener(|this, _: &TextEndWithSelection, _, cx| text_boundary(this, true, true, cx)))
     .on_action(cx.listener(|this, _: &PasteFromHistory, _, cx| {
         if this.read_only {
             return;

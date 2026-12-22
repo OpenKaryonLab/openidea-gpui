@@ -53,6 +53,14 @@ impl Fixture {
         doc_sync_from_disk(&self.host, "main").await.unwrap();
     }
 
+    /// Writes `path` as another program would later on: two writes within one tick of the clock (some 15 ms on
+    /// Windows) have the same time, and one of the same size is then no change to see.
+    fn write_later(&self, path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+    }
+
     fn document_events(&self) -> Vec<IdeEvent> {
         self.events
             .lock()
@@ -338,7 +346,7 @@ async fn rearrange_returns_utf16_edits_that_put_methods_in_order() {
         "class Board:\n    def __init__(self):\n        self.名前 = 1  # 初始化\n\n    def 移动(self):\n        return '→'\n"
     );
     // Already in order, or broken: nothing to do.
-    std::fs::write(&path, rearranged.text()).unwrap();
+    f.write_later(&path, &rearranged.text());
     f.sync().await;
     assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
     std::fs::write(&path, "class A:\n    def b(self\n    def __init__(self): ...\n").unwrap();
@@ -362,7 +370,7 @@ async fn rearrange_puts_typescript_class_methods_in_order() {
         rearranged.text(),
         "class Board {\n  constructor(readonly 名前: string) {}\n\n  move(): string { return '→'; }\n}\n"
     );
-    std::fs::write(&path, rearranged.text()).unwrap();
+    f.write_later(&path, &rearranged.text());
     f.sync().await;
     assert!(doc_rearrange(&f.host, "main", doc).await.unwrap().edits.is_empty());
 }

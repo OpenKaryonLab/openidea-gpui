@@ -237,13 +237,11 @@ async fn adding_local_exclude_reloads_open_ignore_document() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_hook_reloads_clean_open_documents() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new().await;
     f.saved_edit(&format!("{ORIGINAL}\n"));
     git(&f.project.root, &["add", "-u"]);
     let hook = f.project.root.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\nprintf 'SELECT hook;' > node_modules/query.sql\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&hook, "#!/bin/sh\nprintf 'SELECT hook;' > node_modules/query.sql\n");
     vcs::vcs_commit(
         &f.host,
         "main",
@@ -260,12 +258,32 @@ async fn commit_hook_reloads_clean_open_documents() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worktree_checkout_hook_reloads_clean_open_documents() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new().await;
     let hook = f.project.root.join(".git/hooks/post-checkout");
-    std::fs::write(&hook, "#!/bin/sh\nprintf 'SELECT hook;' > ../project/node_modules/query.sql\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &hook,
+        "#!/bin/sh\nprintf 'SELECT hook;' > ../project/node_modules/query.sql\n",
+    );
     let linked = f.project.root.parent().unwrap().join("linked");
     vcs::vcs_add_worktree(&f.host, "main", None, linked, "other".into(), None, None, None).await.unwrap();
     f.assert_clean("SELECT hook;");
+}
+
+/// The merge resolver opens a file for a moment while another request asks for its encoding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_closing_meanwhile_still_has_an_encoding() {
+    let f = Fixture::new().await;
+    f.project.documents.close(f.doc);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let doc = f.project.documents.open(&f.path).unwrap().id;
+                f.project.documents.close(doc);
+            }
+        });
+        let failed = (0..5000).find_map(|_| f.project.vcs_encoding(&f.path, None).err());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(failed.is_none(), "{failed:?}");
+    });
 }

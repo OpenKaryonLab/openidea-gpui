@@ -1088,7 +1088,8 @@ fn one_undo_takes_back_new_and_extended_files_and_names_the_untouched_one() {
         ..Default::default()
     };
     docs.apply_workspace_edit(&change).unwrap();
-    assert_eq!(std::fs::read_to_string(&created).unwrap(), "actual fun f() {}\n");
+    let written = std::fs::read_to_string(&created).unwrap().replace("\r\n", "\n");
+    assert_eq!(written, "actual fun f() {}\n", "in the system's line ending, CRLF on Windows");
     assert_eq!(std::fs::read_to_string(&appended).unwrap(), "package a\n\nactual fun f() {}\n");
     let real = dunce::canonicalize(&expect).unwrap();
     let named = events

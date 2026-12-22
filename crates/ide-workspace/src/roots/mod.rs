@@ -15,9 +15,11 @@ mod maven;
 pub use detect::{PYTHON_FILES, affects_roots, detect};
 pub use java::unmanaged_java_source_paths;
 
+use ide_core::FileMove;
 use ide_core::settings::ProjectStructureSettings;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +49,14 @@ pub struct SourceFolder {
     pub detected_from: Option<String>,
 }
 
+impl SourceFolder {
+    /// Whether this root is an auto-detected excluded linked Git worktree.
+    pub fn is_detected_worktree(&self) -> bool {
+        self.kind == RootKind::Excluded
+            && self.detected_from.as_deref().is_some_and(|from| from == ".git" || from.ends_with("/.git"))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRoots {
@@ -54,6 +64,42 @@ pub struct ProjectRoots {
     pub roots: Vec<SourceFolder>,
     /// Every auto-detected root, including ones the user overrode or unmarked.
     pub detected: Vec<SourceFolder>,
+}
+
+/// Mark Directory as / Mark File as: `rel` takes `role`, or loses its mark with `None`. A mark that
+/// detection already gives is not stored, and unmarking a detected root is remembered.
+pub fn mark(
+    ps: &ProjectStructureSettings,
+    rel: &str,
+    role: Option<RootKind>,
+    detected: &[SourceFolder],
+) -> ProjectStructureSettings {
+    let rel = normalize(rel);
+    let mut next = ps.clone();
+    for list in [
+        &mut next.source_roots,
+        &mut next.test_roots,
+        &mut next.resource_roots,
+        &mut next.test_resource_roots,
+        &mut next.excluded,
+        &mut next.unmarked,
+    ] {
+        list.retain(|p| normalize(p) != rel);
+    }
+    let auto = detected.iter().find(|d| d.path == rel).map(|d| d.kind);
+    let list = match role {
+        None if auto.is_some() => &mut next.unmarked,
+        None => return next,
+        Some(kind) if Some(kind) == auto => return next,
+        Some(RootKind::Source) => &mut next.source_roots,
+        Some(RootKind::Test) => &mut next.test_roots,
+        Some(RootKind::Resources) => &mut next.resource_roots,
+        Some(RootKind::TestResources) => &mut next.test_resource_roots,
+        Some(RootKind::Excluded) => &mut next.excluded,
+    };
+    list.push(rel);
+    list.sort();
+    next
 }
 
 /// `/`-separated, no leading `./` or `/`, no trailing `/` (mirrors the UI's `normalizeFolder`).
@@ -143,9 +189,75 @@ pub fn is_test_file_name(name: &str) -> bool {
         && matches!(ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
 }
 
+/// `ps` with the marks of what `moves` renamed or moved within `root`, and of what is below it, at the
+/// new paths. A mark moved out of `root` stays where it was, and so do the unmarked detected roots: their
+/// paths are the build file's.
+pub fn move_marks(ps: &ProjectStructureSettings, root: &Path, moves: &[FileMove]) -> ProjectStructureSettings {
+    let mut next = ps.clone();
+    for list in [
+        &mut next.source_roots,
+        &mut next.test_roots,
+        &mut next.resource_roots,
+        &mut next.test_resource_roots,
+        &mut next.excluded,
+    ] {
+        let mut moved: Vec<String> = Vec::with_capacity(list.len());
+        for rel in list.iter() {
+            let from = root.join(rel);
+            let to = crate::file_moves::moved_path(&from, moves);
+            let to = match to.strip_prefix(root) {
+                Ok(to) if from != root.join(to) => to.to_string_lossy().replace('\\', "/"),
+                _ => rel.clone(),
+            };
+            if !moved.contains(&to) {
+                moved.push(to);
+            }
+        }
+        *list = moved;
+    }
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_follow_what_is_moved_within_the_project() {
+        let strings = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let ps = ProjectStructureSettings {
+            source_roots: strings(&["app/src", "application"]),
+            excluded: strings(&["app/gen/", "app"]),
+            unmarked: strings(&["app/target"]),
+            ..Default::default()
+        };
+        let moved = |from: &str, to: &str| {
+            let list = [FileMove { from: Path::new(from).into(), to: Path::new(to).into() }];
+            move_marks(&ps, Path::new("/p"), &list)
+        };
+        let next = moved("/p/app", "/p/core/web");
+        assert_eq!(next.source_roots, ["core/web/src", "application"]);
+        assert_eq!(next.excluded, ["core/web/gen", "core/web"]);
+        assert_eq!(next.unmarked, ["app/target"]);
+        assert_eq!(moved("/p/app", "/elsewhere/app"), ps);
+        assert_eq!(moved("/p/other", "/p/app2"), ps);
+    }
+
+    #[test]
+    fn a_mark_replaces_the_previous_one_and_a_detected_root_stays_unmarked() {
+        let detected =
+            [SourceFolder { path: "target".into(), kind: RootKind::Excluded, detected_from: Some("pom.xml".into()) }];
+        let ps = ProjectStructureSettings { source_roots: vec!["gen/".into()], ..Default::default() };
+        let ps = mark(&ps, "gen", Some(RootKind::Excluded), &detected);
+        assert_eq!((ps.source_roots.len(), ps.excluded.as_slice()), (0, ["gen".to_owned()].as_slice()));
+        let ps = mark(&ps, "gen", None, &detected);
+        assert!(ps.excluded.is_empty() && ps.unmarked.is_empty());
+        // Cancel Exclusion of a detected folder is remembered; excluding it again needs no mark.
+        let ps = mark(&ps, "target", None, &detected);
+        assert_eq!(ps.unmarked, ["target"]);
+        let ps = mark(&ps, "target", Some(RootKind::Excluded), &detected);
+        assert!(ps.unmarked.is_empty() && ps.excluded.is_empty());
+    }
 
     fn d(path: &str, kind: RootKind) -> SourceFolder {
         SourceFolder { path: path.into(), kind, detected_from: Some("pom.xml".into()) }
