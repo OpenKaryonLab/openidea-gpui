@@ -580,6 +580,7 @@ impl Workspace {
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
+        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
@@ -685,7 +686,7 @@ impl Workspace {
             (ToolId::Ports, cx.new(crate::remote::PortsPanel::new).into()),
             (ToolId::JupyterVariables, cx.new(|cx| crate::notebook::VariablesPanel::new(backend.clone(), cx)).into()),
             (ToolId::Agent, agent.clone().into()),
-            (ToolId::Services, cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx)).into()),
+            (ToolId::Services, services.clone().into()),
             (ToolId::Terminal, term.clone().into()),
             (ToolId::Build, build.clone().into()),
             (ToolId::Gradle, gradle.clone().into()),
@@ -705,6 +706,10 @@ impl Workspace {
                     E::Load(server) => this.remote_host_load(server.clone(), window, cx),
                     E::Open(server, entry) => this.remote_host_open(server.clone(), entry.clone(), window, cx),
                 }
+            }),
+            cx.subscribe_in(&services, window, |this, _, event: &crate::services::ServicesEvent, window, cx| {
+                let crate::services::ServicesEvent::ChangeLimits(container) = event;
+                this.change_container_limits(container.clone(), window, cx);
             }),
             cx.subscribe_in(&database, window, |this, _, event: &crate::db::DatabaseEvent, window, cx| match event {
                 crate::db::DatabaseEvent::OpenConsole(source) => this.open_db_console(source.clone(), window, cx),
@@ -2181,6 +2186,20 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    fn change_container_limits(
+        &mut self,
+        container: crate::services::limits::DevContainer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::services::limits::{Closed, LimitsDialog};
+        let restore = window.focused(cx);
+        let view = cx.new(|cx| LimitsDialog::new(self.backend.clone(), container, window, cx));
+        cx.subscribe_in(&view, window, |this, _, _: &Closed, window, cx| this.close_dialog(window, cx)).detach();
+        self.show_dialog(view.into(), None, window, cx);
+        self.deploy_restore = restore;
     }
 
     pub fn deployment_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {

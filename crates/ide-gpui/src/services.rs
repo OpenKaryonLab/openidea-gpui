@@ -14,6 +14,7 @@ use ide_host::ops::{self, Channel};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+pub mod limits;
 mod usage;
 
 actions!(services, [ViewServices]);
@@ -79,7 +80,19 @@ pub struct ServicesPanel {
     log_scroll: ScrollHandle,
 }
 
+pub enum ServicesEvent {
+    ChangeLimits(limits::DevContainer),
+}
+
+impl EventEmitter<ServicesEvent> for ServicesPanel {}
+
 impl ServicesPanel {
+    /// The selected running dev container.
+    fn dev_container(&self) -> Option<limits::DevContainer> {
+        let Some(Node::Container(id)) = &self.selected else { return None };
+        self.container(id).and_then(limits::DevContainer::of)
+    }
+
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         Self {
             usage: Default::default(),
@@ -403,31 +416,37 @@ impl Render for ServicesPanel {
             };
         let can =
             |want_running: bool| !self.busy && selected_running.is_some_and(|r| r == want_running || !want_running);
-        let toolbar = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .py_1()
-            .border_r_1()
-            .border_color(p.border)
-            .child(
-                tool("svc-refresh", "refresh", "Refresh", true, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
-            .child(
-                tool("svc-start", "run", "Start", can(false), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Start, cx))),
-            )
-            .child(
-                tool("svc-stop", "stop", "Stop", can(true), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Stop, cx))),
-            )
-            .child(
-                tool("svc-restart", "rerun", "Restart", can(true), cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Restart, cx))),
-            );
+        let toolbar =
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .py_1()
+                .border_r_1()
+                .border_color(p.border)
+                .child(
+                    tool("svc-refresh", "refresh", "Refresh", true, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                )
+                .child(
+                    tool("svc-start", "run", "Start", can(false), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Start, cx))),
+                )
+                .child(
+                    tool("svc-stop", "stop", "Stop", can(true), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Stop, cx))),
+                )
+                .child(
+                    tool("svc-restart", "rerun", "Restart", can(true), cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.op(ContainerOp::Restart, cx))),
+                )
+                .when_some(self.dev_container(), |d, container| {
+                    d.child(tool("svc-limits", "settings", "Change Limits\u{2026}", true, cx).on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(ServicesEvent::ChangeLimits(container.clone()))),
+                    ))
+                });
         let rows = self.rows();
         let tree = rows.into_iter().enumerate().map(|(i, row)| {
             let selected = self.selected.as_ref() == Some(&row.node);
@@ -574,6 +593,16 @@ mod tests {
         assert_eq!(usage::members(&Node::Container("id-api".into()), &all), ["id-api"]);
         all.pop();
         assert_eq!(usage::members(&project, &all), ["id-web"]);
+    }
+
+    #[test]
+    fn only_a_running_dev_container_has_limits_to_change() {
+        let mut dev = container("dev", None, None, "running");
+        assert_eq!(limits::DevContainer::of(&dev), None);
+        dev.labels.insert("devcontainer.local_folder".into(), "/work".into());
+        assert_eq!(limits::DevContainer::of(&dev).unwrap().name, "dev");
+        dev.state = "exited".into();
+        assert_eq!(limits::DevContainer::of(&dev), None);
     }
 
     #[test]
