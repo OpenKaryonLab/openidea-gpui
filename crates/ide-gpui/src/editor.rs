@@ -3276,6 +3276,11 @@ impl DocView {
                 self.encoding = encoding.clone();
                 self.line_ending = line_ending.clone();
             }
+            BackendEvent::Ide(IdeEvent::DocReadOnly { doc, read_only })
+                if *doc == self.doc && self.library.is_none() =>
+            {
+                self.set_read_only(*read_only, cx);
+            }
             BackendEvent::Edited { doc, client, result } if *doc == self.doc && *client == self.client => {
                 let replaces = match result {
                     Ok(version) => {
