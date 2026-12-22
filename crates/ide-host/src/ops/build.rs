@@ -709,6 +709,8 @@ pub async fn build_sync(
         {
             bridge.configure_maven(offline, bridge_profiles.clone());
         }
+        // groovy-language-server takes the libraries' classpath from its settings.
+        let reconfigure = reconfigure || project.lsp.servers().iter().any(|s| s.name == "groovy-language-server");
         let lsp = project.lsp.clone();
         let documents = project.documents.clone();
         if snapshots.is_empty() {
