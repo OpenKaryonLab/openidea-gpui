@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: platform-tests-${{ github.ref }}
+  group: platform-tests-${{ github.ref }}-${{ inputs.os }}-${{ inputs.targets }}
   cancel-in-progress: true
 
 env:
