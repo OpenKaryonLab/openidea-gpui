@@ -272,6 +272,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-f3", crate::bookmarks::ShowBookmarks, ws),
         KeyBinding::new("alt-f3", crate::bookmarks::ToggleBookmarkWithMnemonic, ws),
         KeyBinding::new("alt-enter", crate::problems::ShowQuickFixes, Some("ProblemsPanel")),
+        KeyBinding::new("cmd-c", crate::todo::CopyTodo, Some("TodoPanel")),
+        KeyBinding::new("f4", crate::todo::JumpToTodo, Some("TodoPanel")),
         KeyBinding::new("enter", crate::bookmarks::OpenBookmark, Some("BookmarksPanel")),
         KeyBinding::new("f2", crate::bookmarks::RenameBookmark, Some("BookmarksPanel")),
         KeyBinding::new("delete", crate::bookmarks::DeleteBookmark, Some("BookmarksPanel")),

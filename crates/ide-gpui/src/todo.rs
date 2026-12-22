@@ -5,6 +5,7 @@ use crate::backend::{Backend, BackendEvent};
 use crate::editor::EditorArea;
 use crate::lsp;
 use crate::theme::{self, metrics};
+use crate::{ctxpop, icons};
 use futures::StreamExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,8 +14,14 @@ use ide_core::{IdeEvent, IdeResult, Pos, RequestId};
 use ide_host::ops::{self, Channel, search::SearchEvent};
 use ide_search::{ProjectFileSet, SearchContext, SearchQuery, SearchScope};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+actions!(todo, [CopyTodo, JumpToTodo]);
+
+const MENU_JUMP: usize = 0;
+const MENU_COPY: usize = 1;
+const MENU_COPY_LOCATION: usize = 2;
 
 /// A TODO pattern of the settings (Editor › TODO), compiled.
 #[derive(Clone, Debug)]
@@ -143,6 +150,27 @@ struct Group {
     items: Vec<Item>,
 }
 
+/// A file of the list: path, path from the project and the items the filter leaves.
+type Listed = (PathBuf, String, Vec<Item>);
+
+/// What a right click was on: a file row stands for its first item and has nothing to copy.
+struct RowMenu {
+    at: Point<Pixels>,
+    path: PathBuf,
+    item: Item,
+    copy: bool,
+}
+
+/// `files` under their directories, both sorted; a directory is its path from the project, empty for the root.
+fn by_directory(files: Vec<Listed>) -> Vec<(Option<String>, Vec<Listed>)> {
+    let mut dirs: std::collections::BTreeMap<String, Vec<Listed>> = Default::default();
+    for file in files {
+        let dir = Path::new(&file.1).parent().map(|d| d.display().to_string()).unwrap_or_default();
+        dirs.entry(dir).or_default().push(file);
+    }
+    dirs.into_iter().map(|(dir, files)| (Some(dir), files)).collect()
+}
+
 struct Preview {
     first: u32,
     hit: u32,
@@ -228,6 +256,11 @@ pub struct TodoPanel {
     limit_hit: bool,
     request: Option<RequestId>,
     selected: Option<(PathBuf, u32, u32)>,
+    /// Group By › Directory.
+    by_directory: bool,
+    options_menu: Option<Point<Pixels>>,
+    row_menu: Option<RowMenu>,
+    focus: FocusHandle,
     preview: Option<Preview>,
     task: Option<Task<()>>,
     preview_task: Option<Task<()>>,
@@ -267,6 +300,7 @@ impl TodoPanel {
                 }
             }),
         ];
+        let by_directory = crate::session::ui_load(&backend.dirs.data, "todo-by-directory").unwrap_or(false);
         Self {
             backend,
             editors,
@@ -289,6 +323,10 @@ impl TodoPanel {
             limit_hit: false,
             request: None,
             selected: None,
+            by_directory,
+            options_menu: None,
+            row_menu: None,
+            focus: cx.focus_handle(),
             preview: None,
             task: None,
             preview_task: None,
@@ -335,8 +373,56 @@ impl TodoPanel {
     }
 
     pub fn collapse_all(&mut self, collapse: bool, cx: &mut Context<Self>) {
-        self.collapsed = if collapse { self.groups.iter().map(|g| g.path.clone()).collect() } else { HashSet::new() };
+        self.collapsed = if collapse {
+            let dirs = self.groups.iter().filter(|_| self.by_directory).filter_map(|g| g.path.parent());
+            self.groups.iter().map(|g| g.path.clone()).chain(dirs.map(Path::to_path_buf)).collect()
+        } else {
+            HashSet::new()
+        };
         cx.notify();
+    }
+
+    pub fn groups_by_directory(&self) -> bool {
+        self.by_directory
+    }
+
+    pub fn toggle_by_directory(&mut self, cx: &mut Context<Self>) {
+        self.by_directory = !self.by_directory;
+        crate::session::ui_store(&self.backend.dirs.data, "todo-by-directory", &self.by_directory);
+        cx.notify();
+    }
+
+    fn selected_item(&self) -> Option<(&Path, &Item)> {
+        let (path, line, col) = self.selected.as_ref()?;
+        let group = self.groups.iter().find(|g| g.path == *path)?;
+        Some((path, group.items.iter().find(|i| i.line == *line && i.col == *col)?))
+    }
+
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected_item().map(|(_, item)| item.text.clone()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn run_row_menu(&mut self, command: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(RowMenu { path, item, .. }) = self.row_menu.take() else { return };
+        match command {
+            MENU_JUMP => self.jump(path, &item, window, cx),
+            MENU_COPY => cx.write_to_clipboard(ClipboardItem::new_string(item.text)),
+            _ => {
+                let location = format!("{}:{}", path.display(), item.line + 1);
+                cx.write_to_clipboard(ClipboardItem::new_string(location));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the item and leaves the keyboard in the editor.
+    fn jump(&mut self, path: PathBuf, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(path, item.line, item.col, window, cx);
+        if let Some(view) = self.editors.read(cx).active() {
+            view.read(cx).state.read(cx).focus_handle(cx).focus(window, cx);
+        }
     }
 
     pub fn preview_lines(&self) -> Vec<String> {
@@ -344,7 +430,7 @@ impl TodoPanel {
     }
 
     /// The files with their items after the filter text; the groups are kept sorted by relative path.
-    fn visible(&self, cx: &App) -> Vec<(PathBuf, String, Vec<Item>)> {
+    fn visible(&self, cx: &App) -> Vec<Listed> {
         let needle = self.filter.read(cx).value().to_string();
         let lower = needle.to_lowercase();
         let keep = |i: &Item| {
@@ -604,6 +690,89 @@ fn button(id: &'static str, name: &'static str, pressed: bool, p: &theme::Palett
         .child(crate::icons::icon(name, metrics::ICON, cx))
 }
 
+impl TodoPanel {
+    fn fold(&mut self, key: &Path, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_path_buf());
+        }
+        cx.notify();
+    }
+
+    fn opens_row_menu(
+        &self,
+        path: &Path,
+        item: &Item,
+        copy: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        let (path, item) = (path.to_path_buf(), item.clone());
+        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+            window.focus(&this.focus, cx);
+            if copy {
+                this.selected = Some((path.clone(), item.line, item.col));
+            }
+            this.row_menu = Some(RowMenu { at: e.position, path: path.clone(), item: item.clone(), copy });
+            cx.notify();
+        })
+    }
+
+    fn row_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.row_menu.as_ref()?;
+        let mut rows = vec![ctxpop::Row::item(MENU_JUMP, "Jump to Source").hint("F4")];
+        if menu.copy {
+            rows.push(ctxpop::Row::Sep);
+            rows.push(ctxpop::Row::item(MENU_COPY, "Copy").hint("\u{2318}C"));
+            rows.push(ctxpop::Row::item(MENU_COPY_LOCATION, "Copy Location"));
+        }
+        let (pick, close) = (cx.entity(), cx.entity());
+        let menu = ctxpop::menu(
+            "todo-row-menu",
+            menu.at,
+            &rows,
+            move |id| {
+                let panel = pick.clone();
+                Box::new(move |_, window, cx| panel.update(cx, |this, cx| this.run_row_menu(id, window, cx)))
+            },
+            move |_, cx| {
+                close.update(cx, |this, cx| {
+                    this.row_menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        );
+        Some(menu.into_any_element())
+    }
+
+    fn options_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at = self.options_menu?;
+        let rows = [ctxpop::Row::item(0, "Group By Directory").active(self.by_directory)];
+        let (pick, close) = (cx.entity(), cx.entity());
+        let menu = ctxpop::menu(
+            "todo-options-menu",
+            at,
+            &rows,
+            move |_| {
+                let panel = pick.clone();
+                Box::new(move |_, _, cx| {
+                    panel.update(cx, |this, cx| {
+                        this.options_menu = None;
+                        this.toggle_by_directory(cx)
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |this, cx| {
+                    this.options_menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        );
+        Some(menu.into_any_element())
+    }
+}
+
 impl Render for TodoPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.started {
@@ -671,62 +840,119 @@ impl Render for TodoPanel {
                 button("todo-refresh", "refresh", false, &p, cx)
                     .tooltip(theme::tooltip("Refresh".to_owned()))
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(
+                button("todo-options", "more", self.options_menu.is_some(), &p, cx)
+                    .debug_selector(|| "todo-options".to_owned())
+                    .tooltip(theme::tooltip("Options".to_owned()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.options_menu = Some(window.mouse_position());
+                        cx.notify()
+                    })),
             );
+        let menus = [self.options_menu(cx), self.row_menu(cx)];
+        let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
+        let dirs = if self.by_directory { by_directory(files) } else { vec![(None, files)] };
+        let deeper = if self.by_directory { px(16.) } else { px(0.) };
         let mut rows = Vec::new();
         let mut drawn = 0;
-        for (n, (path, rel, items)) in files.into_iter().enumerate() {
+        let mut n = 0;
+        for (d, (dir, files)) in dirs.into_iter().enumerate() {
             if drawn >= MAX_ROWS {
                 break;
             }
-            let folded = self.collapsed.contains(&path);
-            let key = path.clone();
-            rows.push(
-                div()
-                    .id(("todo-file-row", n))
-                    .px_2()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .cursor_pointer()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if folded { "\u{25b8}" } else { "\u{25be}" })
-                    .child(format!("{rel} ({})", items.len()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed.remove(&key) {
-                            this.collapsed.insert(key.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-            if folded {
-                continue;
-            }
-            for (i, item) in items.into_iter().enumerate().take(MAX_ROWS - drawn) {
-                drawn += 1;
-                let (target, line, col) = (path.clone(), item.line, item.col);
-                let selected = self.selected.as_ref() == Some(&(path.clone(), line, col));
+            if let Some(dir) = dir {
+                let key = files[0].0.parent().map(Path::to_path_buf).unwrap_or_default();
+                let folded = self.collapsed.contains(&key);
+                let label = match (dir.is_empty(), &root) {
+                    (true, Some(root)) => root.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    _ => dir,
+                };
+                let count: usize = files.iter().map(|f| f.2.len()).sum();
                 rows.push(
                     div()
-                        .id(("todo-item", n * 100_000 + i))
-                        .debug_selector(move || format!("todo-item-{n}-{i}"))
-                        .pl_6()
+                        .id(("todo-dir-row", d))
+                        .debug_selector(move || format!("todo-dir-{d}"))
+                        .px_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if folded { "\u{25b8}" } else { "\u{25be}" })
+                        .child(icons::icon("folder", metrics::ICON, cx))
+                        .child(format!("{label} ({count})"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.fold(&key, cx)))
+                        .into_any_element(),
+                );
+                if folded {
+                    n += files.len();
+                    continue;
+                }
+            }
+            for (path, rel, items) in files {
+                if drawn >= MAX_ROWS {
+                    break;
+                }
+                let n = {
+                    n += 1;
+                    n - 1
+                };
+                let name = match Path::new(&rel).file_name() {
+                    Some(name) if self.by_directory => name.to_string_lossy().into_owned(),
+                    _ => rel,
+                };
+                let folded = self.collapsed.contains(&path);
+                let key = path.clone();
+                rows.push(
+                    div()
+                        .id(("todo-file-row", n))
+                        .debug_selector(move || format!("todo-file-{n}"))
+                        .pl(px(8.) + deeper)
                         .pr_2()
                         .flex()
                         .flex_row()
-                        .gap_2()
+                        .gap_1()
                         .cursor_pointer()
-                        .when(selected, |d| d.bg(p.selected))
-                        .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-                        .items_center()
-                        .child(crate::icons::icon(icon_of(&item.icon), metrics::ICON, cx))
-                        .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
-                        .child(div().flex_none().text_color(p.fg_muted).child(format!("{}:{}", line + 1, col + 1)))
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.select(target.clone(), line, col, window, cx)),
-                        )
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if folded { "\u{25b8}" } else { "\u{25be}" })
+                        .child(format!("{name} ({})", items.len()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.fold(&key, cx)))
+                        .on_mouse_down(MouseButton::Right, self.opens_row_menu(&path, &items[0], false, cx))
                         .into_any_element(),
                 );
+                if folded {
+                    continue;
+                }
+                for (i, item) in items.into_iter().enumerate().take(MAX_ROWS - drawn) {
+                    drawn += 1;
+                    let (target, line, col) = (path.clone(), item.line, item.col);
+                    let selected = self.selected.as_ref() == Some(&(path.clone(), line, col));
+                    rows.push(
+                        div()
+                            .id(("todo-item", n * 100_000 + i))
+                            .debug_selector(move || format!("todo-item-{n}-{i}"))
+                            .pl(px(24.) + deeper)
+                            .pr_2()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .cursor_pointer()
+                            .when(selected, |d| d.bg(p.selected))
+                            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                            .items_center()
+                            .child(crate::icons::icon(icon_of(&item.icon), metrics::ICON, cx))
+                            .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
+                            .child(div().flex_none().text_color(p.fg_muted).child(format!("{}:{}", line + 1, col + 1)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.focus(&this.focus, cx);
+                                this.select(target.clone(), line, col, window, cx)
+                            }))
+                            .on_mouse_down(MouseButton::Right, self.opens_row_menu(&path, &item, true, cx))
+                            .into_any_element(),
+                    );
+                }
             }
         }
         let preview = self.preview.as_ref().map(|pv| {
@@ -753,6 +979,14 @@ impl Render for TodoPanel {
         };
         div()
             .id("todo")
+            .key_context("TodoPanel")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &CopyTodo, _, cx| this.copy_selected(cx)))
+            .on_action(cx.listener(|this, _: &JumpToTodo, window, cx| {
+                if let Some((path, item)) = this.selected_item().map(|(p, i)| (p.to_path_buf(), i.clone())) {
+                    this.jump(path, &item, window, cx);
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -762,6 +996,7 @@ impl Render for TodoPanel {
             .child(div().px_2().text_color(p.fg_muted).text_size(metrics::fs_small()).child(status))
             .child(div().id("todo-rows").flex_1().min_h_0().overflow_y_scroll().children(rows))
             .children(preview)
+            .children(menus.into_iter().flatten())
     }
 }
 
