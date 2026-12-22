@@ -563,9 +563,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         }
     });
     on!(in_repo, GitHubIssues, |this, window, cx| {
-        let backend = this.backend().clone();
+        let (backend, git) = (this.backend().clone(), this.git(cx));
         window.defer(cx, move |window, cx| {
-            crate::github::issues::open(backend, window, cx);
+            crate::github::issues::open(backend, window, cx).update(cx, |p, _| p.set_git(git));
         });
     });
     on!(true, GitHubAccounts, |this, window, cx| {

@@ -759,7 +759,7 @@ fn section(title: &'static str, p: &theme::Palette) -> Div {
         .child(title)
 }
 
-fn badge(text: String, p: &theme::Palette) -> Div {
+pub(super) fn badge(text: String, p: &theme::Palette) -> Div {
     div()
         .px_1()
         .rounded(metrics::control_radius())
