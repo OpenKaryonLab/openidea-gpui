@@ -97,9 +97,14 @@ fn detected_and_saved(
     ide_run::upgrade_cmake_profile_ids(root, &settings.cmake, &mut saved, &mut suppressed);
     let mut detected = ide_run::detect_with_cmake(root, &excluded_poms, &settings.cmake, &settings.toolchains);
     ide_run::refresh_saved_cmake_profiles(&mut saved, &detected);
+    // Builds the user linked on purpose are listed; only what detection found is type-filtered.
+    let linked_from = detected.len();
     detected.extend(ide_run::detect_builds(root, &linked_build_dirs(root, settings, gradle.as_deref(), &detected)));
     let mut all: Vec<RunConfig> = detected
         .into_iter()
+        .enumerate()
+        .filter(|(i, d)| *i >= linked_from || !ide_run::hides_detected_kind(root, &d.kind))
+        .map(|(_, d)| d)
         .filter(|d| !suppressed.contains(&d.id) && !saved.iter().any(|u| u.id == d.id))
         .filter(|d| linked_config(root, gradle.as_deref(), &excluded_poms, d))
         .collect();
@@ -660,11 +665,18 @@ async fn start_inner(
         encoding: Some(encoding).filter(|e| !e.trim().is_empty()),
         python_paths,
         ruby_reporter: ruby_reporter_dir(host, &config),
-        plots: if is_python { super::plots::prepare(host, &project).await } else { None },
+        plots: if is_python || config.kind == "r" { super::plots::prepare(host, &project).await } else { None },
         capture_junit_reports: config.is_test && config.extras.test_runner.as_deref() == Some("jvm"),
         conda_prefix,
     };
     project.require_trust()?;
+    if config.kind == "r"
+        && let Some(plots) = &options.plots
+    {
+        let prefix = format!("r-{}-", uuid::Uuid::new_v4().simple());
+        config.env.insert("OPENIDEA_R_PLOT_PREFIX".into(), prefix.clone());
+        sink = super::plots::on_r_exit(plots.dir.clone(), prefix, project.sink.clone(), sink);
+    }
     if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work" | "get")) {
         let previous = sink;
         let root = project.root.clone();

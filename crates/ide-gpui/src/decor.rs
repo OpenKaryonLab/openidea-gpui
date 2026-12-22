@@ -466,7 +466,7 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
             v.decor.marks.loose.set(loose);
             *v.decor.marks.found.borrow_mut() = found;
             let run = v.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade());
-            show_targets(&v.decor.marks, &v.path, run.as_ref().map(|r| r.read(cx)));
+            show_targets(&v.decor.marks, &v.path, &rel_of(v), run.as_ref().map(|r| r.read(cx)));
             if let Some(run) = run {
                 set_states(v, run.read(cx), cx);
             }
@@ -477,11 +477,12 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
 }
 
 /// The play icons of the scanned targets: a C / C++ test needs the CMake target that runs it; a `main` no target
-/// builds runs its file alone.
-fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::Run>) {
+/// builds runs its file alone. A Gleam file runs only in its `gleam.toml` project.
+fn show_targets(marks: &Marks, path: &std::path::Path, rel: &str, run: Option<&crate::run::Run>) {
     let configs = run.map(|r| r.configs()).unwrap_or_default();
     let native = targets::is_native(path);
     let test = !native || targets::native_owner(targets::Kind::Test, path, configs).is_some();
+    let gleam = !targets::is_gleam(path) || targets::gleam_config(rel, configs).is_some();
     marks.most.take();
     *marks.run.borrow_mut() = marks
         .found
@@ -489,6 +490,7 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
         .iter()
         .filter(|t| t.kind != targets::Kind::Test || test)
         .filter(|t| !targets::kotlin_main_runs_nothing(t, path))
+        .filter(|_| gleam)
         .map(|t| Mark { row: t.row, kind: MarkKind::Run(t.clone()) })
         .collect();
 }
@@ -496,11 +498,14 @@ fn show_targets(marks: &Marks, path: &std::path::Path, run: Option<&crate::run::
 /// The configuration a play icon runs; `None` when nothing runs it (a C / C++ test outside the CMake targets).
 pub fn target_config(view: &DocView, row: u32, target: &Target, cx: &App) -> Option<ide_run::RunConfig> {
     let rel = view.rel_path().to_string_lossy().into_owned();
-    if !targets::is_native(&view.path) {
+    if !targets::is_native(&view.path) && !targets::is_gleam(&view.path) {
         let buffer = (rel.ends_with(".py") || rel.ends_with(".kt")).then(|| view.state.read(cx).text().to_string());
         return targets::config_in(target, &view.path, &rel, buffer.as_deref());
     }
     let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade())?;
+    if targets::is_gleam(&view.path) {
+        return targets::gleam_config(&rel, run.read(cx).configs());
+    }
     let text = view.state.read(cx).text();
     let row = row as usize;
     let line = text.slice(text.line_start_offset(row)..text.line_end_offset(row)).to_string();
@@ -533,7 +538,7 @@ fn set_states(view: &DocView, run: &crate::run::Run, cx: &App) {
                 };
                 Some((m.row, state?))
             }
-            MarkKind::Run(t) if t.kind == targets::Kind::Script => {
+            MarkKind::Run(t) if matches!(t.kind, targets::Kind::Script | targets::Kind::Make) => {
                 let config = targets::config(t, &view.path, &view.rel_path().to_string_lossy())?;
                 Some((m.row, run.config_state(&config.id)?))
             }
@@ -553,8 +558,8 @@ pub fn adopt_runs(view: &mut DocView, run: &Entity<crate::run::Run>, cx: &mut Co
 /// Re-reads the last test result of every play icon of `view` (a run ended).
 pub fn refresh_states(view: &mut DocView, run: &Entity<crate::run::Run>, cx: &mut Context<DocView>) {
     *view.decor.marks.runs.borrow_mut() = Some(run.downgrade());
-    if targets::is_native(&view.path) {
-        show_targets(&view.decor.marks, &view.path, Some(run.read(cx)));
+    if targets::is_native(&view.path) || targets::is_gleam(&view.path) {
+        show_targets(&view.decor.marks, &view.path, &rel_of(view), Some(run.read(cx)));
     }
     set_states(view, run.read(cx), cx);
     view.state.update(cx, |_, cx| cx.notify());

@@ -476,6 +476,45 @@ pub async fn sdk_python_pip(
     result
 }
 
+/// Installs package `name`, which an unresolved import in the file `path` names, for the interpreter
+/// that file uses (`uv add` in a uv project, else pip); output streams through `on_output`.
+/// The project's Python type checkers then restart: they read installed packages when they start.
+#[command(trust = trusted)]
+pub async fn sdk_python_add_package(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    name: String,
+    request: RequestId,
+    on_output: Channel<String>,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let config_dir = host.config_dir.clone();
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking({
+        let project = project.clone();
+        move || {
+            let python = effective_python(&config_dir, &project, Some(&path))
+                .ok_or_else(|| IdeError::unavailable("no Python interpreter is selected for this project"))?;
+            let dir = path.parent().unwrap_or(&project.root);
+            ide_sdk::python::add_package(&python, &name, dir, &project.root, &cancel, &|line| {
+                let _ = on_output.send(line);
+            })
+        }
+    })
+    .await;
+    host.end_request(request);
+    result?;
+    let checkers = ["basedpyright", "pyright", "ty", "pyrefly"];
+    for server in project.lsp.servers().into_iter().filter(|s| checkers.contains(&s.name.as_str())) {
+        if let Err(e) = project.lsp.restart(server.id).await {
+            tracing::debug!("{}: restart after installing a package: {e}", server.name);
+        }
+    }
+    Ok(())
+}
+
 /// The JDK whose home is `path`, as the SDK list shows it; `None` when it is no JDK home. SDKs
 /// are IDE-wide, so Add JDK from Disk works from the Welcome screen as well (#7361).
 #[command(trust = outside_restricted)]
@@ -677,6 +716,7 @@ ide_command::domain!(
     sdk_python_packages,
     sdk_python_package_index,
     sdk_python_pip,
+    sdk_python_add_package,
     sdk_python_project_interpreters,
     sdk_python_sys_path,
     sdk_python_user_path_problems,

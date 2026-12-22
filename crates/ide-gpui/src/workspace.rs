@@ -685,6 +685,8 @@ impl Workspace {
                 cx.new(|cx| DebugPanel::new(weak.clone(), debugger.clone(), breakpoints.clone(), window, cx)).into(),
             ),
         ];
+        let interpreters = status_bar.read(cx).interpreters().downgrade();
+        intel.update(cx, |i, _| i.interpreters = Some(interpreters));
         let rubies = status_bar.read(cx).rubies().clone();
         let subscriptions = vec![
             cx.subscribe_in(&agent, window, |this, _, event, window, cx| this.agent_event(event, window, cx)),
@@ -718,8 +720,8 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&tree, window, |this, _, event: &TreeEvent, window, cx| match event {
-                // A V8 CPU profile opens in a Profiler tab, as File › Open Profiler Snapshot does.
-                TreeEvent::Open(path) if path.extension().is_some_and(|e| e == "cpuprofile") => {
+                // A V8 CPU profile or JFR recording opens in a Profiler tab, as File › Open Profiler Snapshot does.
+                TreeEvent::Open(path) if path.extension().is_some_and(|e| e == "cpuprofile" || e == "jfr") => {
                     crate::profiler::open_snapshot(this, path.clone(), cx)
                 }
                 TreeEvent::Open(path) => this.open_file(path.clone(), None, window, cx),
@@ -781,6 +783,7 @@ impl Workspace {
                     let config = this.listed(config, cx);
                     this.when_node_known(config, ToolId::Run, cx, |this, config, cx| this.run_config(config, cx))
                 }
+                TreeEvent::ExternalTool(tool, path) => this.run_external_tool_on(tool, Some(path.clone()), cx),
                 TreeEvent::GoModule(op, path) => this.go_module(*op, path.clone(), window, cx),
                 TreeEvent::Debug(config) => {
                     let config = this.listed(config, cx);
@@ -790,6 +793,7 @@ impl Workspace {
                     this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                TreeEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                 TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
@@ -975,14 +979,17 @@ impl Workspace {
                 this.branch_changed(git, window, cx);
             }),
             cx.observe(&git, {
-                let mut stamp = (u64::MAX, 0);
+                let mut stamp = None;
                 move |this, git, cx| {
                     let g = git.read(cx);
-                    if stamp != (g.revision, g.changes.len()) {
-                        stamp = (g.revision, g.changes.len());
+                    let now = Some((g.revision, g.changes.len(), g.repo));
+                    if stamp != now {
+                        stamp = now;
                         let changes = g.changes.clone();
                         this.tree.update(cx, |t, cx| t.set_status(&changes, cx));
                         this.editors.update(cx, |a, cx| a.set_status(&changes, cx));
+                        let changed = crate::coverage::changed_files(git.read(cx));
+                        this.coverage().update(cx, |c, cx| c.set_changes(changed, cx));
                     }
                     let branches = &git.read(cx).root_branches;
                     if *branches != this.tree.read(cx).root_branches {
@@ -1074,6 +1081,7 @@ impl Workspace {
                         }
                     }
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
+                    AreaEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                     AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
                     AreaEvent::Diff(path) => this.open_diff(path.clone(), cx),
                     AreaEvent::StageHunk(path, start, lines) => {
@@ -2658,7 +2666,7 @@ impl Workspace {
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
     }
 
-    fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
+    pub(crate) fn debug_config(&mut self, config: ide_run::RunConfig, cx: &mut Context<Self>) {
         let debugger = self.debugger.clone();
         cx.defer(move |cx| debugger.update(cx, |d, cx| d.start_with(Some(config), cx)));
     }
@@ -4983,7 +4991,12 @@ impl Workspace {
         let history = crate::runany::read_history(&file);
         let run = self.run_bar.read(cx).run().clone();
         let configs = run.read(cx).configs().to_vec();
-        let (items, targets) = crate::runany::rows(&history, &configs);
+        let (mut items, mut targets) = crate::runany::rows(&history, &configs);
+        let recent = self.backend.recent.list_live().into_iter().filter(|r| !r.missing);
+        let recent: Vec<_> = recent.map(|r| (r.name, r.path.to_path_buf(), r.branch)).collect();
+        let (projects, open) = crate::runany::project_rows(&recent);
+        items.extend(projects);
+        targets.extend(open);
         let me = cx.weak_entity();
         self.chooser.update(cx, |c, cx| {
             c.show(
@@ -4991,12 +5004,16 @@ impl Workspace {
                 "Command or run configuration",
                 items,
                 true,
-                move |picked, _, cx| {
+                move |picked, window, cx| {
                     let target = match picked {
                         crate::chooser::Picked::Item(i) => targets[i].clone(),
                         crate::chooser::Picked::Text(line) => crate::runany::Target::Line(line),
                     };
-                    me.update(cx, |this, cx| this.run_target(target, cx)).ok();
+                    me.update(cx, |this, cx| match target {
+                        crate::runany::Target::Project(path) => this.open_project(path, None, window, cx),
+                        target => this.run_target(target, cx),
+                    })
+                    .ok();
                 },
                 window,
                 cx,
@@ -5009,6 +5026,7 @@ impl Workspace {
         let Some((root, trusted)) = self.project.as_ref().map(|p| (p.root.clone(), p.trusted)) else { return };
         let run = self.run_bar.read(cx).run().clone();
         let config = match target {
+            crate::runany::Target::Project(_) => None,
             crate::runany::Target::Config(id) => run.read(cx).configs().iter().find(|c| c.id == id).cloned(),
             crate::runany::Target::Line(line) => {
                 // A line Restricted Mode refuses to run is not remembered either.
@@ -5528,6 +5546,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             .on_action(cx.listener(|this, _: &crate::whatsnew::WhatsNew, window, cx| this.open_whats_new(window, cx)))
             .on_action(cx.listener(|this, _: &crate::exttools::ExternalTools, _, cx| this.choose_external_tool(cx)))
+            .on_action(cx.listener(|this, tool: &crate::exttools::RunExternalTool, _, cx| {
+                let file = this.active_editor(cx).map(|e| e.read(cx).path.clone());
+                this.run_external_tool_on(&tool.0, file, cx)
+            }))
             .on_action(cx.listener(|this, _: &crate::npmversionsview::ExplainNpmVersions, _, cx| {
                 crate::npmversionsview::open(this, cx)
             }))

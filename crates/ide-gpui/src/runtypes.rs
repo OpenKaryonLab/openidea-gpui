@@ -888,6 +888,16 @@ static APPLICATION: Type = Type {
             "Classpath",
             &[(CLASSPATH, "Runtime classpath of the module"), (TEST_CLASSPATH, "Test classpath of the module")],
         ),
+        sel(
+            "shortenCommandLine",
+            "Shorten command line",
+            &[
+                ("", "Automatic"),
+                ("none", "None (java -classpath)"),
+                ("jarmanifest", "JAR manifest (java -cp classpath.jar)"),
+                ("argfile", "@argfile (Java 9+)"),
+            ],
+        ),
     ],
     line: |q| {
         let main = p(q, "mainClass").trim();

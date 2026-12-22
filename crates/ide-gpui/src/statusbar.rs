@@ -525,6 +525,12 @@ impl StatusBar {
         cx.notify();
     }
 
+    /// Opens the interpreter chooser.
+    pub(crate) fn show_interpreters(&mut self, cx: &mut Context<Self>) {
+        self.open = Some(Item::Interpreter);
+        cx.notify();
+    }
+
     /// The TypeScript version shown in the servers popup, when the active file is served by vtsls.
     pub fn typescript_version(&self) -> Option<&str> {
         self.typescript.as_deref()

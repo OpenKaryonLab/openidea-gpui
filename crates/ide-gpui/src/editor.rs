@@ -430,6 +430,15 @@ impl DocView {
             // Ahead of the servers' actions, as PyCharm lists Create function before a suppression comment.
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(intentions)));
         }
+        if provider.is_some() && crate::pyintent::applies(&info.path) {
+            let fixes = crate::pyinstall::Fixes {
+                backend: backend.clone(),
+                intel: intel.clone(),
+                path: info.path.to_path_buf(),
+                view: cx.weak_entity(),
+            };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(fixes)));
+        }
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
         }
@@ -519,6 +528,10 @@ impl DocView {
                 cx.subscribe(r, |this, _, _: &crate::requirements::RequirementsEvent, cx| this.check_requirements(cx)),
             );
             subscriptions.push(cx.observe(r, |_, _, cx| cx.notify()));
+        }
+        let interpreters = intel.read(cx).interpreters.clone().filter(|_| crate::pyintent::applies(&info.path));
+        if let Some(python) = interpreters.and_then(|p| p.upgrade()) {
+            subscriptions.push(cx.observe(&python, |_, _, cx| cx.notify()));
         }
         if let Some(b) = &bundle {
             subscriptions.push(cx.observe(b, |this, _, cx| this.show_locked_versions(cx)));
@@ -916,6 +929,11 @@ impl DocView {
         let text = self.state.read(cx).text().to_string();
         let path = self.path.clone();
         r.update(cx, |r, cx| r.check(path, &provider, text, cx));
+    }
+
+    fn missing_interpreter(&self, cx: &App) -> Option<&'static str> {
+        let python = self.intel.read(cx).interpreters.as_ref()?.upgrade()?;
+        crate::python::missing_interpreter(python.read(cx).status()?, self.root.as_deref()?, &self.path)
     }
 
     /// Installs requirements of this manifest into `python`; failures end in one notification.
@@ -1608,7 +1626,8 @@ impl DocView {
         let mut found = crate::targets::find_as(&rel, &text, loose);
         found.retain(|t| !crate::targets::kotlin_main_runs_nothing(t, &self.path));
         let row = state.cursor_position().line;
-        let kinds = [crate::targets::Kind::Test, crate::targets::Kind::Suite, crate::targets::Kind::Script];
+        use crate::targets::Kind;
+        let kinds = [Kind::Test, Kind::Suite, Kind::Script, Kind::Make];
         let found_at = |kind| found.iter().find(|t| t.kind == kind);
         let target = found
             .iter()
@@ -2021,6 +2040,13 @@ impl DocView {
 
     pub fn cursor(&self, cx: &App) -> Position {
         self.state.read(cx).cursor_position()
+    }
+
+    /// The start and the end of the selection; the caret twice without one.
+    pub fn selection_ends(&self, cx: &App) -> [Pos; 2] {
+        let state = self.state.read(cx);
+        let range = state.selected_range();
+        [range.start, range.end].map(|at| lsp::pos_at(state.text(), at))
     }
 
     /// Caret and first visible row, for the saved session.
@@ -3990,6 +4016,7 @@ impl Render for DocView {
                 .then(|| crate::flutter::banner(cx)),
             )
             .children(self.requirements.clone().and_then(|r| crate::requirements::banner(&r, &self.path, cx)))
+            .children(self.missing_interpreter(cx).map(|text| crate::python::banner(text, cx)))
             .children(gone)
             .children(self.bundle.clone().and_then(|b| crate::bundler::banner(&b, cx)))
             .children(bar)
@@ -4405,6 +4432,8 @@ pub enum AreaEvent {
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
+    /// Install the dependencies of this package manifest.
+    InstallDependencies(PathBuf),
     /// Undo in a tab the Project tree's file move `id` left: the tree takes the move back.
     UndoFileMove(u32),
     /// Save As wrote this file.
@@ -4578,6 +4607,7 @@ mod cmd {
     pub const SWIFT_RESOLVE: usize = 26;
     pub const SWIFT_UPDATE: usize = 27;
     pub const SYNC_REQUIREMENTS: usize = 28;
+    pub const INSTALL_DEPENDENCIES: usize = 29;
     /// Rows of the File Color submenu: `COLOR + index`, then `CLEAR_COLOR`.
     pub const COLOR: usize = 30;
     pub const CLEAR_COLOR: usize = 37;
@@ -5368,8 +5398,13 @@ impl EditorArea {
     }
 
     pub(crate) fn peek(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.peek_at(path, None, window, cx)
+    }
+
+    /// [`open`](Self::open) that leaves the keyboard focus where it is.
+    pub(crate) fn peek_at(&mut self, path: PathBuf, pos: Option<Pos>, window: &mut Window, cx: &mut Context<Self>) {
         self.want_preview.take_if(|p| *p == path);
-        self.open_in(path, None, self.focus, OpenMode::KeepTreeFocus, window, cx);
+        self.open_in(path, pos, self.focus, OpenMode::KeepTreeFocus, window, cx);
     }
 
     pub fn preview_path(&self, cx: &App) -> Option<PathBuf> {
@@ -5481,9 +5516,25 @@ impl EditorArea {
     /// Shows `path` in group `gid`: its existing tab when the file is open (in the active group, else where it is),
     /// else a new one. `restore` opens belong to a session restore.
     /// The caret moves in the view the group shows: the second view of the file when it has one.
-    fn goto_in(&mut self, tab: &Entity<DocView>, gid: usize, pos: Pos, window: &mut Window, cx: &mut Context<Self>) {
+    /// An open that leaves the keyboard focus elsewhere hands it back, since a moved caret takes it.
+    fn goto_in(
+        &mut self,
+        tab: &Entity<DocView>,
+        gid: usize,
+        pos: Pos,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shown = self.mirrors.get(&(gid, tab.entity_id())).unwrap_or(tab).clone();
-        shown.update(cx, |view, cx| view.goto(pos, window, cx));
+        let focused = window.focused(cx).filter(|_| mode == OpenMode::KeepTreeFocus);
+        shown.update(cx, |view, cx| {
+            view.goto(pos, window, cx);
+            view.focus_pending &= focused.is_none();
+        });
+        if let Some(focused) = focused {
+            window.focus(&focused, cx);
+        }
     }
 
     fn open_in(
@@ -5512,7 +5563,7 @@ impl EditorArea {
             self.apply_recovered(&view, window, cx);
             self.place(&view, gid, mode, cx);
             if let Some(pos) = pos {
-                self.goto_in(&view, gid, pos, window, cx);
+                self.goto_in(&view, gid, pos, mode, window, cx);
             }
             if restore {
                 self.restored_one(&path, Some(&view), cx);
@@ -5581,7 +5632,7 @@ impl EditorArea {
                             this.make_preview(&view, window, cx);
                         }
                         if let Some(pos) = pos {
-                            this.goto_in(&view, gid, pos, window, cx);
+                            this.goto_in(&view, gid, pos, mode, window, cx);
                         }
                         if restore {
                             this.restored_one(&path, Some(&view), cx);
@@ -6360,6 +6411,9 @@ impl EditorArea {
                 Row::item(SWIFT_UPDATE, crate::swift::PackageOperation::Update.title()),
             ]);
         }
+        if let Some(manifest) = crate::installdeps::Manifest::of(&view.read(cx).path, self.root.as_deref()) {
+            rows.extend([Row::Sep, Row::item(INSTALL_DEPENDENCIES, manifest.title())]);
+        }
         let requirements = view.read(cx).path.file_name().and_then(|n| n.to_str());
         if requirements.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             rows.extend([Row::Sep, Row::item(SYNC_REQUIREMENTS, "Sync Requirements from Imports\u{2026}")]);
@@ -6447,6 +6501,7 @@ impl EditorArea {
             SWIFT_RESOLVE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Resolve, path)),
             SWIFT_UPDATE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Update, path)),
             SYNC_REQUIREMENTS => cx.emit(AreaEvent::SyncRequirements(path)),
+            INSTALL_DEPENDENCIES => cx.emit(AreaEvent::InstallDependencies(path)),
             n @ COLOR..=CLEAR_COLOR => {
                 self.set_file_color(&path, crate::filecolor::NAMES.get(n - COLOR).map(|c| c.0), cx)
             }

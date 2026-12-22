@@ -1898,7 +1898,7 @@ pub struct PythonSettings {
     /// it, else unittest), `pytest` or `unittest`.
     pub test_runner: String,
     /// What Profile runs Python under (Settings › Python › Profiler): `auto` (py-spy where it
-    /// is installed and samples without root, else cProfile), `cprofile` or `py-spy`.
+    /// is installed and samples without root, else cProfile), `cprofile`, `py-spy` or `yappi`.
     pub profiler: String,
     /// Show matplotlib figures of Python runs in the Plots tool window (the IDE sets `MPLBACKEND`
     /// unless the run sets it); off: matplotlib's own window.

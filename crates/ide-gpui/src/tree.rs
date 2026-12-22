@@ -116,6 +116,7 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
+    pub const INSTALL_DEPENDENCIES: usize = 64;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -124,6 +125,8 @@ pub mod cmd {
     /// `NEW_TEMPLATE + template * KINDS + kind`: an entry of `newfile::TEMPLATES`.
     pub const NEW_TEMPLATE: usize = 1000;
     pub const KINDS: usize = 16;
+    /// `EXTERNAL_TOOL + i`: the `i`-th tool of `exttools::grouped`.
+    pub const EXTERNAL_TOOL: usize = 100_000;
 }
 
 /// The toggles of the options menu, kept in the UI state file under `tree`.
@@ -261,12 +264,16 @@ pub enum TreeEvent {
     Terminal(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
+    /// An external tool of the settings, by name, on this file or folder.
+    ExternalTool(String, PathBuf),
     /// A `go mod` / `go work` command on this `go.mod` or `go.work`.
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
+    /// Install the dependencies of this package manifest.
+    InstallDependencies(PathBuf),
     XcodeContainer {
         path: PathBuf,
         delete_derived_data: bool,
@@ -2410,6 +2417,13 @@ impl Tree {
                 ],
             );
         }
+        let manifest =
+            sel.first().filter(|_| file).and_then(|p| crate::installdeps::Manifest::of(p, self.root.as_deref()));
+        if let Some(manifest) = manifest {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            rows.splice(at..at, [MenuRow::item(INSTALL_DEPENDENCIES, manifest.title()), MenuRow::Sep]);
+        }
         let name = sel.first().and_then(|p| p.file_name()?.to_str());
         if file && name.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             let at =
@@ -2436,7 +2450,23 @@ impl Tree {
                 rows.remove(at + 1);
             }
         }
+        rows.extend(self.tool_rows());
         rows
+    }
+
+    fn external_tools(&self) -> Vec<(String, Vec<String>)> {
+        crate::exttools::grouped(&self.backend.effective().external_tools)
+    }
+
+    /// A submenu for each group of external tools, run on the clicked file or folder.
+    fn tool_rows(&self) -> Vec<MenuRow> {
+        let mut id = cmd::EXTERNAL_TOOL..;
+        let groups = self.external_tools().into_iter().map(|(label, names)| {
+            let rows = names.into_iter().zip(id.by_ref()).map(|(name, id)| MenuRow::data(id, name)).collect();
+            MenuRow::Sub { label, rows }
+        });
+        let groups: Vec<_> = groups.collect();
+        if groups.is_empty() { groups } else { [vec![MenuRow::Sep], groups].concat() }
     }
 
     fn option_rows(&self) -> Vec<MenuRow> {
@@ -2505,6 +2535,11 @@ impl Tree {
                         self.native = kotlin.and_then(|mut k| (k.native.len() == 1).then(|| k.native.remove(0)));
                         self.native.as_ref().map(|_| t.clone())
                     }
+                    Some(t) if crate::targets::is_gleam(path) => {
+                        let run = self.runs.as_ref().and_then(|r| r.upgrade());
+                        self.native = run.and_then(|r| crate::targets::gleam_config(&rel, r.read(cx).configs()));
+                        self.native.as_ref().map(|_| t.clone())
+                    }
                     Some(t) if crate::targets::is_native(path) => {
                         let run = self.runs.as_ref().and_then(|r| r.upgrade());
                         let configs = run.as_ref().map(|r| r.read(cx).configs()).unwrap_or_default();
@@ -2562,7 +2597,7 @@ impl Tree {
         let joined = |list: Vec<String>| ClipboardItem::new_string(list.join("\n"));
         match command {
             NEW_FILE | NEW_DIR => self.new_item(command == NEW_DIR, window, cx),
-            NEW_TEMPLATE.. => {
+            NEW_TEMPLATE..EXTERNAL_TOOL => {
                 let n = command - NEW_TEMPLATE;
                 self.new_from_template(n / KINDS, n % KINDS, window, cx)
             }
@@ -2695,6 +2730,12 @@ impl Tree {
                     None => self.overlay.update(cx, |o, cx| o.notify(Level::Info, "Nothing to run in this file", cx)),
                 }
             }
+            id if id >= EXTERNAL_TOOL => {
+                let tools = self.external_tools().into_iter().flat_map(|(_, names)| names).nth(id - EXTERNAL_TOOL);
+                if let (Some(tool), Some(path)) = (tools, paths.first()) {
+                    cx.emit(TreeEvent::ExternalTool(tool, path.clone()));
+                }
+            }
             id if (GO_MODULE..GO_MODULE + 5).contains(&id) => {
                 let op = paths.first().and_then(|p| crate::golang::ModOp::for_file(p).get(id - GO_MODULE).copied());
                 if let (Some(op), Some(path)) = (op, paths.first()) {
@@ -2737,6 +2778,11 @@ impl Tree {
                         crate::swift::PackageOperation::Update
                     };
                     cx.emit(TreeEvent::SwiftPackage(operation, path.clone()));
+                }
+            }
+            INSTALL_DEPENDENCIES => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::InstallDependencies(path.clone()));
                 }
             }
             SYNC_REQUIREMENTS => {

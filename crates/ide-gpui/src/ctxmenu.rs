@@ -22,7 +22,7 @@ use gpui_kit::*;
 
 pub enum Entry {
     Item(SharedString, Box<dyn Action>, bool),
-    Sub(&'static str, Vec<Entry>),
+    Sub(SharedString, Vec<Entry>),
     Sep,
 }
 
@@ -30,7 +30,7 @@ impl Entry {
     pub fn label(&self) -> Option<&str> {
         match self {
             Entry::Item(label, ..) => Some(label.as_ref()),
-            Entry::Sub(label, _) => Some(label),
+            Entry::Sub(label, _) => Some(label.as_ref()),
             Entry::Sep => None,
         }
     }
@@ -51,7 +51,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     }
     v.push(item("Find Usages", Box::new(FindReferences)));
     v.push(Entry::Sub(
-        "Go To",
+        "Go To".into(),
         vec![
             item("Declaration or Usages", Box::new(GoToDefinition)),
             item("Implementation(s)", Box::new(GotoImplementation)),
@@ -63,14 +63,14 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     ));
     v.push(Entry::Sep);
     v.push(Entry::Sub(
-        "Folding",
+        "Folding".into(),
         vec![item("Expand All", Box::new(UnfoldAll)), item("Collapse All", Box::new(FoldAll))],
     ));
     v.push(Entry::Sep);
     v.push(Entry::Item("Rename\u{2026}".into(), Box::new(RenameSymbol), read_only));
     let edit = |label: &'static str, action: Box<dyn Action>| Entry::Item(label.into(), action, read_only);
     v.push(Entry::Sub(
-        "Refactor",
+        "Refactor".into(),
         vec![
             edit("Refactor This\u{2026}", Box::new(RefactorThis)),
             Entry::Sep,
@@ -95,14 +95,14 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
     v.push(Entry::Sep);
     v.push(item("Split Right", Box::new(SplitRight)));
     v.push(Entry::Sub(
-        "Local History",
+        "Local History".into(),
         vec![
             item("Show History", Box::new(LocalHistoryShow)),
             item("Put Label\u{2026}", Box::new(LocalHistoryPutLabel)),
         ],
     ));
     v.push(Entry::Sub(
-        "Git",
+        "Git".into(),
         vec![
             item("Show History", Box::new(GitShowHistory)),
             item("Show History for Selection", Box::new(GitShowHistoryForSelection)),
@@ -212,6 +212,21 @@ pub fn file_entries(path: &std::path::Path) -> Vec<Entry> {
     }
 }
 
+/// A submenu for each group of external tools, run on the editor's file.
+fn tool_entries(tools: &[ide_core::workflow_settings::ExternalTool]) -> Vec<Entry> {
+    let groups = crate::exttools::grouped(tools).into_iter().map(|(group, names)| {
+        let run = |name: String| {
+            Entry::Item(name.clone().into(), Box::new(crate::exttools::RunExternalTool(name)) as Box<dyn Action>, false)
+        };
+        Entry::Sub(group.into(), names.into_iter().map(run).collect())
+    });
+    let mut v: Vec<Entry> = groups.collect();
+    if !v.is_empty() {
+        v.insert(0, Entry::Sep);
+    }
+    v
+}
+
 /// The right-click menu of an editor that is open.
 #[derive(Clone, Copy)]
 pub enum Menu {
@@ -300,7 +315,9 @@ fn rows(entries: Vec<Entry>, window: &Window, focus: &FocusHandle, actions: &mut
                     None => row,
                 }
             }
-            Entry::Sub(label, inner) => Row::Sub { label: label.into(), rows: rows(inner, window, focus, actions) },
+            Entry::Sub(label, inner) => {
+                Row::Sub { label: label.to_string(), rows: rows(inner, window, focus, actions) }
+            }
             Entry::Sep => Row::Sep,
         })
         .collect()
@@ -351,6 +368,11 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
                 list = with_run_items(list, &crate::targets::label(&target), debug);
             }
+            let root = view.root.clone();
+            if let Some(manifest) = crate::installdeps::Manifest::of(&view.path, root.as_deref()) {
+                let install = Box::new(crate::installdeps::InstallDependencies);
+                list.extend([Entry::Sep, Entry::Item(manifest.title().into(), install, false)]);
+            }
             list.extend(file_entries(&view.path));
             if view.language == "ruby" {
                 list.push(Entry::Sep);
@@ -368,6 +390,7 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
                     false,
                 ));
             }
+            list.extend(tool_entries(&view.backend.effective().external_tools));
             (at, rows(list, window, &focus, &mut actions), "editor-menu")
         }
         Menu::Imports(at) => {

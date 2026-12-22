@@ -1577,6 +1577,8 @@ struct Server {
 /// What the host reports about code intelligence: diagnostics by file and producer, server state.
 #[derive(Default)]
 pub struct Intel {
+    /// The interpreters of the status bar, for the banner of Python files.
+    pub interpreters: Option<WeakEntity<crate::python::Interpreters>>,
     diagnostics: BTreeMap<PathBuf, HashMap<String, Vec<ide_core::Diagnostic>>>,
     /// Errors and warnings of each file with each problem once, kept up to date when its diagnostics change.
     tally: BTreeMap<PathBuf, (usize, usize)>,

@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Item {
     pub label: String,
     pub detail: String,
@@ -18,6 +18,8 @@ pub struct Item {
     pub section: Option<String>,
     /// Typed text that differs from `label` only in case still selects the item (a name, not a command line).
     pub any_case: bool,
+    /// The item shows only while this finds its own query in the typed text (`open <project>`).
+    pub typed: Option<fn(&str) -> Option<&str>>,
 }
 
 impl Item {
@@ -44,14 +46,26 @@ impl Item {
         self.any_case = true;
         self
     }
+
+    pub fn when_typed(mut self, query: fn(&str) -> Option<&str>) -> Self {
+        self.typed = Some(query);
+        self
+    }
+
+    /// What `typed` searches this item for; `None` when it asks for something else.
+    fn query<'a>(&self, typed: &'a str) -> Option<&'a str> {
+        self.typed.map_or(Some(typed), |f| f(typed))
+    }
 }
 
 /// The row of `shown` that the typed text names: its label exactly, else an [`Item::any_case`] label in any case.
 fn typed_row(items: &[Item], shown: &[usize], typed: &str) -> usize {
     let exact = shown.iter().position(|i| items[*i].label == typed);
     let folded = || {
-        let typed = typed.to_lowercase();
-        shown.iter().position(|i| items[*i].any_case && items[*i].label.to_lowercase() == typed)
+        shown.iter().position(|i| {
+            let item = &items[*i];
+            item.any_case && item.query(typed).is_some_and(|q| item.label.to_lowercase() == q.to_lowercase())
+        })
     };
     exact.or_else(folded).unwrap_or(usize::MAX)
 }
@@ -70,7 +84,11 @@ type OnPick = Rc<dyn Fn(Picked, &mut Window, &mut App)>;
 pub fn filter(items: &[Item], query: &str, per_section: Option<usize>) -> Vec<usize> {
     let query = query.trim();
     let rank = |i: usize| items.iter().position(|x| x.section == items[i].section).unwrap_or(i);
-    let ordered: Vec<usize> = if query.is_empty() { (0..items.len()).collect() } else { scored(items, query, rank) };
+    let ordered: Vec<usize> = if query.is_empty() {
+        (0..items.len()).filter(|i| items[*i].typed.is_none()).collect()
+    } else {
+        scored(items, query, rank)
+    };
     let Some(cap) = per_section else { return ordered };
     let mut count: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     ordered
@@ -88,6 +106,10 @@ fn scored(items: &[Item], query: &str, rank: impl Fn(usize) -> usize) -> Vec<usi
         .iter()
         .enumerate()
         .filter_map(|(i, item)| {
+            let query = item.query(query)?;
+            if query.is_empty() {
+                return Some((0, i));
+            }
             let label = crate::fuzzy::fuzzy(query, &item.label).map(|m| m.score);
             let detail = crate::fuzzy::fuzzy(query, &item.detail).map(|m| m.score - 1000);
             label.or(detail).map(|s| (s, i))
@@ -264,7 +286,7 @@ impl Render for Chooser {
                             .pt_1()
                             .text_size(metrics::fs_small())
                             .text_color(p.fg_muted)
-                            .child(title.to_owned())
+                            .child(crate::locale::text(title))
                             .into_any_element(),
                     );
                 }
@@ -375,6 +397,22 @@ mod tests {
         assert_eq!(filter(&items, "rus", None), [1]);
         assert_eq!(filter(&items, "pyth", None), [0, 2], "a detail match comes after a label match");
         assert!(filter(&items, "zzz", None).is_empty());
+    }
+
+    #[test]
+    fn an_item_with_its_own_query_shows_only_for_it() {
+        let items = [
+            Item::new("make open"),
+            Item::new("tokio").detail("/src/tokio").any_case().when_typed(crate::runany::open_filter),
+            Item::new("acme").detail("/src/acme").any_case().when_typed(crate::runany::open_filter),
+        ];
+        assert_eq!(filter(&items, "", None), [0]);
+        assert_eq!(filter(&items, "tok", None), Vec::<usize>::new());
+        assert_eq!(filter(&items, "open", None), [1, 2, 0], "the projects, then the commands that contain it");
+        assert_eq!(filter(&items, "OPEN tok", None), [1]);
+        assert_eq!(filter(&items, "openProject", None), Vec::<usize>::new());
+        assert_eq!(typed_row(&items, &[1], "open Tokio"), 0, "Enter opens the project named in full");
+        assert_eq!(typed_row(&items, &[1], "open tok"), usize::MAX, "a shell command stays one");
     }
 
     #[test]

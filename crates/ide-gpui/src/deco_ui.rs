@@ -379,7 +379,10 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                 cx.notify();
             }))
     };
-    let name = crate::targets::label(&target);
+    let name = match target.kind {
+        crate::targets::Kind::Make => target.name.split(' ').next().unwrap_or_default().to_owned(),
+        _ => crate::targets::label(&target),
+    };
     let at = point(ib.left() + px(8.), rb.top() + crate::viewopts::code_line_height());
     let menu =
         div()
@@ -402,6 +405,11 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
             }))
             .children(native.iter().flat_map(|n| n.native.iter()).map(|c| {
                 item(format!("run-native-{}", c.id).into(), format!("Run '{}'", c.name), How::Run, c.clone(), cx)
+            }))
+            .children(crate::makefile::other_goals(&target).into_iter().filter_map(|goal| {
+                let config = crate::decor::target_config(view, row, &goal, cx)?;
+                let id = format!("run-item-{}", goal.name).into();
+                Some(item(id, crate::targets::title(&goal), How::Run, config, cx))
             }))
             .when_some(config, |m, config| {
                 m.child(item(

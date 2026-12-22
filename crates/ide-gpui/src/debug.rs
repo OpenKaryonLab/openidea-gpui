@@ -44,6 +44,7 @@ mod jvm;
 mod memory;
 mod snapshot;
 mod streams;
+mod typesource;
 mod xcode;
 pub use memory::{Dump, DumpThread, Memory, StackLine, find_source, parse_dump, size, stack_line};
 
@@ -90,6 +91,8 @@ actions!(
         ViewBreakpoints,
         ShowExecutionPoint,
         EvaluateDialog,
+        MoveWatchUp,
+        MoveWatchDown,
         ReloadChangedClasses
     ]
 );
@@ -223,6 +226,12 @@ fn node_at<'a>(nodes: &'a mut [Node], path: &[usize]) -> Option<&'a mut Node> {
     let (first, rest) = path.split_first()?;
     let node = nodes.get_mut(*first)?;
     if rest.is_empty() { Some(node) } else { node_at(node.children.as_deref_mut()?, rest) }
+}
+
+fn node_in<'a>(nodes: &'a [Node], path: &[usize]) -> Option<&'a Node> {
+    let (first, rest) = path.split_first()?;
+    let node = nodes.get(*first)?;
+    if rest.is_empty() { Some(node) } else { node_in(node.children.as_deref()?, rest) }
 }
 
 /// The visible rows of a lazy tree: path, depth and node.
@@ -388,8 +397,6 @@ pub struct Debugger {
     breakpoints: Entity<Breakpoints>,
     intel: Entity<Intel>,
     sessions: Vec<Session>,
-    /// Exception filter choices (filter id to enabled), sent whole: the host replaces its map.
-    exception_choices: BTreeMap<String, bool>,
     exception_error: Option<String>,
     exception_task: Option<Task<()>>,
     /// Sessions that ended, newest last: a late result or output of one must not bring it back.
@@ -424,6 +431,10 @@ pub struct Debugger {
     test_caps: Option<DebugCapabilities>,
     /// The row of Variables last clicked: the Memory tab follows it.
     selected_var: Option<Vec<usize>>,
+    /// The watch clicked last: Move Watch Up and Down take it.
+    selected_watch: Option<usize>,
+    /// The focus of the Debug window, set when it is built.
+    panel_focus: Option<FocusHandle>,
     pub memory: crate::memview::MemoryView,
     /// Counts what the Memory tab was asked to show, so the answer of an older lookup does not replace a newer one.
     memory_lookup: u64,
@@ -443,6 +454,8 @@ pub enum DbgMenu {
     Frame(usize),
     /// A row of Variables, by its path in the tree.
     Variable(Vec<usize>),
+    /// A watch, by its place in the list.
+    Watch(usize),
     Targets(Vec<StepInTarget>),
     Workers(DebugSessionId, Vec<(i64, String, bool)>),
     Receivers {
@@ -477,6 +490,11 @@ const CLEAR_FILTER: usize = 20;
 const OPEN_HEAP: usize = 21;
 const CAPTURE_HEAP: usize = 22;
 const TRACE_CHAIN: usize = 23;
+const TYPE_SOURCE: usize = 24;
+const ADD_WATCH: usize = 25;
+const WATCH_UP: usize = 26;
+const WATCH_DOWN: usize = 27;
+const REMOVE_WATCH: usize = 28;
 const TARGET: usize = 100;
 
 /// How many of the first scopes hold the frame's own variables, opened at a stop and shown at the line ends: the
@@ -530,6 +548,14 @@ pub fn menu_rows(menu: &DbgMenu, paused: bool, has_path: bool, caps: &DebugCapab
             ]);
             rows
         }
+        DbgMenu::Watch(_) => vec![
+            on(EVALUATE, "Evaluate Expression\u{2026}"),
+            Row::Sep,
+            Row::item(WATCH_UP, "Move Watch Up"),
+            Row::item(WATCH_DOWN, "Move Watch Down"),
+            Row::Sep,
+            Row::item(REMOVE_WATCH, "Remove Watch"),
+        ],
         DbgMenu::Workers(_, threads) => threads
             .iter()
             .enumerate()
@@ -579,7 +605,6 @@ impl Debugger {
             breakpoints,
             intel,
             sessions: Vec::new(),
-            exception_choices: BTreeMap::new(),
             exception_error: None,
             exception_task: None,
             ended: Vec::new(),
@@ -606,6 +631,8 @@ impl Debugger {
             dump: None,
             test_caps: None,
             selected_var: None,
+            selected_watch: None,
+            panel_focus: None,
             memory: crate::memview::MemoryView { follow: true, ..Default::default() },
             memory_lookup: 0,
             disassembly: Default::default(),
@@ -640,6 +667,9 @@ impl Debugger {
             self.saved = self.key.as_ref().map(|k| dbgdata::load(&self.store, &k.0)).unwrap_or_default();
         }
         let (root, trusted) = key.map_or((None, false), |(r, t)| (Some(r), t));
+        if trusted {
+            self.send_exception_choices(cx);
+        }
         self.breakpoints.update(cx, |b, cx| b.set_project(root, trusted, cx));
     }
 
@@ -671,7 +701,7 @@ impl Debugger {
     }
 
     pub fn exception_choices(&self) -> &BTreeMap<String, bool> {
-        &self.exception_choices
+        &self.saved.exceptions
     }
 
     pub fn exception_error(&self) -> Option<&str> {
@@ -680,8 +710,14 @@ impl Debugger {
 
     /// Records one filter choice and sends every choice to the host; sends follow each other in order.
     pub fn set_exception_choice(&mut self, filter: &str, on: bool, cx: &mut Context<Self>) {
-        self.exception_choices.insert(filter.to_owned(), on);
-        let choices = self.exception_choices.clone();
+        self.saved.exceptions.insert(filter.to_owned(), on);
+        self.persist();
+        self.send_exception_choices(cx);
+        cx.notify();
+    }
+
+    fn send_exception_choices(&mut self, cx: &mut Context<Self>) {
+        let choices = self.saved.exceptions.clone();
         let before = self.exception_task.take();
         self.exception_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
@@ -701,7 +737,6 @@ impl Debugger {
             })
             .ok();
         }));
-        cx.notify();
     }
 
     pub fn sessions(&self) -> Vec<(DebugSessionId, String)> {
@@ -793,6 +828,17 @@ impl Debugger {
             (None, Some(f)) => f.console.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// Empties the console of the selected session, or of the one that ended last.
+    pub fn clear_console(&mut self, cx: &mut Context<Self>) {
+        let active = self.active;
+        match (self.sessions.iter_mut().find(|s| Some(s.id) == active), &mut self.finished) {
+            (Some(s), _) => s.console.clear(),
+            (None, Some(f)) => f.console.clear(),
+            _ => return,
+        }
+        cx.notify();
     }
 
     pub fn console_text(&self) -> String {
@@ -1333,8 +1379,49 @@ impl Debugger {
     pub fn remove_watch(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.saved.watches.len() {
             self.saved.watches.remove(index);
+            self.selected_watch = None;
             self.persist();
             self.refresh_frame(cx);
+        }
+    }
+
+    /// Move Watch Up (-1) and Down (1): the watch changes places with its neighbour and stays selected. Values are not
+    /// evaluated again, a watch can have side effects.
+    pub fn move_watch(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(to) = index.checked_add_signed(delta).filter(|to| *to < self.saved.watches.len()) else { return };
+        if index >= self.saved.watches.len() {
+            return;
+        }
+        self.saved.watches.swap(index, to);
+        self.selected_watch = Some(to);
+        self.persist();
+        cx.notify();
+    }
+
+    /// [`Self::move_watch`] on the selected watch.
+    pub fn move_selected_watch(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_watch {
+            self.move_watch(index, delta, cx);
+        }
+    }
+
+    pub fn select_watch(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.selected_watch = Some(index);
+        self.selected_var = None;
+        cx.notify();
+    }
+
+    /// The expression whose value the row a menu was opened on shows.
+    fn menu_expression(&self, menu: &DbgMenu) -> Option<String> {
+        match menu {
+            DbgMenu::Watch(i) => self.saved.watches.get(*i).cloned(),
+            DbgMenu::Variable(path) if path.len() > 1 => {
+                let node = node_in(&self.current()?.scopes, path)?;
+                let local = path.len() == 2 && path[0] < local_scopes(&self.current()?.scopes);
+                let own = || (local && node.variable.is_none()).then(|| node.name.clone());
+                node.evaluate_name.clone().filter(|e| !e.is_empty()).or_else(own)
+            }
+            _ => None,
         }
     }
 
@@ -1780,6 +1867,7 @@ impl Debugger {
     /// A row of Variables was clicked: the Memory tab follows it while no address was typed.
     pub fn select_var(&mut self, path: Vec<usize>, cx: &mut Context<Self>) {
         self.selected_var = Some(path.clone());
+        self.selected_watch = None;
         if self.memory.follow && self.caps().read_memory {
             self.show_memory_of(path, cx);
         }
@@ -2023,6 +2111,7 @@ impl Debugger {
     /// Runs a row of the More, frame or targets menu. Evaluate needs a window and is run by the panel.
     pub fn menu_pick(&mut self, id: usize, cx: &mut Context<Self>) {
         let menu = self.menu.take();
+        let expression = menu.as_ref().and_then(|(_, m)| self.menu_expression(m));
         if let Some((_, receivers @ DbgMenu::Receivers { .. })) = menu {
             return self.receiver_pick(receivers, id, cx);
         }
@@ -2059,6 +2148,23 @@ impl Debugger {
             WATCH_WRITE | WATCH_READ => {
                 if let Some((_, DbgMenu::Variable(path))) = menu {
                     self.add_watchpoint(path, if id == WATCH_READ { "read" } else { "write" }, cx);
+                }
+            }
+            TYPE_SOURCE => {
+                if let Some((_, DbgMenu::Variable(path))) = menu
+                    && let Some(text) = self.type_source_of(&path)
+                {
+                    self.jump_to_type_source(text, cx);
+                }
+            }
+            ADD_WATCH => self.add_watch(expression.unwrap_or_default(), cx),
+            WATCH_UP | WATCH_DOWN | REMOVE_WATCH => {
+                if let Some((_, DbgMenu::Watch(i))) = menu {
+                    match id {
+                        WATCH_UP => self.move_watch(i, -1, cx),
+                        WATCH_DOWN => self.move_watch(i, 1, cx),
+                        _ => self.remove_watch(i, cx),
+                    }
                 }
             }
             JUMP_SOURCE => self.show_execution_point(cx),
@@ -3040,7 +3146,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         let debugger = debugger.clone();
         root = root.on_action(cx.listener(move |_, _: &EvaluateDialog, window, cx| {
             let debugger = debugger.clone();
-            window.defer(cx, move |window, cx| open_evaluate(debugger, window, cx));
+            window.defer(cx, move |window, cx| open_evaluate(debugger, None, window, cx));
         }));
     }
     on!(stopped, ShowExecutionPoint, |d, cx| d.show_execution_point(cx));
@@ -3116,10 +3222,20 @@ pub fn open_breakpoints(debugger: Entity<Debugger>, window: &mut Window, cx: &mu
     });
 }
 
-/// Alt-F8: an expression field with history and completion, and the result as a tree.
-pub fn open_evaluate(debugger: Entity<Debugger>, window: &mut Window, cx: &mut App) {
+/// Alt-F8: an expression field with history and completion, and the result as a tree. It opens with `seed`, else with
+/// the expression of the selected variable or watch when the Debug window has the focus.
+pub fn open_evaluate(debugger: Entity<Debugger>, seed: Option<String>, window: &mut Window, cx: &mut App) {
+    let seed = seed.or_else(|| {
+        let d = debugger.read(cx);
+        d.panel_focus.as_ref().filter(|f| f.contains_focused(window, cx))?;
+        let watch = d.selected_watch.map(DbgMenu::Watch);
+        d.menu_expression(&watch.or_else(|| d.selected_var.clone().map(DbgMenu::Variable))?)
+    });
     debugger.update(cx, |d, _| d.eval = None);
     let field = cx.new(|cx| ExprField::new("Expression", false, false, debugger.clone(), window, cx));
+    if let Some(seed) = seed {
+        field.update(cx, |f, cx| f.set_text(&seed, window, cx));
+    }
     let target = debugger.clone();
     cx.subscribe(&field, move |_, event: &ExprEvent, cx| {
         if let ExprEvent::Submit(text) = event {
@@ -3441,8 +3557,10 @@ impl DebugPanel {
                 }
             }),
         ];
+        let focus = cx.focus_handle();
+        debugger.update(cx, |d, _| d.panel_focus = Some(focus.clone()));
         Self {
-            focus: cx.focus_handle(),
+            focus,
             workspace,
             debugger,
             breakpoints,
@@ -3898,6 +4016,29 @@ impl Render for DebugPanel {
                 caps.set_value &= d.variable_edit(path).is_some();
             }
             let mut rows = menu_rows(&which, stopped, has_path, &caps);
+            if let DbgMenu::Variable(path) = &which {
+                if d.type_source_of(path).is_some() {
+                    rows.extend([Row::Sep, Row::item(TYPE_SOURCE, "Jump to Type Source")]);
+                }
+                if stopped && d.menu_expression(&which).is_some() {
+                    rows.extend([
+                        Row::Sep,
+                        Row::item(EVALUATE, "Evaluate Expression\u{2026}"),
+                        Row::item(ADD_WATCH, "Add to Watches"),
+                    ]);
+                }
+            }
+            if let DbgMenu::Watch(at) = &which {
+                let last = d.saved.watches.len().saturating_sub(1);
+                rows = rows
+                    .into_iter()
+                    .map(|r| match &r {
+                        Row::Item { id, .. } if *id == WATCH_UP => r.when(*at > 0),
+                        Row::Item { id, .. } if *id == WATCH_DOWN => r.when(*at < last),
+                        _ => r,
+                    })
+                    .collect();
+            }
             if matches!(which, DbgMenu::More | DbgMenu::Frame(_)) && caps.stream_trace {
                 rows.push(Row::item(TRACE_CHAIN, "Trace Current Stream Chain…").when(d.can_trace()));
             }
@@ -3920,8 +4061,9 @@ impl Render for DebugPanel {
                     let debugger = pick.clone();
                     Box::new(move |_, window, cx| {
                         if id == EVALUATE {
-                            debugger.update(cx, |d, _| d.menu = None);
-                            open_evaluate(debugger.clone(), window, cx);
+                            let menu = debugger.update(cx, |d, _| d.menu.take());
+                            let seed = menu.and_then(|(_, m)| debugger.read(cx).menu_expression(&m));
+                            open_evaluate(debugger.clone(), seed, window, cx);
                         } else {
                             debugger.update(cx, |d, cx| d.menu_pick(id, cx));
                         }
@@ -4291,6 +4433,7 @@ impl Render for DebugPanel {
             },
         );
         let editing = self.editing.clone();
+        let selected_watch = self.debugger.read(cx).selected_watch;
         let watch_rows = watches.into_iter().enumerate().map(|(i, (name, value))| {
             let (debugger, edit_debugger) = (self.debugger.clone(), self.debugger.clone());
             let field = editing.as_ref().filter(|(at, _)| *at == i).map(|(_, input)| input.clone());
@@ -4321,21 +4464,29 @@ impl Render for DebugPanel {
                     }))
                     .into_any_element(),
             };
+            let (menu_debugger, select_debugger) = (self.debugger.clone(), self.debugger.clone());
             div()
                 .id(("dbg-watch", i))
+                .debug_selector(move || format!("dbg-watch-{i}"))
+                .when(selected_watch == Some(i), |d| d.bg(theme.list_active))
+                .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                    let at = e.position;
+                    menu_debugger.update(cx, |d, cx| {
+                        d.select_watch(i, cx);
+                        d.open_menu(at, DbgMenu::Watch(i), cx)
+                    })
+                })
+                .on_click(move |_, _, cx| select_debugger.update(cx, |d, cx| d.select_watch(i, cx)))
                 .px_2()
                 .flex()
                 .flex_row()
                 .gap_2()
                 .child(label)
                 .child(div().flex_1().min_w_0().text_color(theme.muted_foreground).child(value))
-                .child(
-                    div()
-                        .id(("dbg-unwatch", i))
-                        .cursor_pointer()
-                        .child("\u{00d7}")
-                        .on_click(move |_, _, cx| debugger.update(cx, |d, cx| d.remove_watch(i, cx))),
-                )
+                .child(div().id(("dbg-unwatch", i)).cursor_pointer().child("\u{00d7}").on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    debugger.update(cx, |d, cx| d.remove_watch(i, cx))
+                }))
         });
         let vars_pane = self
             .pane("Variables and watches", cx)
@@ -4517,8 +4668,19 @@ impl Render for DebugPanel {
             DebugTab::Streams => self.stream_body(cx),
         };
         div()
+            .when(self.tab == DebugTab::Console, |d| {
+                d.on_action(cx.listener(|this, _: &crate::run::ClearConsole, _, cx| {
+                    this.debugger.update(cx, |d, cx| d.clear_console(cx))
+                }))
+            })
             .key_context("DebugPanel")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &MoveWatchUp, _, cx| {
+                this.debugger.update(cx, |d, cx| d.move_selected_watch(-1, cx))
+            }))
+            .on_action(cx.listener(|this, _: &MoveWatchDown, _, cx| {
+                this.debugger.update(cx, |d, cx| d.move_selected_watch(1, cx))
+            }))
             .size_full()
             .flex()
             .flex_col()

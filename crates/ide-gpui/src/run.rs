@@ -5,6 +5,7 @@
 //! into the same view, stderr in red. Starting needs a trusted project.
 
 mod automation;
+mod chooser;
 mod flutter;
 mod imports;
 pub(crate) mod xcode;
@@ -47,10 +48,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+actions!(run, [ClearConsole]);
+
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
+        r"(?:^|/)(?:\.openidea/run(?:\.local)?\.toml|Package\.swift|project\.pbxproj|[^/]+\.xcscheme|pubspec\.yaml|lib/main\.dart|package\.json|deno\.jsonc?|Cargo\.toml|gleam\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|(?:GNU)?[Mm]akefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json|meson\.build|intro-targets\.json)$",
     )
     .unwrap()
 });
@@ -144,6 +147,8 @@ struct RunTab {
     xcode_session: Option<ide_core::DebugSessionId>,
     xcresult: Option<xcresult::Bundle>,
     flutter: Option<std::sync::Arc<std::sync::Mutex<crate::flutter::Machine>>>,
+    /// The device a Flutter run went to.
+    device: Option<String>,
     view: Entity<TermView>,
     id: Rc<Cell<Option<RunId>>>,
     config: RunConfig,
@@ -163,6 +168,13 @@ struct RunTab {
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
     console: Console,
+}
+
+impl RunTab {
+    /// Whether a start of `config` on `device` would be this run again.
+    fn is_instance(&self, config: &RunConfig, device: Option<&str>) -> bool {
+        self.config.id == config.id && (config.kind != "flutter" || self.device.as_deref() == device)
+    }
 }
 
 /// Called when a before launch step or a launch is over: whether it succeeded.
@@ -507,6 +519,28 @@ impl Run {
         self.trace_at
     }
 
+    /// Launches the configurations of the tests picked in a run's tree, the way the picked menu row says.
+    fn launch_tests(&mut self, how: testtree::Launch, runs: Vec<RunConfig>, cx: &mut Context<Self>) {
+        use testtree::Launch;
+        if how == Launch::Run {
+            let nextest = crate::targets::nextest(&self.backend.host, &self.backend.window);
+            let runs = runs.into_iter().map(|c| crate::targets::with_rust_test_runner(c, nextest));
+            return self.start_in_turn(runs.collect(), 1, false, cx);
+        }
+        let Some(config) = runs.into_iter().next() else { return };
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |w, cx| match how {
+                    Launch::Run => {}
+                    Launch::Debug => w.debug_config(config, cx),
+                    Launch::Coverage => crate::coverage::run(w, config, cx),
+                    Launch::Profile => crate::profiler::run(w, config, ide_profiler::ProfileMode::Cpu, cx),
+                })
+                .ok();
+        });
+    }
+
     /// Starts the active tab's configuration again under the debugger.
     pub fn debug_active(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.tabs.get(self.active).map(|t| t.config.clone()) else { return };
@@ -726,6 +760,13 @@ impl Run {
         self.tabs.iter().any(|t| t.config.id == config_id && t.exit.is_none())
     }
 
+    /// Whether `config` runs where a start of it would go now: Flutter runs of one configuration are told apart by
+    /// their device, so it can run on several at once.
+    pub fn runs_here(&self, config: &RunConfig) -> bool {
+        let device = self.device_of(config);
+        self.tabs.iter().any(|t| t.exit.is_none() && t.is_instance(config, device.as_deref()))
+    }
+
     /// The process is asked to start and has no id yet.
     pub fn is_starting(&self, config_id: &str) -> bool {
         self.tabs.iter().any(|t| t.config.id == config_id && t.exit.is_none() && t.id.get().is_none())
@@ -932,6 +973,7 @@ impl Run {
             }
         }
         self.reload(cx);
+        self.offer_idea_import(cx);
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -1259,6 +1301,45 @@ impl Run {
             .ok();
         })
         .detach();
+    }
+
+    /// IDEA's Sort Configurations: orders by name the saved list the configuration `like` is in, or every type's.
+    pub fn sort_configs(&mut self, like: Option<&str>, cx: &mut Context<Self>) {
+        let like = like.and_then(|id| self.configs.iter().find(|c| c.id == id));
+        let Some(sorted) = chooser::sorted(&self.configs, like) else { return };
+        let user: Vec<RunConfig> = sorted.iter().filter(|c| !c.detected).cloned().collect();
+        let task = self
+            .backend
+            .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => this.reload(cx),
+                Err(e) => this.tell(format!("Cannot save the configuration: {}", e.message), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn folded_key(&self) -> Option<String> {
+        self.key.as_ref().map(|(root, _)| format!("run-chooser-folded:{}", root.display()))
+    }
+
+    /// The configuration types whose groups are folded in the chooser, kept per project.
+    pub fn folded_groups(&self) -> Vec<String> {
+        self.folded_key().and_then(|key| crate::session::ui_load(&self.backend.dirs.data, &key)).unwrap_or_default()
+    }
+
+    pub fn toggle_group(&mut self, kind: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.folded_key() else { return };
+        let mut folded = self.folded_groups();
+        match folded.iter().position(|k| k == kind) {
+            Some(at) => drop(folded.remove(at)),
+            None => folded.push(kind.to_owned()),
+        }
+        crate::session::ui_store(&self.backend.dirs.data, &key, &folded);
+        cx.notify();
     }
 
     /// Stores the template of `config.kind`; a new configuration of the type starts from it.
@@ -1750,10 +1831,10 @@ impl Run {
         }
         // The debugger replaced its own session of a Go target run: no question about the run it ended.
         let parallel = config.allow_parallel || matches!(job.watch, Some(OutputWatch::Delve(_)));
-        if job.started.is_some() && !parallel && self.is_running(&config.id) {
+        if job.started.is_some() && !parallel && self.runs_here(&config) {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
-        if !job.step && !parallel && self.is_running(&config.id) {
+        if !job.step && !parallel && self.runs_here(&config) {
             let confirm = self
                 .backend
                 .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
@@ -1798,12 +1879,13 @@ impl Run {
     /// Stops the running instances and starts again once they are gone (they may hold a port or a lock).
     /// `job` rides along so a debug run keeps its port watch across the stop.
     fn restart(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
+        let device = self.device_of(&config);
         for i in 0..self.tabs.len() {
-            if self.tabs[i].config.id == config.id {
+            if self.tabs[i].is_instance(&config, device.as_deref()) {
                 self.stop(i, cx);
             }
         }
-        if self.is_running(&config.id) {
+        if self.runs_here(&config) {
             self.restarting.push((config, job));
         } else {
             self.launch(config, job, cx);
@@ -1879,13 +1961,18 @@ impl Run {
             // The paths of the results are relative to the folder the run works in.
             let cwd = testtree::run_dir(config.cwd.as_deref(), root.as_deref());
             let (feed, wake) = testtree::Shared::in_dir(&config, cwd.as_deref());
-            let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, cx));
             let rerun_of = job.cargo_rerun.as_ref().map_or(&config, |r| &r.original).clone();
+            let (of, data) = (rerun_of.clone(), self.backend.dirs.data.clone());
+            let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, of, data, cx));
             let sub = cx.subscribe(&panel, move |this, panel, event: &TestEvt, cx| match event {
                 TestEvt::Selected => cx.notify(),
-                TestEvt::Jump(target) => {
+                TestEvt::Jump { target, focus } => {
                     let link = Link::File { start: 0, end: 0, target: target.clone() };
-                    open_link(link, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
+                    open_link_with(link, *focus, &this.workspace, this.window.get(), &this.backend, cwd.clone(), cx);
+                }
+                TestEvt::Launch(how, tests) => {
+                    let runs = testtree::rerun_failed_runs(&rerun_of, tests, &panel.read(cx).kotest());
+                    this.launch_tests(*how, runs, cx);
                 }
                 TestEvt::UpdateSnapshots => match panel.read(cx).snapshot_runs(&rerun_of) {
                     Ok(runs) => this.start_in_turn(runs, 1, true, cx),
@@ -1929,6 +2016,7 @@ impl Run {
             xcode_session: None,
             xcresult,
             flutter: (config.kind == "flutter").then(Default::default),
+            device: self.device_of(&config),
             view,
             id,
             config,
@@ -1950,7 +2038,7 @@ impl Run {
         let mut config = launch;
         let reuse = match &job.automatic {
             Some(state) => self.scheduled_tab(state),
-            None => self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some()),
+            None => self.tabs.iter().position(|t| t.exit.is_some() && t.is_instance(&config, tab.device.as_deref())),
         };
         let keep_active = job.quiet && !self.tabs.is_empty();
         let index = match reuse {
@@ -2337,7 +2425,7 @@ impl Run {
         if tab.config.kind == "cmake" {
             self.schedule_reload(cx);
         }
-        if let Some(at) = self.restarting.iter().position(|(c, _)| c.id == id).filter(|_| !self.is_running(&id)) {
+        if let Some(at) = self.restarting.iter().position(|(c, _)| c.id == id && !self.runs_here(c)) {
             let (config, job) = self.restarting.remove(at);
             self.launch(config, job, cx);
         }
@@ -2371,6 +2459,12 @@ impl Run {
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
+                None if cfg!(windows)
+                    && first
+                    && let Some(dir) = crate::profiler::recording_dir(&t.config) =>
+                {
+                    self.stop_recorded(id, dir, cx)
+                }
                 None => {
                     self.send_stop(id, cx);
                     if kills {
@@ -2382,6 +2476,16 @@ impl Run {
         }
         Self::tell_dropped(&self.workspace, dropped, cx);
         cx.notify();
+    }
+
+    /// Stop on Windows ends the process tree before a JVM writes its flight recording: it writes it into `dir` first.
+    fn stop_recorded(&mut self, id: RunId, dir: PathBuf, cx: &mut Context<Self>) {
+        let dumped = cx.background_spawn(async move { crate::profiler::dump_recordings(&dir) });
+        cx.spawn(async move |this, cx| {
+            dumped.await;
+            this.update(cx, |this, cx| this.send_stop(id, cx)).ok();
+        })
+        .detach();
     }
 
     fn stop_flutter(&mut self, id: RunId, request: String, cx: &mut Context<Self>) {
@@ -2572,11 +2676,19 @@ fn show(
     window: Option<AnyWindowHandle>,
     path: PathBuf,
     pos: Option<Pos>,
+    focus: bool,
     cx: &mut App,
 ) {
     cx.defer(move |cx| {
         let (Some(window), Some(entity)) = (window, workspace.upgrade()) else { return };
-        window.update(cx, |_, window, cx| entity.update(cx, |w, cx| w.open_file(path, pos, window, cx))).ok();
+        window
+            .update(cx, |_, window, cx| {
+                entity.update(cx, |w, cx| match focus {
+                    true => w.open_file(path, pos, window, cx),
+                    false => w.editors().clone().update(cx, |e, cx| e.peek_at(path, pos, window, cx)),
+                })
+            })
+            .ok();
     });
 }
 
@@ -2584,6 +2696,19 @@ fn show(
 /// path that is not under the run directory is looked up in the project index.
 pub(crate) fn open_link(
     link: Link,
+    workspace: &WeakEntity<Workspace>,
+    window: Option<AnyWindowHandle>,
+    backend: &Backend,
+    cwd: Option<PathBuf>,
+    cx: &mut App,
+) {
+    open_link_with(link, true, workspace, window, backend, cwd, cx)
+}
+
+/// [`open_link`]; without `focus` the keyboard focus stays where it is.
+fn open_link_with(
+    link: Link,
+    focus: bool,
     workspace: &WeakEntity<Workspace>,
     window: Option<AnyWindowHandle>,
     backend: &Backend,
@@ -2599,7 +2724,7 @@ pub(crate) fn open_link(
     let pos = target.line.map(|l| Pos::new(l.saturating_sub(1), target.col.unwrap_or(1).saturating_sub(1)));
     let direct = links::join_path(&base.unwrap_or_default(), &target.path);
     if !target.by_name && direct.exists() {
-        return show(workspace.clone(), window, direct, pos, cx);
+        return show(workspace.clone(), window, direct, pos, focus, cx);
     }
     let Some(name) = Path::new(&target.path).file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
     let found = backend.call(cx, move |host, w| async move { ops::nav::find_files_named(&host, &w, name).await });
@@ -2607,7 +2732,7 @@ pub(crate) fn open_link(
     cx.spawn(async move |cx| {
         let Ok(paths) = found.await else { return };
         if let Some(path) = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path) {
-            cx.update(|cx| show(workspace, window, path, pos, cx));
+            cx.update(|cx| show(workspace, window, path, pos, focus, cx));
         }
     })
     .detach();
@@ -2927,6 +3052,7 @@ impl Render for Run {
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &ClearConsole, _, cx| this.clear(this.active, cx)))
             .on_action(cx.listener(|this, _: &crate::term::Find, window, cx| {
                 this.find_open = true;
                 cx.notify();
@@ -3041,6 +3167,8 @@ pub struct RunBar {
     debugger: Entity<Debugger>,
     form: Option<Entity<ConfigForm>>,
     menu: Option<Menu>,
+    /// The folded groups of the chooser, read when it opens.
+    folded: Vec<String>,
     /// The enabled CMake profiles, read when their menu opens; the error when they cannot be read.
     profiles: Option<Result<Vec<String>, String>>,
     _subscriptions: Vec<Subscription>,
@@ -3055,7 +3183,16 @@ impl RunBar {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![cx.observe(&run, |_, _, cx| cx.notify())];
-        Self { run, workspace, debugger, form: None, menu: None, profiles: None, _subscriptions: subscriptions }
+        Self {
+            run,
+            workspace,
+            debugger,
+            form: None,
+            menu: None,
+            folded: Vec::new(),
+            profiles: None,
+            _subscriptions: subscriptions,
+        }
     }
 
     pub fn menu_open(&self) -> bool {
@@ -3068,8 +3205,78 @@ impl RunBar {
             self.load_profiles(cx);
         } else if self.menu == Some(Menu::Devices) {
             self.run.update(cx, |r, cx| r.load_devices(false, cx));
+        } else if self.menu == Some(Menu::Chooser) {
+            self.folded = self.run.read(cx).folded_groups();
         }
         cx.notify();
+    }
+
+    fn toggle_group(&mut self, kind: &str, cx: &mut Context<Self>) {
+        self.run.update(cx, |r, cx| r.toggle_group(kind, cx));
+        self.folded = self.run.read(cx).folded_groups();
+        cx.notify();
+    }
+
+    /// The configurations by type, each type under a header that folds it (IDEA's chooser).
+    fn chooser_rows(&self, selected: Option<&str>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = *theme::palette(cx);
+        let run = self.run.read(cx);
+        let groups = chooser::groups(run.configs());
+        let mut rows = Vec::new();
+        for group in groups {
+            let folded = self.folded.contains(&group.kind);
+            let (kind, key) = (group.kind.clone(), group.kind.clone());
+            let label = crate::locale::text(&group.label);
+            let tip = if folded { "Expand {name}" } else { "Collapse {name}" };
+            let toggle = cx.listener(move |this, _, _, cx| this.toggle_group(&kind, cx));
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("run-group-{key}")))
+                    .debug_selector(move || format!("run-group-{key}"))
+                    .tab_index(0)
+                    .h(px(24.))
+                    .flex_none()
+                    .px(px(6.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(metrics::control_radius())
+                    .cursor_pointer()
+                    .text_size(metrics::fs_small())
+                    .text_color(p.fg_muted)
+                    .hover(|d| d.bg(p.hover))
+                    .focus_visible(|d| d.bg(p.hover))
+                    .child(icons::icon(if folded { "chevron-right" } else { "chevron-down" }, px(14.), cx))
+                    .child(div().truncate().child(label.clone()))
+                    .child(group.configs.len().to_string())
+                    .tooltip(theme::tooltip(crate::locale::message(tip, "name", &label)))
+                    .on_click(toggle)
+                    .into_any_element(),
+            );
+            for config in group.configs.iter().filter(|_| !folded) {
+                let (id, row) = (config.id.clone(), config.id.clone());
+                rows.push(
+                    crate::titlebar::popup_row(
+                        SharedString::from(format!("run-config-{row}")),
+                        Some(config_icon(&config.kind, config.is_test)),
+                        config.name.clone(),
+                        None,
+                        cx,
+                    )
+                    .debug_selector(move || format!("run-config-{row}"))
+                    .flex_none()
+                    .when(Some(id.as_str()) == selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.menu = None;
+                        this.run.update(cx, |run, cx| run.select(&id, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+            }
+        }
+        rows
     }
 
     /// Lists the enabled profiles afresh (saved ones, then presets), as the web chooser does when it opens.
@@ -3224,6 +3431,7 @@ struct ConfigDialog {
     run: Entity<Run>,
     form: Entity<ConfigForm>,
     chosen: Option<String>,
+    _run: Subscription,
 }
 
 impl ConfigDialog {
@@ -3237,7 +3445,8 @@ impl ConfigDialog {
     ) -> Self {
         let chosen = base.as_ref().map(|c| c.id.clone());
         let form = Self::form_for(&workspace, &run, base, window, cx);
-        Self { bar, workspace, run, form, chosen }
+        let _run = cx.observe(&run, |_, _, cx| cx.notify());
+        Self { bar, workspace, run, form, chosen, _run }
     }
 
     fn form_for(
@@ -3329,6 +3538,15 @@ impl Render for ConfigDialog {
                     .child(
                         tool("cfg-copy", "copy", "Copy Configuration", has)
                             .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
+                    )
+                    .child(
+                        tool("cfg-sort", "sort", "Sort Configurations", configs.iter().any(|c| !c.detected)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let chosen = this.chosen.clone();
+                                this.run.update(cx, |r, cx| r.sort_configs(chosen.as_deref(), cx));
+                                cx.notify();
+                            }),
+                        ),
                     ),
             )
             .children(configs.into_iter().enumerate().map(|(i, c)| {
@@ -3418,9 +3636,8 @@ impl Render for RunBar {
         let p = *theme::palette(cx);
         let run = self.run.read(cx);
         let selected = run.selected_config().cloned();
-        let running = selected.as_ref().is_some_and(|c| run.is_running(&c.id));
+        let running = selected.as_ref().is_some_and(|c| run.runs_here(c));
         let has_any = !run.configs().is_empty();
-        let configs: Vec<(String, String)> = run.configs().iter().map(|c| (c.id.clone(), c.name.clone())).collect();
         let name = selected.as_ref().map(|c| c.name.clone());
         let profile = run.cmake_profile().map(str::to_owned);
         let flutter = (run.flutter_config().is_some() && matches!(run.key, Some((_, true))))
@@ -3602,19 +3819,8 @@ impl Render for RunBar {
                     None => frame,
                 },
                 Menu::Chooser => frame
-                    .children(configs.iter().enumerate().map(|(i, (id, label))| {
-                        let id = id.clone();
-                        crate::titlebar::popup_row(("run-config", i), Some("run"), label.clone(), None, cx)
-                            .when(Some(&id) == selected.as_ref().map(|c| &c.id), |d| {
-                                d.font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.run.update(cx, |run, cx| run.select(&id, cx));
-                                cx.notify();
-                            }))
-                    }))
-                    .when(configs.is_empty(), |d| {
+                    .children(self.chooser_rows(selected.as_ref().map(|c| c.id.as_str()), cx))
+                    .when(!has_any, |d| {
                         d.child(div().px(px(8.)).py(px(4.)).text_color(p.fg_muted).child("No configurations"))
                     })
                     .child(
@@ -3833,10 +4039,24 @@ impl SelectItem for Adapter {
     }
 }
 
-fn adapter_items(current: &str) -> Vec<Adapter> {
+/// Whether the form lists `adapter` by itself; the others come from the language definitions.
+pub(crate) fn has_template(adapter: &str) -> bool {
+    ADAPTERS.iter().any(|(id, _)| *id == adapter)
+}
+
+/// The adapters of the form: the ones with a template, then those the language definitions (a plugin's too) name.
+fn adapter_items(current: &str, languages: &[ide_language::LanguageConfig]) -> Vec<Adapter> {
     let mut items = vec![Adapter(String::new(), "None".into())];
     items.extend(ADAPTERS.iter().map(|(id, label)| Adapter((*id).into(), (*label).into())));
-    if !current.is_empty() && !ADAPTERS.iter().any(|(id, _)| *id == current) {
+    for language in languages {
+        let Some(id) = language.debugger.as_ref().map(|d| d.adapter.trim()).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if !items.iter().any(|a| a.0 == id) {
+            items.push(Adapter(id.into(), format!("{id} ({})", language.name).into()));
+        }
+    }
+    if !items.iter().any(|a| a.0 == current) {
         items.push(Adapter(current.into(), format!("{current} (no launch template)").into()));
     }
     items
@@ -3962,7 +4182,7 @@ impl ConfigForm {
             cx,
         );
         let current_adapter = b.and_then(|c| c.debug_adapter.clone()).unwrap_or_default();
-        let items = adapter_items(&current_adapter);
+        let items = adapter_items(&current_adapter, &backend.host.languages.all());
         let at = items.iter().position(|a| a.0 == current_adapter).map(IndexPath::new);
         let adapter = cx.new(|cx| SelectState::new(items, at, window, cx));
         let stop_command = text(
@@ -4102,10 +4322,11 @@ impl ConfigForm {
 
     pub fn set_kind(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.kind = kind.to_owned();
+        let languages = self.backend.host.languages.all();
         // CodeLLDB evaluates Rust; it is installed on the first Debug when missing.
         if kind == "cargo" && self.adapter.read(cx).selected_value().is_none_or(|a| a.is_empty()) {
             self.adapter.update(cx, |s, cx| {
-                s.set_items(adapter_items("codelldb"), window, cx);
+                s.set_items(adapter_items("codelldb", &languages), window, cx);
                 s.set_selected_value(&"codelldb".to_owned(), window, cx)
             });
         }
@@ -4120,7 +4341,7 @@ impl ConfigForm {
                 // Ruby configurations debug with rdbg, as the detected ones do.
                 if matches!(kind, "ruby" | "rake" | "rspec") {
                     self.adapter.update(cx, |s, cx| {
-                        s.set_items(adapter_items("rdbg"), window, cx);
+                        s.set_items(adapter_items("rdbg", &languages), window, cx);
                         s.set_selected_value(&"rdbg".to_owned(), window, cx)
                     });
                 }
@@ -4178,8 +4399,9 @@ impl ConfigForm {
         self.focus_tool_window = x.focus_tool_window;
         self.is_test = t.is_test;
         let adapter = t.debug_adapter.clone().unwrap_or_default();
+        let languages = self.backend.host.languages.all();
         self.adapter.update(cx, |s, cx| {
-            s.set_items(adapter_items(&adapter), window, cx);
+            s.set_items(adapter_items(&adapter, &languages), window, cx);
             s.set_selected_value(&adapter, window, cx)
         });
         let ty = runtypes::type_for(&self.kind);
@@ -4952,6 +5174,16 @@ mod tests {
         add_detected(&mut configs, detected, &["android::app".to_owned()]);
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["saved", "android::wear"]);
+    }
+
+    #[test]
+    fn the_form_offers_the_adapters_of_the_language_definitions_once() {
+        let languages = ide_language::LanguageRegistry::load(None).unwrap().all();
+        let ids: Vec<String> = adapter_items("", &languages).into_iter().map(|a| a.0).collect();
+        assert_eq!(ids.iter().filter(|id| *id == "bash-debug").count(), 1);
+        assert_eq!(ids.iter().filter(|id| *id == "codelldb").count(), 1);
+        assert!(adapter_items("bash-debug", &languages).iter().all(|a| !a.1.contains("no launch template")));
+        assert!(adapter_items("acme", &languages).last().unwrap().1.contains("no launch template"));
     }
 
     #[test]

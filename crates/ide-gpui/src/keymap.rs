@@ -5,8 +5,8 @@
 
 use crate::actions::*;
 use crate::debug::{
-    AttachToProcess, EvaluateDialog, RerunDebug, Resume, RunToCursor, ShowExecutionPoint, StartDebug, StepInto,
-    StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
+    AttachToProcess, EvaluateDialog, MoveWatchDown, MoveWatchUp, RerunDebug, Resume, RunToCursor, ShowExecutionPoint,
+    StartDebug, StepInto, StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
 };
 use crate::find::{FindInFile, ReplaceInFile};
 use crate::lsp::{
@@ -332,6 +332,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-f8", ViewBreakpoints, ws),
         KeyBinding::new("alt-f10", ShowExecutionPoint, ws),
         KeyBinding::new("alt-f8", EvaluateDialog, ws),
+        KeyBinding::new("alt-shift-up", MoveWatchUp, Some("DebugPanel && !Input")),
+        KeyBinding::new("alt-shift-down", MoveWatchDown, Some("DebugPanel && !Input")),
         KeyBinding::new("alt-shift-f5", AttachToProcess, ws),
         // vcs.update, vcs.push, vcs.commit
         KeyBinding::new("cmd-t", GitPull, ws),
@@ -644,7 +646,21 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::cargo::ShowPublishOrder>("Run", "cargo.showPublishOrder", "Show Publish Order"),
         a::<InstallCMake>("Run", "run.cmakeInstall", "CMake Install…"),
         a::<ImportIdeaRuns>("Run", "run.importJetBrains", "Import JetBrains Run Configurations…"),
+        a::<crate::testtree::ToggleNavigateWithSingleClick>(
+            "Run",
+            "run.toggleNavigateWithSingleClick",
+            "Navigate with Single Click",
+        ),
         a::<AutoRerunTests>("Run", "run.autoRerunTests", "Rerun Automatically…"),
+        a::<crate::run::ClearConsole>("Run", "console.clearAll", "Clear All in Console"),
+        a::<crate::python::ConfigurePythonInterpreter>(
+            "Tools",
+            "python.interpreterPopup",
+            "Configure Python Interpreter",
+        ),
+        a::<crate::python::PythonInterpreterSettings>("Tools", "python.interpreterSettings", "Interpreter Settings"),
+        a::<crate::pyconsole::ClearPythonConsole>("Tools", "python.console.clear", "Clear Console"),
+        a::<crate::pyconsole::ShowVariables>("Tools", "python.console.showVariables", "Show Variables"),
         a::<FlutterChooseDevice>("Flutter", "run.flutterChooseDevice", "Choose Flutter Device"),
         a::<FlutterRestartDaemon>("Flutter", "run.flutterRestartDaemon", "Restart Flutter Daemon"),
         a::<AndroidAttach>("Run", "debug.androidAttach", "Attach Debugger to Android Process"),
@@ -701,6 +717,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ViewBreakpoints>("Debugger", "debug.viewBreakpoints", "View Breakpoints\u{2026}"),
         a::<ShowExecutionPoint>("Debugger", "debug.showExecutionPoint", "Show Execution Point"),
         a::<EvaluateDialog>("Debugger", "debug.evaluate", "Evaluate Expression\u{2026}"),
+        a::<MoveWatchUp>("Debugger", "debug.moveWatchUp", "Move Watch Up"),
+        a::<MoveWatchDown>("Debugger", "debug.moveWatchDown", "Move Watch Down"),
         a::<GitCommit>("Version Control", "vcs.commit", "Commit\u{2026}"),
         a::<GitCommitAndPush>("Version Control", "vcs.commitAndPush", "Commit and Push\u{2026}"),
         a::<GitGenerateCommitMessage>(

@@ -51,8 +51,14 @@ fn resolve(filename: &str, sources: &[(PathBuf, bool)], base: &Path) -> PathBuf 
 
 /// Relative sources (and filenames without sources) resolve against `base`.
 pub(crate) fn parse(xml: &str, base: &Path) -> Result<Accumulator, quick_xml::Error> {
-    let mut reader = Reader::from_str(xml);
     let mut acc = Accumulator::default();
+    parse_into(xml, base, &mut acc)?;
+    Ok(acc)
+}
+
+/// Like [`parse`], merging into the data of other reports.
+pub(crate) fn parse_into(xml: &str, base: &Path, acc: &mut Accumulator) -> Result<(), quick_xml::Error> {
+    let mut reader = Reader::from_str(xml);
     let mut sources: Vec<(PathBuf, bool)> = Vec::new();
     let mut source: Option<String> = None;
     let mut file: Option<PathBuf> = None;
@@ -115,7 +121,7 @@ pub(crate) fn parse(xml: &str, base: &Path) -> Result<Accumulator, quick_xml::Er
             _ => {}
         }
     }
-    Ok(acc)
+    Ok(())
 }
 
 #[cfg(test)]
