@@ -805,6 +805,16 @@ impl Run {
         self.tabs.iter().any(|t| t.config.id == config_id && t.exit.is_none() && t.stopping)
     }
 
+    /// Selects the tab `step` places after the shown one, wrapping; `false` with fewer than two tabs.
+    pub fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        self.active = (self.active as isize + step).rem_euclid(self.tabs.len() as isize) as usize;
+        cx.notify();
+        true
+    }
+
     /// The running tab of `config_id`, made the active one.
     pub fn show_running(&mut self, config_id: &str, cx: &mut Context<Self>) -> bool {
         let Some(i) = self.tabs.iter().rposition(|t| t.config.id == config_id && t.exit.is_none()) else {

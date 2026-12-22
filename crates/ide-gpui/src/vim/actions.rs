@@ -173,7 +173,8 @@ const IDEA: &[(&str, &str)] = &[
 
 /// The action `id` names, in any of the three ways.
 pub fn resolve(id: &str, cx: &App) -> Option<Box<dyn Action>> {
-    let id = IDEA.binary_search_by_key(&id, |(idea, _)| idea).map_or(id, |i| IDEA[i].1);
+    let own = IDEA.binary_search_by_key(&id, |(idea, _)| idea).ok().map(|i| IDEA[i].1);
+    let id = own.or_else(|| ide_host::ops::settings_import::action_id(id)).unwrap_or(id);
     let listed = keymap_actions().into_iter().find(|a| a.id == id).map(|a| a.action);
     listed.or_else(|| cx.build_action(id, None).ok())
 }

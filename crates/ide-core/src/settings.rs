@@ -67,6 +67,8 @@ pub struct Settings {
     pub deployment: DeploymentSettings,
     /// Build, Execution, Deployment › Run Targets.
     pub run_targets: Vec<RunTarget>,
+    /// Appearance & Behavior › Quick Lists: user-defined popup menus of actions.
+    pub quick_lists: Vec<QuickList>,
     pub cmake: CMakeSettings,
     /// Build, Execution, Deployment › Toolchains; the first is the default.
     pub toolchains: Vec<Toolchain>,
@@ -733,6 +735,8 @@ pub struct SettingsSyncSettings {
     /// Clone URL (a secret GitHub Gist's works too, though anyone with its link can read it);
     /// empty = sync off.
     pub repository: String,
+    /// Folder of the Git repository the settings files live in; empty = its root.
+    pub repository_folder: String,
     /// Git and WebDAV keep separate destinations. The password lives in the OS credential store.
     pub use_webdav: bool,
     pub webdav_url: String,
@@ -758,6 +762,7 @@ impl Default for SettingsSyncSettings {
     fn default() -> Self {
         Self {
             repository: String::new(),
+            repository_folder: String::new(),
             use_webdav: false,
             webdav_url: String::new(),
             webdav_login: String::new(),
@@ -772,6 +777,17 @@ impl Default for SettingsSyncSettings {
             plugins: true,
         }
     }
+}
+
+/// A user-defined Quick List (Appearance & Behavior › Quick Lists).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuickList {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Action ids in display order, or `"-"` for a separator.
+    pub actions: Vec<String>,
 }
 
 /// Absent profiles retain automatic discovery for existing projects.
@@ -1004,6 +1020,7 @@ impl Default for Settings {
             remote_development: RemoteDevelopmentSettings::default(),
             deployment: DeploymentSettings::default(),
             run_targets: Vec::new(),
+            quick_lists: Vec::new(),
             cmake: CMakeSettings::default(),
             toolchains: Vec::new(),
             agents: AgentSettings::default(),
@@ -3436,5 +3453,26 @@ mod go_module_tests {
                 .unwrap();
         assert!(!configured.modules.auto_vendor);
         assert_eq!(configured.modules.env["GOPRIVATE"], "example.com/private");
+    }
+
+    #[test]
+    fn quick_lists_default_empty_and_round_trip() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.quick_lists.is_empty());
+        let parsed: Settings = serde_json::from_str(
+            r#"{"quickLists":[{"id":"ql-1","name":"My Tools","description":"Common actions","actions":["editor.formatDocument","-","vcs.commit"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.quick_lists,
+            vec![QuickList {
+                id: "ql-1".into(),
+                name: "My Tools".into(),
+                description: "Common actions".into(),
+                actions: vec!["editor.formatDocument".into(), "-".into(), "vcs.commit".into()],
+            }]
+        );
+        let round: Settings = serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+        assert_eq!(round.quick_lists, parsed.quick_lists);
     }
 }

@@ -17,6 +17,7 @@ pub mod php;
 pub mod postfix;
 mod profiles;
 mod python;
+pub mod quick_lists;
 mod ruby;
 mod rust;
 pub mod servers;
@@ -57,7 +58,8 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     });
     let mut builtins = Vec::new();
     builtins.extend(appearance::pages(cx));
-    builtins.push(super::keymap::page());
+    builtins.push(quick_lists::page());
+    builtins.push(super::keymap::page(cx));
     builtins.extend(editor::pages(cx));
     builtins.extend(code_style::pages());
     builtins.extend(files::pages());

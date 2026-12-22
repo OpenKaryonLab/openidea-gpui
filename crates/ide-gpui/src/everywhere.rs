@@ -724,6 +724,16 @@ impl Everywhere {
                         }
                     }
                 }
+                for list in crate::quicklists::lists(cx) {
+                    let title = format!("{} · {}", crate::locale::text("Quick List"), list.name);
+                    if let Some((score, at)) = match_text(&title, &query) {
+                        let marks = marks_of(&title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
+                        let action = crate::quicklists::ShowQuickList { id: list.id };
+                        let mut entry = action_entry(&title, action.name(), marks);
+                        entry.args = serde_json::to_value(action).ok();
+                        hits.push((score, entry));
+                    }
+                }
                 let facts = crate::plugins::ui::facts(&backend, cx);
                 let offered = |c: &crate::plugins::PluginCommand| crate::plugins::ui::offered(c, &facts);
                 hits.extend(crate::plugins::commands(cx).into_iter().filter(offered).filter_map(|c| {
@@ -1014,6 +1024,11 @@ impl Entry {
         let name = self.action?;
         if name == crate::recorder::NamedMacro::name_for_type() {
             return Some(Box::new(serde_json::from_value::<crate::recorder::NamedMacro>(self.args.clone()?).ok()?));
+        }
+        if name == crate::quicklists::ShowQuickList::name_for_type() {
+            return Some(Box::new(
+                serde_json::from_value::<crate::quicklists::ShowQuickList>(self.args.clone()?).ok()?,
+            ));
         }
         cx.build_action(name, None).ok()
     }

@@ -449,7 +449,7 @@ impl Render for Overlay {
                                 .on_click(cx.listener(move |this, _, _, cx| this.dismiss_balloon(id, cx))),
                         ),
                 )
-                .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().gap_1().children(actions)))
+                .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().flex_wrap().gap_1().children(actions)))
         };
         let stack = {
             let cards: Vec<_> = self.balloons().into_iter().map(|e| card(e, cx)).collect();
@@ -497,7 +497,9 @@ impl Render for Overlay {
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_entry(id, cx))),
                             ),
                     )
-                    .when(!e.actions.is_empty(), |d| d.child(div().flex().flex_row().gap_1().children(actions)))
+                    .when(!e.actions.is_empty(), |d| {
+                        d.child(div().flex().flex_row().flex_wrap().gap_1().children(actions))
+                    })
             });
             div()
                 .id("notification-log")

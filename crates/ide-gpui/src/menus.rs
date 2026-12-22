@@ -32,6 +32,7 @@ actions!(
         DetachTerminal,
         DockTerminal,
         ImportJetBrainsSettings,
+        RenameProject,
         SaveContext,
         RestoreContext,
         DeleteContext,
@@ -137,6 +138,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             }
         };
     }
+    on!(ws.active_editor(cx).is_some(), crate::filetypes::OverrideFileType, |this, window, cx| this
+        .override_file_type(window, cx));
     if ws.active_editor(cx).is_some() {
         macro_rules! forward {
             ($($action:ty),*) => {
@@ -344,7 +347,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(editing, crate::recorder::PlayLastMacro, |this, window, cx| this.play_macro(None, window, cx));
     on!(true, crate::recorder::NameLastMacro, |this, window, cx| this.name_macro(window, cx));
     root = root
-        .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)));
+        .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)))
+        .on_action(cx.listener(|this, a: &crate::quicklists::ShowQuickList, window, cx| {
+            this.show_quick_list(&a.id, window, cx)
+        }));
     on!(true, CompareFiles, |this, window, cx| this.choose_comparison(window, cx));
     on!(editing, CompareWithClipboard, |this, window, cx| this.compare_clipboard(window, cx));
     on!(editing, crate::bookmarks::ToggleBookmark, |this, _, cx| {
@@ -800,6 +806,26 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(ws.active_editor(cx).is_some(), crate::inspect::ConfigureCurrentFile, |this, window, cx| {
         crate::inspect::configure_current_file(this, window, cx)
     });
+    {
+        use crate::workspace::Side;
+        let open = ws.project().is_some();
+        let several = Workspace::open_windows(cx).len() > 1;
+        on!(several, crate::wintabs::NextProjectWindow, |this, window, cx| this.switch_project_window(1, window, cx));
+        on!(several, crate::wintabs::PreviousProjectWindow, |this, window, cx| {
+            this.switch_project_window(-1, window, cx)
+        });
+        on!(open, crate::wintabs::ToggleLeftToolWindows, |this, window, cx| this.toggle_side(Side::Left, window, cx));
+        on!(open, crate::wintabs::ToggleRightToolWindows, |this, window, cx| {
+            this.toggle_side(Side::Right, window, cx)
+        });
+        on!(open, crate::wintabs::ToggleBottomToolWindows, |this, window, cx| {
+            this.toggle_side(Side::Bottom, window, cx)
+        });
+        on!(open, crate::wintabs::HideAllToolWindows, |this, window, cx| this.toggle_all_tools(window, cx));
+        on!(open, crate::wintabs::MaximizeToolWindow, |this, window, cx| this.maximize_focused_tool(window, cx));
+        on!(open, crate::wintabs::MaximizeActiveView, |this, window, cx| this.maximize_active_view(window, cx));
+        on!(open, crate::menus::RenameProject, |this, window, cx| this.rename_project(window, cx));
+    }
     on!(true, crate::vim::ToggleVim, |this, _, cx| this.toggle_vim(cx));
     on!(true, crate::vim::ReloadRc, |this, _, cx| this.reload_vimrc(cx));
     on!(true, crate::tbdialog::CustomizeMainToolbar, |this, window, cx| this.customize_main_toolbar(window, cx));
@@ -1066,9 +1092,11 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Settings\u{2026}", crate::settings::OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("Import JetBrains Settings…", ImportJetBrainsSettings),
+                MenuItem::action("Rename Project\u{2026}", RenameProject),
                 MenuItem::action("Trusted Locations\u{2026}", crate::trust::ManageTrustedLocations),
                 MenuItem::action("Edit File Templates\u{2026}", crate::newproject::EditFileTemplates),
                 MenuItem::separator(),
+                MenuItem::action("Override File Type\u{2026}", crate::filetypes::OverrideFileType),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Save All", SaveAll),
                 MenuItem::Submenu(Menu {
@@ -1336,12 +1364,9 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Reload .ideavimrc", crate::vim::ReloadRc),
             ],
         ),
+        menu("Window", crate::wintabs::menu_items()),
         menu("Help", vec![MenuItem::action("What's New", crate::whatsnew::WhatsNew)]),
     ];
-    let window = crate::wintabs::menu_items();
-    if !window.is_empty() {
-        menus.push(menu("Window", window));
-    }
     crate::locale::menus(&mut menus);
     menus
 }

@@ -5,6 +5,9 @@
 
 mod contexts;
 mod detached;
+mod windowing;
+
+pub use windowing::{Side, is_linked_worktree};
 
 use crate::backend::{Backend, BackendEvent};
 use crate::breakpoints::Breakpoints;
@@ -370,10 +373,19 @@ pub struct ProjectState {
     pub trusted: bool,
     /// "Stay restricted" was chosen: the banner stays away, the project stays untrusted.
     pub banner_dismissed: bool,
+    /// The root is a linked Git worktree: the window title names its branch.
+    pub linked_worktree: bool,
 }
 
 pub struct Workspace {
     focus: FocusHandle,
+    /// The focus of each tool window as a whole, to tell which one the keyboard is in.
+    tool_focus: HashMap<ToolId, FocusHandle>,
+    hidden: windowing::Hidden,
+    /// The window title as last set.
+    title: String,
+    /// The quick list on screen.
+    pub(crate) quick_list: Option<crate::quicklists::Popup>,
     pub(crate) backend: Backend,
     intel: Entity<Intel>,
     tool_prompts: Entity<crate::toolprompt::ToolPrompts>,
@@ -1224,6 +1236,10 @@ impl Workspace {
         let assistant = Backend::appearance(cx).map(|a| a.presentation_assistant).unwrap_or_default();
         let mut this = Self {
             focus: cx.focus_handle(),
+            tool_focus: ToolId::ALL.into_iter().map(|t| (t, cx.focus_handle())).collect(),
+            hidden: Default::default(),
+            title: String::new(),
+            quick_list: None,
             backend,
             intel,
             tool_prompts,
@@ -1338,6 +1354,8 @@ impl Workspace {
             this.plugin_action(action.as_ref(), keystroke.clone(), cx);
             this.present(action.as_ref(), Some(keystroke), cx);
         }));
+        let git = this.git(cx);
+        this._subscriptions.push(cx.observe_in(&git, window, |this, _, window, cx| this.update_title(window, cx)));
         window.focus(&this.focus, cx);
         let weak = cx.entity().downgrade();
         window
@@ -3836,7 +3854,7 @@ impl Workspace {
             ToolId::UnitTests => self.unit_tests().read(cx).focus_handle().clone(),
             ToolId::LspConsole => self.lsp_console().read(cx).focus_handle().clone(),
             ToolId::Endpoints => self.endpoints().read(cx).focus_handle(cx),
-            _ => self.focus.clone(),
+            _ => self.tool_focus[&tool].clone(),
         };
         window.focus(&focus, cx);
     }
@@ -3980,6 +3998,7 @@ impl Workspace {
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
                 self.apply_settings(window, cx);
+                self.update_project_name(window, cx);
             }
             BackendEvent::Ide(IdeEvent::Askpass { id, prompt, kind, remember }) => {
                 let prompt =
@@ -4323,6 +4342,9 @@ impl Workspace {
         };
         let options = crate::titlebar::window_options(bounds);
         gpui_kit::open_window(options, cx, |window, cx| {
+            window.on_next_frame(|_, _| {
+                crate::startup::painted();
+            });
             cx.new(|cx| {
                 let Some(shared) = start.clone().filter(|_| share) else { return Workspace::new(start, window, cx) };
                 let this = Workspace::new(None, window, cx);
@@ -4654,14 +4676,17 @@ impl Workspace {
                         if let Err(e) = this.backend.recent.touch(&root, None) {
                             tracing::warn!("recent projects: {e}");
                         }
-                        window.set_window_title(&format!("{} \u{2014} OpenIDEA GPUI", info.name));
+                        crate::wintabs::update_dock(&this.backend.recent, cx);
                         crate::filecolor::invalidate(&this.backend.window, cx);
                         this.project = Some(ProjectState {
                             root: root.clone(),
                             name: info.name,
                             trusted: info.trusted,
                             banner_dismissed: false,
+                            linked_worktree: is_linked_worktree(&root),
                         });
+                        this.hidden = Default::default();
+                        this.update_title(window, cx);
                         this.pull_requests().update(cx, |p, cx| p.reset(cx));
                         this.plots().update(cx, |p, cx| p.project_changed(cx));
                         this.tree.update(cx, |t, cx| t.set_root(Some(root.clone()), window, cx));
@@ -4753,9 +4778,9 @@ impl Workspace {
                     let text = crate::npminstall::message(&pending, &root);
                     let ignore: Action =
                         std::rc::Rc::new(move |_: &mut Window, _: &mut App| crate::npminstall::ignore(&pending));
-                    this.overlay.update(cx, |o, cx| {
-                        o.offer(Level::Warning, text, vec![("Install", install), ("Ignore", ignore)], cx)
-                    });
+                    let topic = crate::mutes::Topic { key: "npm-install".into(), name: "Install npm packages".into() };
+                    let actions = vec![("Install", install), ("Ignore", ignore)];
+                    crate::mutes::offer(&this.overlay, &this.backend, topic, Level::Warning, text, actions, cx);
                 }
             })
             .ok();
@@ -5453,6 +5478,7 @@ impl Workspace {
         let p = *theme::palette(cx);
         div()
             .debug_selector(move || format!("island-{}", tool.label()))
+            .track_focus(&self.tool_focus[&tool])
             .group("island")
             .size_full()
             .flex()
@@ -5671,8 +5697,8 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &MaximizeEditor, _, cx| this.editors.update(cx, |a, cx| a.toggle_maximized(cx))),
             )
-            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.editors.update(cx, |a, cx| a.next(1, cx))))
-            .on_action(cx.listener(|this, _: &PrevTab, _, cx| this.editors.update(cx, |a, cx| a.next(-1, cx))))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.select_tab(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.select_tab(-1, window, cx)))
             .on_action(cx.listener(|this, _: &lsp::NavBack, window, cx| {
                 this.editors.update(cx, |a, cx| a.navigate(false, window, cx))
             }))
@@ -6266,6 +6292,7 @@ impl Render for Workspace {
                         ),
                 )
                 .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
+                .children(self.quick_list_popup(window, cx))
                 .child(self.quick.clone())
                 .child(self.everywhere.clone())
                 .child(self.find_popup.clone())
@@ -6325,6 +6352,7 @@ impl Render for Workspace {
             .children(recent_menu)
             .children(options_menu)
             .children(stripe_menu)
+            .children(self.quick_list_popup(window, cx))
             .child(self.quick.clone())
             .child(self.everywhere.clone())
             .child(self.find_popup.clone())

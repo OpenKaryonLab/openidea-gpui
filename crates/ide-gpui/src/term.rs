@@ -1841,6 +1841,19 @@ impl TermPanel {
         }
     }
 
+    /// Selects and focuses the tab of the active split `step` places after the shown one, wrapping; `false` with
+    /// fewer than two tabs there.
+    pub fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let tabs = self.group_tabs(self.active_group());
+        let Some(at) = tabs.iter().position(|i| *i == self.active).filter(|_| tabs.len() > 1) else { return false };
+        self.select(tabs[(at as isize + step).rem_euclid(tabs.len() as isize) as usize]);
+        if let Some(view) = self.active_view() {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn active_group(&self) -> u32 {
         self.tabs.get(self.active).map(|t| t.group).unwrap_or_else(|| self.groups()[0])
     }
