@@ -17,6 +17,7 @@ use ide_host::ops::{self, db::StatementOutcome};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+mod menu;
 mod network;
 mod relations;
 
@@ -872,6 +873,14 @@ pub enum Node {
     Source(String),
     Schema(String, String),
     Table(String, String, String),
+    Column(String, String, String, String),
+}
+
+impl Node {
+    fn source(&self) -> &str {
+        let (Self::Source(id) | Self::Schema(id, _) | Self::Table(id, ..) | Self::Column(id, ..)) = self;
+        id
+    }
 }
 
 pub enum DatabaseEvent {
@@ -900,6 +909,8 @@ pub struct DatabasePanel {
     expanded: HashSet<Node>,
     schemas: HashMap<String, Vec<String>>,
     tables: HashMap<(String, String), Vec<TableInfo>>,
+    columns: HashMap<(String, String, String), ide_db::TableDetails>,
+    menu: Option<menu::Menu>,
     pub connected: HashSet<String>,
     pub selected: Option<Node>,
     pub error: Option<String>,
@@ -919,6 +930,8 @@ impl DatabasePanel {
             expanded: HashSet::new(),
             schemas: HashMap::new(),
             tables: HashMap::new(),
+            columns: HashMap::new(),
+            menu: None,
             connected: HashSet::new(),
             selected: None,
             error: None,
@@ -1039,7 +1052,8 @@ impl DatabasePanel {
         self.connected.remove(&id);
         self.schemas.remove(&id);
         self.tables.retain(|(s, _), _| *s != id);
-        self.expanded.retain(|n| !matches!(n, Node::Source(s) | Node::Schema(s, _) | Node::Table(s, _, _) if *s == id));
+        self.columns.retain(|(s, ..), _| *s != id);
+        self.expanded.retain(|n| *n.source() != id);
         let task = self
             .backend
             .call_trusted(cx, move |host, w| async move { ops::db::db_disconnect(&host, &w, id, Some(true)).await });
@@ -1048,9 +1062,7 @@ impl DatabasePanel {
     }
 
     pub fn selected_source(&self) -> Option<String> {
-        match self.selected.as_ref()? {
-            Node::Source(id) | Node::Schema(id, _) | Node::Table(id, _, _) => Some(id.clone()),
-        }
+        self.selected.as_ref().map(|n| n.source().to_owned())
     }
 
     /// Expands or folds `node`, connecting and reading the schema on the first expansion.
@@ -1061,6 +1073,12 @@ impl DatabasePanel {
                 Node::Source(id) if !self.schemas.contains_key(id) => self.load_schemas(id.clone(), cx).detach(),
                 Node::Schema(id, schema) if !self.tables.contains_key(&(id.clone(), schema.clone())) => {
                     self.load_tables(id.clone(), schema.clone(), cx)
+                }
+                Node::Table(id, schema, table) => {
+                    let table = (id.clone(), schema.clone(), table.clone());
+                    if !self.columns.contains_key(&table) {
+                        self.load_columns(table, cx);
+                    }
                 }
                 _ => {}
             }
@@ -1156,6 +1174,7 @@ impl DatabasePanel {
                 }
             }
             Node::Schema(..) => self.toggle(node.clone(), cx),
+            Node::Column(..) => {}
         }
     }
 
@@ -1205,15 +1224,28 @@ impl DatabasePanel {
                     continue;
                 }
                 for t in self.tables.get(&(s.id.clone(), schema.clone())).into_iter().flatten() {
+                    let node = Node::Table(s.id.clone(), schema.clone(), t.name.clone());
+                    let open = self.expanded.contains(&node);
                     rows.push(Row {
                         depth: 2,
                         label: t.name.clone(),
                         detail: t.comment.clone(),
                         icon: if t.kind == ide_db::DbTableKind::Table { "db-table" } else { "db-view" },
-                        expanded: None,
+                        expanded: Some(open),
                         selector: format!("db-node-{}/{schema}/{}", s.name, t.name),
-                        node: Node::Table(s.id.clone(), schema.clone(), t.name.clone()),
+                        node,
                     });
+                    let table = (s.id.clone(), schema.clone(), t.name.clone());
+                    let columns = if open { self.column_rows(&table) } else { Vec::new() };
+                    rows.extend(columns.into_iter().map(|(name, kind, key)| Row {
+                        depth: 3,
+                        label: name.clone(),
+                        detail: Some(kind),
+                        icon: if key { "db-column-key" } else { "db-column" },
+                        expanded: None,
+                        selector: format!("db-node-{}/{schema}/{}/{name}", s.name, t.name),
+                        node: Node::Column(s.id.clone(), schema.clone(), t.name.clone(), name),
+                    }));
                 }
             }
         }
@@ -1289,6 +1321,7 @@ impl Render for DatabasePanel {
             .child(tool("db-refresh", "refresh", "Refresh", cx).on_click(cx.listener(|this, _, _, cx| {
                 this.schemas.clear();
                 this.tables.clear();
+                this.columns.clear();
                 this.expanded.clear();
                 this.load(cx);
             })))
@@ -1302,12 +1335,13 @@ impl Render for DatabasePanel {
                         .on_click(cx.listener(|this, _, _, cx| this.disconnect_selected(cx))),
                 )
             });
+        let menu = self.node_menu(cx);
         let rows = self.rows();
         let empty = rows.is_empty();
         let list = rows.into_iter().enumerate().map(|(i, row)| {
             let selected = self.selected.as_ref() == Some(&row.node);
             let node = row.node.clone();
-            let toggle = row.node.clone();
+            let (toggle, about) = (row.node.clone(), row.node.clone());
             let selector = row.selector.clone();
             div()
                 .id(("db-row", i))
@@ -1337,6 +1371,14 @@ impl Render for DatabasePanel {
                 .when_some(row.detail, |d, detail| {
                     d.child(div().text_color(p.fg_muted).whitespace_nowrap().overflow_hidden().child(detail))
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                        this.selected = Some(about.clone());
+                        window.focus(&this.focus, cx);
+                        this.open_menu(about.clone(), e.position, cx);
+                    }),
+                )
                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                     this.selected = Some(node.clone());
                     window.focus(&this.focus, cx);
@@ -1364,6 +1406,7 @@ impl Render for DatabasePanel {
             .text_size(metrics::fs_ui())
             .text_color(p.fg)
             .child(toolbar)
+            .children(menu)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "db-error".into()).px_3().py_1().text_color(p.danger).child(e))
             })
