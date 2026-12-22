@@ -345,12 +345,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bundler_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt as _;
         ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("bundle");
-        std::fs::write(&bundle, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
-        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bundle, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n");
         let gemfile = dir.path().join("Gemfile");
         let out = super::command(&bundle, &Default::default(), dir.path(), &gemfile, &["check"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "prepared=yes");

@@ -288,12 +288,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ktlint_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt as _;
         ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("ktlint");
-        std::fs::write(&bin, "#!/bin/sh\ncat > /dev/null\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(
+            &bin,
+            "#!/bin/sh\ncat > /dev/null\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n",
+        );
         let out = run(&bin, &dir.path().join("A.kt"), "fun a() = 1\n", &[]).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "prepared=yes");
     }
@@ -316,11 +317,9 @@ mod tests {
 
     #[cfg(unix)]
     fn shim(script: &str) -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("ktlint");
-        std::fs::write(&bin, format!("#!/bin/sh\ncat >/dev/null\n{script}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin, format!("#!/bin/sh\ncat >/dev/null\n{script}\n"));
         (dir, bin)
     }
 

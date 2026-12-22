@@ -2096,13 +2096,11 @@ fn migrated_plugins_get_low_risk_capabilities_and_ask_on_first_use() {
 #[cfg(unix)]
 #[test]
 fn replaced_binaries_are_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("toylsp"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("toylsp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("toylsp"), "#!/bin/sh\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
 
@@ -2140,13 +2138,11 @@ fn replaced_binaries_are_refused() {
 fn plugin_languages_join_the_registry_and_start_only_granted_servers() {
     use ide_core::LanguageId;
     use ide_language::LanguageRegistry;
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("toylsp"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("toylsp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("toylsp"), "#!/bin/sh\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
 
@@ -2243,13 +2239,11 @@ fn plugin_syntax_for_languages_without_a_grammar() {
 #[cfg(unix)]
 #[test]
 fn run_detectors_offer_granted_commands_in_marked_projects() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::fs::write(bin.join("forge"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(bin.join("forge"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&bin.join("forge"), "#!/bin/sh\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
 
@@ -3087,20 +3081,17 @@ fn official_ai_completion_explains_a_refused_network_permission() {
 #[cfg(unix)]
 #[test]
 fn official_checkstyle_checks_on_save() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let bin = f.plugins_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     // Reports a tab on line 2; files containing SLOW take 5 s.
-    std::fs::write(
-        bin.join("checkstyle"),
+    ide_core::script::write_executable_script(
+        &bin.join("checkstyle"),
         "#!/bin/sh\nfor a; do file=\"$a\"; done\ngrep -q SLOW \"$file\" && sleep 5\n\
          echo '<?xml version=\"1.0\"?><checkstyle><file name=\"'\"$file\"'\">'\n\
          echo '<error line=\"2\" column=\"1\" severity=\"warning\" message=\"Line contains a tab character.\" source=\"com.puppycrawl.tools.checkstyle.checks.whitespace.FileTabCharacterCheck\"/>'\n\
          echo '</file></checkstyle>'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(bin.join("checkstyle"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
     let info = f.install(&official("checkstyle"));
@@ -3652,12 +3643,13 @@ fn plugins_open_their_own_settings_and_explain_their_permissions() {
 #[cfg(unix)]
 #[test]
 fn pinned_programs_fill_views_and_open_terminals() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let bin = f.plugins_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("jobs"), "#!/bin/sh\n[ \"$1\" = list ] && printf 'build\\ndeploy\\n'\n").unwrap();
-    std::fs::set_permissions(bin.join("jobs"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &bin.join("jobs"),
+        "#!/bin/sh\n[ \"$1\" = list ] && printf 'build\\ndeploy\\n'\n",
+    );
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
     let info = f.install(&sample("jobs"));
@@ -6051,13 +6043,11 @@ fn web_ptys_require_a_current_exact_program_grant_and_project() {
 #[test]
 fn web_ptys_keep_the_approved_file_and_require_api_1_3() {
     use ide_host::plugins::web::WebPtyCommand;
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let bin = f.plugins_dir.parent().unwrap().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let executable = bin.join("git");
-    std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&executable, "#!/bin/sh\nexit 0\n");
     let path = bin.clone();
     f.host.set_program_path(Arc::new(move || Some(path.clone().into_os_string())));
     f.install(&sample("web-pty"));
@@ -7271,7 +7261,6 @@ fn api14_oauth_wait_excludes_the_call_budget_and_closes_after_redirect() {
 #[cfg(unix)]
 #[test]
 fn api14_executable_choices_are_pinned_per_project_and_reset_revalidates() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits::default());
     let package = f._tmp.path().join("api14-process");
     copy_dir(&sample("api14"), &package);
@@ -7282,8 +7271,7 @@ fn api14_executable_choices_are_pinned_per_project_and_reset_revalidates() {
     f.install(&package);
     let executable = |name: &str| {
         let path = f._tmp.path().join(format!("{name}-bin"));
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '{name}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&path, format!("#!/bin/sh\nprintf '{name}'\n"));
         path.canonicalize().unwrap()
     };
     let global = executable("global");
@@ -7325,13 +7313,11 @@ fn api14_executable_choices_are_pinned_per_project_and_reset_revalidates() {
 
 #[cfg(unix)]
 fn execution_fixture() -> Arc<Fixture> {
-    use std::os::unix::fs::PermissionsExt;
     let f = Arc::new(fixture(Limits { idle_timeout: Some(Duration::from_millis(50)), ..Limits::default() }));
     f.install(&sample("execution"));
     std::fs::write(f.project.join("execution.marker"), "").unwrap();
     let executable = f._tmp.path().join("execution-bin");
-    std::fs::write(&executable, "#!/bin/sh\nprintf '%s\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&executable, "#!/bin/sh\nprintf '%s\n' \"$@\"\n");
     f.host.choose_program("execution", "process:execution-tool", Some(&f.project), Some(&executable)).unwrap();
     f
 }
@@ -7836,7 +7822,6 @@ fn project_write_cannot_replace_the_git_file_of_a_linked_worktree() {
 #[cfg(unix)]
 #[test]
 fn process_timeout_returns_guest_error_without_disabling_plugin() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits {
         timeout: Duration::from_millis(120),
         max_failures: 3,
@@ -7852,8 +7837,7 @@ fn process_timeout_returns_guest_error_without_disabling_plugin() {
     f.install(&package);
 
     let slow = f._tmp.path().join("slow-tool");
-    std::fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
-    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&slow, "#!/bin/sh\nsleep 5\n");
     let slow = slow.canonicalize().unwrap();
     f.host.choose_program("api14", "process:api14-tool", Some(&f.project), Some(&slow)).unwrap();
 
@@ -7871,7 +7855,6 @@ fn process_timeout_returns_guest_error_without_disabling_plugin() {
 #[cfg(unix)]
 #[test]
 fn process_stdout_accepts_large_payloads_and_reports_overflow_explicitly() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture(Limits { timeout: Duration::from_secs(10), ..Limits::default() });
     let package = f._tmp.path().join("api14-large-proc");
     copy_dir(&sample("api14"), &package);
@@ -7883,16 +7866,20 @@ fn process_stdout_accepts_large_payloads_and_reports_overflow_explicitly() {
 
     let medium_bytes = 5 * 1024 * 1024;
     let medium = f._tmp.path().join("medium-tool");
-    std::fs::write(&medium, "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'x'\n").unwrap();
-    std::fs::set_permissions(&medium, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &medium,
+        "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\\0' 'x'\n",
+    );
     let medium = medium.canonicalize().unwrap();
     f.host.choose_program("api14", "process:api14-tool", Some(&f.project), Some(&medium)).unwrap();
     let out = f.run("api14", "process-run", None).unwrap().unwrap();
     assert_eq!(out.len(), medium_bytes);
 
     let huge = f._tmp.path().join("huge-tool");
-    std::fs::write(&huge, "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\0' 'x'\n").unwrap();
-    std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(
+        &huge,
+        "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\0' 'x'\n",
+    );
     let huge = huge.canonicalize().unwrap();
     f.host.choose_program("api14", "process:api14-tool", Some(&f.project), Some(&huge)).unwrap();
     let err = f.run("api14", "process-run", None).unwrap_err();

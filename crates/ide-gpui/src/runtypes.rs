@@ -2871,7 +2871,6 @@ mod tests {
 mod android_script {
     use super::*;
     use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, SystemTime};
 
@@ -2903,8 +2902,7 @@ esac
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let adb = dir.path().join("adb");
-            std::fs::write(&adb, FAKE_ADB).unwrap();
-            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&adb, FAKE_ADB);
             std::fs::create_dir_all(dir.path().join("apks")).unwrap();
             std::fs::write(dir.path().join("process"), "com.example.app").unwrap();
             Self(dir)
