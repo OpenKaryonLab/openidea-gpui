@@ -628,16 +628,18 @@ impl NotebookView {
         self.request = Some(request);
         let python = self.python.clone();
         let (tx, mut rx) = unbounded();
+        // Kept apart from the bursts: the run can end before its last burst is read.
+        let cut = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let taken = cut.clone();
+        let take_cut = move || std::mem::take(&mut *taken.lock().unwrap());
+        let take_last_cut = take_cut.clone();
         let flushed = self.enqueue(After::Flush, cx);
         // Outputs stream in: the notebook is read again after each burst of them.
         self._events = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = rx.next().await {
-                let mut truncated: Vec<String> = Vec::from_iter(event);
-                while let Ok(event) = rx.try_recv() {
-                    truncated.extend(event);
-                }
+            while let Some(()) = rx.next().await {
+                while rx.try_recv().is_ok() {}
                 let Ok(task) = this.update(cx, |this, cx| {
-                    this.truncated.extend(truncated);
+                    this.truncated.extend(take_cut());
                     let id = this.id()?;
                     Some(
                         this.backend.call(cx, move |host, w| async move { ops::notebook::notebook_get(&host, &w, id) }),
@@ -667,7 +669,10 @@ impl NotebookView {
                     let Ok(task) = this.update(cx, |this, cx| {
                         this.backend.call_trusted(cx, move |host, w| async move {
                             let channel = ops::Channel::new(move |event: ops::notebook::NotebookOutputEvent| {
-                                tx.unbounded_send((event.kind == "output_truncated").then_some(event.cell)).ok();
+                                if event.kind == "output_truncated" {
+                                    cut.lock().unwrap().push(event.cell);
+                                }
+                                tx.unbounded_send(()).ok();
                             });
                             ops::notebook::notebook_execute(&host, &w, id, cells, python, request, channel).await
                         })
@@ -682,6 +687,7 @@ impl NotebookView {
                 this.request = None;
                 this.queued.clear();
                 this._events = None;
+                this.truncated.extend(take_last_cut());
                 match result {
                     Ok(snapshot) => {
                         let id = snapshot.id.clone();
