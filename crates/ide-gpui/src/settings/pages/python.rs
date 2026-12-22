@@ -68,15 +68,15 @@ pub(super) fn pages() -> Vec<PageSpec> {
             ])),
         PageSpec::new("languages.python.profiler", groups::LANGUAGES, "Python › Profiler")
             .order(63)
-            .keywords(&["cprofile", "py-spy", "profile"])
+            .keywords(&["cprofile", "py-spy", "yappi", "profile"])
             .project_scope()
             .section(Section::plain(vec![
                 Opt::select(
                     "languages.python.profiler",
                     "Profiler",
-                    &[("auto", "Auto"), ("cprofile", "cProfile"), ("py-spy", "py-spy")],
+                    &[("auto", "Auto"), ("cprofile", "cProfile"), ("py-spy", "py-spy"), ("yappi", "yappi")],
                 )
-                .hint("Auto: py-spy where it is installed and samples without root, else cProfile."),
+                .hint("Auto: py-spy where it is installed and samples without root, else cProfile. yappi tells threads and asyncio tasks apart."),
             ])),
         PageSpec::new("languages.python.docstrings", groups::LANGUAGES, "Python › Docstrings")
             .order(64)

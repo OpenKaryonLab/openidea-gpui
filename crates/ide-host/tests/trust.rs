@@ -39,6 +39,12 @@ async fn a_commands_trust_class_decides_where_it_runs() {
     // Toolchain detection runs from Settings opened on the Welcome screen, but not in Restricted Mode.
     assert!(ide_host::ops::sdk::sdk_detect(&host, "welcome", ide_sdk::SdkKind::Zig).await.is_ok());
     assert!(ide_host::ops::sdk::sdk_detect(&host, "main", ide_sdk::SdkKind::Zig).await.is_err());
+    assert!(ide_host::ops::sdk::sdk_dotnet_status(&host, "main").await.is_err());
+    assert!(ide_host::ops::sdk::sdk_dotnet_pin(&host, "main", "10.0.100".into()).await.is_err());
+    assert!(ide_host::ops::sdk::sdk_dotnet_user_secrets(&host, "main", "id".into()).await.is_err());
+    let project = std::path::PathBuf::from("/p/App.csproj");
+    assert!(ide_host::ops::sdk::sdk_dotnet_user_secrets_id(&host, "main", project.clone(), true).await.is_err());
+    assert!(ide_host::ops::sdk::sdk_dotnet_ef_problem(&host, "main", project).await.is_err());
     // These requests validate the vendor before any network access, independently of project trust.
     let error = ide_host::ops::tools::jdk_download_releases(&host, "unknown-vendor".into(), ide_core::RequestId(901))
         .await

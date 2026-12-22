@@ -111,7 +111,7 @@ The toolbar has **Stop Request**, **Reload History** and **Clear History**. The 
 
 ### Response handlers
 
-A line starting with `> {%` after a request runs the JavaScript up to `%}` on its response; `> handler.js` runs a file next to the request file, inside the project. Handlers need a trusted project and Node.js.
+A line starting with `> {%` after a request runs the JavaScript up to `%}` on its response; `> handler.js` runs a file next to the request file, inside the project. Handlers need a trusted project.
 
 ```http
 GET https://example.com/login
@@ -125,6 +125,33 @@ client.test("logged in", () => client.assert(response.status === 200));
 - `response` has `status`, `body` (parsed when it is JSON) and `headers.valueOf(name)` / `headers.valuesOf(name)`.
 - `client.global` values fill `{{name}}` variables of later requests. They last for the session and are never written to disk; **Clear globals** in the response view drops them.
 - `client.log`, `client.test` and `client.assert` lines appear above the response. A handler gets 500 ms. Exchanges that ran a handler or used its values are not added to the history.
+
+### Pre-request scripts
+
+A `< {% … %}` block (or `< sign.js`) above the request line runs before the request is sent:
+
+```http
+< {%
+const ts = Math.floor(Date.now() / 1000);
+request.variables.set("ts", ts);
+request.variables.set("sig", crypto.hmac.sha256()
+    .withTextSecret(request.environment.get("api_secret"))
+    .updateWithText("timestamp=" + ts)
+    .digest().toHex());
+%}
+
+GET https://example.test/items?timestamp={{ts}}&signature={{sig}}
+```
+
+`request.variables` holds for this request only, `request.environment.get` reads the selected environment, and `client.global` is shared with the response handlers. A script that throws or runs longer than 500 ms stops the request.
+
+### Import and run
+
+`import ./auth.http` at the top of a file makes the named requests of another file available; `run #login` sends one of them, `run ./auth.http` every request of a file. `run #login (@host=localhost:8080)` sets variables for that run. The gutter button and the Run shortcut work on a `run` line. Imported files are read from disk and stay inside the project; a missing file, an ambiguous name or a cycle is reported before anything is sent.
+
+### Copy as cURL
+
+**Convert to cURL and Copy** in the context menu copies the request at the caret with its variables filled in.
 
 ## Connection behaviour
 
@@ -143,8 +170,12 @@ OpenIDEA indexes Spring Web endpoints (`@RestController` / `@Controller` classes
 
 - A gutter icon on each mapping and controller. **Generate Request in HTTP Client** and **Generate Requests for Controller** (also in the editor context menu and as intentions) add requests to a scratch file `generated-requests.http` and open it.
 - Generated requests use `http://localhost:<server.port>` plus the context path from `application.properties` or `application.yml` (port 8080 by default). Path variables become `{{var}}`, and a JSON skeleton of the `@RequestBody` type is filled in.
+- **View › Endpoints** lists the routes of the project by module, with filters and the generated request of the selected one.
+- The gutter icon also offers **Find Clients** and **Copy Full URL**. Turn it off in **Settings › Editor**, under **Gutter Icons**.
 - Search Everywhere has an **Endpoints** tab.
 - In a `.http` file, URL completion after the method suggests known endpoints.
+
+JAX-RS, ASP.NET Core, Express, Fastify, NestJS, Koa, Hono, Laravel and Symfony routes are listed too.
 
 ### Flask and FastAPI
 
@@ -171,8 +202,7 @@ Navigation reads local source and module configuration, including unsaved editor
 
 ## Not supported
 
-- Pre-request scripts.
 - Saving responses with `>>` / `>>!`, and `<>` references to previous responses (skipped).
 - WebSocket, gRPC and GraphQL requests in `.http` files. GraphQL has its own support in `.graphql` files.
 - Per-request SSL options, client certificates, turning off redirects, and cookie jars.
-- Importing from or exporting to cURL.
+- `sleep()`, `setTimeout()`, top-level `await`, and network or file access in scripts.

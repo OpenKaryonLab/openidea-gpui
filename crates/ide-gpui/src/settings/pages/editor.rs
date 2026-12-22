@@ -4,6 +4,7 @@
 use crate::settings::rows::{Codec, Column, rows_with};
 use crate::settings::{Opt, PageSpec, Section, groups};
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{App, IntoElement as _, ParentElement as _, Styled as _, div};
 use serde_json::{Map, Value as Json};
 
@@ -66,9 +67,34 @@ fn write_overrides(rows: Vec<Vec<String>>, _: &[Column], current: &Json) -> Json
     Json::Object(out)
 }
 
-fn schemes() -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
+/// A checkbox for one group of `editor.gutterIconsDisabled`, the list of the groups turned off.
+fn gutter_icon(group: &'static str, label: &'static str) -> Opt {
+    const KEY: &str = "editor.gutterIconsDisabled";
+    let off = |value: Json| -> Vec<Json> { value.as_array().cloned().unwrap_or_default() };
+    Opt::custom("Show gutter icons", &[label, "HTTP", "API"], move |draft, page, _, cx| {
+        let shown = !off(draft.read(cx).get(KEY, page)).iter().any(|g| g == group);
+        let draft = draft.clone();
+        Checkbox::new(group)
+            .label(crate::locale::text(label))
+            .checked(shown)
+            .on_click(move |on: &bool, _, cx| {
+                draft.update(cx, |d, cx| {
+                    let mut groups = off(d.get(KEY, page));
+                    groups.retain(|g| g != group);
+                    if !on {
+                        groups.push(group.into());
+                    }
+                    d.set(KEY, Json::Array(groups), page, cx);
+                })
+            })
+            .into_any_element()
+    })
+}
+
+fn schemes(cx: &App) -> Vec<(gpui_kit::SharedString, gpui_kit::SharedString)> {
     let mut out = vec![(crate::theme::THEME_SCHEME.into(), "Same as the IDE theme".into())];
     out.extend(crate::theme::BUILTIN_THEMES.iter().map(|(id, label, _)| ((*id).into(), (*label).into())));
+    out.extend(crate::theme::plugin_schemes(cx).into_iter().map(|(id, name)| (id.into(), name.into())));
     out
 }
 
@@ -88,7 +114,21 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("editor.general.softWrapIndent", "Indent wrapped lines like the first line"),
                 ],
             ))
-            .section(Section::new("Appearance", vec![Opt::toggle("editor.showWhitespace", "Show whitespaces")]))
+            .section(Section::new(
+                "Appearance",
+                vec![
+                    Opt::toggle("editor.showWhitespace", "Show whitespaces"),
+                    Opt::toggle("editor.appearance.rainbowIndentGuides", "Rainbow indent guides"),
+                    Opt::toggle("editor.appearance.rainbowIndentGuidesFill", "Fill indent levels")
+                        .hint("Tints the whitespace of each level while the rainbow guides are on."),
+                    Opt::toggle("editor.appearance.colorPreviewBackground", "Show CSS color preview as background"),
+                    Opt::toggle("editor.folding.showBottomArrows", "Show a folding arrow at the last line of a block"),
+                ],
+            ))
+            .section(Section::new(
+                "Gutter Icons",
+                vec![gutter_icon(crate::decor::SPRING_REQUESTS, "Spring request mappings")],
+            ))
             .section(Section::new(
                 "Smart Keys",
                 vec![
@@ -141,7 +181,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             .order(15)
             .keywords(&["colors", "syntax highlighting", "foreground", "bold", "italic", "rainbow brackets"])
             .section(Section::plain(vec![
-                Opt::select_owned("editor.colorScheme", "Scheme", schemes())
+                Opt::select_owned("editor.colorScheme", "Scheme", schemes(cx))
                     .hint("The editor's syntax colours and background; the IDE theme keeps its own."),
             ]))
             .section(Section::new(
@@ -162,6 +202,19 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .join(", ");
                         div().text_color(cx.theme().muted_foreground).child(names).into_any_element()
                     }),
+                    Opt::custom(
+                        "Attribute ids of one language",
+                        &["JSON", "C#", "Rust", "Java", "Kotlin", "JavaScript", "type parameter", "macro"],
+                        |_, _, _, cx| {
+                            let names = crate::theme::LANGUAGE_ATTRIBUTES
+                                .iter()
+                                .map(|(id, name, ..)| format!("{id} ({})", crate::locale::text(name)))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            div().text_color(cx.theme().muted_foreground).child(names).into_any_element()
+                        },
+                    )
+                    .hint("Any other attribute applies to one language with its id in front, e.g. python.keyword."),
                 ],
             ))
             .section(Section::new(
@@ -172,6 +225,8 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("editor.rainbowBracketKinds.square", "Square brackets [ ]"),
                     Opt::toggle("editor.rainbowBracketKinds.curly", "Curly braces { }"),
                     Opt::int("editor.rainbowBracketColors", "Number of colors", 2, 5),
+                    Opt::toggle("editor.dimInactiveCode", "Dim inactive preprocessor code")
+                        .hint("Grey out the #if/#ifdef branches clangd reports as inactive (C and C++)."),
                 ],
             )),
         PageSpec::new("editor.inlayHints", groups::EDITOR, "Inlay Hints")
@@ -184,7 +239,16 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 Opt::toggle("editor.inlay.parameters", "Parameter names"),
                 Opt::toggle("editor.inlay.other", "Other hints"),
                 Opt::toggle("editor.inlay.closingLabels", "Closing labels"),
-            ])),
+            ]))
+            .section(Section::new(
+                "Code Vision",
+                vec![
+                    Opt::toggle("editor.inlay.codeVision", "Show code vision above declarations"),
+                    Opt::toggle("editor.inlay.codeVisionUsages", "Usages"),
+                    Opt::toggle("editor.inlay.codeVisionInheritors", "Inheritors"),
+                    Opt::toggle("editor.inlay.codeVisionAuthor", "Code author"),
+                ],
+            )),
         PageSpec::new("editor.spelling", groups::EDITOR, "Spelling")
             .order(60)
             .keywords(&["natural languages", "typo", "dictionary", "proofreading"])

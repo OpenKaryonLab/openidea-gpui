@@ -373,3 +373,75 @@ fn a_list_header_selects_without_folding_and_delete_asks_with_the_list_name(cx: 
     rig.cx.run_until_parked();
     assert_eq!(title(&rig).as_deref(), Some("Delete Bookmark List"));
 }
+
+#[gpui_kit::test]
+fn bookmark_open_tabs_puts_the_files_of_the_tabs_into_a_new_list(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\n"), ("b.txt", b"two\n"), ("c.txt", b"three\n")]);
+    open_a(&mut rig);
+    let b = rig.project().join("b.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(b.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("both tabs", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 2));
+    let bookmarks = rig.ws.read_with(&rig.cx, |w, _| w.bookmarks());
+    // One of the files is bookmarked in the default list already: it moves.
+    let marked = ide_gpui::bookmarks::PathBookmark { path: b, dir: false };
+    rig.cx.update(|_, cx| bookmarks.update(cx, |s, cx| s.toggle_paths(&[marked], cx)));
+    rig.cx.run_until_parked();
+    rig.cx.dispatch_action(ide_gpui::bookmarks::BookmarkOpenTabs);
+    rig.cx.run_until_parked();
+    rig.cx.simulate_input("Review");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    bookmarks.read_with(&rig.cx, |s, _| {
+        let list = s.lists().iter().find(|l| l.name == "Review").expect("the new list").id.clone();
+        let names: Vec<_> = s.paths().iter().map(|p| p.path.file_name().unwrap().to_owned()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!((0..2).all(|i| s.list_of(ide_gpui::bookmarks::Mark::Path(i)) == list));
+    });
+}
+
+#[gpui_kit::test]
+fn autoscroll_to_source_shows_the_selected_bookmark_and_leaves_the_keyboard_in_the_list(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\nthree\n"), ("b.txt", b"x\ny\n")]);
+    let view = open_a(&mut rig);
+    let bookmarks = rig.ws.read_with(&rig.cx, |w, _| w.bookmarks());
+    let (a, b) = (rig.project().join("a.txt"), rig.project().join("b.txt"));
+    rig.cx.update(|_, cx| {
+        bookmarks.update(cx, |s, cx| {
+            s.toggle(&a, 1, "two", None, cx);
+            s.toggle(&a, 2, "three", None, cx);
+            s.toggle(&b, 1, "y", None, cx);
+        });
+        rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Bookmarks, cx));
+    });
+    let click = |rig: &mut Rig, name: &'static str| {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+        rig.cx.simulate_click(at, Modifiers::none());
+        rig.cx.run_until_parked();
+    };
+    let line = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.cursor(cx).line);
+    click(&mut rig, "bookmark-row-0");
+    assert_eq!(line(&rig), 0, "off by default");
+    click(&mut rig, "bookmarks-options");
+    click(&mut rig, "bookmark-options-menu-0");
+    click(&mut rig, "bookmark-row-1");
+    assert_eq!(line(&rig), 2);
+    rig.cx.simulate_keystrokes("up");
+    rig.cx.run_until_parked();
+    assert_eq!(line(&rig), 1, "the arrow keys stay in the list and show the next bookmark");
+    rig.cx.simulate_keystrokes("down down");
+    let ws = rig.ws.clone();
+    rig.until("the other file", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path.ends_with("b.txt")))
+    });
+    rig.cx.run_until_parked();
+    let shown = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    assert_eq!(shown.read_with(&rig.cx, |v, cx| v.cursor(cx).line), 1);
+    rig.cx.simulate_keystrokes("up");
+    rig.until("the first file again", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
+    });
+}

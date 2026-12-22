@@ -1474,6 +1474,33 @@ fn save_as_same_path_is_a_noop_and_copy_failures_leave_the_source_unchanged() {
 }
 
 #[test]
+fn copying_a_clean_open_file_copies_its_bytes() {
+    let f = fixture();
+    for (name, bytes) in [
+        ("mixed.txt", b"first\r\nsecond\nthird\r\nfourth\n".to_vec()),
+        // Opened as text, which shows a binary file empty and read-only.
+        ("image.png", vec![0x89, b'P', b'N', b'G', 0, 0, 0, 13, 0xff]),
+    ] {
+        let source = f.root.join(name);
+        fs::write(&source, &bytes).unwrap();
+        let info = f.docs.open(&source).unwrap();
+        let target = f.root.join(format!("copy-{name}"));
+        assert!(f.docs.copy_as(info.id, &target).unwrap());
+        let copied = fs::read(&target).unwrap();
+        assert!(copied == bytes, "{name} copied as {:?}", String::from_utf8_lossy(&copied));
+    }
+
+    // With its file gone, the buffer is all there is to copy.
+    let source = f.root.join("gone.txt");
+    fs::write(&source, "kept in the editor\n").unwrap();
+    let info = f.docs.open(&source).unwrap();
+    fs::remove_file(&source).unwrap();
+    let target = f.root.join("copy-gone.txt");
+    assert!(f.docs.copy_as(info.id, &target).unwrap());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "kept in the editor\n");
+}
+
+#[test]
 fn save_as_rejects_paths_opened_elsewhere_and_reuses_free_names() {
     let f = fixture();
     let first = f.root.join("taken.txt");
@@ -2794,4 +2821,38 @@ fn an_older_library_scan_changes_nothing() {
     assert!(f.docs.is_read_only(lib.id).unwrap());
     assert!(f.docs.open(&f.root.join("node_modules/lib/index.d.ts")).unwrap().read_only);
     assert_eq!(f.docs.set_libraries(6, ide_workspace::LibraryRoots::default()), [lib.id]);
+}
+
+#[test]
+fn pom_encodings_that_arrive_later_decode_clean_open_files_again() {
+    let f = fixture();
+    let src = f.root.join("app/src");
+    fs::create_dir_all(&src).unwrap();
+    let latin = ide_vfs::encode("Größe = \"€\"", "iso-8859-15", false).unwrap();
+    let (clean, dirty, chosen, outside) =
+        (src.join("A.java"), src.join("B.java"), src.join("C.java"), f.root.join("D.java"));
+    for path in [&clean, &dirty, &chosen, &outside] {
+        fs::write(path, &latin).unwrap();
+    }
+    let a = f.docs.open(&clean).unwrap();
+    let b = f.docs.open(&dirty).unwrap();
+    f.docs.replace_all(b.id, "edited").unwrap();
+    let c = f.docs.open(&chosen).unwrap();
+    f.docs.set_encoding(c.id, "windows-1252", true).unwrap();
+    let d = f.docs.open(&outside).unwrap();
+    assert_ne!(a.encoding, "iso-8859-15");
+
+    f.docs.set_pom_encodings(vec![(src.clone(), "iso-8859-15".into())]);
+    let s = f.docs.snapshot(a.id).unwrap();
+    assert_eq!((s.text.as_str(), s.encoding.as_str(), s.dirty), ("Größe = \"€\"", "iso-8859-15", false));
+    assert!(f.events.lock().iter().any(
+        |e| matches!(e, IdeEvent::DocEncoding { doc, encoding, .. } if *doc == a.id && encoding == "iso-8859-15")
+    ));
+    assert_eq!(f.docs.snapshot(b.id).unwrap().text, "edited", "unsaved changes stay");
+    assert_eq!(f.docs.snapshot(c.id).unwrap().encoding, "windows-1252", "a chosen encoding stays");
+    assert_eq!(f.docs.snapshot(d.id).unwrap().encoding, d.encoding, "outside the module");
+
+    // The POM no longer names it: back to what the file is detected as.
+    f.docs.set_pom_encodings(Vec::new());
+    assert_eq!(f.docs.snapshot(a.id).unwrap().encoding, a.encoding);
 }

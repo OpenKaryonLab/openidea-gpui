@@ -611,7 +611,6 @@ mod tests {
     mod process {
         use super::super::*;
         use ide_core::EventSink;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
 
         #[derive(Default)]
@@ -627,8 +626,7 @@ mod tests {
 
         fn daemon(dir: &Path, script: &str) -> (FlutterDaemon, Arc<Lists>) {
             let path = dir.join("flutter");
-            std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&path, format!("#!/bin/sh\n{script}"));
             let lists = Arc::new(Lists::default());
             (FlutterDaemon::with_executable(dir.to_owned(), lists.clone(), Some(path)), lists)
         }
@@ -713,8 +711,7 @@ cat > /dev/null
         fn the_daemon_does_not_outlive_the_ide() {
             let dir = tempfile::tempdir().unwrap();
             let flutter = dir.path().join("flutter");
-            std::fs::write(&flutter, "#!/bin/sh\necho $$ > pid\nexec sleep 60\n").unwrap();
-            std::fs::set_permissions(&flutter, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::write_executable_script(&flutter, "#!/bin/sh\necho $$ > pid\nexec sleep 60\n");
             let mut ide = Command::new("sleep").arg("60").spawn().unwrap();
             let mut cmd = watched_command(&flutter, &["daemon"], ide.id());
             cmd.current_dir(dir.path()).stdin(Stdio::piped());

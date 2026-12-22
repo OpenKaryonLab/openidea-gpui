@@ -17,14 +17,31 @@ pub struct FileTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
-    Url { start: usize, end: usize, url: String },
-    File { start: usize, end: usize, target: FileTarget },
+    Url {
+        start: usize,
+        end: usize,
+        url: String,
+    },
+    File {
+        start: usize,
+        end: usize,
+        target: FileTarget,
+    },
+    /// Text a plugin made clickable: runs its command.
+    Plugin {
+        start: usize,
+        end: usize,
+        tooltip: Option<String>,
+        run: crate::plugins::ui::RunCommand,
+    },
 }
 
 impl Link {
     pub fn range(&self) -> (usize, usize) {
         match self {
-            Link::Url { start, end, .. } | Link::File { start, end, .. } => (*start, *end),
+            Link::Url { start, end, .. } | Link::File { start, end, .. } | Link::Plugin { start, end, .. } => {
+                (*start, *end)
+            }
         }
     }
 }
@@ -61,6 +78,23 @@ fn is_jvm_method(c: char) -> bool {
 fn is_path_seg(c: char) -> bool {
     is_word(c) || ".@+-".contains(c)
 }
+/// A letter of any alphabet, a combining mark included (macOS keeps an accent apart from its letter).
+fn is_letter(c: char) -> bool {
+    c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c)
+}
+/// Where the name that ends at `end` starts. After a separator a name may hold any letters; the first name of a path
+/// is ASCII, as Chinese text runs into a path without a space.
+fn name_start(t: &[char], end: usize, min: usize) -> usize {
+    let back = |ok: fn(char) -> bool| {
+        let mut at = end;
+        while at > min && ok(t[at - 1]) {
+            at -= 1;
+        }
+        at
+    };
+    let any = back(|c| is_path_seg(c) || is_letter(c));
+    if any > min && is_slash(t[any - 1]) { any } else { back(is_path_seg) }
+}
 fn is_generic_block(c: char) -> bool {
     is_word(c) || "/.~-".contains(c)
 }
@@ -96,10 +130,7 @@ fn jvm_class_before(t: &[char], paren: usize) -> Option<String> {
 
 /// The leftmost start (>= `min`) of a path whose extension dot is at `dot`.
 fn path_start(t: &[char], dot: usize, min: usize) -> Option<usize> {
-    let mut seg = dot;
-    while seg > min && is_path_seg(t[seg - 1]) {
-        seg -= 1;
-    }
+    let seg = name_start(t, dot, min);
     if seg == dot {
         return None;
     }
@@ -113,10 +144,7 @@ fn path_start(t: &[char], dot: usize, min: usize) -> Option<usize> {
     let mut pos = seg;
     while pos > min && is_slash(t[pos - 1]) {
         let slash = pos - 1;
-        let mut s = slash;
-        while s > min && is_path_seg(t[s - 1]) {
-            s -= 1;
-        }
+        let s = name_start(t, slash, min);
         if s < slash {
             pos = s;
             continue;
@@ -346,6 +374,17 @@ mod tests {
         assert_eq!((t.path.as_str(), t.line), ("app/run.py", Some(7)));
         let t = file("a/b.cs(14,3): error CS1002");
         assert_eq!((t.path.as_str(), t.line, t.col), ("a/b.cs", Some(14), Some(3)));
+    }
+
+    #[test]
+    fn folders_may_have_names_in_any_alphabet() {
+        for (text, path) in [
+            ("src/\u{7ec4}\u{4ef6}/App.tsx:12", "src/\u{7ec4}\u{4ef6}/App.tsx"),
+            ("/home/Jose\u{301}/\u{44f}.js:3", "/home/Jose\u{301}/\u{44f}.js"),
+            ("\u{5728}src/a.ts:3\u{884c}", "src/a.ts"),
+        ] {
+            assert_eq!(file(text).path, path);
+        }
     }
 
     #[test]

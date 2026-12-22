@@ -498,7 +498,7 @@ fn deleted_files_keep_dirty_tabs_and_recreated_ones_keep_theirs(cx: &mut TestApp
     let dir = rig.project.join("d");
     std::fs::remove_file(dir.join("lost.txt")).unwrap();
     fs_removed(&mut rig, &[&dir], &[&dir]);
-    rig.until("the missing file's tab closed", |r| r.tabs() == 4);
+    assert_eq!(rig.tabs(), 4, "the missing file's tab closed on this event, without one for the file itself");
     let names: Vec<String> = (0..4).map(|i| view(&rig, i).read_with(&rig.cx, |v, _| v.name())).collect();
     assert!(names.contains(&"kept.txt".to_owned()) && !names.contains(&"lost.txt".to_owned()), "{names:?}");
 }

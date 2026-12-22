@@ -1,7 +1,7 @@
 //! Reopen a trusted local folder using the Dev Containers CLI. Project lifecycle commands are
 //! local code execution, so both the desktop project and this remote location require consent.
 
-use super::client::{self, RemoteBackend};
+use super::client;
 use super::ssh;
 use super::transport::{Connected, Port, Transport, Tunnel};
 use ide_core::{IdeError, IdeResult};
@@ -137,7 +137,14 @@ fn server_before_build(
     Ok(())
 }
 
-pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathBuf) -> IdeResult<Connected> {
+pub async fn connect(
+    host: &Host,
+    folder: PathBuf,
+    location: String,
+    data: PathBuf,
+    remote: &Arc<Host>,
+    window: &str,
+) -> IdeResult<Connected> {
     client::check_trust(&host.trust, &location)?;
     let local = folder.clone();
     let trust = host.trust.clone();
@@ -175,16 +182,12 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
     let attached = host.dev_containers_attached.hold(&up.container);
     let bin = ensure_server(&docker, &up, &data).await?;
     let args = server_args(&up, &bin);
-    let (server, events) = RemoteBackend::open(
-        |handler| {
-            Peer::spawn(&docker.to_string_lossy(), &args, &std::env::temp_dir(), &[], handler, Box::new(|_| {}))
-                .map_err(|e| IdeError::unavailable(format!("Cannot start the container server: {e}")))
-        },
-        host.trust.clone(),
-        location,
-        up.folder.clone(),
-    )
+    client::open(remote, window, &up.folder, |handler| {
+        Peer::spawn(&docker.to_string_lossy(), &args, &std::env::temp_dir(), &[], handler, Box::new(|_| {}))
+            .map_err(|e| IdeError::unavailable(format!("Cannot start the container server: {e}")))
+    })
     .await?;
+    let root = up.folder.clone();
     let exec = Arc::new(Exec::new(docker.clone(), up, bin));
     let session = Transport::Container(Arc::new(Container { docker, folder, exec, _attached: attached }));
     let mut tunnels = BTreeMap::new();
@@ -201,7 +204,7 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
             Err(e) => tracing::warn!("Container port forwarding failed: {}", e.message),
         }
     }
-    Ok(Connected { server, events, session, tunnels })
+    Ok(Connected { root, transport: session, tunnels })
 }
 
 // For the tests that run a server host in this process: Unix only.
@@ -226,7 +229,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_container_without_a_server_to_install_fails_before_its_build() {
-        use std::os::unix::fs::PermissionsExt as _;
         if std::env::var_os("OPENIDEA_SERVER_BINARY").is_some() {
             return;
         }
@@ -234,8 +236,7 @@ mod tests {
         // An architecture this machine has no local server build for.
         let arch = if std::env::consts::ARCH == "aarch64" { "x86_64" } else { "aarch64" };
         let docker = tmp.path().join("docker");
-        std::fs::write(&docker, format!("#!/bin/sh\necho 'linux {arch}'\n")).unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&docker, format!("#!/bin/sh\necho 'linux {arch}'\n"));
         assert_eq!(daemon_platform(&docker).as_deref(), Some(format!("Linux {arch}").as_str()));
 
         let unpublished = ide_tools::server::ReleaseSource {
@@ -261,12 +262,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn docker_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt as _;
         ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("docker");
-        std::fs::write(&bin, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n");
         let up = Up { container: "c".into(), user: "dev".into(), folder: "/work".into() };
         for mut cmd in [docker(&bin), command(&bin, &up)] {
             let out = cmd.output().await.unwrap();

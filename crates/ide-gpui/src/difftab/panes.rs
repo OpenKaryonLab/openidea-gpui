@@ -4,7 +4,7 @@
 
 use super::{DiffTab, Hunk, level};
 use crate::editor::{DocView, EditorArea};
-use crate::theme::{self, metrics};
+use crate::theme;
 use gpui_kit::component::input::{
     Editor, EditorState, GutterDecoration, GutterDecorationCollection, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle, RopeExt as _,
@@ -22,11 +22,12 @@ pub(super) struct Panes {
     left_fill: RangeDecorationCollection,
     right_fill: RangeDecorationCollection,
     left_gutter: GutterDecorationCollection,
+    left_braces: crate::decor::BraceMarks,
     _subs: Vec<Subscription>,
 }
 
 /// The byte offset every line of `text` starts at, and the end of the text.
-fn starts(text: &str) -> Vec<usize> {
+pub(super) fn starts(text: &str) -> Vec<usize> {
     let mut v = vec![0];
     v.extend(text.match_indices('\n').map(|(i, _)| i + 1));
     v.push(text.len());
@@ -34,7 +35,7 @@ fn starts(text: &str) -> Vec<usize> {
 }
 
 fn lh() -> f64 {
-    f64::from(f32::from(metrics::LH_CODE))
+    f64::from(f32::from(crate::viewopts::code_line_height()))
 }
 
 /// The display row a buffer line starts at: folded lines and wrapped rows above it count.
@@ -56,7 +57,7 @@ fn y_of(state: &EditorState, line: usize, frac: f64) -> f64 {
     -((row_of(state, line) as f64 + frac) * lh())
 }
 
-fn span(starts: &[usize], lines: &Range<usize>) -> Range<usize> {
+pub(super) fn span(starts: &[usize], lines: &Range<usize>) -> Range<usize> {
     let at = |l: usize| starts[l.min(starts.len() - 1)];
     at(lines.start)..at(lines.end)
 }
@@ -72,6 +73,21 @@ impl DiffTab {
         self.shown().map(|p| &p.right)
     }
 
+    /// The read-only editor of the left side, while the side-by-side editors are shown.
+    pub fn left(&self) -> Option<&Entity<EditorState>> {
+        self.shown().map(|p| &p.left)
+    }
+
+    /// The ranges coloured in the left and in the right editor: the changed lines, then their changed words.
+    pub fn fills(&self, cx: &App) -> Option<[Vec<Range<usize>>; 2]> {
+        self.shown().map(|p| [p.left_fill.get_ranges(cx), p.right_fill.get_ranges(cx)])
+    }
+
+    /// The braces marked in the left editor.
+    pub fn left_braces(&self, cx: &App) -> Vec<Range<usize>> {
+        self.shown().map(|p| p.left_braces.ranges(cx)).unwrap_or_default()
+    }
+
     pub fn hunks(&self) -> &[Hunk] {
         &self.hunks
     }
@@ -81,7 +97,7 @@ impl DiffTab {
         self.revs.is_none()
             && self.history.is_none()
             && self.staging != super::Staging::Staged
-            && self.path.is_file()
+            && (self.remote || self.path.is_file())
             && !super::is_image(&self.path)
     }
 
@@ -155,11 +171,15 @@ impl DiffTab {
         left.update(cx, |s, cx| s.set_readonly(true, cx));
         let left_fill = left.update(cx, |s, cx| s.create_range_decorations_collection(Vec::new(), cx));
         let left_gutter = left.update(cx, |s, cx| s.create_gutter_decorations_collection(Vec::new(), cx));
+        let left_braces = left.update(cx, crate::decor::BraceMarks::new);
         let right_fill =
             right.read(cx).state.clone().update(cx, |s, cx| s.create_range_decorations_collection(Vec::new(), cx));
         self.seen_edits = right.read(cx).edit_count();
         let subs = vec![
-            cx.observe(&left, |this, _, cx| {
+            cx.observe(&left, |this, left, cx| {
+                if let Some(p) = &mut this.panes {
+                    p.left_braces.follow(&left, cx);
+                }
                 if this.scrolled(cx) {
                     cx.notify();
                 }
@@ -171,7 +191,7 @@ impl DiffTab {
                 (cx.entity(), (self.mode == gpui_kit::component::diff::DiffMode::Split).then(|| right.clone()));
             editors.update(cx, |a, cx| a.set_diff_doc(&me, doc, cx));
         }
-        self.panes = Some(Panes { left, right, left_fill, right_fill, left_gutter, _subs: subs });
+        self.panes = Some(Panes { left, right, left_fill, right_fill, left_gutter, left_braces, _subs: subs });
         self.last_scroll = (0., 0.);
         self.rebuild_from_doc(cx);
     }
@@ -280,8 +300,20 @@ impl DiffTab {
             }
         };
         let hunks = &self.hunks;
-        p.left_fill
-            .set(hunks.iter().filter(|h| !h.old.is_empty()).map(|h| fill(span(&os, &h.old), color(h))).collect(), cx);
+        // The words lie on the colour of their lines.
+        let words = |ranges: &[Range<usize>]| -> Vec<RangeDecoration> {
+            let shown = ranges.iter().filter(|_| self.words);
+            shown.map(|r| fill(r.clone(), pal.gutter_modified)).collect()
+        };
+        p.left_fill.set(
+            hunks
+                .iter()
+                .filter(|h| !h.old.is_empty())
+                .map(|h| fill(span(&os, &h.old), color(h)))
+                .chain(words(&self.word_marks.0))
+                .collect(),
+            cx,
+        );
         p.left_gutter.set(
             hunks
                 .iter()
@@ -292,7 +324,12 @@ impl DiffTab {
         );
         let current = p.right.read(cx).text(cx) == *new;
         p.right_fill.set(
-            hunks.iter().filter(|h| current && !h.new.is_empty()).map(|h| fill(span(&ns, &h.new), color(h))).collect(),
+            hunks
+                .iter()
+                .filter(|h| current && !h.new.is_empty())
+                .map(|h| fill(span(&ns, &h.new), color(h)))
+                .chain(words(if current { &self.word_marks.1 } else { &[] }))
+                .collect(),
             cx,
         );
     }
@@ -306,7 +343,7 @@ impl DiffTab {
         }
         let p = self.shown()?;
         let pal = *theme::palette(cx);
-        let lh = f32::from(metrics::LH_CODE);
+        let lh = lh() as f32;
         let (lstate, rstate) = (p.left.read(cx), p.right.read(cx).state.read(cx));
         let (ly, ry) = (lstate.scroll_y_f64() as f32, rstate.scroll_y_f64() as f32);
         // Where the right editor starts below the left one: bars above it push its text down.
@@ -391,7 +428,8 @@ impl DiffTab {
                 .readonly(true)
                 .h(relative(1.))
                 .bordered(false)
-                .line_height(metrics::LH_CODE)
+                .text_size(crate::viewopts::code_size())
+                .line_height(crate::viewopts::code_line_height())
                 .gutter_style(theme::gutter_style(theme::palette(cx)))
         };
         Some(

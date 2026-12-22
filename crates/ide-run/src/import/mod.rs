@@ -43,7 +43,7 @@ impl RunImportSource {
 }
 
 /// What an import found: configurations to add and entries left out, with the reason.
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RunImport {
     pub source: RunImportSource,
@@ -53,7 +53,7 @@ pub struct RunImport {
     pub skipped: Vec<SkippedRunConfig>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedRunConfig {
     pub config: RunConfig,
@@ -61,14 +61,14 @@ pub struct ImportedRunConfig {
     pub ignored: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SkippedRunConfig {
     pub name: String,
     pub reason: SkipReason,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SkipReason {
     /// A configuration with this name already exists.

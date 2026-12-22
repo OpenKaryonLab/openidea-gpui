@@ -13,13 +13,15 @@ mod common;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use common::{Rig, rig_prepared};
-use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
+use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
 use ide_gpui::debug::Debugger;
 use ide_gpui::python::Interpreters;
 use ide_gpui::run::Run;
 use ide_gpui::targets::{self, Kind};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 /// A virtualenv at `dir` without pip (fast); `module` is installed into its site-packages when given.
 fn venv(dir: &Path, module: Option<&str>) -> PathBuf {
@@ -1804,6 +1806,36 @@ fn python_packages_installs_through_uv_into_an_environment_without_pip(cx: &mut 
     assert_eq!(version_of(&rig, &panel, "tinypkg"), None);
 }
 
+/// A right click on a package offers its actions; one runs like the button of the details.
+#[gpui_kit::test]
+#[ignore = "needs python3 with venv and pip"]
+fn a_package_uninstalls_from_its_context_menu(cx: &mut TestAppContext) {
+    let files: &[(&str, &[u8])] = &[("pyproject.toml", b"[project]\nname = \"pkgs\"\nversion = \"0\"\n")];
+    let mut rig = rig_prepared(cx, files, false, |project| {
+        let env = project.join(".venv");
+        venv_with(&env, None, true);
+        offline_wheel(&project.join("wheels"), "tinypkg", &env);
+    });
+    rig.trust();
+    let python = rig.project().join(".venv/bin/python");
+    let panel = packages_panel(&mut rig, &python);
+    package_job(&mut rig, &panel, ide_gpui::pypackages::Op::Install, "tinypkg");
+    let query = panel.read_with(&rig.cx, |p, _| p.query.clone());
+    query.update_in(&mut rig.cx, |s, window, cx| s.set_value("tiny", window, cx));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds("package-installed-0").expect("the row").center();
+    rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    let item = rig.cx.debug_bounds("package-menu-0").expect("Uninstall alone: no newer release is known").center();
+    assert!(rig.cx.debug_bounds("package-menu-1").is_none());
+    rig.cx.simulate_click(item, gpui_kit::Modifiers::none());
+    assert!(panel.read_with(&rig.cx, |p, _| p.job.is_some()), "the job starts");
+    let p = panel.clone();
+    rig.until("the uninstall", move |cx| p.read_with(cx, |p, _| p.job.is_none() && !p.loading()));
+    assert_eq!(version_of(&rig, &panel, "tinypkg"), None);
+}
+
 fn console_idle(rig: &mut Rig, console: &Entity<ide_gpui::pyconsole::ConsolePanel>, what: &str) {
     let c = console.clone();
     rig.until(what, move |cx| {
@@ -2069,14 +2101,14 @@ fn ctrl_h_in_python_lists_subtypes_and_supertypes_from_the_project_classes(cx: &
         rig.cx.run_until_parked();
     };
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.hierarchy());
-    let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.rows());
+    let rows = |rig: &mut Rig| rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.rows(cx)));
 
     // On the base class: its subclasses in both files.
     at(&mut rig, 0, 7);
     rig.cx.simulate_keystrokes("ctrl-h");
     let p = panel.clone();
-    rig.until("the subtypes of Shape", move |cx| p.read_with(cx, |p, _| p.rows().len() == 3));
-    let mut found = rows(&rig);
+    rig.until("the subtypes of Shape", move |cx| cx.update(|_, cx| p.update(cx, |p, cx| p.rows(cx).len() == 3)));
+    let mut found = rows(&mut rig);
     found[1..].sort();
     assert_eq!(found, ["Shape", "Circle", "Polygon"]);
 
@@ -2085,17 +2117,19 @@ fn ctrl_h_in_python_lists_subtypes_and_supertypes_from_the_project_classes(cx: &
     click(&mut rig, "hierarchy-up");
     let p = panel.clone();
     rig.until("the supertypes of Square", move |cx| {
-        p.read_with(cx, |p, _| p.rows().first().is_some_and(|r| r == "Square") && p.rows().len() == 3)
+        cx.update(|_, cx| {
+            p.update(cx, |p, cx| p.rows(cx).first().is_some_and(|r| r == "Square") && p.rows(cx).len() == 3)
+        })
     });
-    assert_eq!(rows(&rig), ["Square", "Polygon", "Shape"]);
+    assert_eq!(rows(&mut rig), ["Square", "Polygon", "Shape"]);
 
     // A leaf class has no subtypes; a row opens the class where it is declared.
     click(&mut rig, "hierarchy-down");
     let p = panel.clone();
-    rig.until("the subtypes of Square", move |cx| p.read_with(cx, |p, _| p.rows() == ["Square"]));
+    rig.until("the subtypes of Square", move |cx| cx.update(|_, cx| p.update(cx, |p, cx| p.rows(cx) == ["Square"])));
     click(&mut rig, "hierarchy-up");
     let p = panel.clone();
-    rig.until("the supertypes again", move |cx| p.read_with(cx, |p, _| p.rows().len() == 3));
+    rig.until("the supertypes again", move |cx| cx.update(|_, cx| p.update(cx, |p, cx| p.rows(cx).len() == 3)));
     at(&mut rig, 0, 0);
     click(&mut rig, "hierarchy-row-Polygon");
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx).line), 4, "Polygon opens");
@@ -2306,4 +2340,133 @@ fn another_project_in_the_window_shows_neither_the_last_ones_plots_nor_its_ignor
     rig.cx.run_until_parked();
     plots.read_with(&rig.cx, |p, _| assert!(p.plots.is_empty() && p.selected.is_none(), "{:?}", p.plots));
     assert!(!requirements.read_with(&rig.cx, |r, _| r.ignored), "Ignore applied to the last project only");
+}
+
+#[gpui_kit::test]
+fn the_python_console_clears_by_action_and_hides_its_variables(cx: &mut TestAppContext) {
+    use ide_gpui::pyconsole::{ClearPythonConsole, ShowVariables, Status};
+    let mut rig = common::rig(cx);
+    rig.cx.dispatch_action(ide_gpui::pyconsole::ShowPythonConsole);
+    rig.cx.run_until_parked();
+    let console = rig.ws.read_with(&rig.cx, |w, _| w.python_console());
+    let output = console.update(&mut rig.cx, |c, cx| {
+        (c.status, c.no_interpreter) = (Status::Idle, false);
+        cx.notify();
+        c.output.clone()
+    });
+    output.update(&mut rig.cx, |t, cx| t.process("printed\r\n", cx));
+    let c = console.clone();
+    rig.until("the output", move |cx| c.read_with(cx, |c, cx| c.output_text(cx).contains("printed")));
+    let focus = console.read_with(&rig.cx, gpui_kit::Focusable::focus_handle);
+    rig.cx.update(|window, cx| window.focus(&focus, cx));
+    rig.cx.run_until_parked();
+
+    rig.cx.dispatch_action(ClearPythonConsole);
+    assert!(!console.read_with(&rig.cx, |c, cx| c.output_text(cx).contains("printed")));
+
+    let pane = "python-console-variables";
+    assert!(rig.cx.debug_bounds(pane).is_some(), "shown by default");
+    rig.cx.dispatch_action(ShowVariables);
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds(pane).is_none());
+    let button = rig.cx.debug_bounds("console-show-variables").unwrap().center();
+    rig.cx.simulate_click(button, Modifiers::default());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds(pane).is_some());
+}
+
+#[gpui_kit::test]
+#[ignore = "needs python3 with venv and pip"]
+fn an_unresolved_import_offers_to_install_its_package(cx: &mut TestAppContext) {
+    let files: &[(&str, &[u8])] = &[("app.py", b"import tinypkg\nimport helpers\n"), ("src/helpers.py", b"")];
+    let mut rig = rig_prepared(cx, files, false, |project| {
+        let env = project.join(".venv");
+        venv_with(&env, None, true);
+        offline_wheel(&project.join("wheels"), "tinypkg", &env);
+    });
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let root = rig.project();
+    let python = interpreters(&rig);
+    rig.cx.update(|_, cx| python.update(cx, |p, cx| p.sync(Some(&root), true, cx)));
+    settle(&mut rig, &python);
+    let file = root.join("app.py");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let missing = |line: u32, name: &str| ide_core::Diagnostic {
+        range: ide_core::Range::new(ide_core::Pos::new(line, 7), ide_core::Pos::new(line, 14)),
+        severity: ide_core::Severity::Error,
+        message: format!("Import \"{name}\" could not be resolved"),
+        source: Some("basedpyright".into()),
+        code: Some("reportMissingImports".into()),
+        unnecessary: false,
+        deprecated: false,
+        server: None,
+    };
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let found = vec![missing(0, "tinypkg"), missing(1, "helpers")];
+    rig.cx.update(|_, cx| intel.update(cx, |i, cx| i.publish(file.clone(), "test", found, cx)));
+
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let offered = |rig: &mut Rig, range: std::ops::Range<usize>| {
+        let state = state.clone();
+        let tasks: Vec<_> = rig.cx.update(|window, cx| {
+            let providers = state.read(cx).lsp().code_action_providers.clone();
+            let own = providers.into_iter().filter(|p| p.id() == "python-install-package");
+            own.map(|p| p.code_actions(state.clone(), range.clone(), window, cx)).collect()
+        });
+        let titles = Rc::new(RefCell::new(None));
+        let out = titles.clone();
+        rig.cx.update(|_, cx| {
+            cx.spawn(async move |_| {
+                let mut all = Vec::new();
+                for t in tasks {
+                    all.extend(t.await.unwrap().into_iter().map(|a| a.title));
+                }
+                *out.borrow_mut() = Some(all);
+            })
+            .detach()
+        });
+        rig.until("the fixes", |_| titles.borrow().is_some());
+        titles.take().unwrap()
+    };
+    // `helpers` is the project's own module in `src/`.
+    assert_eq!(offered(&mut rig, 20..20), Vec::<String>::new());
+    assert_eq!(offered(&mut rig, 8..8), ["Install package tinypkg"]);
+
+    rig.cx.update(|window, cx| {
+        state.update(cx, |s, cx| s.set_selected_range(8..8, cx));
+        let handle = state.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    });
+    rig.cx.simulate_keystrokes("alt-shift-enter");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the package", |cx| {
+        overlay.read_with(cx, |o, _| o.log().iter().any(|e| e.text.contains("Package tinypkg installed")))
+    });
+    let probe = Command::new(root.join(".venv/bin/python")).args(["-c", "import tinypkg"]).status().unwrap();
+    assert!(probe.success(), "the package is in the project's environment");
+}
+
+#[gpui_kit::test]
+fn a_python_file_without_a_valid_interpreter_offers_to_choose_one(cx: &mut TestAppContext) {
+    let gone: &[u8] = b"[languages.python]\ninterpreter = \"/gone/bin/python\"\n";
+    let mut rig = rig_prepared(cx, &[("app.py", b"x = 1\n"), (".openidea/settings.toml", gone)], false, |_| {});
+    rig.trust();
+    let (python, root) = (interpreters(&rig), rig.project());
+    let file = root.join("app.py");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|_, cx| python.update(cx, |p, cx| p.sync(Some(&root), true, cx)));
+    settle(&mut rig, &python);
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("python-interpreter-banner").is_some());
+    let at = rig.cx.debug_bounds("python-interpreter-configure").unwrap().center();
+    rig.cx.simulate_click(at, Modifiers::none());
+    rig.cx.run_until_parked();
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
+    assert_eq!(bar.read_with(&rig.cx, |b, _| b.open_item()), Some(ide_gpui::statusbar::Item::Interpreter));
 }

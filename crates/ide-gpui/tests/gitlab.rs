@@ -86,15 +86,12 @@ fn a_refused_token_keeps_the_form_with_the_servers_answer(cx: &mut gpui_kit::Tes
     assert!(gitlab.read_with(&rig.cx, |g, _| g.list.accounts.is_empty()));
 }
 
-fn git(cwd: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let args: Vec<&str> = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    common::git_cli(dir, &args);
 }
 
 #[gpui_kit::test]

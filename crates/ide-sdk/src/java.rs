@@ -43,6 +43,19 @@ pub fn jdk_at(home: &Path) -> Option<Jdk> {
     Some(Jdk { major: parse_release(&release)?, home: crate::launch_path(home).unwrap_or_else(|_| home.to_path_buf()) })
 }
 
+/// The JDK at `path`, or in its only subfolder: a folder chosen one level above the JDK home
+/// (vfox's `v-21.0.2/` holding `java-21.0.2/`, an archive unpacked into a folder of its own).
+pub fn jdk_at_or_inside(path: &Path) -> Option<Jdk> {
+    jdk_at(path).or_else(|| {
+        let mut dirs = std::fs::read_dir(path).ok()?.flatten().filter(|e| e.path().is_dir());
+        let only = dirs.next()?;
+        if dirs.next().is_some() {
+            return None;
+        }
+        jdk_at(&only.path())
+    })
+}
+
 struct JavaProbe {
     modified: std::time::SystemTime,
     len: u64,
@@ -783,6 +796,18 @@ pub(crate) fn write_test_java(home: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jdk_is_found_in_the_only_folder_of_the_one_chosen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jdk = test_jdk(tmp.path(), 21, "v-21.0.2/java-21.0.2");
+        assert_eq!(jdk_at(&tmp.path().join("v-21.0.2")), None);
+        assert_eq!(jdk_at_or_inside(&tmp.path().join("v-21.0.2")), Some(jdk.clone()));
+        assert_eq!(jdk_at_or_inside(&jdk.home), Some(jdk));
+        // Two folders: which one is meant is unknown.
+        test_jdk(tmp.path(), 17, "v-21.0.2/other");
+        assert_eq!(jdk_at_or_inside(&tmp.path().join("v-21.0.2")), None);
+    }
 
     #[test]
     fn java_runtime_accepts_a_jre_without_a_compiler() {
@@ -1660,7 +1685,7 @@ pub fn usages_bundle(data_dir: &Path) -> Option<PathBuf> {
     install_bundle(
         data_dir,
         "java-usages",
-        "1.20.1",
+        "1.22.0",
         include_bytes!("../../../java/java-usages/openidea-java-usages.jar"),
     )
 }

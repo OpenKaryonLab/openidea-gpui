@@ -57,10 +57,11 @@ ide-tools = { path = "../ide-tools" }
 ide-sdk.workspace = true
 ide-vcs.workspace = true
 ide-vfs.workspace = true
+ide-web.workspace = true
 ide-workspace.workspace = true
 ide-build.workspace = true
 # The size of a picture in the image diff, from its header.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 imagesize = "0.15"
 lsp-types.workspace = true
 semver = "1"
@@ -82,6 +83,7 @@ unicode-width = "0.2"
 test-support = []
 
 [dev-dependencies]
+ide-core = { workspace = true, features = ["testing"] }
 ide-gpui = { path = ".", features = ["test-support"] }
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages", "test-support"] }
 ide-scaffold.workspace = true

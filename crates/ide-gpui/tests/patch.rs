@@ -2,23 +2,10 @@
 
 mod common;
 
-use common::{Rig, rig, rig_prepared};
+use common::{Rig, git_cli, rig, rig_prepared};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::git::{ApplyPatchDialog, Git, RepoState};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
+use std::path::PathBuf;
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();
@@ -83,8 +70,8 @@ fn apply_patch_from_a_file_previews_it_and_shows_the_changes_in_local_changes(cx
     assert!(dialog.read_with(&rig.cx, |d, _| d.failing().is_empty()));
 
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.apply(window, cx)));
+    rig.until("the patched file", |_| std::fs::read_to_string(dir.join("a.txt")).is_ok_and(|t| t == "a\nb\n"));
     wait(&mut rig, &git, "the applied patch", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\nb\n");
 }
 
 #[gpui_kit::test]

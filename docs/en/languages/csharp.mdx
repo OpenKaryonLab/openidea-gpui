@@ -12,6 +12,8 @@ OpenIDEA supports C# (`.cs`, `.csx`) through Microsoft's [Roslyn language server
 | C#       | roslyn-language-server or csharp-ls | `*.sln`, `*.slnx`, `*.csproj`, `global.json`, `Directory.Build.props`, `ProjectSettings/ProjectVersion.txt` |
 | F#       | fsautocomplete                      | `*.sln`, `*.fsproj`, `global.json`                                                                          |
 
+Highlighting, folding, the outline and project symbols for F# work without a language server. Source files and scripts (`.fs`, `.fsx`) and signature files (`.fsi`, the language **F# Signature**) have their own grammars and share one FsAutoComplete. An interface written without `interface … end` is listed as a class in the outline.
+
 For C#, the IDE uses the Roslyn language server when it is installed and csharp-ls otherwise. Roslyn is the server of the VS Code C# extension. It needs the .NET 10 SDK or newer; csharp-ls also runs on older SDKs. With Roslyn, completion also lists types from namespaces the file doesn't import yet (shown with their namespace), and accepting one adds the `using` directive. Roslyn starts with `--autoLoadProjects`, so it finds and opens the solution or projects itself. On macOS and Linux it loads SDK-style projects only: .NET Framework projects need Mono MSBuild, which it doesn't use. Unity's Visual Studio Editor package generates SDK-style `.csproj` files.
 
 The server loads the solution or project it finds from these markers. FsAutoComplete starts with `AutomaticWorkspaceInit` on, so it loads the projects without waiting for the editor to ask.
@@ -23,6 +25,8 @@ When you go to the definition of a library type, the server returns decompiled s
 ## Setup
 
 You need the [.NET SDK](https://dotnet.microsoft.com/download) with `dotnet` on your `PATH`. The IDE runs every build, test and package command through it, and installs the language servers with it.
+
+With Roslyn, typing `///` above a declaration inserts its XML documentation comment: `<summary>` with the caret inside, then `<typeparam>`, `<param>`, `<returns>` (or `<value>` for a property) as the declaration calls for, and `<exception>` for what its body throws. A declaration that is already documented gets nothing, and one undo removes the stub. Turn it off with **Insert documentation comment stub** in **Settings › Editor › General › Smart Keys**. With csharp-ls, Enter continues `///` lines but no stub is written.
 
 When no server is installed, opening a C# or F# file shows a "Roslyn (C#) is not installed" (or FsAutoComplete) notification with **Install**. If your SDK is older than .NET 10, the install says so and suggests csharp-ls instead. You can also install the tools from **Settings › Languages & Frameworks › Language Servers**.
 
@@ -36,6 +40,10 @@ When no server is installed, opening a C# or F# file shows a "Roslyn (C#) is not
 Before it installs csharp-ls or FsAutoComplete, the IDE compares the newest SDK in `dotnet --list-sdks` with the .NET version the tool's latest release on nuget.org targets. When the SDK is older, it installs the newest release that runs on it, or tells you which SDK to install.
 
 A `roslyn-language-server`, `csharp-ls`, `fsautocomplete` or `netcoredbg` already on your `PATH` (for example a global `dotnet tool install --global csharp-ls`) is used as is.
+
+### SDK and global.json
+
+**Settings › Languages & Frameworks › .NET** shows the SDK `dotnet` uses in the project folder (`dotnet --version`, so `global.json` and its `rollForward` apply), the installed SDKs, and the `global.json` it reads, also one in a parent folder. Choosing an **SDK version** writes `sdk.version` to the project folder's `global.json`, creating the file if needed and keeping everything else. The page says when the pinned version is not installed, and when `global.json` is not valid JSON, which depending on the SDK `dotnet` ignores without a message or refuses to start with.
 
 ## Razor
 
@@ -58,6 +66,17 @@ Areas (`Areas/<Area>/Controllers`, `Areas/<Area>/Views`, `Areas/<Area>/Pages`) a
 
 Breakpoints can be placed on the C# of views and pages: the views are compiled into the app with their line mappings, and a .NET debug configuration stops in them.
 
+## Formatting
+
+**Reformat Code** and format on save use the language server, unless the project uses [CSharpier](https://csharpier.com): a `.csharpierrc*` or `.csharpierignore` in the file's folder or above (up to the project root), or `csharpier` in the `dotnet` tool manifest (`.config/dotnet-tools.json` or `dotnet-tools.json`). Then `.cs` files are formatted by CSharpier:
+
+- With a manifest entry, `dotnet csharpier` runs the project's version. Run `dotnet tool restore` after cloning; until then formatting reports that error.
+- Without one, an installed global tool runs: install it from **Settings › Languages & Frameworks › Language Servers**, or with `dotnet tool install --global csharpier`. If there is none, the language server keeps formatting.
+- Files in `.csharpierignore` and generated files are left unchanged. CSharpier formats whole files only, so reformatting a selection uses the language server. A file with syntax errors is not changed.
+- In Restricted Mode CSharpier does not run.
+
+To format or check a whole solution or C# / VB project with `dotnet format`, right-click it in the Project view and choose **Run dotnet format** or **Verify dotnet format (No Changes)**, or run either from Find Action. The output and the reported places are in the **Build** window.
+
 ## Solutions and projects
 
 The **Project** tool window lists the .NET solutions and projects it finds, without a manual reload. Each solution is a `Solution '<name>'` node with its projects under it, and a project that is in no solution is a node of its own, above the project folder. Only solution and project files directly in a content root are listed this way; .NET code in subfolders stays in its folders. While the workspace is being scanned, or when the scan failed, a **.NET** node above the project folder shows that in grey text.
@@ -65,6 +84,18 @@ The **Project** tool window lists the .NET solutions and projects it finds, with
 Right-click a solution (`.sln`, `.slnx`) or a project (`.csproj`, `.fsproj`, `.vbproj`) to **Build .NET Project**, **Restore .NET Project** or **Clean .NET Project**. The same actions are in **Find Action…** (`⌘⇧A` / `Ctrl+Shift+A`) and act on the file selected in the Project view, else the project of the active editor's file, else the first solution. **Reload .NET Workspace** scans the folder again, and **Cancel .NET Operation** stops a running build, restore or clean.
 
 Project evaluation uses MSBuild, so the target frameworks, output paths and packages come from what MSBuild computes, including imported properties. Builds use the `Debug` configuration.
+
+## Assemblies
+
+Opening a `.dll` or `.exe` that is a .NET assembly (from the Project view or **File › Open**) shows its types instead of the hex view: namespaces, then types with their nested types, then each type's fields, constructors, methods, properties and events. A framework facade such as `System.Runtime.dll` lists the types it forwards, with the assembly they live in; opening one opens that assembly when it is in the same folder. Native libraries still open in the hex view.
+
+`Enter` or a double click on a type or member opens it decompiled to read-only C#, like a library type reached with Go to Definition. **Show IL** in the context menu opens its IL instead. Both come from [ILSpy](https://github.com/icsharpcode/ILSpy)'s `ilspycmd`, a .NET tool (it needs the .NET 10 SDK): the first time, the view offers to install it, and it is listed under **Settings › Languages & Frameworks › Language Servers**. Decompiled files are kept per assembly version, and a decompile in progress can be cancelled below the list.
+
+## T4 templates
+
+`.tt` and `.ttinclude` files are highlighted as T4: the text outside the blocks stays plain, C# is highlighted inside `<# … #>` statement blocks, `<#= … #>` expression blocks and `<#+ … #>` class feature blocks, and `<#@ … #>` directives show their name, attributes and values.
+
+**Run T4 Template** (the editor, tab or Project view context menu of a `.tt` file, and **Find Action…**) renders the template with [`t4`](https://github.com/mono/t4) (`dotnet-t4`, MIT), a .NET tool: if it is not installed, the IDE offers to install it and does not install anything before you agree. The output is written next to the template, named after it, with the extension of its `<#@ output extension="…" #>` directive (`.txt` without one), and opens in the editor. The run shows in the **Build** tool window; template and C# errors are listed with their line in the template. A template that includes files from another folder reports their errors by file name only. Running a template from the project file (`<Generator>TextTemplatingFileGenerator</Generator>`) is not supported yet.
 
 ## NuGet packages
 
@@ -77,39 +108,97 @@ The **NuGet Packages** tool window (bottom) manages the packages of one .NET pro
 
 ## Run
 
-OpenIDEA creates run configurations for every `.csproj` it finds (also through `.sln` / `.slnx`) whose output type is `Exe` or `WinExe`, or that uses `Microsoft.NET.Sdk.Web`:
+OpenIDEA creates run configurations for every C#, F# and Visual Basic project (`.csproj`, `.fsproj`, `.vbproj`) it finds (also through `.sln` / `.slnx`) whose output type is `Exe` or `WinExe`, or that uses `Microsoft.NET.Sdk.Web`:
 
 - **&lt;Project&gt; (.NET Project)**: `dotnet run --project <path> --no-launch-profile`.
-- **&lt;Project&gt;: &lt;profile&gt;**: one per profile in `Properties/launchSettings.json`, run with `--launch-profile`. The profile's environment variables, working directory, command-line arguments and `applicationUrl` (as `ASPNETCORE_URLS`) are applied.
+- **&lt;Project&gt;: &lt;profile&gt;**: one per profile in `Properties/launchSettings.json` (`My Project/launchSettings.json` for Visual Basic, as `dotnet run` reads it), run with `--launch-profile`. The profile's environment variables, working directory, command-line arguments and `applicationUrl` (as `ASPNETCORE_URLS`) are applied.
 
 The **.NET Project** configuration type has fields for the project, **Target framework**, **Launch profile** and **Program arguments**. The project is built before it runs.
 
+Tick **Run with dotnet watch** in a .NET Project configuration to start it with `dotnet watch --non-interactive run`. Saved changes are applied with hot reload; a change that hot reload can't apply, and a project without hot reload support, restarts the app without asking. The run uses a terminal (as **Emulate terminal in output console** does), which `dotnet watch` needs to stop with the app. The output stays in the same Run tab, the run keeps watching after the app exits or the build fails, and **Stop** ends `dotnet watch` and the app. The launch profile applies as it does without the option. Debug starts the app without `dotnet watch`.
+
+## Publish
+
+Right-click a project file in the Project view and choose **Publish .NET Project…**, or run it from Find Action. It runs `dotnet publish`, with the output and compiler errors in the **Build** window, where it can be stopped and rerun.
+
+- With folder profiles in `Properties/PublishProfiles/*.pubxml` (`My Project/PublishProfiles` for Visual Basic), choose one; it is passed as `-p:PublishProfile=<name>`, with the profile's last used configuration and its target framework.
+- Without a profile, choose the configuration, the target framework of a multi-targeted project, the target runtime, whether to include the .NET runtime (self-contained) and the output folder, which is relative to the project folder.
+
+Only folder publishing is offered. Profiles that publish to Azure, IIS (MSDeploy), FTP or a container are not listed.
+
 You can also right-click a project file (`.csproj`, `.fsproj` or `.vbproj`) in the Project view and choose **Run '<name>'** or **Debug '<name>'**. That creates a temporary `dotnet run --project <path> --no-launch-profile` configuration, which you can edit or save like any other. Solutions only offer Build, Restore and Clean.
 
+`Properties/launchSettings.json` and `global.json` get key completion and validation from their [SchemaStore](https://www.schemastore.org) schemas, through the JSON language server.
+
 See [Run configurations](/en/guide/run) for editing and creating configurations.
+
+## EF Core migrations
+
+Right-click a project file, or open **.NET** in the main menu, and choose **Add Migration…**, **Remove Last Migration…**, **List Migrations…** or **Update Database…**. Run them on the project that holds the migrations. They use `dotnet ef`, installed as a global or a local tool; when it is missing, a notification offers `dotnet tool install --global dotnet-ef` (or `dotnet tool restore` when the project's tool manifest already lists it).
+
+The startup project and target framework are asked for only when there are several; type the DbContext when the project has more than one. The startup project is built first, so compile errors show with their locations in the **Build** window. A new migration opens in the editor. **Update Database** goes to the latest migration, or to the one you type; `0` reverts all.
+
+## User secrets
+
+**Manage User Secrets** on a project file (or from Find Action) opens its `secrets.json`, creating an empty one if needed: `%APPDATA%\Microsoft\UserSecrets\<id>\secrets.json` on Windows, `~/.microsoft/usersecrets/<id>/secrets.json` elsewhere. The id may come from `Directory.Build.props`. A project without a `UserSecretsId` is asked about first, because `dotnet user-secrets init` edits the project file.
 
 ## Tests
 
 Projects that reference `Microsoft.NET.Test.Sdk`, MSTest, NUnit or xUnit, or set `IsTestProject`, are test projects. Each gets a `dotnet test (<Project>)` configuration.
 
 - In the editor, test methods marked `[Fact]`, `[Theory]`, `[Test]`, `[TestCase]`, `[TestCaseSource]`, `[TestMethod]` or `[DataTestMethod]` get gutter run icons.
-- **Discover .NET Tests** lists the tests (`dotnet test --list-tests`), and **Run .NET Tests** runs them. Both are in **Find Action…** and use the same project as the build actions above.
 
-Results appear in the test tree of the Run tool window. The IDE asks VSTest for a TRX report and reads it. Projects on Microsoft.Testing.Platform need the `Microsoft.Testing.Extensions.TrxReport` package for that; **Install TRX reporting** adds it in the version matching the project's testing platform.
+Results appear in the test tree of the Run tool window. The IDE asks VSTest for a TRX report and reads it. On Microsoft.Testing.Platform, xUnit v3 projects write the report themselves; other projects need the `Microsoft.Testing.Extensions.TrxReport` package.
+
+### The Unit Tests window
+
+**View › Unit Tests** shows the tests of every .NET test project, grouped by project, namespace, class and test, without running them. Opening it builds a project the first time only: later its last listing is shown, and a project that was built since is listed again. **Refresh Unit Tests** builds and lists every project.
+
+Select one or more nodes, or none for all tests, and choose **Run**, **Debug** or **Run with Coverage** in the toolbar or the context menu. Tests of several projects run one project after another; debugging and coverage take one project at a time. Each .NET test run, wherever it was started, leaves its last result and output on its tests. `Enter`, `F4` or a double click opens the source of a C# test.
+
+A project that does not build is marked **build failed**; select it to see the errors.
 
 See [Testing](/en/guide/testing) for the test tree and rerunning failed tests.
 
+### Coverage
+
+**Run with Coverage** works for `dotnet test` configurations, including a single test started from the gutter, and shows the result in the [coverage views](/en/guide/coverage). Each test project needs a collector package:
+
+| Test runner                | Package                                     |
+| -------------------------- | ------------------------------------------- |
+| VSTest (the default)       | `coverlet.collector`                        |
+| Microsoft.Testing.Platform | `Microsoft.Testing.Extensions.CodeCoverage` |
+
+The xUnit, NUnit and MSTest templates already reference `coverlet.collector`. When the package is missing from the project a configuration tests, a notification offers **Install** (`dotnet add <project> package …`). A configuration that tests a solution isn't checked: projects without the package are left out of the report.
+
+Each run writes its results to its own temporary directory, so older reports in `TestResults` are never mixed in, and the reports of several test projects are merged. A stopped run shows no coverage. Remove your own `--results-directory` from the test arguments for coverage runs.
+
+## Profiling
+
+**Run › Profile** on a .NET Project configuration runs the configuration's before launch tasks (a new configuration has **Build .NET project**, so the project is built first unless you removed it), then runs its output assembly under [dotnet-trace](https://github.com/dotnet/diagnostics) (MIT), installed as a .NET tool when you accept the notification. The CPU samples open in the [Profiler](/en/guide/profiler) tool window when the program exits or you stop it. Run targets (SSH, containers) and `dotnet test` configurations are not profiled.
+
+### Counters and heap snapshots
+
+While a .NET Project configuration runs, two buttons on the Run tool window's toolbar watch its program; the Debug tool window's **More** menu has the same actions for a program under netcoredbg:
+
+- **Show .NET Counters** opens a **Counters** tab with the System.Runtime counters of [dotnet-counters](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-counters): CPU usage, working set, GC heap size, gen 0/1/2 collections, thread pool queue length and threads, and exceptions. The tool writes its values in batches, so they update every second or two. Watching stops when the program exits, when you click **Stop Watching**, or when you close the tab.
+- **Capture .NET Heap Snapshot** writes a `.gcdump` with [dotnet-gcdump](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-gcdump) (taking one runs a full garbage collection in the program) and lists the live objects by type, with their count and size. For paths to roots, open the file in PerfView or Visual Studio; the toolbar reveals it.
+
+Both tools are MIT-licensed .NET tools, installed from the tool registry when you accept the notification (they need the .NET 8 SDK or newer). They attach to the first .NET program the run started, also under `dotnet run` (while it still builds, they wait for the program); a .NET process that program starts in turn is not watched. Run targets (SSH, containers) are not supported.
+
 ## Debugging
 
-Running a .NET Project configuration, or a project file from the Project view, with **Debug** builds the project, asks MSBuild for its output assembly (`TargetPath`, in the Debug configuration) and launches it under netcoredbg. If netcoredbg is missing, a notification offers to install it.
+Running a .NET Project configuration, or a project file from the Project view, with **Debug** builds the project, asks MSBuild for its output assembly (`TargetPath`, in the Debug configuration) and launches it under netcoredbg.
+
+**Debug** also works for `dotnet test` configurations, C# test gutter icons and items in the test tree: VSTest runs pause the test host with `VSTEST_HOST_DEBUG=1` (attaching netcoredbg to each test host process, including multi-target runs), while single-project Microsoft.Testing.Platform runs build the test assembly and start it with `--debug` before attaching. The test tree and console stay in the **Run** window. If netcoredbg is missing, a notification offers to install it.
 
 See [Debugging](/en/guide/debugging).
 
 ## Limitations
 
-- Automatic run configurations are created only for C# projects (`.csproj`). F# and VB projects can be built from the Project view and run or debugged from their project file's context menu, but you create saved run configurations for them yourself.
+- Visual Basic has no language support: its projects get run, debug and test configurations, but line breakpoints in `.vb` files need **Allow placing breakpoints in any file**. Gutter icons on individual tests are for C# only.
 - Builds always use the `Debug` configuration; there is no setting to build `Release` from the Project view.
-- Test configurations run without a debugger; there is no Debug action for .NET tests.
+- Debugging Microsoft.Testing.Platform tests requires targeting a single project file (`.csproj`, `.fsproj` or `.vbproj`), not a solution.
 - There is no Visual Basic language server.
 - netcoredbg has no prebuilt download for Windows on Arm.
 - There is no designer for WinForms, WPF or XAML.

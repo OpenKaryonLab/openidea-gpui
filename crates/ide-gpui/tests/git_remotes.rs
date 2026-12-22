@@ -2,23 +2,10 @@
 
 mod common;
 
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::git::{Git, RemoteEditing, RemotesDialog, RepoState};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
+use std::path::PathBuf;
 
 fn model(rig: &Rig) -> Entity<Git> {
     rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone())

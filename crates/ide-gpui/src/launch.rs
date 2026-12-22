@@ -950,13 +950,40 @@ pub fn launch_config(rc: &RunConfig, root: &str) -> Result<LaunchConfig, String>
         "js-debug" => js_debug_launch(rc, &cwd),
         "delve" => delve_launch(rc, &cwd),
         "rdbg" => rdbg_launch(rc, &cwd)?,
-        other => return Err(format!("Debugging with {other} is not supported yet in this editor.")),
+        "netcoredbg" if rc.extras.params.contains_key("targetPath") => {
+            let mut out = base(rc, adapter, &cwd);
+            out.program = rc.extras.params.get("targetPath").cloned();
+            out.args = crate::runtypes::dotnet_program_args(&rc.extras.params);
+            out
+        }
+        other if crate::run::has_template(other) => {
+            return Err(format!("Debugging with {other} is not supported yet in this editor."));
+        }
+        // The adapter of a language definition, maybe a plugin's: the command and its arguments as they are.
+        other => {
+            let mut out = base(rc, other, &cwd);
+            out.program = Some(resolve_command(&rc.command, &cwd));
+            out.args = rc.args.clone();
+            out
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_adapter_of_a_language_definition_gets_the_command_and_its_arguments() {
+        let mut c = rc("shell", "tools/run", &["-v", "a b"], Some("acme-debug"));
+        c.cwd = Some(std::path::PathBuf::from("app").into());
+        let l = launch_config(&c, "/p").unwrap();
+        assert_eq!((l.adapter.as_str(), l.request.as_str()), ("acme-debug", "launch"));
+        assert_eq!(l.program.as_deref(), Some("/p/app/tools/run"));
+        assert_eq!(l.args, ["-v", "a b"]);
+        c.debug_adapter = Some("php-debug".into());
+        assert!(launch_config(&c, "/p").is_err(), "a known adapter without support still says so");
+    }
 
     fn rc(kind: &str, command: &str, args: &[&str], adapter: Option<&str>) -> RunConfig {
         RunConfig {

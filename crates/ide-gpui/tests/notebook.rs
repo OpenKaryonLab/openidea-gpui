@@ -142,6 +142,55 @@ fn cells_run_on_a_real_kernel_and_show_output_errors_and_variables(cx: &mut Test
     rig.until("the variables to go", |cx| panel.read_with(cx, |p, _| p.rows.is_none()));
 }
 
+#[gpui_kit::test]
+fn shift_enter_runs_the_cell_shows_its_time_and_adds_a_cell_after_the_last(cx: &mut TestAppContext) {
+    let Some(python) = python() else {
+        eprintln!("skipped: no Python with ipykernel");
+        return;
+    };
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (path, view) = open_dirty_notebook(&mut rig);
+    view.update(&mut rig.cx, |v, _| v.python = Some(python));
+    let focus = |rig: &mut Rig, cell: &str| {
+        let editor = view.read_with(&rig.cx, |v, _| v.editor(cell).cloned()).unwrap();
+        rig.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+        rig.cx.run_until_parked();
+    };
+    let idle = |rig: &mut Rig, ran: &'static str| {
+        let v = view.clone();
+        rig.until("the run", |cx| {
+            v.read_with(cx, |v, _| {
+                let cells = &v.snapshot.as_ref().unwrap().cells;
+                !v.running && cells.iter().any(|c| c.id == ran && ide_gpui::notebook::last_run(&c.metadata).is_some())
+            })
+        });
+    };
+    assert!(!on_screen(&mut rig, "nb-time-sum"), "a cell that never ran has no time");
+    focus(&mut rig, "sum");
+    rig.cx.simulate_keystrokes("shift-enter");
+    idle(&mut rig, "sum");
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.selected.clone()).as_deref(), Some("boom"));
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.editor("sum").unwrap().read(cx).text().to_string()), "x = 7");
+    assert!(on_screen(&mut rig, "nb-time-sum"));
+
+    focus(&mut rig, "boom");
+    rig.cx.simulate_keystrokes("shift-enter");
+    idle(&mut rig, "boom");
+    let (count, selected) =
+        view.read_with(&rig.cx, |v, _| (v.snapshot.as_ref().unwrap().cells.len(), v.selected.clone().unwrap()));
+    assert_eq!(count, 4);
+    assert!(!["intro", "sum", "boom"].contains(&selected.as_str()), "the new cell is selected");
+
+    // Saved in nbformat's own fields.
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    let v = view.clone();
+    rig.until("the save", |cx| v.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(ide_gpui::notebook::last_run(&saved["cells"][1]["metadata"]).is_some());
+}
+
 fn open_dirty_notebook(rig: &mut common::Rig) -> (std::path::PathBuf, Entity<NotebookView>) {
     let ws = rig.ws.clone();
     let path = rig.project().join("sums.ipynb");
@@ -757,13 +806,13 @@ fn tab_without_a_list_indents(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn text_typed_during_a_run_is_sent_when_it_ends(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
     rig.trust();
     let (_, view) = open_notebook(&mut rig, "sums.ipynb");
-    let script = rig.dir.path().join("hang.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = rig.dir.path().join("hang");
+    std::fs::write(&script, "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n").unwrap();
+    common::make_executable(&script);
+    let script = common::python_program(&script, rig.dir.path(), "hang");
     view.update(&mut rig.cx, |v, _| v.python = Some(script.display().to_string()));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
     rig.cx.run_until_parked();

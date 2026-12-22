@@ -182,3 +182,66 @@ fn insert_mode_stays_when_focus_moves_to_another_file(cx: &mut TestAppContext) {
     press(&mut rig, "d d");
     assert_eq!(text(&rig), "ddtwo");
 }
+
+#[gpui_kit::test]
+fn ctrl_w_splits_and_moves_between_the_splits(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    vim_on(&mut rig);
+    let at = |rig: &Rig| {
+        rig.ws.read_with(&rig.cx, |w, cx| {
+            let a = w.editors().read(cx);
+            (a.group_count(), a.focused_group())
+        })
+    };
+    press(&mut rig, "ctrl-w v");
+    assert_eq!(at(&rig), (2, 1));
+    // The new split's own editor takes the keyboard once it is there.
+    let ready = |rig: &mut Rig| {
+        rig.until("the keyboard in the split", {
+            let ws = rig.ws.clone();
+            move |cx| {
+                ws.update(cx, |_, cx| cx.notify());
+                ws.read_with(cx, |w, cx| w.active_editor(cx).is_some())
+            }
+        });
+        rig.cx.update(|window, cx| {
+            let state = rig.ws.read(cx).active_editor(cx).unwrap().read(cx).state.clone();
+            state.update(cx, |s, cx| s.focus(window, cx));
+        });
+    };
+    ready(&mut rig);
+    press(&mut rig, "ctrl-w h");
+    assert_eq!(at(&rig), (2, 0));
+    ready(&mut rig);
+    press(&mut rig, "ctrl-w ctrl-w");
+    assert_eq!(at(&rig), (2, 1));
+    ready(&mut rig);
+    press(&mut rig, "ctrl-w p");
+    assert_eq!(at(&rig), (2, 0));
+    ready(&mut rig);
+    press(&mut rig, ": o n l y enter");
+    assert_eq!(at(&rig).0, 1);
+}
+
+#[gpui_kit::test]
+fn a_mapping_runs_an_action_by_intellijs_id_and_the_list_copies_one(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let home = rig.project().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".ideavimrc"), "nmap gz <Action>(EditorTextEnd)\nnmap <A-u> <Action>(EditorDeleteLine)\n")
+        .unwrap();
+    rig.cx.update(|_, cx| ide_gpui::vim::set_rc_home(home, cx));
+    vim_on(&mut rig);
+    put_caret(&mut rig, 0);
+    press(&mut rig, "alt-u");
+    assert!(text(&rig).starts_with("    let alpha"), "{}", text(&rig));
+    press(&mut rig, "g z");
+    assert_eq!(caret(&rig), text(&rig).len());
+
+    press(&mut rig, ": a c t i o n l i s t space E d i t o r T e x t S t a r t enter");
+    let chooser = rig.ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    assert!(chooser.read_with(&rig.cx, |c, _| c.is_open()));
+    press(&mut rig, "enter");
+    let copied = rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied.as_deref(), Some("EditorTextStart"));
+}

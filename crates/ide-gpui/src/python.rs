@@ -87,6 +87,53 @@ fn home_relative(path: &Path) -> String {
     }
 }
 
+actions!(python, [ConfigurePythonInterpreter, PythonInterpreterSettings]);
+
+/// The warning above every Python file of a project no interpreter resolves for, as PyCharm shows it. It follows the
+/// status bar's lookup, so it appears only once that has answered.
+pub fn missing_interpreter(status: &Status, root: &Path, path: &Path) -> Option<&'static str> {
+    let python = matches!(path.extension().and_then(|e| e.to_str()), Some("py" | "pyi"));
+    if !python || !path.starts_with(root) || !status.warns() {
+        return None;
+    }
+    Some(match status.invalid() {
+        false => "No Python interpreter configured for the project",
+        true => "Invalid Python interpreter selected for the project",
+    })
+}
+
+pub fn banner(text: &'static str, cx: &mut Context<crate::editor::DocView>) -> AnyElement {
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::component::button::Button;
+    let p = *crate::theme::palette(cx);
+    div()
+        .debug_selector(|| "python-interpreter-banner".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .bg(p.feedback_warning)
+        .child(crate::icons::icon("warning", px(16.), cx))
+        .child(div().flex_1().min_w_0().truncate().child(text))
+        .child(
+            div().debug_selector(|| "python-interpreter-configure".into()).child(
+                Button::new("python-interpreter-configure")
+                    .small()
+                    .label("Configure Python Interpreter")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ConfigurePythonInterpreter), cx)),
+            ),
+        )
+        .child(
+            Button::new("python-interpreter-settings")
+                .small()
+                .label("Interpreter Settings")
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(PythonInterpreterSettings), cx)),
+        )
+        .into_any_element()
+}
+
 impl Status {
     /// Shown when the project has Python files or names an interpreter.
     pub fn shown(&self) -> bool {
@@ -277,6 +324,7 @@ impl Interpreters {
             }
             let python = ops::sdk::sdk_python_effective(&host, &w, None).await?.map(|p| p.to_path_buf());
             let missing = !configured.trim().starts_with("target:")
+                && host.remote_link().is_none()
                 && ide_sdk::apply::setting_path(&root, &configured).is_some_and(|p| !p.is_file());
             let sdks = match detected {
                 Some(sdks) => sdks,
@@ -373,7 +421,7 @@ impl Interpreters {
 
 /// Whether the project has Python files, by the file index (as the web version asks it).
 async fn has_python_files(host: &ide_host::Host, window: &str, root: &Path) -> bool {
-    if MARKERS.iter().any(|m| root.join(m).is_file()) {
+    if host.remote_link().is_none() && MARKERS.iter().any(|m| root.join(m).is_file()) {
         return true;
     }
     for query in [".py", "requirements"] {
@@ -982,6 +1030,13 @@ pub fn apply_debugger_settings(launch: &mut LaunchConfig, settings: &DebuggerSet
     match launch.adapter.as_str() {
         crate::javadebug::JAVA_ADAPTER => return crate::javadebug::apply_step_filters(launch, &settings.stepping),
         "js-debug" => return skip_library_files(launch, settings.skip_library_code),
+        "netcoredbg" => {
+            let extra = launch.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok());
+            let mut extra: serde_json::Map<String, serde_json::Value> = extra.unwrap_or_default();
+            extra.insert("justMyCode".into(), settings.skip_library_code.into());
+            launch.extra_json = Some(serde_json::Value::Object(extra).to_string());
+            return;
+        }
         "debugpy" => {}
         _ => return,
     }
@@ -1732,12 +1787,16 @@ mod tests {
         s.python = None;
         assert_eq!(s.label(&[]), "No interpreter");
         assert!(s.warns());
+        let banner = |s: &Status, path: &str| missing_interpreter(s, Path::new("/p"), Path::new(path));
+        assert_eq!(banner(&s, "/p/src/a.py"), Some("No Python interpreter configured for the project"));
+        assert_eq!((banner(&s, "/p/README.md"), banner(&s, "/q/a.py")), (None, None));
         s.configured = "/gone/bin/python".into();
         s.missing = true;
         assert!(s.invalid());
         assert_eq!(s.label(&[]), "Invalid interpreter");
+        assert_eq!(banner(&s, "/p/a.pyi"), Some("Invalid Python interpreter selected for the project"));
         s.configured = "target:web".into();
-        assert!(!s.invalid() && !s.warns());
+        assert!(!s.invalid() && !s.warns() && banner(&s, "/p/a.py").is_none());
         assert_eq!(s.label(&[]), "Python (web)");
         assert!(!Status { visible: false, ..Default::default() }.shown());
         assert!(Status { configured: "x".into(), ..Default::default() }.shown());

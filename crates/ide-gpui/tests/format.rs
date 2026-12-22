@@ -172,3 +172,48 @@ fn changed_text_formats_only_changed_hunks_in_one_undo(cx: &mut TestAppContext) 
     rig.cx.simulate_keystrokes(common::UNDO);
     wait_for(&mut rig, "one undo", |r| text(r, &state) == changed);
 }
+
+#[gpui_kit::test]
+fn reformat_formats_the_result_of_a_merge_as_the_file_it_goes_to(cx: &mut TestAppContext) {
+    let (mut rig, state) = setup(cx, None);
+    let dir = rig.project().canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap().status.success()
+    };
+    let commit = |line: &str| {
+        std::fs::write(dir.join("a.fk"), format!("let value = 1;\nlet other = {line};\n")).unwrap();
+        assert!(git(&["add", "a.fk"]));
+        assert!(git(&["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", line]));
+    };
+    assert!(git(&["init", "-q", "-b", "main"]));
+    commit("2");
+    assert!(git(&["checkout", "-q", "-b", "side"]));
+    commit("3");
+    assert!(git(&["checkout", "-q", "main"]));
+    commit("4");
+    assert!(!git(&["merge", "side"]));
+    wait_for(&mut rig, "the editor to follow the merge", |r| text(r, &state).contains("<<<<<<<"));
+    let model = rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone());
+    rig.cx.update(|_, cx| model.update(cx, |g, cx| g.refresh(cx)));
+    rig.until("the conflict", |cx| {
+        model.read_with(cx, |g, _| !ide_gpui::git::ConflictsDialog::conflicted(g).is_empty())
+    });
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.show(window, cx)));
+    rig.until("the panes", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("cmd-alt-l");
+    rig.cx.run_until_parked();
+    let notice = |rig: &Rig| dialog.read_with(&rig.cx, |d, _| d.notice().map(str::to_owned));
+    assert_eq!(notice(&rig).as_deref(), Some("Resolve the conflicts to reformat the result."));
+
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.resolve(None, ide_gpui::git::How::Theirs, window, cx)));
+    let result = dialog.read_with(&rig.cx, |d, _| d.result().unwrap().clone());
+    result.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("cmd-alt-l");
+    wait_for(&mut rig, "the formatted result", |r| text(r, &result).starts_with("LET value"));
+    assert!(text(&rig, &result).contains("other = 3"));
+    let disk = std::fs::read_to_string(dir.join("a.fk")).unwrap();
+    assert!(disk.contains("<<<<<<<"), "the file itself waits for Apply");
+}

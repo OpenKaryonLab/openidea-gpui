@@ -3,7 +3,8 @@
 //! model, fed from the host thread that delivers the output, plus the tool window part ([`TestPanel`]).
 //! Parsed here: `cargo test` (libtest) and `cargo nextest`, `go test` (plain), pytest, Gradle and Maven, Jest and Vitest,
 //! and Ruby (the host's Minitest reporter, Minitest's verbose output).
-//! `swift test` (XCTest and Swift Testing, in `swifttest`).
+//! `swift test` (XCTest and Swift Testing, in `swifttest`), PHPUnit and Pest (`phptests`), `dotnet test`
+//! (`dotnettests`).
 
 use crate::icons;
 use crate::jsrecords;
@@ -54,9 +55,9 @@ pub struct Node {
 
 #[derive(Default)]
 pub struct Results {
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     snapshot_failures: std::collections::BTreeMap<String, Vec<Vec<String>>>,
-    roots: Vec<usize>,
+    pub(crate) roots: Vec<usize>,
     index: HashMap<Vec<String>, usize>,
     summary: Option<(u32, u32, u32, Option<f64>)>,
     /// The classes the reports show to be Kotest specs: their tests rerun by name, not as methods.
@@ -74,7 +75,8 @@ pub struct Counts {
 }
 
 impl Results {
-    fn node(&mut self, path: &[String]) -> usize {
+    /// The node at `path`, added with its parents if it is new.
+    pub(crate) fn node(&mut self, path: &[String]) -> usize {
         if let Some(&i) = self.index.get(path) {
             return i;
         }
@@ -92,6 +94,10 @@ impl Results {
             self.nodes[parent].children.push(i);
         }
         i
+    }
+
+    pub(crate) fn find(&self, path: &[String]) -> Option<usize> {
+        self.index.get(path).copied()
     }
 
     pub fn get(&self, i: usize) -> Option<&Node> {
@@ -485,6 +491,8 @@ pub enum Framework {
     Go,
     Pytest,
     Jvm,
+    /// ScalaTest, MUnit and JUnit tests run through sbt.
+    Sbt,
     Js,
     /// `node --test`, Mocha and Jasmine: read from the records of the IDE's reporter (`jsrecords`).
     NodeTest,
@@ -496,12 +504,17 @@ pub enum Framework {
     Swift,
     Xcode,
     Cpp(crate::cpptests::CppFramework),
+    /// PHPUnit and Pest.
+    Php,
+    Dotnet,
 }
 
 static GO_TEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgo\s+test\b").unwrap());
 static JS_TOOL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(jest|vitest|npm|pnpm|yarn|bun|npx|deno)\b").unwrap());
 static JVM_TOOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(gradlew?|mvnw?)\b").unwrap());
+static SBT_TOOL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[/\\\s])sbtx?(\.cmd|\.bat|\.sh)?(\s|$)").unwrap());
 static PYTEST_TOOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bpytest\b").unwrap());
 static NODE_TEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|[\s/\\])(node|tsx)(\.exe)?(\s+-\S*)*\s+--test(\s|$)").unwrap());
@@ -519,6 +532,12 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
     }
     if crate::swifttest::is_test_run(config) {
         return Some(Framework::Swift);
+    }
+    if crate::phptests::is_test_run(config) {
+        return Some(Framework::Php);
+    }
+    if crate::dotnettests::is_test_run(config) {
+        return Some(Framework::Dotnet);
     }
     let runner = config.extras.test_runner.as_deref().and_then(crate::cpptests::CppFramework::from_runner);
     let ctest = std::path::Path::new(&config.command).file_stem().is_some_and(|s| s == "ctest");
@@ -544,6 +563,7 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         "pytest" => return Some(Framework::Pytest),
         "go" => return Some(Framework::Go),
         "gradle" | "maven" | "junit" => return Some(Framework::Jvm),
+        "sbt" => return Some(Framework::Sbt),
         "unittest" | "doctest" => return Some(Framework::Records),
         "python" if crate::python::reports_records(config) => return Some(Framework::Records),
         "ruby" | "rake" | "rspec" => return Some(Framework::Ruby),
@@ -562,6 +582,8 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         Some(Framework::Pytest)
     } else if GO_TEST.is_match(&cmd) {
         Some(Framework::Go)
+    } else if SBT_TOOL.is_match(&cmd) {
+        Some(Framework::Sbt)
     } else if JVM_TOOL.is_match(&cmd) {
         Some(Framework::Jvm)
     } else {
@@ -577,6 +599,7 @@ pub fn with_reporting(mut config: RunConfig) -> RunConfig {
         Some(Framework::Pytest) => return crate::python::pytest_verbose(config),
         Some(Framework::Records) => return crate::python::with_reporter(config),
         Some(Framework::Ruby) if config.is_test && !is_rspec(&config) => return ruby_verbose(config),
+        Some(Framework::Php) => return crate::phptests::with_teamcity(config),
         _ => {}
     }
     if framework_of(&config) == Some(Framework::Swift) {
@@ -650,7 +673,7 @@ pub fn recognised(config: &RunConfig) -> bool {
     }
 }
 
-/// What starts the runner's JSON report line on stdout, which the console hides ([`with_js_report`]).
+/// What starts the runner's JSON report line on stdout, which the console hides ([`with_report`]).
 pub fn js_report(config: &RunConfig) -> Option<&'static str> {
     if framework_of(config) != Some(Framework::Js) {
         return None;
@@ -697,8 +720,13 @@ fn js_runner(config: &RunConfig, root: Option<&Path>) -> Option<JsTestRunner> {
 
 /// A Jest or Vitest run prints its own JSON report on stdout for the test tree, the console keeping its usual output:
 /// `--json --testLocationInResults` (Jest prints the rest to stderr), `--reporter=default --reporter=json` (Vitest);
-/// after `--` for a `package.json` script. `root` is the project's, for a script's package.
-pub fn with_js_report(mut config: RunConfig, root: Option<&std::path::Path>) -> RunConfig {
+/// after `--` for a `package.json` script. `dotnet test` writes a TRX report. `root` is the project's, for a script's
+/// package and `global.json`.
+pub fn with_report(mut config: RunConfig, root: Option<&std::path::Path>) -> RunConfig {
+    if framework_of(&config) == Some(Framework::Dotnet) {
+        let dir = run_dir(config.cwd.as_deref(), root);
+        return crate::dotnettests::with_report(config, dir.as_deref());
+    }
     if framework_of(&config) != Some(Framework::Js) || js_report(&config).is_some() {
         return config;
     }
@@ -750,6 +778,7 @@ pub fn parser_in(config: &RunConfig, dir: Option<PathBuf>) -> Box<dyn LineParser
         Some(Framework::Go) => Box::<GoParser>::default(),
         Some(Framework::Pytest) => Box::<PytestParser>::default(),
         Some(Framework::Jvm) => Box::<JvmParser>::default(),
+        Some(Framework::Sbt) => Box::<crate::sbttest::SbtParser>::default(),
         Some(Framework::Js) if js_report(config).is_some() => {
             let flag = config.args.iter().rposition(|a| a == "-t" || a == "--testNamePattern");
             let inline = config.args.iter().rev().find_map(|a| a.strip_prefix("--testNamePattern="));
@@ -763,6 +792,8 @@ pub fn parser_in(config: &RunConfig, dir: Option<PathBuf>) -> Box<dyn LineParser
         Some(Framework::Xcode) => Box::new(crate::run::xcresult::Console),
         Some(Framework::Swift) => Box::new(crate::swifttest::TestParser::new(dir)),
         Some(Framework::Cpp(f)) => crate::cpptests::parser(f),
+        Some(Framework::Php) => Box::<crate::phptests::PhpParser>::default(),
+        Some(Framework::Dotnet) => Box::<crate::dotnettests::TrxParser>::default(),
         _ => Box::<CargoParser>::default(),
     }
 }
@@ -1091,11 +1122,11 @@ static SUREFIRE_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\[\w+\]\s+)?Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)\s*$").unwrap()
 });
 static LIBRARY_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*at\s+(?:\S*/)?(?:org\.junit|junit\.|org\.opentest4j|org\.testng|kotlin\.|jdk\.internal|java\.|javax\.|sun\.|org\.gradle)").unwrap()
+    Regex::new(r"^\s*at\s+(?:\S*/)?(?:org\.junit|junit\.|org\.opentest4j|org\.testng|org\.scalatest|munit\.|scala\.|kotlin\.|jdk\.internal|java\.|javax\.|sun\.|org\.gradle)").unwrap()
 });
 
 /// The source place of a frame in the project's code; a frame with a class resolves to its package directory.
-fn frame_target(line: &str) -> Option<FileTarget> {
+pub(crate) fn frame_target(line: &str) -> Option<FileTarget> {
     let f = FRAME.captures(line).filter(|_| !LIBRARY_FRAME.is_match(line))?;
     Some(match f.get(2) {
         Some(file) => {
@@ -1723,7 +1754,7 @@ impl LineParser for RubyParser {
 
 // --- rerun failed ---
 
-fn drop_flag(args: &[String], flags: &[&str]) -> Vec<String> {
+pub(crate) fn drop_flag(args: &[String], flags: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1831,6 +1862,7 @@ fn rerun_failed_once(
             let (args, env) = jvm_args(config, &failed, kotest)?;
             return Some(RunConfig { args, env, ..config.clone() });
         }
+        Framework::Sbt => crate::sbttest::rerun_args(&config.args, &failed)?,
         Framework::Js => js_args(config, &failed)?,
         Framework::NodeTest => return rerun_node_test(config, &failed),
         Framework::Mocha => mocha_args(config, &failed)?,
@@ -1840,6 +1872,8 @@ fn rerun_failed_once(
         Framework::Xcode => crate::run::xcresult::rerun_args(&config.args, &failed)?,
         Framework::Swift => crate::swifttest::rerun_args(&config.args, &failed)?,
         Framework::Cpp(f) => crate::cpptests::rerun_args(f, &config.args, &failed)?,
+        Framework::Php => crate::phptests::rerun_args(&config.args, &failed)?,
+        Framework::Dotnet => crate::dotnettests::rerun_args(&config.args, &failed)?,
     };
     Some(RunConfig { args, ..config.clone() })
 }
@@ -2504,10 +2538,28 @@ impl Shared {
     }
 }
 
-actions!(testtree, [ExpandAll, CollapseAll, UpdateSnapshots]);
+actions!(testtree, [ExpandAll, CollapseAll, UpdateSnapshots, ToggleNavigateWithSingleClick]);
+
+/// Whether a click on a test also opens its source, kept for the user.
+const NAVIGATE_ON_CLICK: &str = "tests-navigate-on-click";
+
+/// How the tests selected in the tree are launched from its menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Launch {
+    Run,
+    Debug,
+    Coverage,
+    Profile,
+}
 
 pub enum TestEvt {
-    Jump(FileTarget),
+    /// Opens a test's source; `focus` moves the keyboard focus into the editor.
+    Jump {
+        target: FileTarget,
+        focus: bool,
+    },
+    /// Launches the run's configuration narrowed to the tests at these paths.
+    Launch(Launch, Vec<Vec<String>>),
     RerunFailed,
     UpdateSnapshots,
     Selected,
@@ -2523,11 +2575,22 @@ pub struct TestPanel {
     selected: Option<usize>,
     focus: FocusHandle,
     export_menu: Option<Point<Pixels>>,
+    options_menu: Option<Point<Pixels>>,
+    row_menu: Option<(usize, Point<Pixels>)>,
+    config: RunConfig,
+    data: std::path::PathBuf,
     _task: Task<()>,
 }
 
 impl TestPanel {
-    pub fn new(feed: Feed, mut wake: futures::channel::mpsc::UnboundedReceiver<()>, cx: &mut Context<Self>) -> Self {
+    /// `config` is the configuration the shown run came from; `data` the folder of the user's own state.
+    pub fn new(
+        feed: Feed,
+        mut wake: futures::channel::mpsc::UnboundedReceiver<()>,
+        config: RunConfig,
+        data: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let task = cx.spawn(async move |this, cx| {
             while wake.next().await.is_some() {
                 while wake.try_recv().is_ok() {}
@@ -2544,6 +2607,10 @@ impl TestPanel {
             selected: None,
             focus: cx.focus_handle(),
             export_menu: None,
+            options_menu: None,
+            row_menu: None,
+            config,
+            data,
             _task: task,
         }
     }
@@ -2641,19 +2708,122 @@ impl TestPanel {
         .detach();
     }
 
-    fn jump(&mut self, i: usize, cx: &mut Context<Self>) {
-        let target = {
-            let feed = self.feed.lock().unwrap();
-            let node = feed.results.get(i);
-            // A pytest test that did not fail has no line in the output: its `def`.
-            node.and_then(|n| n.location.clone().or_else(|| crate::python::pytest_declaration(&n.path, &feed.cwd)))
+    /// The tests of the row `i`: itself, or every test below a group.
+    fn tests_of(&self, i: usize) -> Vec<Vec<String>> {
+        let r = &self.feed.lock().unwrap().results;
+        let (mut out, mut todo) = (Vec::new(), vec![i]);
+        while let Some(n) = todo.pop().and_then(|i| r.get(i)) {
+            if n.children.is_empty() {
+                out.push(n.path.clone());
+            }
+            todo.extend(n.children.iter().rev());
+        }
+        out
+    }
+
+    pub fn navigates_on_click(&self) -> bool {
+        crate::session::ui_load(&self.data, NAVIGATE_ON_CLICK).unwrap_or(false)
+    }
+
+    fn toggle_navigate_on_click(&mut self, cx: &mut Context<Self>) {
+        crate::session::ui_store(&self.data, NAVIGATE_ON_CLICK, &!self.navigates_on_click());
+        cx.notify();
+    }
+
+    fn options_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at = self.options_menu?;
+        let (pick, close) = (cx.entity(), cx.entity());
+        let rows = [crate::ctxpop::Row::item(0, "Navigate with Single Click").active(self.navigates_on_click())];
+        let menu = crate::ctxpop::menu(
+            "tests-options-menu",
+            at,
+            &rows,
+            move |_| {
+                let panel = pick.clone();
+                Box::new(move |_, _, cx| {
+                    panel.update(cx, |p, cx| {
+                        p.options_menu = None;
+                        p.toggle_navigate_on_click(cx)
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |p, cx| {
+                    p.options_menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        );
+        Some(menu.into_any_element())
+    }
+
+    /// The right-click menu of a row: the executors the run's configuration has, for this row's tests only.
+    fn row_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::ctxpop::Row;
+        const JUMP: usize = 4;
+        const LAUNCHES: [Launch; 4] = [Launch::Run, Launch::Debug, Launch::Coverage, Launch::Profile];
+        let (i, at) = self.row_menu?;
+        let (name, running) = {
+            let r = &self.feed.lock().unwrap().results;
+            (r.get(i)?.name.clone(), !r.finished)
         };
-        if let Some(target) = target {
-            cx.emit(TestEvt::Jump(target));
+        let tests = self.tests_of(i);
+        let runs = if running { 0 } else { rerun_failed_runs(&self.config, &tests, &self.kotest()).len() };
+        // Only Run can start one run after the other: a selection that needs several is not for the other executors.
+        let (on, single) = (runs > 0, runs == 1);
+        let mut rows =
+            vec![Row::item(0, format!("Run '{name}'")).when(on), Row::item(1, format!("Debug '{name}'")).when(single)];
+        if crate::coverage::supports(&self.config) {
+            rows.push(Row::item(2, format!("Run '{name}' with Coverage")).when(single));
+        }
+        if crate::profiler::supports(&self.config) {
+            rows.push(Row::item(3, format!("Profile '{name}'")).when(single));
+        }
+        rows.extend([Row::Sep, Row::item(JUMP, "Jump to Source").when(self.source_of(i).is_some())]);
+        let (pick, close) = (cx.entity(), cx.entity());
+        let menu = crate::ctxpop::menu(
+            "tests-row-menu",
+            at,
+            &rows,
+            move |id| {
+                let (panel, tests) = (pick.clone(), tests.clone());
+                Box::new(move |_, _, cx| {
+                    panel.update(cx, |p, cx| {
+                        p.row_menu = None;
+                        cx.notify();
+                        match LAUNCHES.get(id) {
+                            Some(how) => cx.emit(TestEvt::Launch(*how, tests.clone())),
+                            None => p.jump(i, true, cx),
+                        }
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |p, cx| {
+                    p.row_menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        );
+        Some(menu.into_any_element())
+    }
+
+    fn source_of(&self, i: usize) -> Option<FileTarget> {
+        let feed = self.feed.lock().unwrap();
+        let node = feed.results.get(i)?;
+        // A pytest test that did not fail has no line in the output: its `def`.
+        node.location.clone().or_else(|| crate::python::pytest_declaration(&node.path, &feed.cwd))
+    }
+
+    fn jump(&mut self, i: usize, focus: bool, cx: &mut Context<Self>) {
+        if let Some(target) = self.source_of(i) {
+            cx.emit(TestEvt::Jump { target, focus });
         }
     }
 
-    fn status_icon(status: Option<Status>) -> &'static str {
+    pub(crate) fn status_icon(status: Option<Status>) -> &'static str {
         match status {
             Some(Status::Passed) => "test-passed",
             Some(Status::Failed) => "test-failed",
@@ -2762,7 +2932,15 @@ impl Render for TestPanel {
                     this.export_menu = Some(e.position() + point(px(0.), px(12.)));
                     cx.notify();
                 },
-            )));
+            )))
+            .child(
+                button("tests-options", "more", "Test Runner Options", self.options_menu.is_some(), true, cx).on_click(
+                    cx.listener(|this, e: &ClickEvent, _, cx| {
+                        this.options_menu = Some(e.position() + point(px(0.), px(12.)));
+                        cx.notify();
+                    }),
+                ),
+            );
         let export_menu = self.export_menu.map(|at| {
             use crate::testexport::Format;
             let (pick, close) = (cx.entity(), cx.entity());
@@ -2787,6 +2965,7 @@ impl Render for TestPanel {
             )
             .into_any_element()
         });
+        let (options_menu, row_menu) = (self.options_view(cx), self.row_view(cx));
         let shown = rows.len();
         let list = uniform_list(
             "test-rows",
@@ -2831,7 +3010,7 @@ impl Render for TestPanel {
                                 .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                                     window.focus(&this.focus, cx);
                                     if e.click_count() >= 2 {
-                                        this.jump(i, cx);
+                                        this.jump(i, true, cx);
                                         return;
                                     }
                                     if group && e.position().x < px(20. + 14.) && !this.collapsed.remove(&i) {
@@ -2839,8 +3018,21 @@ impl Render for TestPanel {
                                     }
                                     this.selected = Some(i);
                                     cx.emit(TestEvt::Selected);
+                                    if this.navigates_on_click() {
+                                        this.jump(i, false, cx);
+                                    }
                                     cx.notify();
-                                })),
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                        window.focus(&this.focus, cx);
+                                        this.selected = Some(i);
+                                        this.row_menu = Some((i, e.position));
+                                        cx.emit(TestEvt::Selected);
+                                        cx.notify();
+                                    }),
+                                ),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -2865,11 +3057,14 @@ impl Render for TestPanel {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_collapsed(false, cx)))
             .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_collapsed(true, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNavigateWithSingleClick, _, cx| this.toggle_navigate_on_click(cx)))
             .on_action(cx.listener(|_, _: &UpdateSnapshots, _, cx| cx.emit(TestEvt::UpdateSnapshots)))
             .child(status_bar)
             .child(toolbar)
             .child(div().flex_1().min_h_0().children(empty.is_none().then_some(list)).children(empty))
             .children(export_menu)
+            .children(options_menu)
+            .children(row_menu)
     }
 }
 
@@ -3301,7 +3496,7 @@ mod tests {
         let in_web = |args: &[&str]| {
             let mut c = cfg("npm", "npm", args);
             c.cwd = Some(std::path::PathBuf::from("web").into());
-            with_js_report(c, root).args
+            with_report(c, root).args
         };
         assert_eq!(in_web(&["run", "test"]), ["run", "test", "--", "--json", "--testLocationInResults"]);
         assert_eq!(in_web(&["test"]), ["test", "--", "--json", "--testLocationInResults"]);
@@ -3313,27 +3508,27 @@ mod tests {
         let bun = |args: &[&str]| {
             let mut c = cfg("bun", "bun", args);
             c.cwd = Some(std::path::PathBuf::from("web").into());
-            with_js_report(c, root).args
+            with_report(c, root).args
         };
         assert_eq!(bun(&["test"]), ["test"], "bun test is bun's own runner, not the script");
         assert_eq!(bun(&["run", "test"]).last().unwrap(), "--testLocationInResults");
 
         let mut gutter = cfg("node", "npx", &["vitest", "run", "test/a.test.js", "-t", "a b"]);
         gutter.extras.test_runner = Some("vitest".into());
-        let gutter = with_js_report(gutter, None);
+        let gutter = with_report(gutter, None);
         assert_eq!(gutter.args[5..], ["--reporter=default", "--reporter=json"]);
         assert_eq!(js_report(&gutter), Some(jsrecords::VITEST_REPORT));
-        assert_eq!(with_js_report(gutter.clone(), None).args, gutter.args, "added once");
-        let jest = with_js_report(cfg("node", "npx", &["jest", "a.test.js"]), None);
+        assert_eq!(with_report(gutter.clone(), None).args, gutter.args, "added once");
+        let jest = with_report(cfg("node", "npx", &["jest", "a.test.js"]), None);
         assert_eq!(jest.args, ["jest", "a.test.js", "--json", "--testLocationInResults"]);
-        assert!(with_js_report(cfg("node", "node", &["main.js"]), None).args == ["main.js"]);
+        assert!(with_report(cfg("node", "node", &["main.js"]), None).args == ["main.js"]);
 
         // A rerun keeps the report and selects the failed tests.
         let mut c = cfg("npm", "npm", &["run", "test"]);
         c.cwd = Some(std::path::PathBuf::from("web").into());
-        let c = with_js_report(c, root);
+        let c = with_report(c, root);
         let failed = vec!["test/a.test.js".to_owned(), "Ledger".into(), "fails (1)".into()];
-        let rerun = with_js_report(rerun_failed(&c, &[failed]).unwrap(), root);
+        let rerun = with_report(rerun_failed(&c, &[failed]).unwrap(), root);
         let expected = ["run", "test", "--", "--json", "--testLocationInResults", "test/a.test.js", "-t"];
         assert_eq!(rerun.args[..7], expected);
         assert_eq!(rerun.args[7], r"^(?:Ledger fails \(1\))$");
@@ -3358,14 +3553,14 @@ mod tests {
             let json = serde_json::json!({"scripts": {"test": script}});
             std::fs::write(dir.path().join("package.json"), json.to_string()).unwrap();
             assert_eq!(crate::targets::js_runner(&file), Some(runner), "{script}");
-            let reported = with_js_report(run.clone(), Some(dir.path()));
+            let reported = with_report(run.clone(), Some(dir.path()));
             assert_eq!(js_report(&reported), mark, "{script}");
         }
     }
 
     #[test]
     fn update_snapshots_targets_only_failed_snapshot_assertions_in_each_file() {
-        let config = with_js_report(cfg("node", "npx", &["jest"]), None);
+        let config = with_report(cfg("node", "npx", &["jest"]), None);
         let report = serde_json::json!({"testResults": [
             {"name": "a.test.js", "assertionResults": [
                 {"title":"a (snap)", "status":"failed", "failureMessages":["Error: expect(received).toMatchSnapshot()\n\nSnapshot name: `a (snap) 1`"]},
@@ -3401,7 +3596,7 @@ mod tests {
             r.finish(Some(1));
             r.snapshot_runs(&config).unwrap().pop_front().unwrap().args
         };
-        let jest = with_js_report(cfg("node", "npx", &["jest", "--config", "jest.config.js", "src", "-t", "x"]), None);
+        let jest = with_report(cfg("node", "npx", &["jest", "--config", "jest.config.js", "src", "-t", "x"]), None);
         assert_eq!(
             snapshot_args(jest, jsrecords::JEST_REPORT),
             ["jest", "--config", "jest.config.js", "--json", "--testLocationInResults", "--runTestsByPath"]
@@ -3411,12 +3606,12 @@ mod tests {
         );
         let mut script = cfg("npm", "npm", &["test", "--", "src", "lib"]);
         script.extras.test_runner = Some("jest".into());
-        let script = with_js_report(script, None);
+        let script = with_report(script, None);
         assert_eq!(
             snapshot_args(script, jsrecords::JEST_REPORT),
             ["test", "--", "--json", "--testLocationInResults", "--runTestsByPath", "src/a.test.js", "-t", "^(?:a)$"]
         );
-        let vitest = with_js_report(cfg("node", "npx", &["vitest", "run", "src", "--reporter", "dot"]), None);
+        let vitest = with_report(cfg("node", "npx", &["vitest", "run", "src", "--reporter", "dot"]), None);
         assert_eq!(
             snapshot_args(vitest, jsrecords::VITEST_REPORT),
             ["vitest", "run", "--reporter", "dot", "--reporter=default", "--reporter=json", "src/a.test.js", "-t"]
@@ -3431,7 +3626,7 @@ mod tests {
     #[test]
     fn update_snapshots_keeps_the_values_of_every_option_that_takes_one() {
         let failed = vec!["src/a.test.js".to_owned(), "a".to_owned()];
-        let args = |args: &[&str]| js_file_args(&with_js_report(cfg("node", "npx", args), None), &[&failed]).unwrap();
+        let args = |args: &[&str]| js_file_args(&with_report(cfg("node", "npx", args), None), &[&failed]).unwrap();
         let kept = |args: &[&str], report: &[&str]| -> Vec<String> {
             let filters = args.iter().filter(|a| !matches!(**a, "src" | "lib"));
             filters.chain(report).map(|a| (*a).to_owned()).collect()
@@ -3461,7 +3656,7 @@ mod tests {
                     serde_json::json!({"name": f, "assertionResults": [test]})
                 })
                 .collect();
-            let config = with_js_report(cfg("node", "npx", &[runner, "run"]), None);
+            let config = with_report(cfg("node", "npx", &[runner, "run"]), None);
             let report = serde_json::json!({"testResults": results}).to_string();
             let mut r = parse(&config, &format!("{}1,{}", js_report(&config).unwrap(), &report[1..]));
             r.finish(Some(1));
@@ -3475,7 +3670,7 @@ mod tests {
 
     #[test]
     fn pnpm_exec_forwards_the_report_and_rerun_flags_directly() {
-        let c = with_js_report(cfg("node", "pnpm", &["exec", "vitest", "run", "order.test.ts"]), None);
+        let c = with_report(cfg("node", "pnpm", &["exec", "vitest", "run", "order.test.ts"]), None);
         assert_eq!(c.args, ["exec", "vitest", "run", "order.test.ts", "--reporter=default", "--reporter=json"]);
         let again = rerun_failed(&c, &[vec!["order.test.ts".into(), "creates".into()]]).unwrap();
         assert_eq!(

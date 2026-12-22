@@ -303,10 +303,8 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_cli(dir: &Path, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let cli = dir.join("devcontainer");
-        std::fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&cli, format!("#!/bin/sh\n{script}\n"));
         cli
     }
 

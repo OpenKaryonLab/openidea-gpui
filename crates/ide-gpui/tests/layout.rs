@@ -41,8 +41,7 @@ fn the_bottom_and_side_sizes_are_kept_while_hidden(cx: &mut TestAppContext) {
 }
 
 fn git(rig: &Rig, args: &[&str]) {
-    let out = std::process::Command::new("git").current_dir(rig.project()).args(args).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    common::git_cli(&rig.project(), args);
 }
 
 #[gpui_kit::test]

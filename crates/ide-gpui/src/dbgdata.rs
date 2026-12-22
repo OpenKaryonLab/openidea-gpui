@@ -193,6 +193,8 @@ pub struct Saved {
     pub watches: Vec<String>,
     pub evaluate: Vec<String>,
     pub console: Vec<String>,
+    /// Exception filter choices, `adapter:filter` to enabled.
+    pub exceptions: BTreeMap<String, bool>,
 }
 
 impl Saved {

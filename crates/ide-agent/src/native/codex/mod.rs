@@ -66,8 +66,7 @@ pub(crate) fn connect(
     on_stderr: Box<dyn Fn(String) + Send + Sync>,
 ) -> std::io::Result<Peer> {
     attach(client, |events| {
-        let command = super::newest_install(&spec.command);
-        Peer::spawn_framed(&command, &spec.args, cwd, &spec.env, events, on_stderr, Framing::Lines)
+        Peer::spawn_framed(spec.executable(), &spec.args, cwd, &spec.env, events, on_stderr, Framing::Lines)
     })
 }
 
@@ -78,10 +77,11 @@ pub(crate) async fn discover(
 ) -> Result<crate::catalogs::Discovered, String> {
     let spec = tokio::task::spawn_blocking({
         let cwd = cwd.clone();
-        move || spec.resolve_for_launch(&cwd)
+        move || spec.resolve_for_launch(&cwd).prepare_node(&cwd)
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.message)?;
     let peer = Peer::spawn_framed(
         &spec.command,
         &spec.args,
@@ -565,12 +565,32 @@ impl CodexShim {
             request["model"] = json!(s.model_slug(&models));
             request["approvalPolicy"] = json!(s.mode.approval_policy());
             request["sandbox"] = json!(s.mode.sandbox_mode());
+            if let Some(reviewer) = s.approvals_reviewer() {
+                request["approvalsReviewer"] = json!(reviewer);
+            }
         }
         let result = self.call("thread/fork", request).await?;
         let (id, options) = self.open_thread(&result, &models, settings);
+        // Cut by what the fork holds: a turn the source runs now may or may not be in it.
+        let wanted = params.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64);
+        let held = result.pointer("/thread/turns").and_then(Value::as_array).map(|t| t.len() as u64);
+        let mut kept = None;
+        if let (Some(turns), Some(held)) = (wanted, held)
+            && turns <= held
+        {
+            let dropped = held - turns;
+            if dropped > 0 {
+                self.rollback(&json!({ "sessionId": id, "turns": dropped })).await?;
+            }
+            kept = Some(turns);
+        }
         self.apply_skill_roots(&id, params).await;
         self.publish_skills(&id).await;
-        Ok(json!({ "sessionId": id, "configOptions": options }))
+        let mut reply = json!({ "sessionId": id, "configOptions": options });
+        if let Some(turns) = kept {
+            reply["_meta"] = json!({ "openidea": { "forkTurns": turns } });
+        }
+        Ok(reply)
     }
 
     async fn set_config(&self, params: &Value) -> Result<Value, ResponseError> {
@@ -584,7 +604,14 @@ impl CodexShim {
             .get_mut(session)
             .and_then(|t| t.settings.as_mut())
             .ok_or_else(|| invalid(format!("no session {session}")))?;
-        settings.set(&models, option, value).map_err(invalid)?;
+        if option == translate::MODEL
+            && crate::config::asks_for_unlisted_model(params)
+            && !models.iter().any(|m| m.id == value)
+        {
+            settings.set_unlisted_model(value);
+        } else {
+            settings.set(&models, option, value).map_err(invalid)?;
+        }
         Ok(json!({ "configOptions": translate::config_options(&models, settings) }))
     }
 
@@ -636,6 +663,9 @@ impl CodexShim {
                     request["model"] = json!(s.model_slug(&models));
                     request["approvalPolicy"] = json!(s.mode.approval_policy());
                     request["sandboxPolicy"] = s.mode.sandbox_policy();
+                    if let Some(reviewer) = s.approvals_reviewer() {
+                        request["approvalsReviewer"] = json!(reviewer);
+                    }
                     // Omit the default so older app-server versions keep accepting normal
                     // turns; selecting Plan opts into this newer request field.
                     if s.collaboration_mode == translate::PLAN_COLLABORATION_MODE
@@ -997,7 +1027,7 @@ impl CodexShim {
                 }
                 self.warning(message);
             }
-            "warning" => {
+            "warning" | "guardianWarning" => {
                 if let Some(message) = params.get("message").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     self.warning(message);
                 }
@@ -1261,9 +1291,16 @@ impl CodexShim {
                 t.turn = None;
             }
             t.completed = Some(id.to_owned());
+            let error = t.error.take();
+            // A failed compaction's item never completes: the turn says how it ended.
+            let status = turn.get("status").and_then(Value::as_str);
+            let why = turn.get("error").filter(|e| !e.is_null()).or(error.as_ref());
+            let compactions = t.items.values().filter(|i| i["type"] == "contextCompaction");
+            for id in compactions.filter_map(|i| i["id"].as_str()) {
+                self.emit(thread, translate::compaction_end(id, status, why));
+            }
             t.items.clear();
             t.last_chunk = None;
-            let error = t.error.take();
             if t.prompt.as_ref().is_some_and(|p| p.turn.as_deref().is_none_or(|p| p == id))
                 && let Some(p) = t.prompt.take()
             {
@@ -1588,6 +1625,9 @@ fn status_text(
         lines.push(format!("**Collaboration:** {}", settings.collaboration_mode));
         lines.push(format!("**Approval:** {}", settings.mode.approval_policy()));
         lines.push(format!("**Sandbox:** {}", settings.mode.sandbox_mode()));
+        if let Some(reviewer) = settings.approvals_reviewer() {
+            lines.push(format!("**Reviewer:** {reviewer}"));
+        }
     }
     if let Some(cwd) = cwd {
         lines.push(format!("**Directory:** {cwd}"));
