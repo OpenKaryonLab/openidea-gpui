@@ -303,6 +303,17 @@ impl QuickOpen {
         cx.notify();
     }
 
+    /// The File Color behind each row of a Go to chooser.
+    pub fn row_tints(&self, cx: &mut App) -> Vec<Option<Hsla>> {
+        if self.mode != Mode::List {
+            return vec![None; self.items.len()];
+        }
+        let base = theme::palette(cx).popup;
+        let colors = crate::filecolor::resolver(&self.backend, cx);
+        let tint = |i: &Item| colors.tint(&i.path, crate::filecolor::Place::Popups, base);
+        self.items.iter().map(|i| i.pos.and_then(|_| tint(i))).collect()
+    }
+
     /// The symbols of a file in one filtered list; a choice jumps to the symbol.
     pub fn structure(&mut self, symbols: Vec<(Item, &'static str)>, window: &mut Window, cx: &mut Context<Self>) {
         self.all = symbols;
@@ -518,6 +529,7 @@ impl Render for QuickOpen {
         };
         let mut rows: Vec<AnyElement> = Vec::new();
         let grouped = self.mode == Mode::List;
+        let tints = self.row_tints(cx);
         for (i, item) in self.items.iter().enumerate().take(12) {
             let first = i == 0 || self.items[i - 1].path != item.path;
             if grouped && item.pos.is_some() && first {
@@ -550,6 +562,7 @@ impl Render for QuickOpen {
                     .items_center()
                     .cursor_pointer()
                     .overflow_hidden()
+                    .when_some(tints[i], |d, tint| d.bg(tint))
                     .when(i == self.selected, |d| d.bg(p.selected))
                     .when(i != self.selected, |d| d.hover(|d| d.bg(p.hover)))
                     .children(self.icons.get(i).map(|name| crate::icons::icon(name, metrics::ICON, cx)))
