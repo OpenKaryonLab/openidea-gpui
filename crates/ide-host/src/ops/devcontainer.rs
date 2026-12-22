@@ -471,15 +471,14 @@ pub fn build_effective_update(
 
     let target_mem = desired.and_then(|d| d.memory_bytes).or_else(|| configured.and_then(|c| c.memory_bytes));
     let memory_bytes = target_mem.filter(|&m| m > 0 && current.memory_bytes != Some(m));
-    let memory_swap_bytes = memory_bytes.and_then(|new_mem| match current.memory_swap_bytes {
-        Some(-1) => Some(-1),
+    let memory_swap_bytes = memory_bytes.map(|new_mem| match current.memory_swap_bytes {
+        Some(-1) => -1,
         Some(cur_swap) if cur_swap > 0 => {
             let allowance = (cur_swap as u64).saturating_sub(current.memory_bytes.unwrap_or(0));
-            let total = new_mem.saturating_add(allowance).min(i64::MAX as u64) as i64;
-            Some(total)
+            new_mem.saturating_add(allowance).min(i64::MAX as u64) as i64
         }
         // Docker refuses a first memory limit without one for swap: twice the memory, as `docker run --memory` sets.
-        _ => Some(new_mem.saturating_mul(2).min(i64::MAX as u64) as i64),
+        _ => new_mem.saturating_mul(2).min(i64::MAX as u64) as i64,
     });
 
     DockerContainerUpdate { cpus, memory_bytes, memory_swap_bytes }
