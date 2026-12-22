@@ -298,6 +298,8 @@ impl ClientHandler {
         self.server.refresh_busy_status(mgr.sink());
         if ended {
             self.server.progress_ended();
+            // Indexing done: a symbols request sent while it ran may miss what it found.
+            mgr.forget_document_symbols(None);
         } else if kind == Some("begin") {
             self.watch_progress(mgr, token);
         }
@@ -455,6 +457,7 @@ impl ClientHandler {
         else {
             return;
         };
+        mgr.forget_document_symbols(Some(&path));
         if self.server.redirect_transient_diagnostics(&path, self.generation, params.version, &mut params.diagnostics) {
             return;
         }
@@ -1005,10 +1008,12 @@ impl Handler for ClientHandler {
                     "workspace/inlayHint/refresh" => LspRefreshKind::InlayHints,
                     _ => LspRefreshKind::CodeLens,
                 };
+                mgr.forget_document_symbols(None);
                 mgr.sink().emit(IdeEvent::LspRefresh { server: self.server.id, kind });
                 Ok(Value::Null)
             }
             "workspace/diagnostic/refresh" => {
+                mgr.forget_document_symbols(None);
                 mgr.refresh_pulled_diagnostics(&self.server);
                 Ok(Value::Null)
             }
