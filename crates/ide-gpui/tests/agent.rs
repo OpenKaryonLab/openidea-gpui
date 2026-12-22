@@ -560,6 +560,49 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     assert_eq!(a.composer_text(), "echo dropped");
 }
 
+/// The model picker of an agent that takes any model uses a typed ID, finds it again, and keeps it until removed.
+#[gpui_kit::test]
+fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    // Claude Code takes any model, and needs no CLI for a new task's settings.
+    a.update(|p, _, cx| {
+        assert!(p.providers.iter().any(|p| p.id == "claude" && p.accepts_any_model));
+        p.provider = Some("claude".into());
+        p.catalog.as_mut().unwrap().provider = "claude".into();
+        cx.notify();
+    });
+    let model = |a: &rig::AgentRig| a.read(|p, _| p.new_config.get("model").cloned()).unwrap_or_default();
+    let kept =
+        |p: &ide_gpui::agent::AgentPanel| p.display.custom_models.values().flatten().cloned().collect::<Vec<_>>();
+    click(a.cx(), "agent-config-model");
+    a.cx().simulate_input("relay/glm-6");
+    click(a.cx(), "agent-model-use");
+    assert_eq!(model(&a), "relay/glm-6");
+    assert!(!rig::shown(a.cx(), "agent-model-search"));
+    a.wait("the setting", |p| kept(p) == ["relay/glm-6"]);
+
+    // Enter uses the ID as typed when nothing matches, else the first match.
+    click(a.cx(), "agent-config-model");
+    a.cx().simulate_input("other-model");
+    a.cx().simulate_keystrokes("enter");
+    assert_eq!(model(&a), "other-model");
+    a.wait("both settings", |p| kept(p) == ["relay/glm-6", "other-model"]);
+    click(a.cx(), "agent-config-model");
+    a.cx().simulate_input("GLM");
+    assert!(rig::shown(a.cx(), "agent-config-value-relay/glm-6"));
+    assert!(!rig::shown(a.cx(), "agent-config-value-other-model"));
+    a.cx().simulate_keystrokes("enter");
+    assert_eq!(model(&a), "relay/glm-6");
+
+    // The one in use stays; another can go.
+    click(a.cx(), "agent-config-model");
+    assert!(!rig::shown(a.cx(), "agent-model-remove-relay/glm-6"));
+    click(a.cx(), "agent-model-remove-other-model");
+    a.wait("forgotten", |p| kept(p) == ["relay/glm-6"]);
+    a.cx().simulate_keystrokes("escape");
+    assert!(a.read(|p, _| p.picker.is_none()));
+}
+
 /// A message handed to an agent that takes it only at its next step stays above the composer until then.
 #[gpui_kit::test]
 fn a_steered_message_waits_until_the_agent_takes_it(cx: &mut TestAppContext) {

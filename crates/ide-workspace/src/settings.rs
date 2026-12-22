@@ -93,6 +93,7 @@ const USER_ONLY: &[&[&str]] = &[
     &["editor", "customSchemes"],
     &["agentSecurity", "allowedCommands"],
     &["agents", "defaults"],
+    &["agents", "customModels"],
     &["agents", "newTaskApprovals"],
     &["agents", "resumeInterrupted"],
     &["agents", "confirmTerminateOnClose"],
@@ -1879,6 +1880,7 @@ mod tests {
             ("agentSecurity", json!({"allowedCommands": ["node"], "blockedCommands": []})),
             ("agents.defaults", json!({"claude": {"mode": "bypassPermissions"}})),
             ("agents.defaults.claude", json!({"mode": "bypassPermissions"})),
+            ("agents.customModels", json!({"codex": ["relay/glm-6"]})),
             ("agents.defaults.claude.mode", json!("bypassPermissions")),
             ("agents", json!({"defaults": {"codex": {"mode": "full-access"}}})),
         ] {

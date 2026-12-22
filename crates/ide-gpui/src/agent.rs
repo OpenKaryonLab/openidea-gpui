@@ -32,6 +32,7 @@ pub mod strip;
 pub mod tab;
 mod tasklist;
 pub mod timeline;
+pub mod typed;
 pub mod view;
 
 use crate::backend::{Backend, BackendEvent};
@@ -342,6 +343,8 @@ pub struct AgentPanel {
     removed_file: Option<openfile::Removed>,
     /// Pictures still being made small enough to send.
     preparing: usize,
+    /// The search box of the model picker, for an agent that takes models it doesn't list.
+    model_search: Option<typed::ModelSearch>,
     /// Points added to the conversation's text size.
     zoom: i32,
     /// The message just copied, shown with a check for a moment.
@@ -547,6 +550,7 @@ impl AgentPanel {
             shown_file: None,
             removed_file: None,
             preparing: 0,
+            model_search: None,
             zoom: 0,
             copied: None,
             _copied: None,
@@ -1636,6 +1640,65 @@ impl AgentPanel {
             },
             Some(Picker::Config(n)) => match self.config_options().get(n) {
                 None => Vec::new(),
+                Some(option) if self.takes_typed_model() => {
+                    let kept = self.typed_models().unwrap_or_default();
+                    let (found, typed) = typed::matches(&option.values, &self.model_query(cx));
+                    let mut rows: Vec<AnyElement> =
+                        found
+                            .into_iter()
+                            .map(|v| {
+                                let (id, value) = (option.id.clone(), v.value.clone());
+                                let current = option.current.as_deref() == Some(v.value.as_str());
+                                let removable = !current && kept.contains(&v.value);
+                                let forget = v.value.clone();
+                                row(
+                                    format!("agent-config-value-{}", v.value),
+                                    v.name.clone(),
+                                    v.description.clone().unwrap_or_default(),
+                                    current,
+                                )
+                                .when(removable, |d| {
+                                    let selector = format!("agent-model-remove-{forget}");
+                                    d.child(
+                                        Button::new(SharedString::from(selector.clone()))
+                                            .debug_selector(move || selector)
+                                            .xsmall()
+                                            .ghost()
+                                            .child(crate::icons::icon("close", metrics::fs_small(), cx))
+                                            .tooltip("Remove model")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.forget_model(&forget, cx)
+                                            })),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_model(&id, value.clone(), window, cx)
+                                }))
+                                .into_any_element()
+                            })
+                            .collect();
+                    if let Some(typed) = typed {
+                        let id = option.id.clone();
+                        let label = crate::locale::message("Use \"{id}\"", "id", &typed);
+                        rows.push(
+                            row("agent-model-use".into(), label, String::new(), false)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_model(&id, typed.clone(), window, cx)
+                                }))
+                                .into_any_element(),
+                        );
+                    } else if rows.is_empty() {
+                        rows.push(
+                            div()
+                                .px_2()
+                                .text_color(p.fg_muted)
+                                .child("No models reported by this agent.")
+                                .into_any_element(),
+                        );
+                    }
+                    rows
+                }
                 Some(option) => option
                     .values
                     .iter()
@@ -2289,6 +2352,15 @@ impl Render for AgentPanel {
                 },
             },
         };
+        let search = self.model_search.as_ref().filter(|_| self.takes_typed_model()).map(|s| {
+            div()
+                .debug_selector(|| "agent-model-search".into())
+                .mx_2()
+                .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    this.close_model_search(window, cx)
+                }))
+                .child(Input::new(&s.input).small())
+        });
         let picker = self.picker.map(|_| {
             div()
                 .id("agent-picker")
@@ -2512,7 +2584,9 @@ impl Render for AgentPanel {
             }))
             .map(|d| match self.review_view(cx) {
                 Some(review) => d.child(review),
-                None => d.child(body).children(self.pinned_permission(cx)).children(picker).child(composer),
+                None => {
+                    d.child(body).children(self.pinned_permission(cx)).children(search).children(picker).child(composer)
+                }
             })
     }
 }

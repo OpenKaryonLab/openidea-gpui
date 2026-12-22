@@ -165,7 +165,7 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn set_display(&mut self, key: &'static str, value: serde_json::Value, cx: &mut Context<Self>) {
+    pub(super) fn set_display(&mut self, key: &'static str, value: serde_json::Value, cx: &mut Context<Self>) {
         let call = self.backend.call(cx, move |host, w| async move {
             use ide_workspace::SettingsScope::Global;
             ops::project::settings_set(&host, &w, Global, format!("agents.{key}"), value.to_string()).map(drop)

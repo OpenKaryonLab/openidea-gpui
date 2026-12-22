@@ -217,23 +217,31 @@ impl AgentPanel {
     /// The settings the next message goes with: the shown task's, or for a new task the agent's catalog with the
     /// choices made so far.
     pub fn config_options(&self) -> Vec<AgentConfigOption> {
-        let options = match self.selected_task() {
-            Some(task) => task.config.clone(),
-            None => match &self.catalog {
-                Some(c) if Some(&c.provider) == self.provider.as_ref() => {
-                    let mut config = c.config.clone();
-                    for o in &mut config {
-                        if let Some(v) = self.new_config.get(&o.id) {
-                            o.current = Some(v.clone());
-                        }
-                    }
-                    config
-                }
-                _ => Vec::new(),
-            },
+        let shown = match self.selected_task() {
+            Some(task) => Some(task.config.clone()),
+            None => {
+                self.catalog.as_ref().filter(|c| Some(&c.provider) == self.provider.as_ref()).map(|c| c.config.clone())
+            }
         };
+        let mut options = shown.unwrap_or_default();
+        if let Some(typed) = self.typed_models().filter(|_| self.selected.is_some() || self.catalog.is_some()) {
+            super::typed::with_typed(&mut options, typed);
+        }
+        if self.selected.is_none() {
+            for o in &mut options {
+                if let Some(v) = self.new_config.get(&o.id) {
+                    o.current = Some(v.clone());
+                }
+            }
+        }
+        let takes_id = self.typed_models().is_some();
         let rank = |o: &AgentConfigOption| SETTINGS.iter().position(|c| o.category.as_deref() == Some(c));
-        let mut shown: Vec<_> = options.into_iter().filter(|o| rank(o).is_some() && !o.values.is_empty()).collect();
+        let mut shown: Vec<_> = options
+            .into_iter()
+            .filter(|o| {
+                rank(o).is_some() && (!o.values.is_empty() || takes_id && o.category.as_deref() == Some("model"))
+            })
+            .collect();
         shown.sort_by_key(|o| rank(o));
         shown
     }
@@ -286,7 +294,11 @@ impl AgentPanel {
     pub(super) fn set_catalog(&mut self, catalog: AgentModelCatalog, cx: &mut Context<Self>) {
         if self.provider.as_ref() == Some(&catalog.provider) {
             // A remembered choice the agent no longer offers is dropped.
+            let typed = self.typed_models().map(<[String]>::to_vec).unwrap_or_default();
             self.new_config.retain(|id, value| {
+                if id == "model" && typed.contains(value) {
+                    return true;
+                }
                 catalog.config.iter().any(|o| o.id == *id && o.values.iter().any(|v| v.value == *value))
             });
             self.catalog = Some(catalog);
@@ -491,10 +503,7 @@ impl AgentPanel {
                             .debug_selector(move || format!("agent-queued-waiting-{i}"))
                             .flex_none()
                             .child(crate::icons::icon("clock", metrics::fs_small(), cx))
-                            .tooltip(|window, cx| {
-                                Tooltip::new(crate::locale::text("Waiting for the agent to pick it up"))
-                                    .build(window, cx)
-                            }),
+                            .tooltip(theme::tooltip(crate::locale::text("Waiting for the agent to pick it up"))),
                     )
                 })
                 .child(div().flex_1().min_w_0().truncate().text_color(p.fg).child(q.prompt.text.clone()))
@@ -548,7 +557,7 @@ impl AgentPanel {
                     .ghost()
                     .label(format!("{name} \u{25be}"))
                     .tooltip(o.name.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_picker(Picker::Config(i), cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_config_picker(i, window, cx)))
                     .into_any_element()
             })
             .collect();
