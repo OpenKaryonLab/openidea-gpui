@@ -12,6 +12,8 @@ OpenIDEA 通过微软的 [Roslyn 语言服务器](https://github.com/dotnet/rosl
 | C#   | roslyn-language-server 或 csharp-ls | `*.sln`、`*.slnx`、`*.csproj`、`global.json`、`Directory.Build.props`、`ProjectSettings/ProjectVersion.txt` |
 | F#   | fsautocomplete                      | `*.sln`、`*.fsproj`、`global.json`                                                                          |
 
+F# 的语法高亮、折叠、结构视图和项目符号无需语言服务器即可使用。源文件和脚本（`.fs`、`.fsx`）与签名文件（`.fsi`，语言名 **F# Signature**）使用各自的语法，并共用一个 FsAutoComplete。没有写 `interface … end` 的接口在结构视图中显示为类。
+
 C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 VS Code C# 扩展使用的服务器，需要 .NET 10 或更新的 SDK；csharp-ls 在较旧的 SDK 上也能运行。用 Roslyn 时，补全还会列出当前文件尚未导入的命名空间里的类型（附带命名空间），选中后自动加上 `using` 指令。Roslyn 以 `--autoLoadProjects` 启动，会自己找到并打开解决方案或项目。在 macOS 和 Linux 上它只加载 SDK 风格的项目：.NET Framework 项目需要 Mono MSBuild，它不使用。Unity 的 Visual Studio Editor 包生成的就是 SDK 风格的 `.csproj`。
 
 语言服务器会加载根据这些标记找到的解决方案或项目。FsAutoComplete 启动时开启了 `AutomaticWorkspaceInit`，无需等待编辑器请求就会自动加载项目。
@@ -23,6 +25,8 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 ## 环境配置
 
 需要安装 [.NET SDK](https://dotnet.microsoft.com/download)，并确保 `dotnet` 在 `PATH` 上。IDE 的构建、测试和包管理命令都通过它执行，语言服务器也用它安装。
+
+使用 Roslyn 时，在声明上方输入 `///` 会插入它的 XML 文档注释：`<summary>`（光标停在其中），然后按声明生成 `<typeparam>`、`<param>`、`<returns>`（属性为 `<value>`），函数体抛出的异常列为 `<exception>`。已经有文档注释的声明不会再生成，撤销一次即可去掉生成的内容。可用 **Settings › Editor › General › Smart Keys** 中的 **Insert documentation comment stub** 关闭。使用 csharp-ls 时，回车仍会延续 `///` 行，但不生成骨架。
 
 没有安装语言服务器时，打开 C# 或 F# 文件会弹出“Roslyn (C#) 未安装”（或 FsAutoComplete）的通知，点 **安装** 即可。SDK 低于 .NET 10 时，安装会说明这一点并建议改装 csharp-ls。也可以在 **设置 › 语言和框架 › 语言服务器** 中安装。
 
@@ -37,6 +41,21 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 
 `PATH` 上已有的 `roslyn-language-server`、`csharp-ls`、`fsautocomplete` 或 `netcoredbg`（例如通过 `dotnet tool install --global csharp-ls` 安装的全局工具）会直接使用。
 
+### SDK 与 global.json
+
+**设置 › 语言和框架 › .NET** 显示 `dotnet` 在项目目录中使用的 SDK（即 `dotnet --version`，`global.json` 及其 `rollForward` 都会生效）、已安装的 SDK，以及它读取的 `global.json`（包括上级目录中的）。选择 **SDK 版本** 会把 `sdk.version` 写入项目目录的 `global.json`，文件不存在时创建，其他内容保持不变。固定的版本未安装，或 `global.json` 不是有效 JSON（视 SDK 版本，`dotnet` 会不作提示地忽略它或无法启动）时，页面会指出。
+
+## 格式化
+
+**Reformat Code** 和保存时格式化默认使用语言服务器。项目使用 [CSharpier](https://csharpier.com) 时改用它格式化 `.cs` 文件，判断依据是：文件所在目录或上级目录（直到项目根目录）有 `.csharpierrc*` 或 `.csharpierignore`，或者 `dotnet` 工具清单（`.config/dotnet-tools.json` 或 `dotnet-tools.json`）里有 `csharpier`。
+
+- 清单里有它时，用 `dotnet csharpier` 运行项目指定的版本。克隆后需要运行 `dotnet tool restore`，在此之前格式化会报这个错误。
+- 清单里没有时，运行已安装的全局工具：在 **Settings › Languages & Frameworks › Language Servers** 安装，或执行 `dotnet tool install --global csharpier`。没有安装时仍由语言服务器格式化。
+- `.csharpierignore` 中的文件和生成的文件保持不变。CSharpier 只能格式化整个文件，格式化选区时使用语言服务器。有语法错误的文件不会被修改。
+- Restricted Mode 下不运行 CSharpier。
+
+要对整个解决方案或 C# / VB 项目运行 `dotnet format` 或只做检查，在项目视图中右键选择 **运行 dotnet format** 或 **校验 dotnet format（不改动）**，也可以在 Find Action 中执行。输出和问题位置显示在 **Build** 窗口。
+
 ## 解决方案和项目
 
 **项目**工具窗口会列出找到的 .NET 解决方案和项目，无需手动重新加载。每个解决方案是一个 `Solution '<名称>'` 节点，其下是它的项目；不属于任何解决方案的项目单独成一个节点，位于项目文件夹之上。只有直接位于内容根目录的解决方案和项目文件会这样显示，子文件夹中的 .NET 代码仍留在各自的文件夹里。工作区正在扫描或扫描失败时，项目文件夹之上的 **.NET** 节点会用灰色文字显示状态。
@@ -44,6 +63,18 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 在解决方案（`.sln`、`.slnx`）或项目（`.csproj`、`.fsproj`、`.vbproj`）上右键，可以执行 **构建 .NET 项目**、**还原 .NET 项目**、**清理 .NET 项目**。同样的操作也在 **查找操作…**（`⌘⇧A` / `Ctrl+Shift+A`）中，作用对象依次为：项目视图中选中的文件、当前编辑器文件所在的项目、第一个解决方案。**重新加载 .NET 工作区** 会重新扫描文件夹，**取消 .NET 操作** 会停止正在进行的构建、还原或清理。
 
 项目信息由 MSBuild 求值得到，因此目标框架、输出路径和包都是 MSBuild 实际计算的结果，包括导入的属性。构建使用 `Debug` 配置。
+
+## 程序集
+
+打开属于 .NET 程序集的 `.dll` 或 `.exe`（在项目视图中或通过 **File › Open**）时，显示其中的类型而不是十六进制视图：先是命名空间，然后是类型及其嵌套类型，再是每个类型的字段、构造函数、方法、属性和事件。`System.Runtime.dll` 这类框架外观程序集会列出它转发的类型以及类型所在的程序集；打开转发类型时，如果目标程序集在同一文件夹中，就打开该程序集。原生库仍以十六进制视图打开。
+
+在类型或成员上按 `Enter` 或双击，会打开反编译后的只读 C#，与通过 Go to Definition 打开的类库类型相同。右键菜单中的 **Show IL** 则打开其 IL。两者都由 [ILSpy](https://github.com/icsharpcode/ILSpy) 的 `ilspycmd` 生成，它是一个 .NET 工具（需要 .NET 10 SDK）：首次使用时视图会提示安装，安装后列在 **Settings › Languages & Frameworks › Language Servers** 中。反编译结果按程序集版本缓存，正在进行的反编译可以在列表下方取消。
+
+## T4 模板
+
+`.tt` 和 `.ttinclude` 文件按 T4 高亮：块外的文本保持原样，`<# … #>` 语句块、`<#= … #>` 表达式块和 `<#+ … #>` 类特性块里按 C# 高亮，`<#@ … #>` 指令显示名称、属性和值。
+
+**Run T4 Template**（`.tt` 文件的编辑器、标签页或 Project 视图右键菜单，以及 **Find Action…**）用 [`t4`](https://github.com/mono/t4)（`dotnet-t4`，MIT）渲染模板，它是一个 .NET 工具：未安装时 IDE 会提示安装，你同意之前不会安装任何东西。输出写在模板旁边，文件名与模板相同，扩展名取自 `<#@ output extension="…" #>` 指令（没有则为 `.txt`），并在编辑器中打开。运行过程显示在 **Build** 工具窗口，模板和 C# 的错误会列出在模板中的行号。模板引用其他文件夹的包含文件时，这些文件里的错误只显示文件名。暂不支持通过项目文件里的 `<Generator>TextTemplatingFileGenerator</Generator>` 运行模板。
 
 ## NuGet 包
 
@@ -56,39 +87,97 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 
 ## 运行
 
-对找到的每个 `.csproj`（包括通过 `.sln` / `.slnx` 找到的），如果输出类型是 `Exe` 或 `WinExe`，或者使用了 `Microsoft.NET.Sdk.Web`，OpenIDEA 会生成运行配置：
+对找到的每个 C#、F# 和 Visual Basic 项目（`.csproj`、`.fsproj`、`.vbproj`，包括通过 `.sln` / `.slnx` 找到的），如果输出类型是 `Exe` 或 `WinExe`，或者使用了 `Microsoft.NET.Sdk.Web`，OpenIDEA 会生成运行配置：
 
 - **&lt;项目&gt; (.NET Project)**：`dotnet run --project <路径> --no-launch-profile`。
-- **&lt;项目&gt;: &lt;启动配置&gt;**：`Properties/launchSettings.json` 中每个启动配置各一个，以 `--launch-profile` 运行，并应用该配置中的环境变量、工作目录、命令行参数以及 `applicationUrl`（作为 `ASPNETCORE_URLS`）。
+- **&lt;项目&gt;: &lt;启动配置&gt;**：`Properties/launchSettings.json`（Visual Basic 为 `My Project/launchSettings.json`，与 `dotnet run` 读取的位置一致）中每个启动配置各一个，以 `--launch-profile` 运行，并应用该配置中的环境变量、工作目录、命令行参数以及 `applicationUrl`（作为 `ASPNETCORE_URLS`）。
 
 **.NET 项目** 运行配置类型包含项目、**目标框架**、**启动配置** 和 **程序实参** 等字段，运行前会先构建项目。
 
+在 .NET 项目运行配置中勾选 **使用 dotnet watch 运行**，会以 `dotnet watch --non-interactive run` 启动。保存的改动通过热重载生效；热重载无法应用的改动，以及不支持热重载的项目，会直接重启应用而不询问。这种运行使用终端（与 **在输出控制台中模拟终端** 相同），`dotnet watch` 需要终端才能随应用一起停止。输出一直在同一个运行标签页中，应用退出或构建失败后仍继续监视，**停止** 会同时结束 `dotnet watch` 和应用。启动配置的应用方式与不勾选时相同。调试时不使用 `dotnet watch`。
+
+## 发布
+
+在项目视图中右键项目文件，选择 **发布 .NET 项目…**，或从“查找操作”运行。它执行 `dotnet publish`，输出和编译错误显示在 **构建** 窗口中，可在那里停止和重新运行。
+
+- 项目在 `Properties/PublishProfiles/*.pubxml`（Visual Basic 为 `My Project/PublishProfiles`）中有文件夹发布配置文件时，选择其中一个；它以 `-p:PublishProfile=<名称>` 传入，并带上该配置文件上次使用的配置和目标框架。
+- 不使用发布配置文件时，可选择配置、多目标项目的目标框架、目标运行时、是否包含 .NET 运行时（独立部署）以及输出文件夹（相对于项目文件夹）。
+
+只支持发布到文件夹。发布到 Azure、IIS（MSDeploy）、FTP 或容器的配置文件不会列出。
+
 也可以在项目视图中右键项目文件（`.csproj`、`.fsproj` 或 `.vbproj`），选择 **运行 '<名称>'** 或 **调试 '<名称>'**。这会创建一个临时的 `dotnet run --project <路径> --no-launch-profile` 配置，可以像其他配置一样编辑或保存。解决方案只提供构建、还原和清理。
 
+`Properties/launchSettings.json` 和 `global.json` 通过 JSON 语言服务器按 [SchemaStore](https://www.schemastore.org) 的 schema 补全键名并校验。
+
 运行配置的编辑与新建见[运行配置](/zh/guide/run)。
+
+## EF Core 迁移
+
+在项目视图中右键项目文件，或打开主菜单的 **.NET**，选择 **Add Migration…**、**Remove Last Migration…**、**List Migrations…** 或 **Update Database…**。请在存放迁移的项目上运行。它们使用 `dotnet ef`（全局工具或本地工具均可）；缺少时通知会提供 `dotnet tool install --global dotnet-ef`（项目的工具清单已列出时提供 `dotnet tool restore`）。
+
+启动项目和目标框架只在有多个时才询问；项目有多个 DbContext 时请输入名称。运行前会先生成启动项目，因此编译错误会带着位置显示在 **构建** 窗口中。新添加的迁移会在编辑器中打开。**Update Database** 更新到最新迁移或你输入的迁移，`0` 撤销全部。
+
+## 用户机密
+
+在项目文件上选择 **管理用户机密**（或从“查找操作”运行）会打开它的 `secrets.json`，不存在时创建一个空文件：Windows 上为 `%APPDATA%\Microsoft\UserSecrets\<id>\secrets.json`，其他系统为 `~/.microsoft/usersecrets/<id>/secrets.json`。Id 可以来自 `Directory.Build.props`。项目没有 `UserSecretsId` 时会先询问，因为 `dotnet user-secrets init` 会修改项目文件。
 
 ## 测试
 
 引用了 `Microsoft.NET.Test.Sdk`、MSTest、NUnit 或 xUnit，或者设置了 `IsTestProject` 的项目被视为测试项目，每个都会生成一个 `dotnet test (<项目>)` 配置。
 
 - 在编辑器中，标注了 `[Fact]`、`[Theory]`、`[Test]`、`[TestCase]`、`[TestCaseSource]`、`[TestMethod]` 或 `[DataTestMethod]` 的测试方法在行号栏会显示运行图标。
-- **发现 .NET 测试** 会列出所有测试（`dotnet test --list-tests`），**运行 .NET 测试** 会运行它们。两者都在 **查找操作…** 中，作用的项目与上面的构建操作相同。
 
-结果显示在运行工具窗口的测试树中：IDE 让 VSTest 生成 TRX 报告并读取它。基于 Microsoft.Testing.Platform 的项目需要 `Microsoft.Testing.Extensions.TrxReport` 包才能生成报告，**安装 TRX 报告支持** 会按项目所用测试平台的版本添加它。
+结果显示在运行工具窗口的测试树中：IDE 让 VSTest 生成 TRX 报告并读取它。在 Microsoft.Testing.Platform 上，xUnit v3 项目自行生成报告，其他项目需要 `Microsoft.Testing.Extensions.TrxReport` 包。
+
+### 单元测试窗口
+
+**视图 › 单元测试** 按项目、命名空间、类和测试列出所有 .NET 测试项目中的测试，而不运行它们。只有第一次打开时才会构建项目：之后直接显示上次的列表，重新构建过的项目会再次列出。**刷新单元测试** 会构建并列出所有项目。
+
+选中一个或多个节点（不选则为全部测试），在工具栏或右键菜单中选择 **运行**、**调试** 或 **带覆盖率运行**。多个项目的测试逐个项目运行；调试和覆盖率每次只针对一个项目。无论从哪里启动，每次 .NET 测试运行都会把最近的结果和输出保留在对应的测试上。按 `Enter`、`F4` 或双击可打开 C# 测试的源码。
+
+无法构建的项目会标记为 **build failed**，选中它可以查看错误。
 
 测试树和重新运行失败测试等内容见[测试](/zh/guide/testing)。
 
+### 覆盖率
+
+`dotnet test` 配置支持**带覆盖率运行**（包括从行号栏运行单个测试），结果显示在[覆盖率视图](/zh/guide/coverage)中。每个测试项目都需要一个收集器包：
+
+| 测试运行器                 | 包                                          |
+| -------------------------- | ------------------------------------------- |
+| VSTest（默认）             | `coverlet.collector`                        |
+| Microsoft.Testing.Platform | `Microsoft.Testing.Extensions.CodeCoverage` |
+
+xUnit、NUnit 和 MSTest 模板默认已引用 `coverlet.collector`。如果配置所测试的项目缺少对应的包，会弹出带**安装**按钮的通知（执行 `dotnet add <项目> package …`）。测试解决方案的配置不做检查：没有引用包的项目不会出现在报告中。
+
+每次运行的结果写入单独的临时目录，因此不会混入 `TestResults` 里的旧报告；多个测试项目的报告会合并。中途停止的运行不显示覆盖率。带覆盖率运行前，请从测试参数中去掉自己指定的 `--results-directory`。
+
+## 性能分析
+
+对 .NET Project 配置使用 **运行 › 性能分析** 时，会先执行配置的启动前任务（新建的配置带有**构建 .NET 项目**，因此除非你删掉了它，项目会先被构建），再在 [dotnet-trace](https://github.com/dotnet/diagnostics)（MIT）下运行其输出程序集；dotnet-trace 作为 .NET 工具，在你确认通知后安装。程序退出或被停止时，CPU 采样结果在[性能分析器](/zh/guide/profiler)工具窗口中打开。不支持运行目标（SSH、容器）和 `dotnet test` 配置。
+
+### 计数器与堆快照
+
+.NET Project 配置运行时，Run 工具窗口的工具栏上有两个按钮可以观察它的程序；对在 netcoredbg 下调试的程序，Debug 工具窗口的**更多**菜单里有同样的操作：
+
+- **显示 .NET 计数器**打开一个**计数器**标签页，显示 [dotnet-counters](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-counters) 读到的 System.Runtime 计数器：CPU 使用率、工作集、GC 堆大小、第 0/1/2 代回收次数、线程池队列长度和线程数、异常数。该工具按批写出数值，所以每一到两秒更新一次。程序退出、点击**停止监视**或关闭标签页时停止监视。
+- **捕获 .NET 堆快照**用 [dotnet-gcdump](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-gcdump) 写出 `.gcdump`（捕获时会在程序中执行一次完整的垃圾回收），并按类型列出存活对象的数量和大小。要查看到 GC 根的引用路径，请在 PerfView 或 Visual Studio 中打开该文件；工具栏可以在文件管理器中显示它。
+
+这两个工具都是 MIT 许可的 .NET 工具，在你确认通知后从工具注册表安装（需要 .NET 8 或更新的 SDK）。它们连接本次运行启动的第一个 .NET 程序，`dotnet run` 下也可以（仍在构建时会等待程序启动）；该程序再启动的 .NET 进程不会被监视。不支持运行目标（SSH、容器）。
+
 ## 调试
 
-以 **调试** 方式运行 .NET 项目配置或项目视图中的项目文件时，IDE 会先构建项目，再向 MSBuild 查询输出程序集（Debug 配置下的 `TargetPath`），然后在 netcoredbg 下启动。缺少 netcoredbg 时会弹出通知提供安装。
+以 **调试** 方式运行 .NET 项目配置或项目视图中的项目文件时，IDE 会先构建项目，再向 MSBuild 查询输出程序集（Debug 配置下的 `TargetPath`），然后在 netcoredbg 下启动。
+
+`dotnet test` 配置、C# 测试行号栏图标以及测试树中的测试项也支持 **调试**：VSTest 通过 `VSTEST_HOST_DEBUG=1` 暂停测试宿主进程并由 netcoredbg 附加（支持多目标框架运行），单项目的 Microsoft.Testing.Platform 测试会先构建测试程序集再以 `--debug` 启动并附加调试器；测试树与输出控制台仍保留在 **运行** 窗口中。缺少 netcoredbg 时会弹出通知提供安装。
 
 详见[调试](/zh/guide/debugging)。
 
 ## 已知限制
 
-- 只有 C# 项目（`.csproj`）会自动生成运行配置。F# 和 VB 项目可以在项目视图中构建，并通过项目文件的右键菜单运行或调试，但保存的运行配置需要自己创建。
+- Visual Basic 没有语言支持：VB 项目有运行、调试和测试配置，但在 `.vb` 文件里打行断点需要开启 **Allow placing breakpoints in any file**。单个测试的行号栏图标只支持 C#。
 - 构建始终使用 `Debug` 配置，项目视图中无法选择构建 `Release`。
-- 测试配置不带调试器运行，.NET 测试没有调试入口。
+- 调试 Microsoft.Testing.Platform 测试需要指向单个项目文件（`.csproj`、`.fsproj` 或 `.vbproj`），不支持直接调试解决方案。
 - 没有 Visual Basic 语言服务器。
 - netcoredbg 没有 Windows on Arm 的预编译包。
 - 没有 WinForms、WPF 或 XAML 设计器。

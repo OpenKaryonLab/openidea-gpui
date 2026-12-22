@@ -16,12 +16,7 @@ pub struct LineDecoration {
 impl LineDecoration {
     /// Create an empty decoration for a zero-based buffer row.
     pub fn new(row: usize) -> Self {
-        Self {
-            row,
-            background: None,
-            gutter_icon: None,
-            slot: 0,
-        }
+        Self { row, background: None, gutter_icon: None, slot: 0 }
     }
 
     /// Which of the icon column's slots the icon takes, counted from its outer edge.
@@ -47,9 +42,7 @@ impl LineDecoration {
 
     /// The SVG asset path and color of the gutter icon, if any.
     pub fn gutter_icon(&self) -> Option<(&SharedString, Hsla)> {
-        self.gutter_icon
-            .as_ref()
-            .map(|(icon, color)| (icon, *color))
+        self.gutter_icon.as_ref().map(|(icon, color)| (icon, *color))
     }
 
     /// Paint a band of `color` across the whole row.
@@ -131,11 +124,7 @@ impl LineDecorationCollection {
 
     /// Whether this collection has a provider; `false` once cleared, disposed or dropped.
     pub fn has_provider(&self, cx: &App) -> bool {
-        self.state
-            .read_with(cx, |state, _| {
-                state.extras.line_decorations.has_provider(self.id)
-            })
-            .unwrap_or(false)
+        self.state.read_with(cx, |state, _| state.extras.line_decorations.has_provider(self.id)).unwrap_or(false)
     }
 
     fn update(&self, provider: Option<Rc<dyn LineDecorationProvider>>, cx: &mut App) {
@@ -162,11 +151,7 @@ impl LineDecorationProviders {
         id
     }
 
-    fn set(
-        &mut self,
-        id: LineDecorationCollectionId,
-        provider: Option<Rc<dyn LineDecorationProvider>>,
-    ) -> bool {
+    fn set(&mut self, id: LineDecorationCollectionId, provider: Option<Rc<dyn LineDecorationProvider>>) -> bool {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
@@ -187,10 +172,7 @@ impl LineDecorationProviders {
     }
 
     pub(crate) fn has_gutter_icons(&self) -> bool {
-        self.entries
-            .values()
-            .flatten()
-            .any(|provider| provider.has_gutter_icons())
+        self.entries.values().flatten().any(|provider| provider.has_gutter_icons())
     }
 
     pub(crate) fn gutter_icon_slots(&self) -> usize {
@@ -256,10 +238,7 @@ impl InputBaseState<EditorMode> {
     ) -> LineDecorationCollection {
         let id = self.extras.line_decorations.create(provider);
         cx.notify();
-        LineDecorationCollection {
-            state: cx.entity().downgrade(),
-            id,
-        }
+        LineDecorationCollection { state: cx.entity().downgrade(), id }
     }
 
     /// What every collection draws for the buffer rows `rows`.
@@ -285,11 +264,7 @@ mod tests {
 
     impl EveryNth {
         fn new(every: usize, color: Hsla) -> Rc<Self> {
-            Rc::new(Self {
-                every,
-                color,
-                asked: RefCell::default(),
-            })
+            Rc::new(Self { every, color, asked: RefCell::default() })
         }
     }
 
@@ -325,14 +300,9 @@ mod tests {
         assert_eq!(decoration.background(), None);
         assert_eq!(decoration.gutter_icon(), None);
 
-        let decoration = decoration
-            .with_background(color)
-            .with_gutter_icon("icons/plus.svg", red());
+        let decoration = decoration.with_background(color).with_gutter_icon("icons/plus.svg", red());
         assert_eq!(decoration.background(), Some(color));
-        assert_eq!(
-            decoration.gutter_icon(),
-            Some((&SharedString::from("icons/plus.svg"), red()))
-        );
+        assert_eq!(decoration.gutter_icon(), Some((&SharedString::from("icons/plus.svg"), red())));
     }
 
     #[gpui::test]
@@ -397,16 +367,7 @@ mod tests {
             })
         };
 
-        assert_eq!(
-            query(cx, 1..7),
-            vec![
-                (2, red()),
-                (4, red()),
-                (6, red()),
-                (3, green()),
-                (6, green()),
-            ]
-        );
+        assert_eq!(query(cx, 1..7), vec![(2, red()), (4, red()), (6, red()), (3, green()), (6, green()),]);
         assert_eq!(*removed.asked.borrow(), vec![1..7]);
         assert_eq!(*added.asked.borrow(), vec![1..7]);
 
@@ -417,9 +378,7 @@ mod tests {
         assert_eq!(query(cx, 0..4), vec![(0, green()), (3, green())]);
         cx.read(|cx| assert!(second.has_provider(cx)));
 
-        let third = editor.update(cx, |state, cx| {
-            state.create_line_decorations_collection(removed.clone(), cx)
-        });
+        let third = editor.update(cx, |state, cx| state.create_line_decorations_collection(removed.clone(), cx));
         assert_ne!(third.id, first.id);
         cx.read(|cx| assert!(!first.has_provider(cx)));
     }
@@ -427,9 +386,8 @@ mod tests {
     #[gpui::test]
     fn a_dropped_editor_makes_its_collections_no_ops(cx: &mut TestAppContext) {
         let editor = editor(cx);
-        let collection = editor.update(cx, |state, cx| {
-            state.create_line_decorations_collection(EveryNth::new(1, red()), cx)
-        });
+        let collection =
+            editor.update(cx, |state, cx| state.create_line_decorations_collection(EveryNth::new(1, red()), cx));
         drop(editor);
         cx.run_until_parked();
 

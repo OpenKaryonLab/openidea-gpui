@@ -350,6 +350,10 @@ mod tests {
             std::fs::write(root.join(d).join("go.mod"), "module x\n").unwrap();
         }
         assert_eq!(run_dirs(root), [root.join("api"), root.join("cli")], "modules below a plain folder");
+        let deep = root.join("services/team/notes");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("go.mod"), "module x\n").unwrap();
+        assert_eq!(run_dirs(root), [root.join("api"), root.join("cli"), deep], "modules at any depth");
         std::fs::write(root.join("go.work"), "go 1.22\n\nuse (\n\t./cli\n)\n").unwrap();
         assert_eq!(run_dirs(root), [root.join("cli")], "the modules go.work uses");
         std::fs::write(root.join("go.mod"), "module root\n").unwrap();

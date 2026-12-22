@@ -34,6 +34,17 @@ pub struct VcsSettings {
 }
 
 /// Settings › Version Control › Subversion (`vcs.svn`).
+/// Branch and tag URL layout configured for one Subversion repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SvnBranchConfig {
+    /// Trunk URL (e.g. `https://svn.example.com/repos/project/trunk`).
+    pub trunk_url: String,
+    /// Folders holding branches/tags (e.g. `["https://svn.example.com/repos/project/branches"]`).
+    pub branch_locations: Vec<String>,
+}
+
+/// Settings › Version Control › Subversion (`vcs.svn`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SvnSettings {
@@ -45,6 +56,14 @@ pub struct SvnSettings {
     /// Pass `--config-dir config_dir` to every svn command.
     pub use_custom_config_dir: bool,
     pub config_dir: String,
+    /// Configured trunk/branch locations keyed by normalized repository root URL or WC root.
+    pub branch_configurations: std::collections::BTreeMap<String, SvnBranchConfig>,
+    /// Get from VCS › Subversion's repository locations (IntelliJ's `SvnApplicationSettings`
+    /// checkout URLs), newest first. Global only.
+    pub checkout_urls: Vec<String>,
+    /// URLs typed into New Repository Location / Edit Location URL, newest first (at most 20).
+    /// Global only.
+    pub typed_urls: Vec<String>,
 }
 
 impl Default for SvnSettings {
@@ -56,6 +75,9 @@ impl Default for SvnSettings {
             interactive: !cfg!(windows),
             use_custom_config_dir: false,
             config_dir: String::new(),
+            branch_configurations: std::collections::BTreeMap::new(),
+            checkout_urls: Vec::new(),
+            typed_urls: Vec::new(),
         }
     }
 }
@@ -185,7 +207,10 @@ pub struct GitSettings {
     /// A click (or Enter / Space) on the inline blame label opens its commit; off, the
     /// label is plain text and a click on it places the caret as past the line end.
     pub inline_blame_clickable: bool,
+    /// Projects with several Git repositories: the branch beside each repository root in the Project view.
     pub show_branch_in_project_view: bool,
+    /// Also the outgoing and incoming commit counts and the working-tree marker beside that branch.
+    pub show_sync_details_in_project_view: bool,
     /// Branch operations from the branches popup act on every repository of the project.
     pub sync_branch_operations: bool,
     /// Path to the git executable; empty = auto-detect.
@@ -241,7 +266,8 @@ impl Default for GitSettings {
             annotate: GitAnnotateSettings::default(),
             inline_blame: false,
             inline_blame_clickable: true,
-            show_branch_in_project_view: false,
+            show_branch_in_project_view: true,
+            show_sync_details_in_project_view: false,
             sync_branch_operations: true,
             executable: String::new(),
             clone_submodules: true,
@@ -440,10 +466,22 @@ impl Default for LogLevelColors {
     }
 }
 
-/// Database settings: Query Execution and SQL Resolution Scopes.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+/// Database settings: Data Editor and Viewer, Query Execution and SQL Resolution Scopes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DatabaseSettings {
+    /// Data grids shade every second row.
+    pub alternate_row_colors: bool,
+    /// Data grids shade numeric cells by value.
+    #[serde(deserialize_with = "crate::settings::or_default")]
+    #[specta(type = TableColorMapping)]
+    pub table_color_mapping: TableColorMapping,
+    /// The range a value is placed in for Table Color Mapping.
+    #[serde(deserialize_with = "crate::settings::or_default")]
+    #[specta(type = TableColorMappingScope)]
+    pub table_color_mapping_scope: TableColorMappingScope,
+    /// Table Color Mapping also shades the cells of boolean columns.
+    pub color_boolean_columns: bool,
     /// A console's result sets show under the statements that produced them, in the editor,
     /// instead of in the output window's result tabs.
     pub in_editor_results: bool,
@@ -452,6 +490,43 @@ pub struct DatabaseSettings {
     /// Languages & Frameworks › SQL Resolution Scopes: the data source SQL in a file or folder
     /// resolves against (completion, inspections, navigation), most specific path first.
     pub resolution_scopes: Vec<SqlResolutionScope>,
+}
+
+impl Default for DatabaseSettings {
+    fn default() -> Self {
+        Self {
+            alternate_row_colors: false,
+            table_color_mapping: TableColorMapping::default(),
+            table_color_mapping_scope: TableColorMappingScope::default(),
+            color_boolean_columns: true,
+            in_editor_results: false,
+            output_destination: DatabaseOutputDestination::default(),
+            resolution_scopes: Vec::new(),
+        }
+    }
+}
+
+/// How data grids shade numeric cells by value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TableColorMapping {
+    #[default]
+    Off,
+    /// One colour, strongest at the lowest value and faint at the highest.
+    Sequential,
+    /// Two colours, each strongest at its end of the range and gone at the middle.
+    Diverging,
+}
+
+/// The range a value is placed in for Table Color Mapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TableColorMappingScope {
+    /// The value's own column.
+    Column,
+    /// All numeric columns of the table.
+    #[default]
+    Table,
 }
 
 /// Database › Query Output: where SQL results open.
@@ -475,7 +550,7 @@ pub struct SqlResolutionScope {
     pub schema: String,
 }
 
-/// Build, Execution, Deployment › Compiler (Build tool window behaviour).
+/// Build, Execution, Deployment › Compiler.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BuildSettings {
@@ -483,6 +558,11 @@ pub struct BuildSettings {
     pub open_tool_window: String,
     /// When to focus the Build tool window: `always` | `onError` | `never`.
     pub focus_tool_window: String,
+    /// Maximum heap (MB) of the IDE's resident javac server. Unset keeps the project's JVM options.
+    #[specta(optional)]
+    pub javac_heap_mb: Option<u32>,
+    /// Extra `javac` arguments for projects built from their Project Structure.
+    pub javac_options: String,
     /// Build an Xcode project in the background when xcode-build-server has no build log to read
     /// yet, so cross-file code insight works before the first Run.
     pub xcode_index_build: bool,
@@ -490,8 +570,14 @@ pub struct BuildSettings {
 
 impl Default for BuildSettings {
     fn default() -> Self {
-        // Builds open the tool window without taking focus.
-        Self { open_tool_window: "always".into(), focus_tool_window: "never".into(), xcode_index_build: true }
+        // Focus stays where it is.
+        Self {
+            open_tool_window: "onError".into(),
+            focus_tool_window: "never".into(),
+            javac_heap_mb: None,
+            javac_options: String::new(),
+            xcode_index_build: true,
+        }
     }
 }
 
@@ -570,6 +656,10 @@ pub struct DebuggerSettings {
     pub flutter_hot_reload_on_save: bool,
     /// Java: whether to reload changed classes into running debug sessions after compilation.
     pub hot_swap_after_compile: HotSwapPolicy,
+    /// Built-in Server: answer `/api/file/<path>:<line>` requests on this machine.
+    pub built_in_server: bool,
+    /// Built-in Server: starting loopback port for `/api/file/<path>:<line>` requests.
+    pub built_in_server_port: u16,
     pub python: PythonDebuggerSettings,
     pub cpp: CppDebuggerSettings,
 }
@@ -594,6 +684,8 @@ impl Default for DebuggerSettings {
             debug_server_page: false,
             flutter_hot_reload_on_save: true,
             hot_swap_after_compile: HotSwapPolicy::Ask,
+            built_in_server: false,
+            built_in_server_port: 63342,
             python: PythonDebuggerSettings::default(),
             cpp: CppDebuggerSettings::default(),
         }
@@ -702,6 +794,8 @@ pub struct TerminalSettings {
     pub right_click_paste: bool,
     pub override_ide_shortcuts: bool,
     pub shell_integration: bool,
+    /// New tabs of a trusted project find the SDKs selected in the settings first on their PATH.
+    pub use_project_sdks: bool,
     pub highlight_hyperlinks: bool,
     /// Highlights typed commands the IDE recognises; Run Highlighted Command runs them with it.
     pub run_commands_using_ide: bool,
@@ -743,6 +837,7 @@ impl Default for TerminalSettings {
             right_click_paste: false,
             override_ide_shortcuts: true,
             shell_integration: false,
+            use_project_sdks: false,
             highlight_hyperlinks: true,
             run_commands_using_ide: true,
             option_as_meta: false,
@@ -867,6 +962,18 @@ impl Default for AgentSecuritySettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_window_defaults_to_errors_and_keeps_saved_preferences() {
+        let old: BuildSettings = serde_json::from_str(r#"{"xcodeIndexBuild":false}"#).unwrap();
+        assert_eq!(old.open_tool_window, "onError");
+        assert_eq!(old.focus_tool_window, "never");
+        assert!(!old.xcode_index_build);
+        for when in ["always", "never", "onError"] {
+            let saved: BuildSettings = serde_json::from_value(serde_json::json!({"openToolWindow": when})).unwrap();
+            assert_eq!(saved.open_tool_window, when);
+        }
+    }
 
     #[test]
     fn ruff_safe_fixes_on_commit_default_off_and_round_trip() {

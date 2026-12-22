@@ -80,6 +80,7 @@ impl<R> Pending<R> {
 pub struct Actor {
     tx: Mutex<Option<mpsc::Sender<Job>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    thread_id: std::thread::ThreadId,
     cancel: Arc<CallCancel>,
     alive: Arc<AtomicBool>,
     /// The trap that ended the actor, until someone takes it to report it.
@@ -129,9 +130,11 @@ impl Actor {
                 }
             })?
         };
+        let thread_id = thread.thread().id();
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
+            thread_id,
             cancel,
             alive,
             crash,
@@ -364,6 +367,11 @@ impl Actor {
 
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
+    }
+
+    /// Whether the caller is running on this actor's own thread.
+    pub fn is_current_thread(&self) -> bool {
+        std::thread::current().id() == self.thread_id
     }
 
     /// Time since the last call ended (or since start).

@@ -60,3 +60,20 @@ fn a_press_on_a_mark_of_the_lane_goes_there_and_typos_have_no_mark(cx: &mut Test
     rig.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx)), Position::new(150, 0));
 }
+
+#[gpui_kit::test]
+fn the_occurrences_of_the_selected_text_are_marked_on_the_lane(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"alpha one\nbeta\nalpha two\n")]);
+    let view = open(&mut rig, "a.txt");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let executor = rig.cx.executor();
+    let marks = |cx: &gpui_kit::VisualTestContext| {
+        executor.advance_clock(std::time::Duration::from_millis(100));
+        view.read_with(cx, |v, cx| v.decor.selected_ranges(cx))
+    };
+    rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(0..5, cx)));
+    rig.until("the marks", |cx| marks(cx) == [0..5, 15..20]);
+    assert!(view.read_with(&rig.cx, |v, cx| ide_gpui::decor::lane_marks(v, cx).contains(&(15..20))));
+    rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(3..3, cx)));
+    rig.until("no marks without a selection", |cx| marks(cx).is_empty());
+}

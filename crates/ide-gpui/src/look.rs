@@ -10,8 +10,7 @@ use std::path::PathBuf;
 /// The layer over the workbench that shows the background image, or `None` when none is set. It takes no
 /// mouse events, and popups and dialogs paint above it (`--z-background-image` of the web). `viewport` is the
 /// window's size, which the copies of the image are laid out in.
-pub fn background(setting: &Setting, viewport: Size<Pixels>) -> Option<Div> {
-    let bg = &setting.background;
+pub fn background(bg: &BackgroundImageSettings, viewport: Size<Pixels>) -> Option<Div> {
     if bg.path.is_empty() || bg.opacity == 0 {
         return None;
     }
@@ -125,12 +124,17 @@ pub fn project_color(name: &str) -> Hsla {
 }
 
 /// The title bar's background: the frame grey with the project colour washing in from the left, as the web's
-/// project gradient (`Workbench.module.css` `.framed`); plain grey when the option is off or there is no project.
+/// project gradient (`Workbench.module.css` `.framed`), or over its whole width; plain grey when the option is off or there is no project.
 pub fn title_background(setting: &Setting, project: Option<&str>, p: &Palette) -> Background {
     match project.filter(|_| setting.project_colors) {
         Some(name) => {
             let strength = f32::from(setting.project_color_strength) / 100.;
             let tint = mix(p.frame, project_color(name), strength);
+            if setting.project_color_full_width {
+                // Even from left to right; the fade goes down and would end below the bar.
+                let end = mix(p.frame, tint, 0.85);
+                return linear_gradient(180., linear_color_stop(tint, 0.), linear_color_stop(end, 1.));
+            }
             linear_gradient(90., linear_color_stop(tint, 0.), linear_color_stop(p.frame, 0.5))
         }
         None => p.frame.into(),
@@ -305,6 +309,9 @@ mod tests {
         let plain: Background = p.frame.into();
         assert_ne!(title_background(&s, Some("demo"), &p), plain);
         assert_eq!(title_background(&s, None, &p), plain);
+        let from_the_left = title_background(&s, Some("demo"), &p);
+        s.project_color_full_width = true;
+        assert_ne!(title_background(&s, Some("demo"), &p), from_the_left);
         s.project_colors = false;
         assert_eq!(title_background(&s, Some("demo"), &p), plain);
     }
@@ -313,10 +320,10 @@ mod tests {
     fn no_image_or_no_opacity_shows_no_layer() {
         let mut s = Setting::default();
         let window = size(px(800.), px(600.));
-        assert!(background(&s, window).is_none());
+        assert!(background(&s.background, window).is_none());
         s.background.path = "/tmp/a.png".into();
-        assert!(background(&s, window).is_some());
+        assert!(background(&s.background, window).is_some());
         s.background.opacity = 0;
-        assert!(background(&s, window).is_none());
+        assert!(background(&s.background, window).is_none());
     }
 }

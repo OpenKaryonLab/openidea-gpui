@@ -1,7 +1,6 @@
 //! SSH is used only to reach an explicitly chosen host, bootstrap its server and forward selected ports.
 
-use super::client::{self, Event, RemoteBackend};
-use futures::channel::mpsc::UnboundedReceiver;
+use super::client;
 use ide_core::remote_settings::{SshAuth, SshConfiguration};
 use ide_core::{IdeError, IdeResult};
 use ide_host::Host;
@@ -135,14 +134,15 @@ pub struct Prepared {
     pub location: String,
 }
 
-pub struct Connected {
-    pub server: Arc<RemoteBackend>,
-    pub events: UnboundedReceiver<Event>,
-    pub session: Arc<Session>,
-}
-
 impl Prepared {
-    pub async fn connect(self, host: &Host, data: PathBuf) -> IdeResult<Connected> {
+    /// Installs the server when needed and opens the folder in `remote`, the host of `window`.
+    pub async fn connect(
+        self,
+        host: &Host,
+        data: PathBuf,
+        remote: &Arc<Host>,
+        window: &str,
+    ) -> IdeResult<Arc<Session>> {
         client::check_trust(&host.trust, &self.location)?;
         let bin = ensure_server(&self.session, &data).await?;
         let cmd = format!("{} --attach {} 2>&1", quote(&bin), quote(&self.root));
@@ -152,14 +152,8 @@ impl Prepared {
             .await
             .map_err(|e| IdeError::unavailable(format!("Cannot start openidea-server: {e}")))?;
         let (reader, writer) = tokio::io::split(stream);
-        let (server, events) = RemoteBackend::open(
-            |handler| Ok(Peer::connect(reader, writer, handler)),
-            host.trust.clone(),
-            self.location,
-            self.root,
-        )
-        .await?;
-        Ok(Connected { server, events, session: self.session })
+        client::open(remote, window, &self.root, |handler| Ok(Peer::connect(reader, writer, handler))).await?;
+        Ok(self.session)
     }
 }
 
@@ -285,8 +279,9 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
     Ok(bin)
 }
 
-pub(super) const PORTS: &str =
-    "if command -v ss >/dev/null; then ss -H -lnt | awk '{print $4}'; else lsof -nP -iTCP -sTCP:LISTEN -Fn; fi";
+pub(super) const PORTS: &str = "if command -v ss >/dev/null && command -v awk >/dev/null; then ss -H -lnt | awk '{print $4}'; \
+     elif [ -r /proc/net/tcp ]; then cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null || true; \
+     else lsof -nP -iTCP -sTCP:LISTEN -Fn; fi";
 
 /// Ask the selected host's own socket table, without making any network probes.
 pub async fn ports(session: Arc<Session>) -> IdeResult<BTreeSet<u16>> {
@@ -295,7 +290,17 @@ pub async fn ports(session: Arc<Session>) -> IdeResult<BTreeSet<u16>> {
 }
 
 pub(super) fn parse_ports(output: &str) -> BTreeSet<u16> {
-    output.lines().filter_map(|line| line.trim().rsplit_once(':')?.1.parse().ok()).filter(|&p| p > 0).collect()
+    // `/proc/net/tcp`: "0: 0100007F:1F90 00000000:0000 0A …", where 0A is a listening socket.
+    let port = |line: &str| {
+        let mut fields = line.split_whitespace();
+        if let (Some(_), Some(local), Some(_), Some(state)) =
+            (fields.next().filter(|n| n.ends_with(':')), fields.next(), fields.next(), fields.next())
+        {
+            return u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok().filter(|_| state == "0A");
+        }
+        line.trim().rsplit_once(':')?.1.parse().ok()
+    };
+    output.lines().filter_map(port).filter(|&p| p > 0).collect()
 }
 
 #[cfg(test)]
@@ -313,6 +318,10 @@ mod tests {
             BTreeSet::from(["box".into(), "dev".into()])
         );
         assert_eq!(parse_ports("*:3000\n[::1]:8080\nn127.0.0.1:3000\np35\n*:0\n"), BTreeSet::from([3000, 8080]));
+        let proc = "  sl  local_address rem_address   st tx_queue rx_queue\n   \
+                    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000\n   \
+                    1: 0100007F:2328 0100007F:1F90 01 00000000:00000000\n";
+        assert_eq!(parse_ports(proc), BTreeSet::from([8080]), "the connection is no listener");
         assert!(server_binary(Path::new("/"), "Linux ../../etc").is_none());
     }
 
@@ -447,7 +456,8 @@ mod tests {
         assert!(target.folders(&host).await.unwrap().contains(&"/project/child".to_string()));
         let prepared = target.prepare(&host).await.unwrap();
         let session = prepared.session.clone();
-        let err = prepared.connect(&host, base.to_owned()).await.err().unwrap();
+        let host = Arc::new(host);
+        let err = prepared.connect(&host, base.to_owned(), &host, "w").await.err().unwrap();
         assert!(err.message.contains("Trust this remote project"));
         assert_eq!(ports(session.clone()).await.unwrap(), BTreeSet::from([port]));
         let tunnel = ide_ssh::Tunnel::listen_on(session, None, "127.0.0.1", port).await.unwrap();

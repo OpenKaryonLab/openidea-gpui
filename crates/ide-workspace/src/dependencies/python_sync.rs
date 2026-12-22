@@ -59,7 +59,7 @@ pub struct Declared {
 }
 
 /// A URL or path reduced to what two spellings of the same source share: no `file://`, VCS prefix, revision,
-/// fragment, trailing slash or `.git`.
+/// fragment, trailing slash or `.git`; a Windows path with `/` and no slash before its drive (`file:///C:/x`).
 pub fn direct_key(target: &str) -> String {
     let t = target.trim().split('#').next().unwrap_or_default();
     let decoded;
@@ -70,6 +70,16 @@ pub fn direct_key(target: &str) -> String {
         t
     };
     let t = t.strip_prefix("file://").map_or(t, |p| p.strip_prefix("localhost").unwrap_or(p));
+    let slashed;
+    let t = if cfg!(windows) && !t.contains("://") {
+        slashed = t.replace('\\', "/");
+        match slashed.as_bytes() {
+            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &slashed[1..],
+            _ => slashed.as_str(),
+        }
+    } else {
+        t
+    };
     let t = match t.split_once('+') {
         Some(("git" | "hg" | "svn" | "bzr", rest)) => rest,
         _ => t,
@@ -346,6 +356,13 @@ mod tests {
         assert!(found.refs.contains("/p/local/pkg"));
         assert_eq!(direct_key("file:///p/local/pkg/"), "/p/local/pkg");
         assert_eq!(direct_key("git+https://github.com/org/Tool.git@v1#egg=x"), "https://github.com/org/Tool");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_folder_is_the_same_source_as_its_file_url() {
+        assert_eq!(direct_key(r"C:\work\my lib"), direct_key("file:///C:/work/my%20lib"));
+        assert_eq!(direct_key(r"C:\work\lib\"), "C:/work/lib");
     }
 
     #[test]

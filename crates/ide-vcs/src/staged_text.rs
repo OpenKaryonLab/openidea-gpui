@@ -143,7 +143,7 @@ pub(crate) fn apply_to_index(r: &Repo, paths: &[String], patch: &[u8]) -> IdeRes
     if path_to_index.is_file() {
         fs::copy(&path_to_index, scratch.path())?;
     }
-    let args = ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "--recount", "-"];
+    let args = [&crate::patch::APPLY[..], &["--cached", "--unidiff-zero", "--recount", "-"]].concat();
     crate::cli::run_env(r.root(), &args, Some(patch), &scratch.env())?;
     publish_index(lock, &path_to_index, &scratch)
 }

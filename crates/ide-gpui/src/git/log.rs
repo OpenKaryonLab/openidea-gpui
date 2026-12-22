@@ -25,6 +25,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod view;
+pub use view::CopyFiles;
+pub use view::ViewOptions;
+
 actions!(git_log, [FocusLogFilter]);
 
 fn bind_keys(cx: &mut App) {
@@ -49,8 +53,9 @@ pub enum BRow {
     Branch { index: usize, name: String, depth: usize },
 }
 
-/// The rows of the branches pane: HEAD, then Local and Remote, each grouped into folders by the `/` in the names.
-pub fn branch_rows(branches: &[Branch], collapsed: &HashSet<String>) -> Vec<BRow> {
+/// The rows of the branches pane: HEAD, then Local and Remote, each grouped into folders by the `/` in the names
+/// when `group` is on.
+pub fn branch_rows(branches: &[Branch], collapsed: &HashSet<String>, group: bool) -> Vec<BRow> {
     let mut rows = vec![BRow::Head];
     for (remote, key, name) in [(false, "local", "Local"), (true, "remote", "Remote")] {
         let mut own: Vec<(usize, &Branch)> = branches.iter().enumerate().filter(|(_, b)| b.remote == remote).collect();
@@ -61,7 +66,7 @@ pub fn branch_rows(branches: &[Branch], collapsed: &HashSet<String>) -> Vec<BRow
         rows.push(BRow::Section { key: key.into(), name });
         let mut open: Vec<&str> = Vec::new();
         for (index, b) in own {
-            let parts: Vec<&str> = b.name.split('/').collect();
+            let parts: Vec<&str> = if group { b.name.split('/').collect() } else { vec![&b.name] };
             let folders = &parts[..parts.len() - 1];
             let common = open.iter().zip(folders).take_while(|(a, b)| a == b).count();
             open.truncate(common);
@@ -103,6 +108,9 @@ enum FilterKind {
 
 enum Menu {
     Branch(Box<Branch>, Point<Pixels>),
+    PickedBranches(Point<Pixels>),
+    BranchesView(Point<Pixels>),
+    Containing(Point<Pixels>),
     Filter(FilterKind, Point<Pixels>),
     Commit(String, Point<Pixels>),
     Sort(Point<Pixels>),
@@ -157,6 +165,7 @@ impl Col {
 struct PaneCache {
     version: u64,
     collapsed: HashSet<String>,
+    group: bool,
     list: Rc<Vec<Branch>>,
     rows: Rc<Vec<BRow>>,
 }
@@ -194,6 +203,14 @@ pub struct LogPanel {
     paths_open: bool,
     /// Commits picked with cmd/ctrl-click or shift-click next to the one shown.
     picks: Vec<String>,
+    /// Branches picked with cmd/ctrl-click in the Branches pane.
+    branch_picks: Vec<String>,
+    view: ViewOptions,
+    chooser: Option<view::Chooser>,
+    /// The commit whose containing branches are all shown.
+    containing_open: Option<String>,
+    file_picks: view::FilePicks,
+    files_focus: FocusHandle,
     range_open: bool,
     range_error: Option<&'static str>,
     from: Entity<InputState>,
@@ -292,18 +309,19 @@ impl LogPanel {
             cx.subscribe(&paths, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.paths_open = false;
-                    this.apply(
-                        |f, _, v| {
-                            f.path = (!v.is_empty()).then(|| v.to_owned());
-                            f.follow = false;
-                        },
-                        cx,
-                    );
+                    this.apply(|f, _, v| f.set_paths((!v.is_empty()).then(|| v.to_owned()).into_iter().collect()), cx);
                 }
             }),
         ];
         let worktrees = cx.new(|cx| super::WorktreesView::new(git.clone(), cx));
+        let view = ViewOptions::load(git.read(cx));
         Self {
+            branch_picks: Vec::new(),
+            view,
+            chooser: None,
+            containing_open: None,
+            file_picks: Default::default(),
+            files_focus: cx.focus_handle(),
             worktrees,
             git,
             workspace,
@@ -382,15 +400,21 @@ impl LogPanel {
         let git = self.git.read(cx);
         match kind {
             FilterKind::Branch => git.branches.iter().map(|b| b.name.clone()).collect(),
-            FilterKind::User => git.users.clone(),
+            FilterKind::User => git.people(),
             FilterKind::Date => DATE_PRESETS.iter().map(|(l, _)| (*l).to_owned()).collect(),
         }
     }
 
-    fn pick_filter(&mut self, kind: FilterKind, id: usize, cx: &mut Context<Self>) {
-        self.menu = None;
+    fn pick_filter(&mut self, kind: FilterKind, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let at = match self.menu.take() {
+            Some(Menu::Filter(_, at)) => at,
+            _ => Point::default(),
+        };
         let options = self.filter_options(kind, cx);
-        if kind == FilterKind::Date && id == options.len() + 1 {
+        if id == options.len() + 1 && kind != FilterKind::Date {
+            return self.open_chooser(kind == FilterKind::User, at, window, cx);
+        }
+        if id == options.len() + 1 {
             self.range_open = true;
             self.range_error = None;
             cx.notify();
@@ -399,8 +423,8 @@ impl LogPanel {
         let chosen = id.checked_sub(1).and_then(|i| options.get(i).cloned());
         self.set_filter(
             |f| match kind {
-                FilterKind::Branch => f.branch = chosen,
-                FilterKind::User => f.author = chosen,
+                FilterKind::Branch => f.set_branches(chosen.into_iter().collect()),
+                FilterKind::User => f.set_authors(chosen.into_iter().collect()),
                 FilterKind::Date => {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -485,6 +509,13 @@ impl LogPanel {
         let many = self.selection_of(id).len() > 1;
         let git = self.git.read(cx);
         let commit = git.log.iter().find(|c| c.id == id);
+        if git.shows_svn() {
+            return vec![
+                Row::item(0, "Copy Revision Number"),
+                Row::Sep,
+                Row::item(4, if many { "Reverse Merge Revisions" } else { "Reverse Merge Revision" }),
+            ];
+        }
         let on_head = git.branch_name();
         let heads: Vec<&String> = commit
             .map(|c| {
@@ -517,6 +548,7 @@ impl LogPanel {
         let tag_rows = if tags.is_empty() || many { Vec::new() } else { [vec![Row::Sep], tags].concat() };
         let mut rows = vec![
             Row::item(0, "Copy Revision Number"),
+            Row::item(15, "Copy Commit Message"),
             Row::item(1, "Cherry-Pick"),
             Row::Sep,
             Row::Sub { label: "Checkout".into(), rows: checkout },
@@ -600,6 +632,10 @@ impl LogPanel {
             12 => {
                 let ids = self.selection_of(&id);
                 git.update(cx, |g, cx| g.squash_commits(ids, window, cx))
+            }
+            15 => {
+                let ids = self.selection_of(&id);
+                git.update(cx, |g, cx| g.copy_messages(ids, cx))
             }
             14 => git.update(cx, |g, cx| g.interactive_rebase(id, window, cx)),
             13 => {
@@ -1162,9 +1198,13 @@ impl LogPanel {
             .ghost()
             .small()
             .selected(on)
+            .max_w(px(220.))
             .label(value.map_or_else(|| label.to_owned(), |v| format!("{label}: {v}")))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 let at = e.position();
+                if kind == FilterKind::User {
+                    this.git.update(cx, |g, cx| g.want_users(cx));
+                }
                 this.menu = Some(Menu::Filter(kind, point(at.x, at.y + px(8.))));
                 cx.notify();
             }))
@@ -1270,20 +1310,28 @@ impl LogPanel {
                     .label("Cc")
                     .on_click(cx.listener(|this, _, _, cx| this.apply_toggle(false, cx))),
             )
-            .child(self.filter_button("git-filter-branch", "Branch", f.branch.clone(), FilterKind::Branch, cx))
-            .child(self.filter_button("git-filter-user", "User", f.author.clone(), FilterKind::User, cx))
+            .child(self.filter_button("git-filter-branch", "Branch", joined(f.branches()), FilterKind::Branch, cx))
+            .child(self.filter_button("git-filter-user", "User", joined(f.authors()), FilterKind::User, cx))
             .child(self.filter_button("git-filter-date", "Date", since, FilterKind::Date, cx))
-            .child(div().debug_selector(|| "git-filter-paths".to_owned()).child(
-                Button::new("git-filter-paths").ghost().small().selected(f.path.is_some()).label("Paths").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.paths_open = !this.paths_open;
-                        if this.paths_open {
-                            this.paths.update(cx, |i, cx| i.focus(window, cx));
-                        }
-                        cx.notify();
-                    }),
+            .child(
+                div().debug_selector(|| "git-filter-paths".to_owned()).child(
+                    Button::new("git-filter-paths")
+                        .ghost()
+                        .small()
+                        .selected(f.path.is_some())
+                        .label("Paths")
+                        .when_some(f.path.clone(), |b, first| {
+                            b.tooltip(std::iter::once(first).chain(f.more_paths.clone()).collect::<Vec<_>>().join("\n"))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.paths_open = !this.paths_open;
+                            if this.paths_open {
+                                this.paths.update(cx, |i, cx| i.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
                 ),
-            ))
+            )
             .when(self.paths_open, |d| d.child(div().w(px(160.)).child(Input::new(&self.paths))))
             .child(div().flex_1())
             .child(
@@ -1439,7 +1487,7 @@ impl LogPanel {
     /// Reloads the status, the branches and the log.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.git.update(cx, |g, cx| {
-            g.refresh(cx);
+            g.refresh_roots(cx);
             g.reload_log(cx);
         });
         if self.cherry_on {
@@ -1511,15 +1559,18 @@ impl LogPanel {
         let p = *theme::palette(cx);
         let (active, version) = {
             let git = self.git.read(cx);
-            (git.filter.branch.clone(), git.branches_version)
+            (git.filter.branches(), git.branches_version)
         };
-        let stale = self.pane.as_ref().is_none_or(|c| c.version != version || c.collapsed != self.collapsed);
+        let stale = self.pane.as_ref().is_none_or(|c| {
+            c.version != version || c.collapsed != self.collapsed || c.group != self.view.group_by_directory
+        });
         if stale {
             let list = self.git.read(cx).branches.clone();
-            let rows = branch_rows(&list, &self.collapsed);
+            let rows = branch_rows(&list, &self.collapsed, self.view.group_by_directory);
             self.pane = Some(PaneCache {
                 version,
                 collapsed: self.collapsed.clone(),
+                group: self.view.group_by_directory,
                 list: Rc::new(list),
                 rows: Rc::new(rows),
             });
@@ -1531,7 +1582,7 @@ impl LogPanel {
             "git-bpane",
             count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|n| this.branch_row(n, &rows[n], &list, active.as_deref(), p, cx)).collect()
+                range.map(|n| this.branch_row(n, &rows[n], &list, &active, p, cx)).collect()
             }),
         )
         .flex_1()
@@ -1569,7 +1620,34 @@ impl LogPanel {
                     .h(px(ROW))
                     .border_b_1()
                     .border_color(p.border)
-                    .child(fetch),
+                    .child(
+                        crate::find::icon_button(
+                            "git-branches-group",
+                            "folder",
+                            crate::locale::text("Group by Directory").into(),
+                            self.view.group_by_directory,
+                            cx,
+                        )
+                        .debug_selector(|| "git-branches-group".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_view(|v| v.group_by_directory = !v.group_by_directory, cx)
+                        })),
+                    )
+                    .child(fetch)
+                    .child(
+                        crate::find::icon_button(
+                            "git-branches-view",
+                            "more",
+                            crate::locale::text("View Options").into(),
+                            false,
+                            cx,
+                        )
+                        .debug_selector(|| "git-branches-view".to_owned())
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                            this.menu = Some(Menu::BranchesView(e.position()));
+                            cx.notify();
+                        })),
+                    ),
             )
             .children(self.repositories(p, cx))
             .child(rows_list)
@@ -1615,7 +1693,7 @@ impl LogPanel {
         n: usize,
         row: &BRow,
         list: &[Branch],
-        active: Option<&str>,
+        active: &[String],
         p: theme::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1628,17 +1706,22 @@ impl LogPanel {
             .items_center()
             .gap(px(4.))
             .cursor_pointer();
+        let lit = |name: &str| {
+            if self.branch_picks.is_empty() {
+                active.iter().any(|a| a == name)
+            } else {
+                self.branch_picks.iter().any(|a| a == name)
+            }
+        };
         match row.clone() {
             BRow::Head => {
-                let on = active == Some("HEAD");
+                let on = lit("HEAD");
                 base.pl(px(8.))
                     .when(on, |d| d.bg(p.selected))
                     .hover(|d| d.bg(p.hover))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("HEAD (Current Branch)")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_filter(|f| f.branch = if on { None } else { Some("HEAD".into()) }, cx)
-                    }))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.click_branch("HEAD".into(), e, cx)))
                     .into_any_element()
             }
             BRow::Section { key, name } => self.group_row(base, key, name.to_owned(), 0, cx),
@@ -1646,10 +1729,12 @@ impl LogPanel {
             BRow::Branch { index, name, depth } => {
                 let b = &list[index];
                 let full = b.name.clone();
-                let on = active == Some(full.as_str());
+                let on = lit(&full);
                 let current = b.current;
                 let menu_branch = b.clone();
+                let selector = format!("git-branch-{full}");
                 base.pl(px(8. + 14. * depth as f32))
+                    .debug_selector(move || selector.clone())
                     .when(on, |d| d.bg(p.selected))
                     .hover(|d| d.bg(p.hover))
                     .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -1659,14 +1744,17 @@ impl LogPanel {
                         cx,
                     ))
                     .child(div().truncate().child(name))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let full = full.clone();
-                        this.set_filter(|f| f.branch = if on { None } else { Some(full) }, cx)
-                    }))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.click_branch(full.clone(), e, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            this.menu = Some(Menu::Branch(Box::new(menu_branch.clone()), e.position));
+                            this.menu =
+                                Some(if this.branch_picks.len() > 1 && this.branch_picks.contains(&menu_branch.name) {
+                                    Menu::PickedBranches(e.position)
+                                } else {
+                                    this.branch_picks.clear();
+                                    Menu::Branch(Box::new(menu_branch.clone()), e.position)
+                                });
                             cx.notify();
                         }),
                     )
@@ -1708,12 +1796,12 @@ impl LogPanel {
             .min_w(relative(0.15))
             .flex_none()
             .h_full()
-            .overflow_hidden()
+            .overflow_y_scroll()
             .debug_selector(|| "git-details-pane".to_owned())
             .border_l_1()
             .border_color(p.border)
             .p_2();
-        let Some(c) = git.selected.as_ref().and_then(|id| git.log.iter().find(|c| &c.id == id)) else {
+        let Some(c) = git.selected.as_ref().and_then(|id| git.log.iter().find(|c| &c.id == id)).cloned() else {
             return pane.text_color(p.fg_muted).child("Select a commit to view details");
         };
         let remotes: HashSet<String> = git.branches.iter().filter(|b| b.remote).map(|b| b.name.clone()).collect();
@@ -1752,16 +1840,42 @@ impl LogPanel {
         }
         let count = file_rows.len();
         let commit_id = c.id.clone();
+        let names: Rc<Vec<String>> = Rc::new(
+            file_rows
+                .iter()
+                .map(|(lead, file)| match file {
+                    None => lead.trim_end_matches('/').to_owned(),
+                    Some((_, _, at)) => files[*at].path.rsplit('/').next().unwrap_or_default().to_owned(),
+                })
+                .collect(),
+        );
         let file_list = uniform_list(
             "git-details-files",
             count,
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|n| {
                         let (lead, file) = &file_rows[n];
-                        let row = div().w_full().h(px(20.)).flex().flex_row().items_center().gap(px(6.));
+                        let row = div()
+                            .id(("git-details-file", n))
+                            .debug_selector(move || format!("git-details-file-{n}"))
+                            .w_full()
+                            .h(px(20.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(this.file_picked(&commit_id, n), |d| d.bg(p.selected));
                         match file {
-                            None => row.text_color(p.fg_secondary).child(lead.clone()).into_any_element(),
+                            None => {
+                                let id = commit_id.clone();
+                                row.text_color(p.fg_secondary)
+                                    .child(lead.clone())
+                                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                                        this.pick_file(&id, n, e.modifiers(), window, cx)
+                                    }))
+                                    .into_any_element()
+                            }
                             Some((name, kind, at)) => {
                                 let (at, id, chain) = (*at, commit_id.clone(), chain.clone());
                                 let color = match kind {
@@ -1770,12 +1884,11 @@ impl LogPanel {
                                     ChangeKind::Conflicted => p.vcs_conflict,
                                     _ => p.vcs_modified,
                                 };
-                                row.id(("git-details-file", n))
-                                    .debug_selector(move || format!("git-details-file-{n}"))
-                                    .cursor_pointer()
+                                row.cursor_pointer()
                                     .hover(|d| d.bg(p.hover))
                                     .pl(px(if lead.is_empty() { 0. } else { 14. }))
-                                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                                        this.pick_file(&id, n, e.modifiers(), window, cx);
                                         if e.click_count() == 2 {
                                             let (chain, from) = (chain.clone(), format!("{id}^"));
                                             this.workspace
@@ -1830,7 +1943,21 @@ impl LogPanel {
                     .children(committed.map(|t| div().child(t))),
             )
             .child(div().mt_2().flex_none().text_color(p.fg_secondary).child(format!("{} files", files.len())))
-            .child(file_list)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(metrics::row() * 2.)
+                    .flex()
+                    .flex_col()
+                    .key_context("GitLogFiles")
+                    .track_focus(&self.files_focus)
+                    .on_action({
+                        let id = c.id.clone();
+                        cx.listener(move |this, _: &CopyFiles, _, cx| this.copy_files(&id, &names, cx))
+                    })
+                    .child(file_list),
+            )
+            .child(self.containing(&c.id, cx))
     }
 
     fn open_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1857,24 +1984,22 @@ impl LogPanel {
                         .enumerate()
                         .map(|(i, l)| if kind == FilterKind::Date { Row::item(i + 1, l) } else { Row::data(i + 1, l) }),
                 );
+                let select = Row::item(count + 1, "Select\u{2026}");
                 if kind == FilterKind::Date {
-                    rows.push(Row::Sep);
-                    rows.push(Row::item(count + 1, "Select\u{2026}"));
+                    rows.extend([Row::Sep, select]);
+                } else {
+                    rows.splice(1..1, [select, Row::Sep]);
                 }
                 let pick = move |id| -> ctxpop::Pick {
                     let me = me.clone();
-                    Box::new(move |_, _, cx| {
-                        me.update(cx, |t, cx| t.pick_filter(kind, id, cx)).ok();
+                    Box::new(move |_, window, cx| {
+                        me.update(cx, |t, cx| t.pick_filter(kind, id, window, cx)).ok();
                     })
                 };
                 Some(ctxpop::menu("git-filter-menu", *at, &rows, pick, close, cx).into_any_element())
             }
             Menu::Branch(branch, at) => {
-                let current = self.git.read(cx).branch_name().map(str::to_owned);
-                let rows = {
-                    let favorite = self.git.read(cx).is_favorite(branch);
-                    super::branch_menu_rows(branch, current.as_deref(), favorite)
-                };
+                let rows = self.git.read(cx).branch_rows(branch, cx);
                 let branch = branch.as_ref().clone();
                 let pick = move |id| -> ctxpop::Pick {
                     let (me, branch) = (me.clone(), branch.clone());
@@ -1888,6 +2013,48 @@ impl LogPanel {
                     })
                 };
                 Some(ctxpop::menu("git-branch-menu", *at, &rows, pick, close, cx).into_any_element())
+            }
+            Menu::PickedBranches(at) => {
+                let pick = move |id| -> ctxpop::Pick {
+                    let me = me.clone();
+                    Box::new(move |_, window, cx| {
+                        me.update(cx, |t, cx| t.run_picked_branches(id, window, cx)).ok();
+                    })
+                };
+                let rows = self.picked_branch_rows();
+                Some(ctxpop::menu("git-branches-menu", *at, &rows, pick, close, cx).into_any_element())
+            }
+            Menu::BranchesView(at) | Menu::Containing(at) => {
+                let containing = matches!(self.menu, Some(Menu::Containing(_)));
+                let rows = if containing {
+                    vec![
+                        Row::item(0, "Sort Alphabetically").active(!self.view.containing_by_date),
+                        Row::item(1, "Sort by Last Commit").active(self.view.containing_by_date),
+                    ]
+                } else {
+                    vec![
+                        Row::item(2, "Group by Directory").active(self.view.group_by_directory),
+                        Row::item(3, "Filter by Branch on Single Click").active(self.view.click_filters),
+                    ]
+                };
+                let pick = move |id| -> ctxpop::Pick {
+                    let me = me.clone();
+                    Box::new(move |_, _, cx| {
+                        me.update(cx, |t, cx| {
+                            t.menu = None;
+                            t.set_view(
+                                |v| match id {
+                                    0 | 1 => v.containing_by_date = id == 1,
+                                    2 => v.group_by_directory = !v.group_by_directory,
+                                    _ => v.click_filters = !v.click_filters,
+                                },
+                                cx,
+                            )
+                        })
+                        .ok();
+                    })
+                };
+                Some(ctxpop::menu("git-log-options", *at, &rows, pick, close, cx).into_any_element())
             }
             Menu::Sort(at) => {
                 let f = self.git.read(cx).filter.clone();
@@ -2122,6 +2289,7 @@ impl Render for LogPanel {
                 })
         });
         let menu = self.open_menu(cx);
+        let chooser = self.chooser(cx);
         root.children(resolve.map(|button| {
             div()
                 .flex()
@@ -2148,8 +2316,13 @@ impl Render for LogPanel {
                 .into_any_element(),
         })
         .children(menu)
+        .children(chooser)
         .into_any_element()
     }
+}
+
+fn joined(names: Vec<String>) -> Option<String> {
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 fn signature_label(code: &str) -> &'static str {
@@ -2193,7 +2366,7 @@ mod tests {
             branch("feature/b", false),
             branch("origin/main", true),
         ];
-        let rows = branch_rows(&list, &HashSet::new());
+        let rows = branch_rows(&list, &HashSet::new(), true);
         let names: Vec<String> = rows
             .iter()
             .map(|r| match r {
@@ -2205,6 +2378,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["HEAD", "Local", "1:feature/", "2:a", "2:b", "1:main", "Remote", "1:origin/", "2:main"]);
         let closed = HashSet::from(["local/feature".to_owned()]);
-        assert_eq!(branch_rows(&list, &closed).len(), rows.len() - 2);
+        assert_eq!(branch_rows(&list, &closed, true).len(), rows.len() - 2);
+
+        let flat = branch_rows(&list, &HashSet::new(), false);
+        assert!(!flat.iter().any(|r| matches!(r, BRow::Folder { .. })));
+        assert_eq!(flat.iter().filter(|r| matches!(r, BRow::Branch { depth: 1, .. })).count(), list.len());
     }
 }

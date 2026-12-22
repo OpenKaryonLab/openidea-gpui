@@ -7,7 +7,8 @@ use ide_agent::AgentEntry;
 pub const FILE_LINK: &str = "openidea-file:";
 
 /// `markdown` with every `path`, `path:line` or `path:line:column` that names an existing file (`exists`) made a link to
-/// it. Fenced code blocks, inline code and existing links are left alone.
+/// it, and every inline code span that is a web address (`web_url`). Fenced code blocks, other inline code and existing
+/// links are left alone.
 pub fn linkify(markdown: &str, exists: &mut impl FnMut(&str) -> bool) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut fence: Option<&str> = None;
@@ -24,11 +25,21 @@ pub fn linkify(markdown: &str, exists: &mut impl FnMut(&str) -> bool) -> String 
             continue;
         }
         // Odd segments between backticks are inline code.
-        for (i, segment) in line.split('`').enumerate() {
-            if i > 0 {
+        let segments: Vec<&str> = line.split('`').collect();
+        for (i, segment) in segments.iter().enumerate() {
+            let code = i % 2 == 1;
+            // A span closed by one backtick, not already the text of a link.
+            let url =
+                (code && i + 1 < segments.len() && !segments[i - 1].ends_with('[')).then(|| web_url(segment)).flatten();
+            if let Some(url) = url {
+                out.push_str(&format!("[`{url}`](<{url}>)"));
+                continue;
+            }
+            let after_url = i > 1 && !code && !segments[i - 2].ends_with('[') && web_url(segments[i - 1]).is_some();
+            if i > 0 && !after_url {
                 out.push('`');
             }
-            if i % 2 == 1 {
+            if code {
                 out.push_str(segment);
             } else {
                 link_segment(segment, exists, &mut out);
@@ -36,6 +47,54 @@ pub fn linkify(markdown: &str, exists: &mut impl FnMut(&str) -> bool) -> String 
         }
     }
     out
+}
+
+/// The `http:` or `https:` address `text` is, whole: no command, credentials, or template (`https://<host>/api`).
+pub fn web_url(text: &str) -> Option<&str> {
+    let url = text.trim();
+    let scheme =
+        ["https://", "http://"].into_iter().find(|s| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s)))?;
+    if url.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '<' | '>' | '{' | '}' | '*' | '\\' | '`' | '"' | '\'' | '\u{2026}')
+    }) {
+        return None;
+    }
+    let rest = &url[scheme.len()..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            (None, if after.is_empty() { None } else { Some(after.strip_prefix(':')?) })
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (Some(host), Some(port)),
+            None => (Some(authority), None),
+        },
+    };
+    if port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return None;
+    }
+    if let Some(host) = host {
+        let label = |l: &str| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let labels: Vec<&str> = host.split('.').collect();
+        if !labels.iter().all(|l| label(l)) || (labels.len() == 1 && host != "localhost" && port.is_none()) {
+            return None;
+        }
+    }
+    let path = tail.split(['?', '#']).next().unwrap_or_default();
+    (!path.split('/').any(|part| part == "...")).then_some(url)
 }
 
 fn link_segment(text: &str, exists: &mut impl FnMut(&str) -> bool, out: &mut String) {
@@ -133,7 +192,9 @@ pub fn searchable(entry: &AgentEntry) -> Vec<&str> {
         AgentEntry::Tool { title, output, command, .. } => {
             [Some(title.as_str()), command.as_deref(), output.as_deref()].into_iter().flatten().collect()
         }
-        AgentEntry::Plan { items } => items.iter().map(|i| i.content.as_str()).collect(),
+        AgentEntry::Plan { items, explanation } => {
+            explanation.as_deref().into_iter().chain(items.iter().map(|i| i.content.as_str())).collect()
+        }
         AgentEntry::Subagent { title, description, reply, .. } => {
             [title.as_deref(), description.as_deref(), reply.as_deref()].into_iter().flatten().collect()
         }
@@ -141,7 +202,10 @@ pub fn searchable(entry: &AgentEntry) -> Vec<&str> {
             [Some(title.as_str()), command.as_deref()].into_iter().flatten().collect()
         }
         AgentEntry::Question { title, .. } => vec![title],
-        AgentEntry::Error { message } => vec![message],
+        AgentEntry::Error { message, .. } => vec![message],
+        AgentEntry::Notice { title, description, .. } => {
+            vec![title, description]
+        }
     }
 }
 
@@ -182,6 +246,57 @@ mod tests {
     }
 
     #[test]
+    fn links_web_addresses_in_inline_code() {
+        assert_eq!(link("At `https://a.example.org/x`."), "At [`https://a.example.org/x`](<https://a.example.org/x>).");
+        assert_eq!(
+            link("`http://localhost` / `src/main.rs:3` / `https://a.org`"),
+            "[`http://localhost`](<http://localhost>) / `src/main.rs:3` / [`https://a.org`](<https://a.org>)"
+        );
+        for plain in [
+            "run `curl https://a.example.org`",
+            "[`https://a.example.org`](https://b.example.org)",
+            "```\n`https://a.example.org`\n```\n",
+            "an open `https://a.example.org",
+        ] {
+            assert_eq!(link(plain), plain);
+        }
+    }
+
+    #[test]
+    fn a_web_address_is_no_command_template_or_credential() {
+        for url in [
+            "https://status.example.org",
+            "http://localhost:5173/docs?tab=api#links",
+            "http://127.0.0.1:8080/health",
+            "http://[::1]:8080/metrics",
+            "https://my-host:8443/path",
+            "https://github.com/example/repo/compare/main...feature",
+            "https://en.wikipedia.org/wiki/Help:Contents_(overview)",
+        ] {
+            assert_eq!(web_url(url), Some(url));
+        }
+        for other in [
+            "https://a.example.org https://b.example.org",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "//status.example.org/app",
+            "https://",
+            "https://host",
+            "https://...",
+            "https://example.org.",
+            "https://$HOST.example.org/api",
+            "https://<host>/api",
+            "https://api.example.org/users/{id}",
+            "https://example.org/.../b",
+            "https://example.org:PORT/api",
+            "https://[host]/api",
+            "https://user:pass@example.org",
+        ] {
+            assert_eq!(web_url(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn file_links_parse() {
         assert_eq!(parse_file_link("openidea-file:src/main.rs:3:5"), Some(("src/main.rs".into(), Some(3), Some(5))));
         assert_eq!(parse_file_link("openidea-file:README.md"), Some(("README.md".into(), None, None)));
@@ -200,7 +315,7 @@ mod tests {
     fn finds_entries_ignoring_case() {
         let entries = vec![
             AgentEntry::Agent { text: "Hello World".into() },
-            AgentEntry::Error { message: "nothing".into() },
+            AgentEntry::Error { message: "nothing".into(), warning: false },
             AgentEntry::Agent { text: "world peace".into() },
         ];
         assert_eq!(find_matches(&entries, "WORLD"), [0, 2]);

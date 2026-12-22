@@ -17,15 +17,11 @@ impl AutoClosedPairs {
     }
 
     pub(crate) fn contains(&self, open: Range<usize>, close: Range<usize>) -> bool {
-        self.pairs
-            .iter()
-            .any(|(begin, end)| *begin == open && *end == close)
+        self.pairs.iter().any(|(begin, end)| *begin == open && *end == close)
     }
 
     pub(crate) fn contains_closer(&self, cursor: usize, index: usize, len: usize) -> bool {
-        self.pairs
-            .iter()
-            .any(|(_, close)| close.start + index == cursor && close.len() == len)
+        self.pairs.iter().any(|(_, close)| close.start + index == cursor && close.len() == len)
     }
 
     pub(crate) fn adjust(&mut self, edit: &Range<usize>, new_len: usize) {

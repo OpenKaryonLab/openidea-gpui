@@ -70,8 +70,8 @@ fn apply_patch_from_a_file_previews_it_and_shows_the_changes_in_local_changes(cx
     assert!(dialog.read_with(&rig.cx, |d, _| d.failing().is_empty()));
 
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.apply(window, cx)));
+    rig.until("the patched file", |_| std::fs::read_to_string(dir.join("a.txt")).is_ok_and(|t| t == "a\nb\n"));
     wait(&mut rig, &git, "the applied patch", |g| g.changes.iter().any(|c| c.rel_path == "a.txt"));
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\nb\n");
 }
 
 #[gpui_kit::test]

@@ -31,3 +31,6 @@ CLAUDE.local.md
 
 # Local reference screenshots
 pycharm-screenshots/
+
+# Python bytecode left by running the fixtures
+__pycache__/

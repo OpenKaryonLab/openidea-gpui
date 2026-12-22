@@ -13,6 +13,7 @@ use ide_core::{Range, SymbolKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Bit set of the (lower-cased) ASCII letters/digits/punctuation present in a
 /// string; a cheap pre-filter before fuzzy matching (query mask ⊆ haystack mask).
@@ -55,6 +56,28 @@ pub(crate) fn mask_bit(b: u8) -> u64 {
     }
 }
 
+/// Spans are `u32`-addressed and [`Span::NONE`] starts at `u32::MAX`, so a text arena
+/// must stay below that length.
+#[cfg(not(test))]
+const ARENA_LIMIT: usize = u32::MAX as usize;
+
+#[cfg(not(test))]
+#[inline]
+fn arena_limit() -> usize {
+    ARENA_LIMIT
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ARENA_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(u32::MAX as usize) };
+}
+
+/// Tests shrink the limit so they can reach it without gigabytes of text.
+#[cfg(test)]
+fn arena_limit() -> usize {
+    TEST_ARENA_LIMIT.get()
+}
+
 /// A substring of an interned text arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Span {
@@ -68,19 +91,13 @@ impl Span {
 
     /// Appends `s` to `arena`, returning the span it will occupy.
     ///
-    /// Spans are `u32`-addressed and `NONE` uses `u32::MAX` as its start, so an
-    /// arena that reaches that bound cannot be represented. Fail loudly here
-    /// instead of truncating the offsets: a wrapped span would make [`Self::get`]
-    /// slice unrelated text, or panic far from the actual cause.
+    /// [`IndexData::insert`] leaves out a file that would not fit, so this only
+    /// guards the invariant: a wrapped span would make [`Self::get`] slice
+    /// unrelated text, or panic far from the actual cause.
     #[inline]
     fn of(arena: &str, s: &str) -> Self {
-        let start = u32::try_from(arena.len()).expect("index text arena exceeded the 4 GiB span limit");
-        let len = u32::try_from(s.len()).expect("index text span exceeded the 4 GiB span limit");
-        assert!(
-            start != u32::MAX && start.checked_add(len).is_some(),
-            "index text arena exceeded the 4 GiB span limit"
-        );
-        Self { start, len }
+        assert!(arena.len() + s.len() < arena_limit(), "index text arena exceeded the 4 GiB span limit");
+        Self { start: arena.len() as u32, len: s.len() as u32 }
     }
 
     #[inline]
@@ -106,6 +123,9 @@ pub(crate) struct StoredSymbol {
     pub kind: SymbolKind,
     pub container: Option<String>,
     pub range: Range,
+    /// Whether the declaration carries its implementation (not a C/C++ prototype).
+    #[serde(default)]
+    pub definition: bool,
     /// Base names of a class definition; empty for every other symbol.
     #[serde(default)]
     pub bases: Vec<String>,
@@ -117,12 +137,13 @@ pub(crate) struct SymRef<'a> {
     pub kind: SymbolKind,
     pub container: Option<&'a str>,
     pub range: Range,
+    pub definition: bool,
     /// Base names joined with `'\0'`; empty when the symbol has none.
     pub bases: &'a str,
 }
 
 pub(crate) struct FileEntry {
-    pub path: PathBuf,
+    pub path: Arc<Path>,
     /// `/`-separated path relative to the root, as displayed.
     pub rel: Box<str>,
     /// Byte offset of the file name inside `rel`.
@@ -152,7 +173,7 @@ impl FileEntry {
             name_mask: char_mask(name),
             rel_mask: char_mask(&rel),
             name_start: name_start as u32,
-            path,
+            path: path.into(),
             rel: rel.into_boxed_str(),
             mtime,
             size,
@@ -197,6 +218,8 @@ pub(crate) struct FileRow {
     pub ascii: bool,
     /// The slot holds a file; free slots keep a row so scans line up with `IndexData::files`.
     pub live: bool,
+    /// Mirrors [`FileEntry::ignored`] so file scans can skip VCS-ignored entries in [`HotFiles`].
+    pub ignored: bool,
 }
 
 impl FileRow {
@@ -279,6 +302,7 @@ impl HotFiles {
         row.sym_len = e.sym_len;
         row.sym_mask = sym_mask;
         row.live = true;
+        row.ignored = e.ignored;
     }
 
     fn remove(&mut self, slot: u32) {
@@ -289,6 +313,7 @@ impl HotFiles {
         row.sym_len = 0;
         row.sym_mask = 0;
         row.live = false;
+        row.ignored = false;
     }
 
     fn compact(&mut self) {
@@ -306,7 +331,9 @@ impl HotFiles {
     }
 
     fn shrink(&mut self) {
-        self.compact();
+        if self.dead_text > 0 {
+            self.compact();
+        }
         self.rows.shrink_to_fit();
         self.text.shrink_to_fit();
     }
@@ -384,7 +411,9 @@ impl HotDirs {
     }
 
     fn shrink(&mut self) {
-        self.compact();
+        if self.dead > 0 {
+            self.compact();
+        }
         self.rows.shrink_to_fit();
         self.text.shrink_to_fit();
     }
@@ -407,6 +436,7 @@ pub(crate) struct SymTable {
     container: Vec<Span>,
     kind: Vec<SymbolKind>,
     range: Vec<Range>,
+    definition: Vec<bool>,
     /// Base names joined with `'\0'`, one interned span per symbol (`NONE` for none).
     bases: Vec<Span>,
     text: String,
@@ -459,6 +489,11 @@ impl SymTable {
         self.range[i as usize]
     }
 
+    #[inline]
+    pub(crate) fn definition(&self, i: u32) -> bool {
+        self.definition[i as usize]
+    }
+
     fn intern(&mut self, s: &str) -> Span {
         let span = Span::of(&self.text, s);
         self.text.push_str(s);
@@ -483,6 +518,7 @@ impl SymTable {
             self.container.push(container);
             self.kind.push(s.kind);
             self.range.push(s.range);
+            self.definition.push(s.definition);
             self.bases.push(bases);
         }
         (start, agg_mask)
@@ -497,6 +533,7 @@ impl SymTable {
                     && self.container(i) == s.container.as_deref()
                     && self.kind(i) == s.kind
                     && self.range(i) == s.range
+                    && self.definition(i) == s.definition
                     && self.base_list(i) == s.bases.iter().map(String::as_str).collect::<Vec<_>>()
             })
     }
@@ -514,6 +551,7 @@ impl SymTable {
         let mut container = Vec::with_capacity(head.capacity());
         let mut kind = Vec::with_capacity(head.capacity());
         let mut range = Vec::with_capacity(head.capacity());
+        let mut definition = Vec::with_capacity(head.capacity());
         let mut bases = Vec::with_capacity(head.capacity());
         let mut live = 0u32;
         for (slot, row) in rows.iter_mut().enumerate() {
@@ -541,6 +579,7 @@ impl SymTable {
                 }
                 kind.push(self.kind[i as usize]);
                 range.push(self.range[i as usize]);
+                definition.push(self.definition[i as usize]);
                 let bases_span = self.bases[i as usize];
                 if bases_span.start == u32::MAX {
                     bases.push(Span::NONE);
@@ -556,6 +595,7 @@ impl SymTable {
         self.container = container;
         self.kind = kind;
         self.range = range;
+        self.definition = definition;
         self.bases = bases;
         self.text = text;
         self.dead_rows = 0;
@@ -566,6 +606,7 @@ impl SymTable {
         self.container.shrink_to_fit();
         self.kind.shrink_to_fit();
         self.range.shrink_to_fit();
+        self.definition.shrink_to_fit();
         self.bases.shrink_to_fit();
         self.text.shrink_to_fit();
     }
@@ -574,7 +615,10 @@ impl SymTable {
 #[derive(Default)]
 pub(crate) struct IndexData {
     pub files: Vec<Option<FileEntry>>,
-    by_path: HashMap<PathBuf, u32>,
+    by_path: HashMap<Arc<Path>, u32>,
+    /// Exact UTF-8 basename → live file slots, kept in sync by `insert`/`remove`/`load_bulk`
+    /// so basename queries (`SKILL.md`, `files_named`, `files_with_names`) run in O(matches).
+    by_name: HashMap<Box<str>, Vec<u32>>,
     /// Every folder holding an indexed file at any depth, keyed by its `rel` with a
     /// trailing `/`: its absolute path, the number of files below it, and its row in
     /// [`HotDirs`].
@@ -588,6 +632,8 @@ pub(crate) struct IndexData {
     free: Vec<u32>,
     pub file_count: u32,
     pub symbol_count: u32,
+    /// Files left out because a text arena had no room for them: the index is incomplete.
+    pub skipped: u32,
     /// Full passes over `by_path` made to remove folders.
     #[cfg(test)]
     pub key_scans: usize,
@@ -602,6 +648,29 @@ impl IndexData {
         self.by_path.get(path).copied()
     }
 
+    pub(crate) fn slots_named(&self, name: &str) -> &[u32] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    fn add_name(&mut self, name: &str, slot: u32) {
+        if let Some(slots) = self.by_name.get_mut(name) {
+            slots.push(slot);
+        } else {
+            self.by_name.insert(name.into(), vec![slot]);
+        }
+    }
+
+    fn remove_name(&mut self, name: &str, slot: u32) {
+        if let Some(slots) = self.by_name.get_mut(name) {
+            if let Some(pos) = slots.iter().position(|&s| s == slot) {
+                slots.swap_remove(pos);
+            }
+            if slots.is_empty() {
+                self.by_name.remove(name);
+            }
+        }
+    }
+
     /// Reserves the flat tables for a bulk warm-start hydration.
     pub(crate) fn reserve(&mut self, files: usize, symbols: usize, dirs: usize) {
         self.files.reserve(files);
@@ -613,6 +682,7 @@ impl IndexData {
         self.syms.container.reserve(symbols);
         self.syms.kind.reserve(symbols);
         self.syms.range.reserve(symbols);
+        self.syms.definition.reserve(symbols);
         self.syms.bases.reserve(symbols);
     }
 
@@ -625,6 +695,7 @@ impl IndexData {
     ) {
         self.files = Vec::with_capacity(entries.len());
         self.by_path = HashMap::with_capacity(entries.len());
+        self.by_name = HashMap::new();
         self.hot = HotFiles::default();
         self.dirs_hot = HotDirs::default();
         self.syms = SymTable::default();
@@ -651,9 +722,11 @@ impl IndexData {
                     dir_mask: char_mask(entry.dir()),
                     ascii: entry.rel.is_ascii(),
                     live: true,
+                    ignored: entry.ignored,
                 },
             );
             self.by_path.insert(entry.path.clone(), slot as u32);
+            self.add_name(entry.name(), slot as u32);
             self.files.push(Some(entry));
         }
         self.file_count = self.files.len() as u32;
@@ -677,6 +750,7 @@ impl IndexData {
                     kind: s.kind,
                     container: s.container.map(str::to_owned),
                     range: s.range,
+                    definition: s.definition,
                     bases: s.bases.split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
                 })
                 .collect(),
@@ -692,6 +766,7 @@ impl IndexData {
         e.mtime = mtime;
         e.size = size;
         e.ignored = ignored;
+        self.hot.rows[slot as usize].ignored = ignored;
         let e = self.files[slot as usize].as_ref()?;
         Some(self.record(e))
     }
@@ -704,11 +779,63 @@ impl IndexData {
             kind: syms.kind(i),
             container: syms.container(i),
             range: syms.range(i),
+            definition: syms.definition(i),
             bases: syms.bases(i),
         })
     }
 
-    pub(crate) fn insert(&mut self, mut entry: FileEntry, symbols: Vec<StoredSymbol>) {
+    /// Adds or replaces a file. A file whose text doesn't fit an arena is left out, along
+    /// with its previous version, and counted in `skipped`.
+    pub(crate) fn insert(&mut self, entry: FileEntry, symbols: Vec<StoredSymbol>) {
+        if !self.make_room(&entry, &symbols) {
+            // The old version's text is reclaimable once it is gone.
+            let replaced = self.remove(&entry.path).is_some();
+            if !replaced || !self.make_room(&entry, &symbols) {
+                if self.skipped == 0 {
+                    tracing::warn!(
+                        "index text storage is full; leaving out {} and any further file that doesn't fit",
+                        entry.path.display()
+                    );
+                } else {
+                    tracing::debug!("index text storage is full; leaving out {}", entry.path.display());
+                }
+                self.skipped += 1;
+                return;
+            }
+        }
+        self.insert_fitting(entry, symbols);
+    }
+
+    /// Whether `entry` fits every text arena, compacting the ones that hold dead text
+    /// and would otherwise overflow.
+    fn make_room(&mut self, entry: &FileEntry, symbols: &[StoredSymbol]) -> bool {
+        let old = self.by_path.get(&entry.path).and_then(|&slot| self.files[slot as usize].as_ref());
+        let file_text = match old {
+            Some(old) if old.rel == entry.rel => 0,
+            _ => entry.rel.len(),
+        };
+        let symbol_text = match old {
+            Some(old) if self.syms.same(old.sym_start, old.sym_len, symbols) => 0,
+            _ => symbols.iter().map(symbol_text_len).sum(),
+        };
+        let dir_text = if old.is_some() {
+            0
+        } else {
+            ancestors(entry).filter(|(rel, _)| !self.dirs.contains_key(*rel)).map(|(rel, _)| rel.len()).sum()
+        };
+        if !fits(&self.hot.text, file_text) && self.hot.dead_text > 0 {
+            self.hot.compact();
+        }
+        if !fits(&self.syms.text, symbol_text) && self.syms.dead_rows > 0 {
+            self.syms.compact(&mut self.hot.rows, &mut self.files);
+        }
+        if !fits(&self.dirs_hot.text, dir_text) && self.dirs_hot.dead > 0 {
+            self.dirs_hot.compact();
+        }
+        fits(&self.hot.text, file_text) && fits(&self.syms.text, symbol_text) && fits(&self.dirs_hot.text, dir_text)
+    }
+
+    fn insert_fitting(&mut self, mut entry: FileEntry, symbols: Vec<StoredSymbol>) {
         let sym_len = symbols.len() as u32;
         if let Some(&slot) = self.by_path.get(&entry.path) {
             let old = self.files[slot as usize].as_ref().expect("indexed slots are live");
@@ -723,8 +850,13 @@ impl IndexData {
             };
             entry.sym_start = sym_start;
             entry.sym_len = sym_len;
+            let old_name: Option<Box<str>> = (old.name() != entry.name()).then(|| old.name().into());
             self.symbol_count = self.symbol_count - old_len + sym_len;
             self.hot.update(slot, &entry, sym_mask);
+            if let Some(prev) = old_name {
+                self.remove_name(&prev, slot);
+                self.add_name(entry.name(), slot);
+            }
             self.files[slot as usize] = Some(entry);
             self.compact_if_needed();
             return;
@@ -755,8 +887,10 @@ impl IndexData {
                 dir_mask: char_mask(&entry.rel[..name_start as usize]),
                 ascii: entry.rel.is_ascii(),
                 live: true,
+                ignored: entry.ignored,
             },
         );
+        self.add_name(entry.name(), slot);
         self.files[slot as usize] = Some(entry);
         if let Some(e) = &self.files[slot as usize] {
             for (rel, abs) in ancestors(e) {
@@ -777,6 +911,7 @@ impl IndexData {
     pub(crate) fn remove(&mut self, path: &Path) -> Option<FileEntry> {
         let slot = self.by_path.remove(path)?;
         let old = self.files[slot as usize].take()?;
+        self.remove_name(old.name(), slot);
         self.free.push(slot);
         self.hot.remove(slot);
         self.syms.free(old.sym_start, old.sym_len);
@@ -802,8 +937,34 @@ impl IndexData {
         {
             self.key_scans += 1;
         }
-        let doomed: Vec<PathBuf> =
-            self.by_path.keys().filter(|p| p.ancestors().any(|a| dirs.contains(a))).cloned().collect();
+        // An atomic save often removes just one temporary path. Compare components
+        // once per file instead of hashing every ancestor up to the filesystem root.
+        let doomed: Vec<PathBuf> = if dirs.len() == 1 {
+            let dir = dirs.iter().next().unwrap();
+            self.by_path.keys().filter(|p| p.starts_with(dir)).map(|p| p.to_path_buf()).collect()
+        } else {
+            self.by_path.keys().filter(|p| p.ancestors().any(|a| dirs.contains(a))).map(|p| p.to_path_buf()).collect()
+        };
+        doomed.into_iter().filter(|p| self.remove(p).is_some()).collect()
+    }
+
+    /// Removes, in a single pass over the indexed paths, every file below one of `dirs` that
+    /// `stale` accepts given its nearest such folder; returns their paths.
+    pub(crate) fn remove_stale_below(
+        &mut self,
+        dirs: &HashMap<&Path, u32>,
+        stale: impl Fn(&Path, &Path) -> bool,
+    ) -> Vec<PathBuf> {
+        #[cfg(test)]
+        {
+            self.key_scans += 1;
+        }
+        let doomed: Vec<PathBuf> = self
+            .by_path
+            .keys()
+            .filter(|p| p.ancestors().skip(1).find(|a| dirs.contains_key(a)).is_some_and(|dir| stale(p, dir)))
+            .map(|p| p.to_path_buf())
+            .collect();
         doomed.into_iter().filter(|p| self.remove(p).is_some()).collect()
     }
 
@@ -831,16 +992,33 @@ impl IndexData {
         self.hot.rows.truncate(self.files.len());
         self.hot.shrink();
         self.dirs_hot.shrink();
-        self.syms.compact(&mut self.hot.rows, &mut self.files);
+        if self.syms.dead_rows > 0 {
+            self.syms.compact(&mut self.hot.rows, &mut self.files);
+        }
         self.syms.shrink();
         self.free.shrink_to_fit();
         self.by_path.shrink_to_fit();
+        for slots in self.by_name.values_mut() {
+            slots.shrink_to_fit();
+        }
+        self.by_name.shrink_to_fit();
         self.dirs.shrink_to_fit();
     }
 
-    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
-        self.by_path.keys()
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.by_path.keys().map(Arc::as_ref)
     }
+}
+
+/// Whether `extra` more bytes keep `arena` below [`arena_limit`].
+fn fits(arena: &str, extra: usize) -> bool {
+    arena.len().saturating_add(extra) < arena_limit()
+}
+
+/// The bytes [`SymTable::push`] interns for `s`.
+fn symbol_text_len(s: &StoredSymbol) -> usize {
+    let bases = s.bases.iter().map(String::len).sum::<usize>() + s.bases.len().saturating_sub(1);
+    s.name.len() + s.container.as_ref().map_or(0, String::len) + bases
 }
 
 /// The folders holding `e` (`rel` with a trailing `/`, absolute path), innermost first.
@@ -868,6 +1046,7 @@ mod tests {
                     kind: SymbolKind::Function,
                     container: None,
                     range: Range::default(),
+                    definition: true,
                     bases: Vec::new(),
                 })
                 .collect(),
@@ -923,6 +1102,19 @@ mod tests {
         }
         assert_eq!(d.dirs.len(), d.dirs_hot.rows.len());
         assert_eq!(d.symbol_count, d.files.iter().flatten().map(|e| e.sym_len).sum::<u32>());
+        let mut expected_by_name: HashMap<&str, Vec<u32>> = HashMap::new();
+        for (slot, e) in d.files.iter().enumerate() {
+            if let Some(e) = e {
+                expected_by_name.entry(e.name()).or_default().push(slot as u32);
+            }
+        }
+        assert_eq!(d.by_name.len(), expected_by_name.len(), "by_name keys match live files");
+        for (name, mut want) in expected_by_name {
+            let mut got = d.slots_named(name).to_vec();
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "by_name slots for {name}");
+        }
     }
 
     #[test]
@@ -939,7 +1131,27 @@ mod tests {
         assert_eq!(bulk.hot.text(), incremental.hot.text());
         assert_eq!(bulk.files.len(), incremental.files.len());
         assert_eq!(bulk.slot(Path::new("/r/a/b.rs")), incremental.slot(Path::new("/r/a/b.rs")));
+        assert_eq!(bulk.slots_named("b.rs"), incremental.slots_named("b.rs"));
         assert_eq!(bulk.dirs["a/"].1, 1);
+    }
+
+    #[test]
+    fn slots_named_finds_duplicates_and_clears_removed_entries() {
+        let mut d = IndexData::default();
+        insert(&mut d, "pkg-a/SKILL.md", 0);
+        insert(&mut d, "pkg-b/SKILL.md", 0);
+        insert(&mut d, "pkg-a/README.md", 0);
+        assert_eq!(d.slots_named("SKILL.md").len(), 2);
+        assert_eq!(d.slots_named("README.md").len(), 1);
+        assert!(d.slots_named("missing.md").is_empty());
+
+        d.remove(Path::new("/r/pkg-a/SKILL.md"));
+        assert_eq!(d.slots_named("SKILL.md").len(), 1);
+        assert_consistent(&d);
+
+        d.remove(Path::new("/r/pkg-b/SKILL.md"));
+        assert!(d.slots_named("SKILL.md").is_empty());
+        assert_consistent(&d);
     }
 
     #[test]
@@ -960,6 +1172,25 @@ mod tests {
         d.remove_trees(&path_set(&["/r/a"]));
         assert!(d.dirs.is_empty());
         assert_consistent(&d);
+    }
+
+    #[test]
+    fn remove_one_tree_matches_ancestor_lookup() {
+        let paths = ["a/x.rs", "a/b/y.rs", "ab/z.rs", "a-b/z.rs", "top.rs", "中文/a.rs"];
+        for dir in ["/r/a", "/r/a/", "/r/./a/b", "/r/top.rs", "/r/missing", "/r/中文", "/r"] {
+            let mut d = IndexData::default();
+            for path in paths {
+                insert(&mut d, path, 1);
+            }
+            let dirs = path_set(&[dir]);
+            let mut expected: Vec<_> =
+                d.by_path.keys().filter(|p| p.ancestors().any(|a| dirs.contains(a))).map(|p| p.to_path_buf()).collect();
+            let mut removed = d.remove_trees(&dirs);
+            expected.sort();
+            removed.sort();
+            assert_eq!(removed, expected, "{dir}");
+            assert_consistent(&d);
+        }
     }
 
     #[test]
@@ -1026,6 +1257,7 @@ mod tests {
             kind: SymbolKind::Function,
             container: None,
             range: Range::default(),
+            definition: true,
             bases: Vec::new(),
         }
     }
@@ -1056,6 +1288,47 @@ mod tests {
         insert_symbols(&mut d, "a.rs", vec![symbol("fresh")]);
         assert_eq!(d.syms.head.len(), 1, "dead symbol rows are reclaimed");
         assert_eq!((d.symbol_count, d.file_count), (1, 1));
+        assert_consistent(&d);
+    }
+
+    /// Shrinks the text arena limit for the current test thread.
+    struct ArenaLimit;
+
+    impl ArenaLimit {
+        fn set(limit: usize) -> Self {
+            TEST_ARENA_LIMIT.set(limit);
+            Self
+        }
+    }
+
+    impl Drop for ArenaLimit {
+        fn drop(&mut self) {
+            TEST_ARENA_LIMIT.set(u32::MAX as usize);
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_fit_the_text_arena_is_skipped() {
+        let _limit = ArenaLimit::set(64);
+        let mut d = IndexData::default();
+        insert_symbols(&mut d, "a.rs", vec![symbol("first")]);
+        insert_symbols(&mut d, "b.rs", vec![symbol(&"x".repeat(80))]);
+        assert!(d.get(Path::new("/r/b.rs")).is_none(), "the overflowing file is left out");
+        assert!(d.get(Path::new("/r/a.rs")).is_some());
+        assert_eq!((d.file_count, d.symbol_count, d.skipped), (1, 1, 1));
+        assert_consistent(&d);
+
+        // A new version that doesn't fit drops the stale one instead of keeping it.
+        insert_symbols(&mut d, "a.rs", vec![symbol(&"y".repeat(80))]);
+        assert!(d.get(Path::new("/r/a.rs")).is_none());
+        assert_eq!((d.file_count, d.symbol_count, d.skipped), (0, 0, 2));
+        assert_consistent(&d);
+
+        // Space left by replaced files is reclaimed before a file is given up on.
+        insert_symbols(&mut d, "c.rs", vec![symbol(&"a".repeat(40))]);
+        insert_symbols(&mut d, "c.rs", vec![symbol(&"b".repeat(40))]);
+        assert_eq!(d.record(d.get(Path::new("/r/c.rs")).unwrap()).symbols[0].name, "b".repeat(40));
+        assert_eq!((d.file_count, d.symbol_count, d.skipped), (1, 1, 2));
         assert_consistent(&d);
     }
 

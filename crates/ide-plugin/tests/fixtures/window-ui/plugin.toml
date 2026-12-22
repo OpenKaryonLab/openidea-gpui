@@ -1,0 +1,208 @@
+id = "test.window-ui"
+name = "Window UI"
+version = "0.1.0"
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["storage", "project.read", "events", "events.input", "clipboard.read", "editor.read", "process:sh", "ide.commands", "vcs.read"]
+
+[[contributes.runDetectors]]
+id = "marked"
+name = "Marked run"
+files = ["window-ui.marker"]
+command = "sh"
+args = ["-c", "echo started; sleep 60"]
+
+[[contributes.runConfigurations]]
+files = ["window-ui.marker"]
+
+[[contributes.runConfigTypes]]
+id = "deploy"
+label = "Deploy"
+web = "web/index.html"
+command = "sh"
+
+[[contributes.statusBar]]
+id = "answer"
+text = "no answer"
+command = "drain"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "pick"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "drain"
+when = "editorLangId == rust"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "about"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.source.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.schema.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "where"
+
+[[contributes.menus]]
+menu = "git.branches.popup"
+command = "git"
+
+[[contributes.menus]]
+menu = "git.branch.context"
+command = "git"
+
+[[contributes.devices]]
+id = "boards"
+name = "Boards"
+command = "sh"
+args = ["-c", 'echo "[{\"id\":\"a\",\"name\":\"Board A\"},{\"id\":\"b\",\"name\":\"Board B\",\"running\":true}]"']
+appliesTo = "on-board"
+runArgs = ["${device.id}"]
+env = { BOARD = "${device.name}" }
+prepare = ["sh", "-c", 'echo "ready-$0"', "${device.id}"]
+
+[[contributes.commands]]
+id = "about"
+title = "Tell About"
+
+[[contributes.commands]]
+id = "pick"
+title = "Pick One"
+
+[[contributes.commands]]
+id = "pick-many"
+title = "Pick Many"
+
+[[contributes.commands]]
+id = "confirm"
+title = "Confirm"
+
+[[contributes.commands]]
+id = "input"
+title = "Ask for a Name"
+
+[[contributes.commands]]
+id = "ask-twice"
+title = "Ask Twice"
+
+[[contributes.commands]]
+id = "subscribe"
+title = "Subscribe"
+
+[[contributes.commands]]
+id = "drain"
+title = "Drain Events"
+
+[[contributes.commands]]
+id = "run"
+title = "Start a Run"
+
+[[contributes.commands]]
+id = "stop"
+title = "Stop the Run"
+
+[[contributes.commands]]
+id = "configure"
+title = "Save a Configuration"
+
+[[contributes.commands]]
+id = "terminal"
+title = "Open a Terminal"
+
+[[contributes.commands]]
+id = "content"
+title = "Open a Content Tab"
+
+[[contributes.commands]]
+id = "diff"
+title = "Open a Diff"
+
+[[contributes.commands]]
+id = "clipboard"
+title = "Read the Clipboard"
+
+[[contributes.commands]]
+id = "execute"
+title = "Run an IDE Action"
+
+[[contributes.commands]]
+id = "secret"
+title = "Internal Step"
+hidden = true
+
+[[contributes.commands]]
+id = "task"
+title = "Run a Task"
+
+[[contributes.commands]]
+id = "where"
+title = "Tell Where"
+
+[[contributes.commands]]
+id = "git"
+title = "Tell the Branch"
+
+[[contributes.commands]]
+id = "rules"
+title = "Colour the Consoles"
+
+[[contributes.commands]]
+id = "compare"
+title = "Compare Revisions"
+
+[[contributes.commands]]
+id = "reveal"
+title = "Reveal View"
+
+[[contributes.commands]]
+id = "badge"
+title = "Badge View"
+
+[[contributes.views]]
+id = "outline"
+title = "Outline"
+icon = "file-json"
+location = "right"
+
+[[contributes.views]]
+id = "form"
+title = "Form"
+location = "bottom"
+group = "data"
+
+[[contributes.views]]
+id = "numbers"
+title = "Numbers"
+location = "bottom"
+group = "data"
+
+[[contributes.views]]
+id = "rust-only"
+title = "Rust"
+location = "left"
+when = "editorLangId == rust"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "outline"
+command = "about"
+when = "viewItemKind == leaf"

@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod assembly;
 pub mod bdd;
 pub mod build;
 pub mod bytes;
@@ -27,6 +28,7 @@ pub mod http;
 pub mod ios;
 pub mod java;
 pub mod jvm_icons;
+pub(crate) mod library_files;
 pub mod lsp;
 pub mod maven_placeholder;
 pub mod nav;
@@ -55,6 +57,7 @@ pub mod term;
 pub mod thread_dump;
 pub mod tools;
 mod ts_types;
+pub mod unity;
 pub mod vcs;
 pub mod web;
 pub mod xcode_bsp;
@@ -95,6 +98,7 @@ impl<T> Clone for Channel<T> {
 ide_command::domains!(
     agent: crate::ops::agent,
     analysis: crate::ops::analysis,
+    assembly: crate::ops::assembly,
     build: crate::ops::build,
     bytes: crate::ops::bytes,
     coverage: crate::ops::coverage,
@@ -137,6 +141,7 @@ ide_command::domains!(
     run_commands: crate::ops::run::commands,
     scaffold: crate::ops::scaffold,
     sdk: crate::ops::sdk,
+    sdk_container_php: crate::ops::sdk::container_php,
     sdk_container_python: crate::ops::sdk::container_python,
     search: crate::ops::search,
     search_commands: crate::ops::search::commands,
@@ -148,6 +153,7 @@ ide_command::domains!(
     term: crate::ops::term,
     thread_dump: crate::ops::thread_dump,
     tools: crate::ops::tools,
+    unity: crate::ops::unity,
     vcs: crate::ops::vcs,
     vcs_commands: crate::ops::vcs::commands,
     web: crate::ops::web,

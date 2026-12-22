@@ -21,7 +21,7 @@ pub struct PatchPathMapping {
     pub file: Option<IpcPath>,
 }
 
-#[derive(Debug, Serialize, Type)]
+#[derive(Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchPlacement {
     pub path: String,

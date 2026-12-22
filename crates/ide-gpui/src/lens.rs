@@ -30,6 +30,13 @@ const MARGIN: usize = 10;
 const MAX_PER_PASS: usize = 40;
 const CONCURRENCY: usize = 4;
 const GAP: Pixels = px(12.);
+/// The lens above a component's first line: the usages of the file in other files, searched on a click.
+const COMPONENT_USAGES: &str = "openidea.componentUsages";
+
+/// A single-file component, which other files use by its file.
+fn component(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e == "vue" || e == "svelte")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -39,6 +46,8 @@ pub struct Row {
     pub at: Pos,
     pub name: String,
     pub usages: Option<usize>,
+    /// `2 implementations`, `1 inheritor`: what the implementations arrow of the gutter lists.
+    pub inheritors: Option<String>,
     pub author: Option<String>,
     /// The language server's lenses on the declaration's line.
     pub server: Vec<ServerLens>,
@@ -56,6 +65,7 @@ pub struct ServerLens {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
     Usages,
+    Inheritors,
     Author,
     /// The row's server lens at this index.
     Server(usize),
@@ -189,6 +199,19 @@ pub fn usages_label(n: usize) -> String {
     }
 }
 
+/// The Inheritors hint of a declaration of `kind`, a member of `owner`, with `n` of them.
+pub fn inheritors_label(kind: SymbolKind, owner: Option<SymbolKind>, n: usize) -> String {
+    use SymbolKind::{Function, Interface, Method, Trait};
+    let contract = |k| matches!(k, Interface | Trait);
+    let word = match kind {
+        k if contract(k) => "implementation",
+        Method | Function if owner.is_some_and(contract) => "implementation",
+        Method | Function => "override",
+        _ => "inheritor",
+    };
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
 /// The last author of `from..=to` and how many others changed the lines: `Name +2 2026-11-03`.
 pub fn author_label(blame: &[BlameLine], from: usize, to: usize) -> Option<String> {
     let mut latest: Vec<(&str, f64)> = Vec::new();
@@ -233,6 +256,8 @@ struct Target {
     start: u32,
     end: u32,
     known: Option<usize>,
+    kind: SymbolKind,
+    owner: Option<SymbolKind>,
 }
 
 struct Ask {
@@ -260,10 +285,18 @@ fn key(t: &Target) -> TargetKey {
 fn targets(view: &DocView, rows: Range<usize>) -> Vec<Target> {
     let outline = &view.decor.outline;
     let mut found: Vec<Target> = (0..outline.len())
-        .map(|i| outline.node(i))
-        .filter(|n| KINDS.contains(&n.kind) && !(n.name.starts_with('<') && n.name.ends_with('>')))
-        .filter(|n| rows.contains(&(n.at.0 as usize)))
-        .map(|n| Target { at: Pos::new(n.at.0, n.at.1), name: n.name.clone(), start: n.start, end: n.end, known: None })
+        .map(|i| (outline.node(i), outline.parent_kind(i)))
+        .filter(|(n, _)| KINDS.contains(&n.kind) && !(n.name.starts_with('<') && n.name.ends_with('>')))
+        .filter(|(n, _)| rows.contains(&(n.at.0 as usize)))
+        .map(|(n, owner)| Target {
+            at: Pos::new(n.at.0, n.at.1),
+            name: n.name.clone(),
+            start: n.start,
+            end: n.end,
+            known: None,
+            kind: n.kind,
+            owner,
+        })
         .collect();
     found.sort_by_key(|t| (t.at.line, t.at.col));
     found.dedup_by_key(|t| t.at.line);
@@ -288,6 +321,14 @@ pub fn outlined(view: &mut DocView, cx: &mut Context<DocView>) {
     }
 }
 
+/// The gutter learned the implementations of the text: their numbers show.
+pub fn inherited(view: &mut DocView, cx: &mut Context<DocView>) {
+    let shown = view.lens.rows.borrow().iter().any(|r| r.inheritors.is_some());
+    if shown || !view.decor.marks.implemented_rows().is_empty() {
+        later(view, Duration::ZERO, cx);
+    }
+}
+
 /// Settings changed: code vision on or off, or one of its parts, shows at once.
 pub fn reconfigured(view: &mut DocView, cx: &mut Context<DocView>) {
     view.lens.blame = None;
@@ -299,7 +340,7 @@ pub fn reconfigured(view: &mut DocView, cx: &mut Context<DocView>) {
 }
 
 fn vision(view: &DocView) -> ide_core::editor_settings::InlayHintsSettings {
-    ide_host::ops::project::settings_get(&view.backend.host, &view.backend.window).editor.inlay
+    view.backend.effective().editor.inlay
 }
 
 fn clear(view: &mut DocView, cx: &mut Context<DocView>) {
@@ -321,6 +362,7 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
         return clear(view, cx);
     }
     let (usages, author) = (settings.code_vision_usages, settings.code_vision_author);
+    let inheritors = settings.code_vision_inheritors;
     let task = fetch(
         cx,
         delay,
@@ -380,8 +422,9 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
                     None
                 }
             };
-            let lenses =
-                async { if server { ide_host::ops::lsp::lsp_code_lens(&host, &w, doc).await.ok() } else { None } };
+            let lenses = async {
+                if server { ide_host::ops::lsp::lsp_code_lens(&host, &w, doc, true).await.ok() } else { None }
+            };
             let (counts, blame, server) = futures::future::join3(counts, blamed, lenses).await;
             Ok(Answer { targets, counts, blame, server, rev })
         },
@@ -422,6 +465,7 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
             let last = text.lines_len().saturating_sub(1);
             let before = v.lens.rows.borrow().clone();
             let mut rows = Vec::new();
+            let implemented = if inheritors { v.decor.marks.implemented_rows() } else { HashMap::new() };
             for t in &answer.targets {
                 // Counts read before usages were turned off are not shown either.
                 let count = usages.then(|| v.lens.counts.get(&key(t)).copied()).flatten();
@@ -429,23 +473,61 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
                     before.iter().find(|r| r.at == t.at && r.name == t.name).and_then(|r| r.usages.filter(|_| usages))
                 });
                 let author = blame.as_ref().and_then(|b| author_label(b, t.start as usize, t.end as usize));
-                if usages.is_none() && author.is_none() {
+                let inheritors = implemented.get(&t.at.line).map(|n| inheritors_label(t.kind, t.owner, *n));
+                if usages.is_none() && author.is_none() && inheritors.is_none() {
                     continue;
                 }
                 let anchor = declaration_start(line, (t.at.line as usize).min(last)) as u32;
-                rows.push(Row { anchor, at: t.at, name: t.name.clone(), usages, author, server: Vec::new() });
+                rows.push(Row {
+                    anchor,
+                    at: t.at,
+                    name: t.name.clone(),
+                    usages,
+                    inheritors,
+                    author,
+                    server: Vec::new(),
+                });
             }
             let lenses = v.lens.server.as_ref().map(|(_, l)| l.clone()).unwrap_or_default();
             for l in lenses.into_iter().filter(|l| (l.at.line as usize) <= last) {
                 match rows.iter_mut().find(|r| r.at.line == l.at.line) {
-                    Some(row) => row.server.push(l),
+                    Some(row) => {
+                        // The server counts them itself.
+                        if l.title.contains("implementation") {
+                            row.inheritors = None;
+                        }
+                        row.server.push(l)
+                    }
                     None => {
                         let anchor = declaration_start(line, l.at.line as usize) as u32;
-                        let row =
-                            Row { anchor, at: l.at, name: String::new(), usages: None, author: None, server: vec![] };
-                        rows.push(Row { server: vec![l], ..row });
+                        rows.push(Row {
+                            anchor,
+                            at: l.at,
+                            name: String::new(),
+                            usages: None,
+                            inheritors: None,
+                            author: None,
+                            server: vec![l],
+                        });
                     }
                 }
+            }
+            if usages && component(&v.path) {
+                let lens = ServerLens {
+                    at: Pos::new(0, 0),
+                    title: crate::locale::text("Show component usages").to_string(),
+                    command: COMPONENT_USAGES.into(),
+                    arguments: Vec::new(),
+                };
+                rows.push(Row {
+                    anchor: 0,
+                    at: lens.at,
+                    name: String::new(),
+                    usages: None,
+                    inheritors: None,
+                    author: None,
+                    server: vec![lens],
+                });
             }
             rows.sort_by_key(|r| (r.anchor, r.at.line));
             if *v.lens.rows.borrow() != rows {
@@ -504,7 +586,12 @@ pub fn paint(view: &DocView, cx: &App) -> impl IntoElement {
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
                 for (i, row, origin) in spots {
                     let mut x = origin.x;
-                    let parts = [(row.usages.map(usages_label), Part::Usages), (row.author.clone(), Part::Author)]
+                    let own = [
+                        (row.usages.map(usages_label), Part::Usages),
+                        (row.inheritors.clone(), Part::Inheritors),
+                        (row.author.clone(), Part::Author),
+                    ];
+                    let parts = own
                         .into_iter()
                         .chain(row.server.iter().enumerate().map(|(n, l)| (Some(l.title.clone()), Part::Server(n))));
                     for (label, part) in parts {
@@ -534,7 +621,7 @@ pub fn paint(view: &DocView, cx: &App) -> impl IntoElement {
     .size_full()
 }
 
-/// A click on a lens: the usages open, a server lens runs, the author does nothing yet. Returns whether it landed
+/// A click on a lens: the usages or the implementations open, a server lens runs, the author does nothing yet. Returns whether it landed
 /// on one.
 pub fn click(view: &mut DocView, position: Point<Pixels>, window: &mut Window, cx: &mut Context<DocView>) -> bool {
     let hit = view.lens.hits.borrow().iter().find(|h| h.bounds.contains(&position)).map(|h| (h.row, h.part));
@@ -543,6 +630,7 @@ pub fn click(view: &mut DocView, position: Point<Pixels>, window: &mut Window, c
     view.state.update(cx, |s, cx| s.clear_hover_state(cx));
     match (part, row) {
         (Part::Usages, Some(row)) => view.show_usages(row.at, window, cx),
+        (Part::Inheritors, Some(row)) => view.show_implementations(row.at, window, cx),
         (Part::Server(n), Some(row)) => {
             if let Some(lens) = row.server.get(n).cloned() {
                 run_server_lens(view, lens, window, cx);
@@ -576,6 +664,7 @@ pub fn run_server_lens(view: &mut DocView, lens: ServerLens, window: &mut Window
             view.show_implementations(lens.at, window, cx)
         }
         "rust-analyzer.showReferences" => view.show_usages(lens.at, window, cx),
+        COMPONENT_USAGES => cx.emit(crate::editor::DocEvent::FileUsages),
         _ => {
             let command =
                 ide_lsp::types::Command { title: lens.title, command: lens.command, arguments: lens.arguments };
@@ -628,6 +717,15 @@ mod tests {
     use ide_core::{Pos, Range};
     use ide_lsp::types::{CodeLens, Command};
     use ide_vcs::BlameLine;
+
+    #[test]
+    fn inheritors_are_worded_by_the_kind_of_declaration() {
+        use ide_core::SymbolKind::{Class, Interface, Method};
+        assert_eq!(super::inheritors_label(Interface, None, 1), "1 implementation");
+        assert_eq!(super::inheritors_label(Class, None, 2), "2 inheritors");
+        assert_eq!(super::inheritors_label(Method, Some(Interface), 3), "3 implementations");
+        assert_eq!(super::inheritors_label(Method, Some(Class), 1), "1 override");
+    }
 
     #[test]
     fn lens_goes_above_attributes_and_docs() {

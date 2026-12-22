@@ -34,17 +34,17 @@ fn ctrl_h_and_ctrl_alt_h_fill_the_window_and_a_click_opens_the_hit(cx: &mut Test
         rig.cx.run_until_parked();
     };
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.hierarchy());
-    let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.rows());
+    let rows = |rig: &mut Rig| rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.rows(cx)));
 
     at(&mut rig, 0);
     rig.cx.simulate_keystrokes("ctrl-h");
-    wait(&mut rig, "the subtypes", |cx| panel.read_with(cx, |p, _| p.rows().len() == 2));
-    assert_eq!(rows(&rig), ["Base", "Child"]);
+    wait(&mut rig, "the subtypes", |cx| cx.update(|_, cx| panel.update(cx, |p, cx| p.rows(cx).len() == 2)));
+    assert_eq!(rows(&mut rig), ["Base", "Child"]);
 
     at(&mut rig, 2);
     rig.cx.simulate_keystrokes("ctrl-alt-h");
-    wait(&mut rig, "the callers", |cx| panel.read_with(cx, |p, _| p.rows().len() == 2));
-    assert_eq!(rows(&rig), ["helper", "caller"]);
+    wait(&mut rig, "the callers", |cx| cx.update(|_, cx| panel.update(cx, |p, cx| p.rows(cx).len() == 2)));
+    assert_eq!(rows(&mut rig), ["helper", "caller"]);
     assert!(rig.cx.debug_bounds("stripe-Hierarchy").is_some(), "the right stripe shows the button once used");
 
     at(&mut rig, 0);
@@ -52,4 +52,45 @@ fn ctrl_h_and_ctrl_alt_h_fill_the_window_and_a_click_opens_the_hit(cx: &mut Test
     rig.cx.simulate_click(row, Modifiers::default());
     rig.cx.run_until_parked();
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx).line), 4, "the call site opens");
+}
+
+const FAMILY: &[u8] = b"class Base\n  fn run()\nclass Zed < Base\n  fn run()\nclass Alpha < Base\n  fn other()\n";
+
+#[gpui_kit::test]
+fn the_method_hierarchy_marks_the_classes_and_a_level_can_be_sorted_and_scoped(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", FAMILY)]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    wait(&mut rig, "the outline", |cx| view.read_with(cx, |v, _| v.decor.outline.len() == 6));
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.focus(window, cx);
+        s.set_cursor_position(Position::new(1, 5), window, cx);
+    });
+    rig.cx.run_until_parked();
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.hierarchy());
+    rig.cx.simulate_keystrokes("ctrl-shift-h");
+    let want = [("Base", "defines run"), ("Zed", "defines run"), ("Alpha", "inherits run")]
+        .map(|(name, mark)| (name.to_owned(), Some(mark.to_owned())));
+    wait(&mut rig, "the marked classes", |cx| cx.update(|_, cx| panel.update(cx, |p, cx| p.marks(cx) == want)));
+
+    let rows = |rig: &mut Rig| rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.rows(cx)));
+    let click = |rig: &mut Rig, id: &'static str| {
+        let at = rig.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).center();
+        rig.cx.simulate_click(at, Modifiers::default());
+        rig.cx.run_until_parked();
+    };
+    click(&mut rig, "hierarchy-sort");
+    assert_eq!(rows(&mut rig), ["Base", "Alpha", "Zed"]);
+
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_scope("Tests".into(), cx)));
+    assert_eq!(rows(&mut rig), ["Base"], "no test file among them");
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_scope("Current File".into(), cx)));
+    assert_eq!(rows(&mut rig), ["Base", "Alpha", "Zed"]);
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_scope("removed from the settings".into(), cx)));
+    assert_eq!(rows(&mut rig).len(), 3, "a scope that is gone hides nothing");
 }

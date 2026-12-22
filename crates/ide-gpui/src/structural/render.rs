@@ -111,14 +111,14 @@ impl Panel {
                     "After".into(),
                     replace.clone(),
                 ));
-            } else if self.mode == Mode::Duplicates {
-                let start = self.hits()[..=self.selected].iter().rposition(|h| h.heading.is_some()).unwrap_or(0);
-                let peer = if self.selected == start { start + 1 } else { start };
-                if let Some(other) = self.hits().get(peer) {
-                    content = content
-                        .child(pane("analysis-fragment-a", hit.label.clone(), hit.content.clone()))
-                        .child(pane("analysis-fragment-b", other.label.clone(), other.content.clone()));
-                }
+            } else if self.mode == Mode::Duplicates
+                && let Some((a, b)) = self.duplicate_pair()
+            {
+                content = content.child(pane("analysis-fragment-a", a.label.clone(), a.content.clone())).child(pane(
+                    "analysis-fragment-b",
+                    b.label.clone(),
+                    b.content.clone(),
+                ));
             }
         }
         content.into_any_element()
@@ -234,6 +234,17 @@ impl Render for Panel {
                         .outline()
                         .disabled(self.running() || count == 0)
                         .on_click(cx.listener(|p, _, window, cx| p.apply(window, cx))),
+                )
+            })
+            .when(self.mode == Mode::Duplicates, |d| {
+                d.child(
+                    Button::new("analysis-diff")
+                        .debug_selector(|| "analysis-diff".into())
+                        .label("Show Diff")
+                        .small()
+                        .outline()
+                        .disabled(self.running() || self.duplicate_pair().is_none())
+                        .on_click(cx.listener(|p, _, _, cx| p.show_diff(cx))),
                 )
             })
             .child(

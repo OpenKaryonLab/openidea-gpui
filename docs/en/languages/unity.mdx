@@ -48,19 +48,11 @@ If you call the executable yourself, quote paths as your shell requires. The sep
   not react to a double-click, restart both with matching permissions and try again.
 </Note>
 
-## The Unity project view
+## Unity project folders
 
-When a Unity project is open, the **Project** tool window switches to the **Unity** pane. Its root shows the editor version read from `ProjectVersion.txt` (for example `Unity 6000.0.62f1`).
+A folder with `Assets` and `ProjectSettings/ProjectVersion.txt` opens as a Unity project, also without the C# project files Unity generates.
 
-The Unity pane hides:
-
-- `.meta` files;
-- generated folders at the project root: `Library`, `Temp`, `Obj`, `obj`, `Logs`, `Build`, `Builds`, `UserSettings`, `.vs`, `.idea`, `.vscode`;
-- generated solution and project files at the root (`.csproj`, `.sln`, `.slnx` and similar).
-
-To show them, open the pane's options menu and turn on **Show Meta Files** or **Show Generated Files** under **Appearance**. The **Project** and **Project Files** panes always show everything.
-
-`Assets` and `Packages` are source folders and `ProjectSettings` is a resources folder. The generated folders listed above are excluded from indexing, search and file watching, even before Unity creates them, so `Library/PackageCache` does not slow the IDE down or show up in search results.
+`Assets` and `Packages` are source folders and `ProjectSettings` is a resources folder. Generated folders at the project root (`Library`, `Temp`, `Obj`, `obj`, `Logs`, `Build`, `Builds`, `UserSettings`) are excluded from indexing, search and file watching, even before Unity creates them, so `Library/PackageCache` does not slow the IDE down or show up in search results.
 
 ## Assets and .meta files
 
@@ -74,33 +66,88 @@ File operations on assets under `Assets` keep Unity's metadata consistent:
 
 When Git asks whether to add a new file you created in the IDE, the `.meta` file Unity generates for it is added along with it.
 
+The Project tree shows a warning icon beside an asset in `Assets` that has no `.meta` file, and the assembly name beside each `.asmdef`. Turn the warnings off with **Show Missing Meta Warnings** in the tree's options menu.
+
+## Project model
+
+**Show Unity Project Model**, in the menu of the Unity connection icon and in **Find Action…**, opens a tab with:
+
+- the Editor version and the installed packages (from `Packages/packages-lock.json`, or `Packages/manifest.json` without it);
+- every `.asmdef` and `.asmref` file with its references, `GUID:` references resolved through `.meta` files;
+- diagnostics: missing or invalid `.meta` files, invalid assembly definitions, unresolved references and duplicate assembly names.
+
+Only `Assets` and `Packages` are read, without symbolic links and excluded folders. Nothing is changed. **Refresh Unity Project Model** reads the project again; **Copy as JSON** copies the model.
+
 ## Code intelligence
 
 C# in a Unity project uses the same language server as any other C# project (Roslyn, or csharp-ls); see [C# and .NET](/en/languages/csharp) for installation. A Unity project is a workspace root for it even before a solution exists.
 
-The server reads the `.sln` and `.csproj` files that Unity generates. When they are missing, the Unity pane shows:
-
-> C# project files are missing. In Unity, select an external script editor in Preferences > External Tools, then regenerate project files.
+The server reads the `.sln` and `.csproj` files that Unity generates. When they are missing, select an external script editor in Unity under **Preferences › External Tools**, then regenerate the project files.
 
 The IDE notices when Unity writes those files and picks them up without reopening the project.
 
 **Navigate › Declaration or Usages** on a Unity type such as `MonoBehaviour` opens the decompiled source read-only. Decompiled files are not checked for errors, since they often use a different C# language version than your project.
 
+## Control the Unity Editor
+
+With the OpenIDEA package for Unity, the IDE can refresh, play, pause and step the Unity Editor that has the project open.
+
+1. Add the package. **Add or Update OpenIDEA Package**, in the menu of the toolbar's Unity icon and in **Find Action…**, adds one line to `Packages/manifest.json`, which you can undo and should commit with the project, and Unity downloads the package when you switch to its window. Unity needs [Git](https://git-scm.com) on `PATH` for this.
+
+   Version 1.1.0 or later is needed; version 1.0.0 cannot be controlled. The same action updates an older version added by its git URL. A package in the project's `Packages` folder, from a `file:` path, a fork or an untagged revision is left as it is. In Restricted Mode, the action is off.
+
+   To add it in Unity instead, open **Window › Package Manager**, click **+**, choose **Install package from git URL…** and enter:
+
+   ```text
+   https://github.com/l0ng-ai/openidea-unity.git#stable
+   ```
+
+   `stable` is the latest release. Unity keeps the commit it installed in `Packages/packages-lock.json`: to get a newer release, install the same address again.
+
+2. Choose OpenIDEA under **External Script Editor** in Unity's **External Tools** preferences. The package accepts commands only while OpenIDEA is selected.
+
+The main toolbar of a Unity project shows these controls next to the run widget:
+
+| Control                      | What it does                                                                                                                                                                           |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Play or Stop in Unity**    | Enters or leaves Play mode. It is off while the scripts have compile errors.                                                                                                           |
+| **Pause or Resume in Unity** | Pauses or resumes Play mode.                                                                                                                                                           |
+| **Step One Frame in Unity**  | Advances Play mode by one frame and pauses.                                                                                                                                            |
+| Unity icon                   | Shows with a green dot that the IDE is connected. Its menu has **Refresh Unity Assets**, which saves all files and has Unity import changes and compile, and adds the OpenIDEA package, attaches the debugger and opens the Unity settings. |
+
+The buttons follow Unity, also when you press Play there. They turn off for a moment while Unity reloads scripts and come back by themselves. When they stay off, point at one to see why. All of these are actions: run them from **Find Action…**, or give them shortcuts in **Settings › Keymap**.
+
+After you save a file under `Assets` or `Packages`, the IDE has Unity refresh. Unity's own **Auto Refresh** preference still applies: with it off, only **Refresh Unity Assets** refreshes. To turn the refresh after saving off, clear **Refresh Unity assets after saving a file** in **Settings › Languages & Frameworks › Unity**.
+
+The package listens on the loopback interface only, so other computers cannot control Unity.
+
+When the running Editor also has Unity's `com.unity.pipeline` service, the Unity icon's menu and tooltip say what the Editor does (Play mode, compiling, reloading scripts), and **Recompile Scripts** saves all files, has Unity compile the scripts and lists the compiler errors in the Problems tool window. You can cancel it in the status bar. The IDE reaches the service on the loopback interface with the token Unity writes to `Library/Pipeline`, and only in a trusted project.
+
 ## Debugging
 
-OpenIDEA attaches to a running Unity Editor with the [Unity debugger](https://github.com/Unity-Technologies/vscode-unity-debug) (`unity-debug`).
+OpenIDEA picks the debugger from the editor version in `ProjectSettings/ProjectVersion.txt`:
 
-1. In Unity, enable **Editor Attaching** (in **External Tools**) and switch the editor to **Debug Mode**.
-2. In OpenIDEA, choose the **Unity Editor** run configuration, which appears in every Unity project, and click **Debug**. Or run **Attach to Unity Process** from **Find Action…**.
-3. Pick the editor process in the list that opens (**Refresh** if it is empty) and click **Attach**.
+- **Unity 7 (`7000` and later, CoreCLR)**: `netcoredbg`, the .NET debugger used for C# projects.
+- **Unity 6 and earlier (Mono)**: the [Unity debugger](https://github.com/Unity-Technologies/vscode-unity-debug) (`unity-debug`). Outside Windows it needs [Mono](https://www.mono-project.com) with `mono` on `PATH`.
 
-If the Unity debugger is missing, the popup offers **Install Unity Debugger**; you can also install it in **Settings › Languages & Frameworks › Language Servers**. Outside Windows it needs [Mono](https://www.mono-project.com) with `mono` on `PATH`.
+To attach:
 
-Breakpoints in your C# scripts work as in any other debug session. Stopping the session disconnects without closing Unity. Only Unity Editor processes are listed; Unity Hub and player builds are not.
+1. In Unity, switch the editor to **Debug Mode**; for Unity 6 and earlier also enable **Editor Attaching** (in **External Tools**).
+2. In OpenIDEA, open **Run › Attach to Process**. The running Unity Editor is at the top of the list.
+3. Click it, or press `Enter`.
+
+Install a missing debugger in **Settings › Languages & Frameworks › Language Servers**.
+
+Breakpoints in your C# scripts work as in any other debug session. Stopping the session disconnects without closing Unity. Unity Hub and player builds are not listed as Unity Editors.
+
+## Templates
+
+In the C# scripts of a Unity project, live templates write Unity's messages: type `awake`, `start`, `update`, `ontriggerenter` and so on, or `serializefield`, `debuglog` and `ifnull`, then press `Tab`. In a new `.asmdef` or `.asmref` file, `asmdef` or `asmref` writes the standard fields. **New › Unity Assembly Definition** and **New › Unity Assembly Reference** create these files.
 
 ## Limitations
 
 - OpenIDEA does not generate Unity's C# project files; Unity has to.
 - The debugger attaches to a running Unity Editor only (see above). Attaching to a player build is not supported.
-- There are no Unity-specific inspections, run configurations or ShaderLab support.
+- There are no Unity-specific inspections beyond those analyzers, and no Unity-specific run configurations.
+- ShaderLab (`.shader`) and HLSL (`.hlsl`, `.cginc`, `.compute`) files get syntax highlighting, completion and hover for ShaderLab's and Unity's own names, and navigation to `#include` files. There is no language server for them, so no error checking.
 - Opening files from Unity works for local projects only, not projects in WSL.

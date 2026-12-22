@@ -380,6 +380,26 @@ impl DocSync {
         }
     }
 
+    /// The connection to the backend is back: what was in flight is unsent again and the backend's text is
+    /// asked for.
+    pub fn resync(&mut self) {
+        if let Some(sent) = self.inflight.take() {
+            let next = self.pending.take();
+            self.pending = Some(next.map_or_else(|| sent.clone(), |p| sent.compose(&p)));
+        }
+        self.held.clear();
+        self.failed = None;
+        (self.awaiting, self.retried, self.need_snapshot) = (Awaiting::Nothing, false, true);
+    }
+
+    /// The backend opened the file afresh and lost what it had of it: `text` at `version`. `keep` sends the
+    /// editor's text there, otherwise the editor takes the backend's.
+    pub fn reopened(&mut self, text: &str, version: u32, keep: bool) -> Vec<Replace> {
+        self.resync();
+        self.pending = keep.then(Op::default);
+        self.snapshot(text, version)
+    }
+
     fn compose_pending(&mut self, op: Op) {
         let next = match self.pending.take() {
             Some(p) => p.compose(&op),
@@ -583,6 +603,31 @@ impl DocSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_lost_with_the_connection_is_sent_again() {
+        let mut s = DocSync::new("one", 4);
+        s.local_edit(3, 3, " two");
+        assert!(matches!(s.next_request(), Some(Request::Edit { .. })));
+        s.local_edit(7, 7, " three");
+        s.resync();
+        assert_eq!(s.next_request(), Some(Request::Snapshot));
+        assert_eq!(s.snapshot("one two", 5), Vec::new(), "the first edit had arrived");
+        let Some(Request::Edit { base_version: 5, changes }) = s.next_request() else { panic!("nothing is sent") };
+        assert_eq!(changes.changes, vec![TextChange { from: 7, to: 7, insert: " three".into() }]);
+    }
+
+    #[test]
+    fn a_reopened_document_keeps_the_unsaved_text_only_when_asked() {
+        let mut kept = DocSync::new("saved + typed", 9);
+        assert!(kept.reopened("saved", 1, true).is_empty());
+        assert_eq!(kept.text(), "saved + typed");
+        assert!(matches!(kept.next_request(), Some(Request::Edit { base_version: 1, .. })));
+        let mut clean = DocSync::new("old", 9);
+        assert!(!clean.reopened("new", 1, false).is_empty());
+        assert_eq!(clean.text(), "new");
+        assert!(clean.is_idle());
+    }
 
     struct Rng(u64);
 

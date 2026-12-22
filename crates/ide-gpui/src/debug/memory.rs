@@ -395,6 +395,15 @@ impl Memory {
         })
     }
 
+    /// The object id of each row of [`Self::instance_rows`].
+    pub(super) fn instance_ids(&self) -> Vec<Option<u64>> {
+        let id = |v: &JvmValue| match v {
+            JvmValue::Str { id, .. } | JvmValue::Object { id, .. } | JvmValue::Array { id, .. } => Some(*id),
+            _ => None,
+        };
+        self.instances.iter().flat_map(|i| &i.rows).map(|r| id(&r.value)).collect()
+    }
+
     pub fn instances_note(&self) -> Option<String> {
         let i = self.instances.as_ref()?;
         if i.loading && i.rows.is_empty() {
@@ -762,7 +771,7 @@ impl DebugPanel {
                 m.selected.clone(),
                 histogram,
                 m.instances_title(),
-                m.instance_rows(),
+                d.instance_rows(),
                 m.instances_note(),
                 m.menu,
             )

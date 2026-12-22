@@ -1089,7 +1089,7 @@ async fn remote_focus_preserves_the_editor_for_following_plugin_events() {
         let events: Value = serde_json::from_str(received.as_str().unwrap()).unwrap();
         let event = events.as_array().unwrap().iter().rev().find(|e| e["kind"] == "input-mode-changed").unwrap();
         if focused {
-            assert_eq!(event["editor"], json!([path, [[4, 2, 4, 5]]]));
+            assert_eq!(event["editor"], json!([path, [[4, 2, 4, 5]], null]));
         } else {
             assert!(event["editor"].is_null(), "lost focus must clear the previous editor: {event}");
         }
@@ -1129,4 +1129,99 @@ async fn a_remote_command_reads_the_clipboard_of_the_desktop_window() {
     let reply = tokio::time::timeout(Duration::from_secs(5), read).await.unwrap().unwrap().unwrap();
     assert_eq!(reply, "text=from the desktop image=-");
     plugins.host().shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_sync_recovers_pending_uninstall_without_desktop_secret_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let desktop =
+        PluginHost::new(tmp.path().join("desktop/plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default())
+            .unwrap();
+    let id = "openidea.ai-completion";
+    desktop.install_from_dir(&official("ai-completion"), &Consent::all()).unwrap();
+    desktop.set_secret(id, "api-key", Some("keep")).unwrap();
+
+    let data = tmp.path().join("data");
+    let root = data.join("remote-plugins");
+    let old = root.join(id).join("0.1.0");
+    let marker = root.join(".uninstall/openidea.ai-completion.json");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(".awaiting-start"), "").unwrap();
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(
+        &marker,
+        json!({
+            "id": id, "name": "AI Completion", "version": "0.1.0", "flat": false,
+            "secrets": ["api-key"], "error": "cannot delete secret"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // No peer: even an attempted secret deletion would fail the sync.
+    let host = Arc::new(Host::new(common::host_config(tmp.path())));
+    let slot = Arc::new(OnceLock::<Peer>::new());
+    let remote = RemotePlugins::start(&data, &host, slot).unwrap();
+    assert_eq!(remote.host().info_of(id).unwrap().status, PluginStatus::Failed);
+    let sync_once = || remote.sync(desktop.remote_packages(), Default::default());
+    let first = sync_once();
+    assert_eq!(first.missing, [id], "{first:?}");
+    assert!(first.failed.is_empty() && !marker.exists() && !old.exists());
+    let files = [(id.to_owned(), desktop.remote_package_files(id).unwrap())].into_iter().collect();
+    let second = remote.sync(desktop.remote_packages(), files);
+    assert_eq!(second.installed, [id], "{second:?}");
+    assert_eq!(sync_once(), PackageSyncReport::default());
+    let removed = remote.sync(vec![], Default::default());
+    assert_eq!(removed.removed, [id], "{removed:?}");
+    assert_eq!(desktop.declared_secret(id, "api-key").as_deref(), Some("keep"));
+    remote.host().shutdown();
+}
+
+/// `openidea-server` starts its plugins inside `Runtime::block_on`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_connects_while_it_activates_does_not_stop_the_server_from_starting() {
+    let tmp = tempfile::Builder::new().prefix("oi").tempdir().unwrap();
+    let package = tmp.path().join("package");
+    std::fs::create_dir_all(package.join("dist")).unwrap();
+    for file in ["settings.json", "dist/plugin.wasm"] {
+        std::fs::copy(fixture("api14").join(file), package.join(file)).unwrap();
+    }
+    let grant = format!("ipc:{}", tmp.path().join("*.sock").display());
+    let manifest = std::fs::read_to_string(fixture("api14").join("plugin.toml")).unwrap();
+    let manifest = manifest
+        .replace("ipc:$TMPDIR/api14-*", &grant)
+        .replace("activation = [", "activation = [\"on-startup-finished\", ");
+    std::fs::write(package.join("plugin.toml"), manifest).unwrap();
+    let socket = tmp.path().join("p.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    let data = tmp.path().join("data");
+    let start = || {
+        let host = Arc::new(Host::new(common::host_config(tmp.path())));
+        (RemotePlugins::start(&data, &host, Arc::new(OnceLock::<Peer>::new())).unwrap(), host)
+    };
+    let (first, _host) = start();
+    let plugins = first.host().clone();
+    let name = socket.to_str().unwrap().to_owned();
+    tokio::task::spawn_blocking(move || {
+        plugins.install_from_dir(&package, &Consent::all()).unwrap();
+        plugins.run_command("api14", "connect-on-activate", Some(&name), Default::default()).unwrap();
+        plugins.shutdown();
+    })
+    .await
+    .unwrap();
+    drop(first);
+
+    let (again, _host) = start();
+    let accepted = tokio::task::spawn_blocking(move || listener.accept().map(drop));
+    tokio::time::timeout(Duration::from_secs(60), accepted).await.expect("the plugin connects").unwrap().unwrap();
+    for _ in 0..600 {
+        if again.host().info_of("api14").unwrap().status == PluginStatus::Active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let info = again.host().info_of("api14").unwrap();
+    assert_eq!(info.status, PluginStatus::Active, "{:?}", info.error);
+    again.host().shutdown();
 }

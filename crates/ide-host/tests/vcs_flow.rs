@@ -97,7 +97,9 @@ impl Flow {
         let paths = files.iter().map(|f| self.root.join(f)).collect();
         ops::vcs::vcs_stage(&self.host, WINDOW, paths).await.unwrap();
         let options = CommitOptions { run_hooks: true, ..Default::default() };
-        ops::vcs::vcs_commit(&self.host, WINDOW, None, message.into(), options).await.unwrap()
+        ops::vcs::vcs_commit(&self.host, WINDOW, None, message.into(), options, ide_core::RequestId::next())
+            .await
+            .unwrap()
     }
 
     async fn head(&self) -> ide_vcs::Commit {
@@ -203,6 +205,33 @@ async fn change_commit_branch_stash_and_merge_a_conflict() {
     assert_eq!(head.parents.len(), 2, "{head:?}");
     assert!(f.status().await.is_empty());
     assert_eq!(std::fs::read_to_string(&lib_path).unwrap(), resolved);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_from_revision_replaces_files_and_keeps_them_in_local_history() {
+    let f = Flow::new("rust-app").await;
+    let (lib, extra, binary) = (f.root.join("src/lib.rs"), f.root.join("extra.txt"), f.root.join("data.bin"));
+    let first = git(&f.root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let before = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&binary, [0u8, 159, 146, 150]).unwrap();
+    f.commit(&["data.bin"], "Binary").await;
+    let with_binary = git(&f.root, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(&lib, "// local\n").unwrap();
+    std::fs::write(&extra, "extra\n").unwrap();
+    std::fs::remove_file(&binary).unwrap();
+
+    let get = |rev: &str, restored: Vec<PathBuf>, removed: Vec<PathBuf>| {
+        ops::vcs::commands::vcs_get_from_revision(&f.host, WINDOW, rev.to_owned(), restored, removed)
+    };
+    get(&first, vec![lib.clone()], vec![extra.clone()]).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&lib).unwrap(), before);
+    assert!(!extra.exists());
+    get(&with_binary, vec![binary.clone()], Vec::new()).await.unwrap();
+    assert_eq!(std::fs::read(&binary).unwrap(), [0u8, 159, 146, 150], "not only text");
+    assert!(git(&f.root, &["diff", "--cached", "--name-only"]).is_empty(), "the index is left alone");
+    let kept = f.host.project(WINDOW).unwrap().history.list(&lib).unwrap();
+    assert!(kept.iter().any(|e| e.label == "Before Get from Revision"), "{kept:?}");
+    assert!(get("--force", vec![lib], Vec::new()).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

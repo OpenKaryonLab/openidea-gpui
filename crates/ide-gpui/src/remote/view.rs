@@ -1,16 +1,20 @@
 use super::*;
-use crate::theme;
+use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Editor, Input};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 
 fn button(id: &'static str, label: &'static str, busy: bool) -> Button {
-    Button::new(id).small().label(label).disabled(busy).debug_selector(move || id.into())
+    Button::new(id).small().label(locale::text(label)).disabled(busy).debug_selector(move || id.into())
 }
 
-impl RemoteWindow {
+fn field(id: &'static str, input: &Entity<InputState>, ready: bool) -> Div {
+    div().debug_selector(move || id.into()).child(Input::new(input).disabled(!ready))
+}
+
+impl ConnectWindow {
     fn credentials(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = *theme::palette(cx);
         let ready = !self.busy && self.pending_key.is_none() && self.pending_trust.is_none();
@@ -53,296 +57,128 @@ impl RemoteWindow {
                 }))
         });
         div()
+            .id("remote-connect-dialog")
             .flex_1()
             .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id("remote-connect-dialog")
-                    .max_h_full()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .bg(palette.island)
-                    .rounded_lg()
-                    .w(px(540.))
-                    .max_w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_lg().font_weight(FontWeight::MEDIUM).child("Connect over SSH"))
-                    .child("Host")
-                    .child(Input::new(&self.host).disabled(!ready))
-                    .when(!self.hosts.is_empty(), |d| {
-                        d.child(div().id("ssh-hosts").max_h(px(100.)).overflow_y_scroll().children(hosts))
-                    })
-                    .child(
-                        Checkbox::new("ssh-password")
-                            .label("Use password authentication")
-                            .checked(self.password)
-                            .on_click(cx.listener(move |this, on: &bool, window, cx| {
-                                if ready {
-                                    this.change_auth(*on, window, cx);
-                                }
-                            })),
-                    )
-                    .child(if self.password { "Password" } else { "Key passphrase (optional)" })
-                    .child(Input::new(&self.secret).disabled(!ready))
-                    .child("Remote folder")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.path).disabled(!ready)))
-                            .child(
-                                button("remote-browse", "Browse", !ready).on_click(
-                                    cx.listener(|this, _, window, cx| this.begin(Action::Browse, window, cx)),
-                                ),
-                            ),
-                    )
-                    .when(!self.folders.is_empty(), |d| {
-                        d.child(div().id("ssh-folders").max_h(px(130.)).overflow_y_scroll().children(folders))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .justify_end()
-                            .child(
-                                button("remote-test", "Test Connection", !ready)
-                                    .on_click(cx.listener(|this, _, window, cx| this.begin(Action::Test, window, cx))),
-                            )
-                            .child(
-                                button("remote-connect", "Connect", !ready).primary().on_click(
-                                    cx.listener(|this, _, window, cx| this.begin(Action::Connect, window, cx)),
-                                ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn workspace(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = *theme::palette(cx);
-        let busy = self.busy || self.live.is_none();
-        let rows = self.files.iter().enumerate().map(|(i, file)| {
-            let path = ide_core::ipc_path::to_ipc(&file.path.0);
-            let dir = file.kind == ide_vfs::EntryKind::Dir;
-            let label = if dir { format!("▸  {}", file.name) } else { format!("   {}", file.name) };
-            div()
-                .id(("remote-file", i))
-                .py_1()
-                .px_2()
-                .cursor_pointer()
-                .child(label)
-                .hover(|d| d.bg(palette.hover))
-                .when(self.document.as_ref().is_some_and(|doc| doc.path == path), |d| d.bg(palette.selected))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if dir {
-                        this.read_folder(path.clone(), window, cx);
-                    } else {
-                        this.read_document(path.clone(), window, cx);
-                    }
-                }))
-        });
-        let parent = self
-            .live
-            .as_ref()
-            .filter(|live| self.folder != live.server.root)
-            .and_then(|_| ide_ssh::sftp::parent(&self.folder))
-            .map(String::from);
-        let browser = div()
-            .w(px(270.))
-            .h_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .bg(palette.island)
-            .p_2()
             .gap_2()
             .child(
                 div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(button("remote-up", "Up", busy || parent.is_none()).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if let Some(folder) = &parent {
-                                this.read_folder(folder.clone(), window, cx);
-                            }
-                        },
-                    )))
-                    .child(button("remote-refresh", "Refresh", busy).on_click(
-                        cx.listener(|this, _, window, cx| this.read_folder(this.folder.clone(), window, cx)),
-                    )),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.fg_strong)
+                    .child(locale::text("Connect over SSH")),
             )
-            .child(div().whitespace_normal().child(self.folder.clone()))
-            .child(div().id("remote-tree").flex_1().min_h_0().overflow_y_scroll().children(rows));
-        let mut editor = div().h_full().flex_1().min_w_0().flex().flex_col().bg(palette.island).p_2().gap_2();
-        if let Some(doc) = &self.document {
-            editor = editor
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            button("remote-save", "Save", busy)
-                                .primary()
-                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                        )
-                        .child(div().flex_1().truncate().child(doc.path.clone())),
-                )
-                .child(div().flex_1().min_h_0().child(Editor::new(&doc.editor).h(relative(1.)).bordered(false)));
-        } else {
-            editor = editor.items_center().justify_center().child("Select a file in the remote project.");
-        }
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().truncate().child(self.target.as_ref().map(Target::label).unwrap_or_default()))
-                    .when(self.reauthenticate, |d| {
-                        let password = matches!(&self.target, Some(Target::Ssh(ssh)) if ssh.uses_password());
-                        d.child(if password { "Password" } else { "Key passphrase" })
-                            .child(div().w(px(200.)).child(Input::new(&self.secret).disabled(self.busy)))
-                    })
-                    .when(self.live.is_none(), |d| {
-                        d.child(
-                            button(
-                                "remote-reconnect",
-                                "Reconnect",
-                                self.busy || self.pending_key.is_some() || self.pending_trust.is_some(),
-                            )
-                            .primary()
-                            .on_click(cx.listener(|this, _, window, cx| this.reconnect(window, cx))),
-                        )
-                    })
-                    .child(
-                        button("remote-ports", "Ports", busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.list_ports(window, cx))),
-                    ),
-            )
-            .child(div().flex().gap_1().flex_1().min_h_0().child(browser).child(editor))
-            .when(self.show_ports && self.live.is_some(), |d| d.child(self.ports_panel(cx)))
-            .when(self.confirm_discard, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child("This draft has unsaved changes.")
-                        .child(button("remote-keep", "Keep Editing", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.keep_editing();
-                            cx.notify();
-                        })))
-                        .child(
-                            // A quit that waits for this answer must not wait for a request too.
-                            button("remote-discard", "Discard Draft", self.busy && self.quit.is_none())
-                                .on_click(cx.listener(|this, _, _, cx| this.discard_draft(cx))),
-                        ),
-                )
+            .child(locale::text("Host"))
+            .child(field("remote-host", &self.host, ready))
+            .when(!self.hosts.is_empty(), |d| {
+                d.child(div().id("ssh-hosts").max_h(px(100.)).overflow_y_scroll().children(hosts))
             })
-            .into_any_element()
-    }
-
-    fn ports_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut ports = self.ports.clone();
-        if let Some(live) = &self.live {
-            ports.extend(live.tunnels.keys().cloned());
-        }
-        let rows = ports.iter().cloned().enumerate().map(|(i, port)| {
-            let tunnel = self.live.as_ref().and_then(|l| l.tunnels.get(&port));
-            let label = tunnel.map_or_else(|| port.label(), |t| format!("{} → 127.0.0.1:{}", port.label(), t.port()));
-            div().flex().items_center().gap_2().child(div().w(px(250.)).child(label)).child(
-                Button::new(("forward-port", i))
-                    .small()
-                    .disabled(self.busy)
-                    .label(if tunnel.is_some() { "Stop Forwarding" } else { "Forward" })
-                    .on_click(cx.listener(move |this, _, window, cx| this.forward(port.clone(), window, cx))),
-            )
-        });
-        div()
-            .bg(theme::palette(cx).island)
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_1()
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child("Listening ports")
-                    .child(
-                        button("ports-refresh", "Refresh", self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.list_ports(window, cx))),
-                    )
-                    .child(button("ports-hide", "Hide", false).on_click(cx.listener(|this, _, _, cx| {
-                        this.show_ports = false;
-                        cx.notify();
-                    }))),
+                div().debug_selector(|| "ssh-password".into()).child(
+                    Checkbox::new("ssh-password")
+                        .label(locale::text("Use password authentication"))
+                        .checked(self.password)
+                        .on_click(cx.listener(move |this, on: &bool, window, cx| {
+                            if ready {
+                                this.change_auth(*on, window, cx);
+                            }
+                        })),
+                ),
             )
-            .child(div().id("remote-port-rows").max_h(px(140.)).overflow_y_scroll().children(rows))
+            .child(locale::text(if self.password { "Password" } else { "Key passphrase (optional)" }))
+            .child(field("remote-secret", &self.secret, ready))
+            .child(locale::text("Remote folder"))
+            .child(
+                div().flex().items_center().gap_2().child(field("remote-path", &self.path, ready).flex_1()).child(
+                    button("remote-browse", "Browse", !ready)
+                        .on_click(cx.listener(|this, _, window, cx| this.begin(Action::Browse, window, cx))),
+                ),
+            )
+            .when(!self.folders.is_empty(), |d| {
+                d.child(div().id("ssh-folders").max_h(px(130.)).overflow_y_scroll().children(folders))
+            })
             .into_any_element()
     }
 }
 
-impl Render for RemoteWindow {
+impl Render for ConnectWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = *theme::palette(cx);
-        let project = if self.target.is_some() { self.workspace(cx) } else { self.credentials(cx) };
+        let form = if self.container {
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.fg_strong)
+                .child(locale::text("Reopen in Container"))
+                .into_any_element()
+        } else {
+            self.credentials(cx)
+        };
+        let footer: Vec<Button> = if self.pending_key.is_some() {
+            vec![
+                button("reject-key", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.pending_key = None;
+                    this.status.clear();
+                    cx.notify();
+                })),
+                button("accept-key", "Trust Host Key and Retry", false)
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.trust_key(window, cx))),
+            ]
+        } else if self.pending_trust.is_some() {
+            vec![
+                button("reject-remote", "Cancel", false)
+                    .on_click(cx.listener(|this, _, window, cx| this.trust_project(false, window, cx))),
+                button("accept-remote", "Trust and Open", false)
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.trust_project(true, window, cx))),
+            ]
+        } else if let Some(target) = self.failed.clone() {
+            vec![button("remote-retry", "Try Again", self.busy).primary().on_click(
+                cx.listener(move |this, _, window, cx| this.attempt(target.clone(), Action::Connect, window, cx)),
+            )]
+        } else if self.container {
+            Vec::new()
+        } else {
+            vec![
+                button("remote-test", "Test Connection", self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.begin(Action::Test, window, cx))),
+                button("remote-connect", "Connect", self.busy)
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.begin(Action::Connect, window, cx))),
+            ]
+        };
         div()
             .size_full()
-            .bg(palette.frame)
+            .bg(palette.dialog)
             .text_color(palette.fg)
-            .text_sm()
+            .text_size(metrics::fs_ui())
             .flex()
             .flex_col()
-            .p_2()
-            .gap_2()
-            .key_context("Workspace")
-            .on_action(cx.listener(|this, _: &crate::workspace::SaveAll, window, cx| this.save(window, cx)))
-            .child(project)
-            .child(div().whitespace_normal().child(self.status.clone()))
-            .when(self.pending_key.is_some(), |d| {
+            .p_5()
+            .gap_3()
+            .key_context("RemoteConnect")
+            .capture_key_down(|event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    window.remove_window();
+                }
+            })
+            .child(form)
+            .when(!self.status.is_empty(), |d| {
                 d.child(
                     div()
-                        .flex()
-                        .gap_2()
-                        .child(button("reject-key", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.pending_key = None;
-                            this.status.clear();
-                            cx.notify();
-                        })))
-                        .child(
-                            button("accept-key", "Trust Host Key and Retry", false)
-                                .on_click(cx.listener(|this, _, window, cx| this.trust_key(window, cx))),
-                        ),
+                        .id("remote-status")
+                        .debug_selector(|| "remote-status".into())
+                        .flex_none()
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .whitespace_normal()
+                        .child(self.status.clone()),
                 )
             })
-            .when(self.pending_trust.is_some(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            button("reject-remote", "Cancel", false)
-                                .on_click(cx.listener(|this, _, window, cx| this.trust_project(false, window, cx))),
-                        )
-                        .child(
-                            button("accept-remote", "Trust and Open", false)
-                                .on_click(cx.listener(|this, _, window, cx| this.trust_project(true, window, cx))),
-                        ),
-                )
-            })
+            .when(self.container, |d| d.child(div().flex_1()))
+            .child(div().flex_none().flex().justify_end().gap_2().children(footer))
     }
 }

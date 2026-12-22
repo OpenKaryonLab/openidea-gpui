@@ -1,5 +1,5 @@
 //! Build, Execution, Deployment (web: `pages/execution.tsx`, `pages/toolchains.tsx`): SDKs,
-//! Console, Debugger (Data Views, Stepping) and Run/Debug. The debugger options are read when a
+//! Compiler, Console, Debugger (Data Views, Stepping) and Run/Debug. The debugger options are read when a
 //! session starts, the console ones when a console opens.
 
 use super::{
@@ -8,6 +8,8 @@ use super::{
 };
 use crate::settings::{Opt, PageSpec, Section, groups};
 use ide_sdk::SdkKind;
+
+const BUILD_WINDOW_WHEN: &[(&str, &str)] = &[("always", "Always"), ("onError", "Only on errors"), ("never", "Never")];
 
 pub(super) fn pages() -> Vec<PageSpec> {
     vec![
@@ -42,6 +44,16 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     option(Manager::Rustup),
                 ],
             )),
+        PageSpec::new("build.compiler", groups::BUILD, "Compiler")
+            .order(24)
+            .project_scope()
+            .keywords(&["build tool window", "open build tool window", "focus build tool window", "before launch"])
+            .section(Section::plain(vec![
+                Opt::select("build.openToolWindow", "Open Build tool window", BUILD_WINDOW_WHEN)
+                    .hint("Explicit builds. Run/Debug before-launch builds stay hidden until they fail."),
+                Opt::select("build.focusToolWindow", "Focus Build tool window", BUILD_WINDOW_WHEN)
+                    .hint("When Build opens, whether it takes keyboard focus from the editor."),
+            ])),
         PageSpec::new("build.console", groups::BUILD, "Console")
             .order(30)
             .keywords(&["output", "encoding", "soft wrap", "console wrap"])
@@ -99,6 +111,16 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::toggle("debugger.stepping.skipSynthetics", "Skip synthetic methods"),
                     Opt::toggle("debugger.stepping.skipConstructors", "Skip constructors"),
                     Opt::toggle("debugger.stepping.skipStaticInitializers", "Skip static initializers"),
+                ],
+            ))
+            .section(Section::new(
+                "Built-in Server",
+                vec![
+                    Opt::toggle("debugger.builtInServer", "Open files from links to this computer").hint(
+                        "http://localhost:63342/api/file/<path>:<line> opens the file in its project; a web page asks first.",
+                    ),
+                    Opt::int("debugger.builtInServerPort", "Port", 1024, 65_535)
+                        .hint("The next free port when it is taken."),
                 ],
             ))
             .section(Section::new(

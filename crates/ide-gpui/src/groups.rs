@@ -72,6 +72,70 @@ impl Node {
         }
     }
 
+    /// The group next to `id` in direction `dir` (`forward`: right or down), `None` at the edge.
+    pub fn adjacent(&self, id: usize, dir: Dir, forward: bool) -> Option<usize> {
+        let Node::Split(d, kids) = self else { return None };
+        let at = kids.iter().position(|k| k.leaves().contains(&id))?;
+        kids[at].adjacent(id, dir, forward).or_else(|| {
+            let next = if forward { at + 1 } else { at.checked_sub(1)? };
+            (*d == dir).then(|| kids.get(next)).flatten().map(|k| k.near(dir, forward))
+        })
+    }
+
+    /// The group a move in direction `dir` enters first.
+    fn near(&self, dir: Dir, forward: bool) -> usize {
+        match self {
+            Node::Leaf(id) => *id,
+            Node::Split(d, kids) => {
+                let last = *d == dir && !forward;
+                kids[if last { kids.len() - 1 } else { 0 }].near(dir, forward)
+            }
+        }
+    }
+
+    /// The children of the split that holds group `id`, and its place among them.
+    fn siblings(&mut self, id: usize) -> Option<(&mut Vec<Node>, usize)> {
+        let Node::Split(_, kids) = self else { return None };
+        match kids.iter().position(|k| *k == Node::Leaf(id)) {
+            Some(at) => Some((kids, at)),
+            None => kids.iter_mut().find_map(|k| k.siblings(id)),
+        }
+    }
+
+    /// Swaps group `id` with the next one of its split, or the previous one when it is the last.
+    pub fn swap(&mut self, id: usize) -> bool {
+        let Some((kids, at)) = self.siblings(id) else { return false };
+        let other = if at + 1 < kids.len() { at + 1 } else { at - 1 };
+        kids.swap(at, other);
+        true
+    }
+
+    /// Moves every part of the split that holds group `id` one place on (or back), wrapping.
+    pub fn rotate(&mut self, id: usize, forward: bool) -> bool {
+        let Some((kids, _)) = self.siblings(id) else { return false };
+        if forward {
+            kids.rotate_right(1)
+        } else {
+            kids.rotate_left(1)
+        }
+        true
+    }
+
+    /// Moves group `id` to a side of the whole area.
+    pub fn move_to_edge(&mut self, id: usize, dir: Dir, before: bool) -> bool {
+        if !matches!(self, Node::Split(..)) {
+            return false;
+        }
+        let Some(rest) = self.clone().remove(id) else { return false };
+        let (d, mut kids) = match rest {
+            Node::Split(d, kids) if d == dir => (d, kids),
+            rest => (dir, vec![rest]),
+        };
+        kids.insert(if before { 0 } else { kids.len() }, Node::Leaf(id));
+        *self = Node::Split(d, kids);
+        true
+    }
+
     /// Turns the split that holds group `id` the other way round.
     pub fn flip(&mut self, id: usize) -> bool {
         let Node::Split(dir, kids) = self else { return false };
@@ -100,6 +164,27 @@ mod tests {
         let n = n.remove(0).unwrap().remove(2).unwrap();
         assert_eq!(n, Node::Leaf(1));
         assert_eq!(n.remove(1), None);
+    }
+
+    #[test]
+    fn groups_are_found_and_moved_by_direction() {
+        // 0 | (1 over 2)
+        let mut n = Node::Leaf(0);
+        n.split(0, Dir::Row, 1);
+        n.split(1, Dir::Column, 2);
+        assert_eq!(n.adjacent(0, Dir::Row, true), Some(1));
+        assert_eq!(n.adjacent(2, Dir::Row, false), Some(0));
+        assert_eq!(n.adjacent(2, Dir::Column, false), Some(1));
+        assert_eq!(n.adjacent(2, Dir::Column, true), None);
+        assert_eq!(n.adjacent(0, Dir::Column, true), None);
+        assert!(n.swap(2));
+        assert_eq!(n.leaves(), [0, 2, 1]);
+        assert!(n.rotate(0, true));
+        assert_eq!(n.leaves(), [2, 1, 0]);
+        assert!(n.move_to_edge(1, Dir::Column, false));
+        let row = Node::Split(Dir::Row, vec![Node::Leaf(2), Node::Leaf(0)]);
+        assert_eq!(n, Node::Split(Dir::Column, vec![row, Node::Leaf(1)]));
+        assert!(!Node::Leaf(0).swap(0));
     }
 
     #[test]

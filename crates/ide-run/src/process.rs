@@ -9,6 +9,7 @@ use ide_core::{IdeError, IdeEvent, IdeResult, RunId, SharedSink};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -83,16 +84,42 @@ struct LaunchEnv {
     vars: BTreeMap<String, String>,
 }
 
+/// A shell-free stop command (executable + argv) authorized by the host.
+#[derive(Clone)]
+pub struct DirectStop {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub display: String,
+    /// Re-verified right before executing the stop command (e.g. plugin `process:` grant & pin).
+    pub verify: Option<Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for DirectStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectStop")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("display", &self.display)
+            .field("verify", &self.verify.is_some())
+            .finish()
+    }
+}
+
+enum StopKind {
+    Shell(String),
+    Direct(DirectStop),
+}
+
 /// A configuration's stop command and where it runs.
 struct StopCommand {
-    line: String,
+    kind: StopKind,
     cwd: PathBuf,
     env: LaunchEnv,
 }
 
 struct Entry {
     project_root: PathBuf,
-    test_reports: Option<ReportSnapshot>,
+    test_reports: Option<Arc<ReportSnapshot>>,
     id: RunId,
     config: RunConfig,
     config_id: String,
@@ -132,6 +159,13 @@ impl Entry {
     }
 }
 
+/// The selected Python executable and the conda environment to activate for it.
+#[derive(Clone, Debug)]
+pub struct CondaEnvironment {
+    pub interpreter: PathBuf,
+    pub prefix: PathBuf,
+}
+
 /// Per-start options taken from settings.
 #[derive(Clone, Debug, Default)]
 pub struct StartOptions {
@@ -141,17 +175,22 @@ pub struct StartOptions {
     pub python_paths: Vec<PathBuf>,
     /// Where the Ruby test reporter is installed (see [`crate::ruby_reporter`]); Ruby test runs load it.
     pub ruby_reporter: Option<PathBuf>,
-    /// The Plots tool window's matplotlib backend (see [`crate::plots`]); Python runs use it.
+    /// Python and R hooks for the Plots tool window (see [`crate::plots`]).
     pub plots: Option<crate::plots::Plots>,
-    /// Capture the existing JUnit XML before this build-tool test run starts.
-    pub capture_junit_reports: bool,
+    /// JUnit XML snapshot captured before this test run starts.
+    pub junit_report_snapshot: Option<Arc<ReportSnapshot>>,
     /// The conda environment of a Python run's interpreter, activated for the run.
-    pub conda_prefix: Option<PathBuf>,
+    pub conda: Option<CondaEnvironment>,
+    /// Shell-free stop command (argv) authorized by the host (used for plugin-owned configs).
+    pub direct_stop: Option<DirectStop>,
+    /// Set by `ide-host` after authorizing a plugin-owned run configuration.
+    pub plugin_authorized: bool,
 }
 
-#[derive(Clone, Default)]
+/// Owns the run process trees and kills any remaining processes on drop.
+#[derive(Default)]
 pub struct ProcessManager {
-    runs: Arc<Mutex<BTreeMap<RunId, Arc<Entry>>>>,
+    runs: Mutex<BTreeMap<RunId, Arc<Entry>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,40 +231,76 @@ const SHELL_CHARS: &[char] = &[
     '\n',
 ];
 
-fn needs_quoting(s: &str) -> bool {
-    s.is_empty() || s.contains(char::is_whitespace) || s.contains(SHELL_CHARS)
+fn needs_quoting(s: &str, windows: bool) -> bool {
+    s.is_empty()
+        || s.contains(char::is_whitespace)
+        || s.chars().any(|c| SHELL_CHARS.contains(&c) && !(windows && c == '\\'))
 }
 
-fn quote(s: &str) -> String {
-    if !needs_quoting(s) {
+fn quote_for(s: &str, windows: bool) -> String {
+    if !needs_quoting(s, windows) {
         s.to_owned()
-    } else if cfg!(windows) {
+    } else if windows {
         format!("\"{}\"", s.replace('"', "\\\""))
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
+fn quote(s: &str) -> String {
+    quote_for(s, cfg!(windows))
+}
+
 pub(crate) fn invocation(config: &RunConfig, cwd: &Path) -> Invocation {
+    invocation_in(config, cwd, None, None)
+}
+
+/// `search` is the PATH the child will actually have. Program resolution must use it:
+/// activation can put a different interpreter's folders first (see [`crate::python_path::activate_conda`]).
+fn invocation_in(
+    config: &RunConfig,
+    cwd: &Path,
+    search: Option<&OsStr>,
+    conda_interpreter: Option<&Path>,
+) -> Invocation {
     let windows = cfg!(windows);
     let command = config.command.trim();
     let looks_like_shell = command.contains(char::is_whitespace) || command.contains(SHELL_CHARS);
     if config.args.is_empty() && looks_like_shell && !cwd.join(command).is_file() {
         return shell_invocation(command, windows, std::env::var("COMSPEC").ok());
     }
-    let program = resolve_program(command, cwd, config, windows);
+    let mut args = config.args.clone();
+    let conda_launcher = conda_interpreter.and_then(|python| {
+        let lower;
+        let name = if windows {
+            lower = command.to_ascii_lowercase();
+            lower.strip_suffix(".exe").unwrap_or(&lower)
+        } else {
+            command
+        };
+        let pytest = matches!(name, "pytest" | "py.test");
+        (pytest || matches!(name, "python" | "python3")).then_some((python, pytest))
+    });
+    let (program, display_command) = if let Some((python, pytest)) = conda_launcher {
+        if pytest {
+            args.splice(..0, ["-m".into(), "pytest".into()]);
+        }
+        (python.to_path_buf(), python.to_string_lossy())
+    } else {
+        (resolve_program_in(command, cwd, config, windows, search), command.into())
+    };
     if config.extras.display.is_some() {
-        tracing::debug!(command = %command, args = ?config.args, "the console shows a shorter command line");
+        tracing::debug!(command = %display_command, ?args, "the console shows a shorter command line");
     }
     let display = config.extras.display.clone().unwrap_or_else(|| {
-        let mut display = quote(command);
-        for a in &config.args {
+        let mut display = quote(&display_command);
+        for a in &args {
             display.push(' ');
             display.push_str(&quote(a));
         }
         display
     });
-    Invocation { program, args: config.args.clone(), raw_args: false, shell: false, display }
+    Invocation { program, args, raw_args: false, shell: false, display }
 }
 
 /// "Shorten command line" for a `java` launch too long for the platform (see
@@ -240,8 +315,11 @@ fn shorten_java(inv: &mut Invocation, config: &RunConfig, cwd: &Path) -> IdeResu
     } else {
         inv.program.clone()
     };
-    let dir = crate::java_cmdline::default_temp_dir();
-    let shortened = crate::java_cmdline::shorten(&java, &inv.args, cwd, cfg!(windows), &dir)
+    let dir = crate::java_cmdline::default_temp_dir()
+        .map_err(|e| IdeError::internal(format!("cannot shorten the command line: {e}")))?;
+    let requested =
+        config.extras.params.get("shortenCommandLine").and_then(|v| crate::java_cmdline::Shortening::parse(v));
+    let shortened = crate::java_cmdline::shorten_as(&java, &inv.args, cwd, cfg!(windows), &dir, requested)
         .map_err(|e| IdeError::internal(format!("cannot shorten the command line: {e}")))?;
     let Some(s) = shortened else { return Ok(TempFile(None)) };
     tracing::debug!(how = s.how.as_str(), file = %s.file.display(), "java command line shortened");
@@ -276,11 +354,9 @@ fn match_console_encoding(
     env.vars.extend(fix.env);
     let mut prepend = fix.java_args;
     if fix.gradle_init_script {
-        match crate::gradle_jvm::write_script(
-            &crate::gradle_jvm::default_dir(),
-            "file-encoding",
-            output_encoding::GRADLE_FILE_ENCODING_SCRIPT,
-        ) {
+        match crate::gradle_jvm::default_dir().and_then(|dir| {
+            crate::gradle_jvm::write_script(&dir, "file-encoding", output_encoding::GRADLE_FILE_ENCODING_SCRIPT)
+        }) {
             Ok(script) => prepend.extend(["--init-script".to_owned(), script.to_string_lossy().into_owned()]),
             Err(e) => tracing::warn!("cannot write the Gradle file.encoding init script: {e}"),
         }
@@ -344,7 +420,12 @@ fn shell_invocation(command: &str, windows: bool, comspec: Option<String>) -> In
 /// against the run directory; a bare name through the configuration's search path
 /// (on Windows, first the run directory, also with `PATHEXT`: `kotlinc` → `kotlinc.bat`), so launchers installed
 /// outside the app's own `PATH` (`mvn` in a version manager's shims) still start.
+#[cfg(test)]
 fn resolve_program(command: &str, cwd: &Path, config: &RunConfig, windows: bool) -> PathBuf {
+    resolve_program_in(command, cwd, config, windows, None)
+}
+
+fn resolve_program_in(command: &str, cwd: &Path, config: &RunConfig, windows: bool, search: Option<&OsStr>) -> PathBuf {
     let path = Path::new(command);
     if path.is_relative() && path.components().count() > 1 {
         let local = cwd.join(path);
@@ -361,8 +442,14 @@ fn resolve_program(command: &str, cwd: &Path, config: &RunConfig, windows: bool)
         return local;
     }
     if path.components().count() == 1 && path.is_relative() {
-        let search = crate::wrap::search_path_in(config, cwd);
         let pathext = std::env::var("PATHEXT").ok();
+        let find = |search: &std::ffi::OsStr| {
+            ide_core::process::find_executable_in(command, search, windows, pathext.as_deref())
+        };
+        // An activated search path takes precedence over Windows' working-directory lookup.
+        if let Some(found) = search.and_then(find) {
+            return found;
+        }
         if windows {
             // As cmd.exe does: the run directory first, a name with an extension as is,
             // an extensionless one only through PATHEXT (a POSIX `gradlew` script is not runnable).
@@ -379,7 +466,9 @@ fn resolve_program(command: &str, cwd: &Path, config: &RunConfig, windows: bool)
                 return found;
             }
         }
-        if let Some(found) = ide_core::process::find_executable_in(command, &search, windows, pathext.as_deref()) {
+        if search.is_none()
+            && let Some(found) = find(&crate::wrap::search_path_in(config, cwd))
+        {
             return found;
         }
     }
@@ -428,10 +517,29 @@ impl ProcessManager {
         if config.command.trim().is_empty() {
             return Err(IdeError::invalid("run configuration has no command"));
         }
-        let approved = match crate::external::approved(config) {
-            Some(Ok(c)) => Some(c),
-            Some(Err(e)) => return Err(IdeError::new(ide_core::error::ErrorKind::PermissionDenied, e)),
-            None => None,
+        let approved = if crate::external::is_plugin_owned(config) {
+            if options.plugin_authorized {
+                None
+            } else if config.detected && config.id.starts_with(crate::external::EXTERNAL_PREFIX) {
+                if config.extras.stop_command.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(IdeError::new(
+                        ide_core::error::ErrorKind::PermissionDenied,
+                        "plugin stop commands must be authorized by the plugin host",
+                    ));
+                }
+                match crate::external::approved(config) {
+                    Some(Ok(c)) => Some(c),
+                    Some(Err(e)) => return Err(IdeError::new(ide_core::error::ErrorKind::PermissionDenied, e)),
+                    None => None,
+                }
+            } else {
+                return Err(IdeError::new(
+                    ide_core::error::ErrorKind::PermissionDenied,
+                    "plugin run configurations must be authorized by the plugin host",
+                ));
+            }
+        } else {
+            None
         };
         let config = approved.as_ref().unwrap_or(config);
         let plan = crate::go::plan(root, config)?;
@@ -445,36 +553,55 @@ impl ProcessManager {
             return Err(IdeError::not_found(format!("working directory does not exist: {}", cwd.display())));
         }
         crate::detect::cmake::prepare(config, &cwd)?;
-        let mut inv = invocation(config, &cwd);
         let extras = &config.extras;
         if extras.emulate_terminal && extras.stdin_file.is_some() {
             return Err(IdeError::invalid("input cannot be redirected from a file when emulating a terminal"));
         }
         let mut env = launch_env(root, config)?;
-        if crate::is_python_kind(&config.kind) {
+        let python = crate::is_python_kind(&config.kind);
+        let conda = options.conda.as_ref().filter(|_| python);
+        if python {
             crate::python_path::extend(&mut env.vars, &options.python_paths, !env.clear)?;
-            if let Some(prefix) = &options.conda_prefix {
+            if let Some(conda) = conda {
                 let user_set = |key: &str| config.env.contains_key(key);
-                crate::python_path::activate_conda(&mut env.vars, prefix, !env.clear, user_set)?;
+                crate::python_path::activate_conda(&mut env.vars, &conda.prefix, !env.clear, user_set)?;
             }
-            if let Some(plots) = &options.plots {
-                crate::plots::add(&mut env.vars, plots, (!env.clear).then_some(cwd.as_path()))?;
+        }
+        if let Some(plots) = &options.plots {
+            let inherit_in = (!env.clear).then_some(cwd.as_path());
+            if crate::is_python_kind(&config.kind) {
+                crate::plots::add(&mut env.vars, plots, inherit_in)?;
+            } else if config.kind == "r" {
+                crate::plots::add_r(&mut env.vars, plots, inherit_in);
             }
         }
         if let Some(dir) = options.ruby_reporter.as_deref().filter(|_| crate::ruby_reporter::applies(config)) {
             crate::ruby_preload::add(&mut env.vars, dir, crate::ruby_reporter::FEATURE, !env.clear);
             env.vars.insert("OPENIDEA_TEST_REPORT".into(), "1".into());
         }
+        let mut inv = if let Some(conda) = conda {
+            let search = env.vars.get("PATH").map(OsStr::new);
+            invocation_in(config, &cwd, search, Some(&conda.interpreter))
+        } else {
+            invocation(config, &cwd)
+        };
+        if (options.plugin_authorized || approved.is_some()) && inv.shell {
+            return Err(IdeError::invalid("plugin run configurations must launch an executable directly"));
+        }
         let on_output: OutputFn = Arc::from(on_output);
         let on_output = match extras.output_file.as_deref() {
             Some(file) => tee_output(&resolve_cwd(root, Some(Path::new(file))), on_output)?,
             None => on_output,
         };
-        let stop = extras.stop_command.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(|line| StopCommand {
-            line: line.to_owned(),
-            cwd: cwd.clone(),
-            env: env.clone(),
-        });
+        let stop = if let Some(direct) = options.direct_stop.clone() {
+            Some(StopCommand { kind: StopKind::Direct(direct), cwd: cwd.clone(), env: env.clone() })
+        } else {
+            extras.stop_command.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(|line| StopCommand {
+                kind: StopKind::Shell(line.to_owned()),
+                cwd: cwd.clone(),
+                env: env.clone(),
+            })
+        };
         // A terminal re-encodes output itself; pipes carry the process's bytes as they are.
         let notice =
             if extras.emulate_terminal { None } else { match_console_encoding(&mut inv, &mut env, config, options) };
@@ -516,11 +643,12 @@ impl ProcessManager {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | ide_core::process::CREATE_NO_WINDOW);
+            // A private hidden console isolates Ctrl+C. CREATE_NEW_PROCESS_GROUP
+            // would disable Ctrl+C in the child and its descendants.
+            cmd.creation_flags(ide_core::process::CREATE_NO_WINDOW);
         }
 
-        let test_reports = options.capture_junit_reports.then(|| ReportSnapshot::capture(&cwd));
+        let test_reports = options.junit_report_snapshot.clone();
         let mut child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => IdeError::unavailable(format!("command not found: {}", config.command)),
             _ => IdeError::from(e),
@@ -680,7 +808,7 @@ impl ProcessManager {
         let wait_readable = ide_core::input::readable(
             pair.master.as_raw_fd().ok_or_else(|| std::io::Error::other("PTY has no file descriptor"))?,
         )?;
-        let test_reports = options.capture_junit_reports.then(|| ReportSnapshot::capture(cwd));
+        let test_reports = options.junit_report_snapshot.clone();
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
             let text = e.to_string();
             if text.contains("No such file") || text.contains("not found") {
@@ -787,7 +915,7 @@ impl ProcessManager {
         self.runs.lock().get(&id).cloned().ok_or_else(|| IdeError::not_found(format!("no such run: {id}")))
     }
 
-    /// Reads reports in the completed run's working directory for the same project.
+    /// Reads reports in the completed run's report folders for the same project.
     pub fn test_reports(&self, id: RunId, root: &Path, since: SystemTime) -> Vec<TestCaseReport> {
         let Ok(entry) = self.entry(id) else { return Vec::new() };
         if entry.project_root != root || !entry.exited.load(Ordering::Acquire) {
@@ -827,21 +955,22 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Graceful stop (SIGINT, then SIGKILL after a timeout), whole process group.
+    /// Requests a graceful shutdown of the whole launch. A second Stop forces exit.
     pub fn stop(&self, id: RunId) -> IdeResult<()> {
         self.stop_with_grace(id, STOP_GRACE)
     }
 
-    /// [`Self::stop`] with an explicit grace period for the configured stop command. The
-    /// first stop only asks the process tree to exit (stop command, then `SIGINT`) and waits;
-    /// a second stop kills it.
+    /// [`Self::stop`] with an explicit grace period for the configured stop command
+    /// and, on Windows, for the console interrupt before terminating the job.
     pub fn stop_with_grace(&self, id: RunId, grace: Duration) -> IdeResult<()> {
         let entry = self.entry(id)?;
         let already_stopping = entry.stopping.swap(true, Ordering::AcqRel);
-        let Some(pid) = *entry.pid.lock() else { return Ok(()) };
+        if entry.pid.lock().is_none() {
+            return Ok(());
+        }
         // A run that ended by itself can leave members of its group behind: a Stop must
         // still be able to reach them.
-        if entry.exited.load(Ordering::Acquire) && !group_alive(pid, &entry) {
+        if entry.exited.load(Ordering::Acquire) && !current_group_alive(&entry) {
             return Ok(());
         }
         let entry = entry.clone();
@@ -849,33 +978,47 @@ impl ProcessManager {
             .name(format!("openidea-run-stop-{}", id.0))
             .spawn(move || {
                 if already_stopping {
-                    kill_tree(&entry, pid, true);
+                    kill_tree(&entry, true);
                     return;
-                }
-                if entry.stop.is_none() {
-                    kill_tree(&entry, pid, false);
                 }
                 let exits_within = |limit: Duration| {
                     let deadline = Instant::now() + limit;
                     while Instant::now() < deadline {
-                        if !group_alive(pid, &entry) {
+                        if !current_group_alive(&entry) {
                             return true;
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    !group_alive(pid, &entry)
+                    !current_group_alive(&entry)
                 };
                 if let Some(stop) = &entry.stop {
                     run_stop_command(stop, &entry);
                     if exits_within(grace) {
                         return;
                     }
-                    kill_tree(&entry, pid, false);
                 }
-                // A first Stop only asks the process tree to exit, as IDEA does: it waits for
+                #[cfg(windows)]
+                {
+                    // Read the pid on its own: a guard held through the chain would deadlock
+                    // `exits_within`, which locks the pid again.
+                    let pid = *entry.pid.lock();
+                    if entry.pty.is_none()
+                        && let Some(pid) = pid
+                        && entry.job.as_ref().is_some_and(|job| crate::windows_console::interrupt(job, pid))
+                        && exits_within(grace)
+                    {
+                        return;
+                    }
+                    if current_group_alive(&entry) {
+                        kill_tree(&entry, true);
+                    }
+                }
+                #[cfg(unix)]
+                kill_tree(&entry, false);
+                // On Unix a first Stop only asks the process tree to exit, as IDEA does: it waits for
                 // the shutdown to finish (a Spring Boot app can take seconds) and a second Stop
                 // is what kills. Killing on a timer here cut shutdown logs off with SIGKILL.
-                while group_alive(pid, &entry) {
+                while current_group_alive(&entry) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             })
@@ -915,9 +1058,7 @@ impl ProcessManager {
     }
 
     pub fn has_live_runs(&self) -> bool {
-        self.runs.lock().values().any(|entry| {
-            !entry.exited.load(Ordering::Acquire) || entry.pid.lock().is_some_and(|pid| group_alive(pid, entry))
-        })
+        self.runs.lock().values().any(|entry| !entry.exited.load(Ordering::Acquire) || current_group_alive(entry))
     }
 
     /// Rebinds `id`'s output stream to `on_output`, returning its buffered console chunks
@@ -954,11 +1095,9 @@ impl ProcessManager {
     pub fn detach_project_kills(&self, root: &Path) -> DetachedProcessKills {
         let mut targets = Vec::new();
         for entry in self.runs.lock().values().filter(|e| e.project_root == root) {
-            if !entry.exited.load(Ordering::Acquire)
-                && let Some(pid) = *entry.pid.lock()
-            {
+            if !entry.exited.load(Ordering::Acquire) && entry.pid.lock().is_some() {
                 entry.stopping.store(true, Ordering::Release);
-                targets.push((entry.clone(), pid));
+                targets.push(entry.clone());
             }
         }
         DetachedProcessKills(targets)
@@ -972,10 +1111,8 @@ impl ProcessManager {
     pub fn kill_all(&self) {
         for entry in self.runs.lock().values() {
             entry.stopping.store(true, Ordering::Release);
-            if !entry.exited.load(Ordering::Acquire)
-                && let Some(pid) = *entry.pid.lock()
-            {
-                kill_tree(entry, pid, true);
+            if !entry.exited.load(Ordering::Acquire) && entry.pid.lock().is_some() {
+                kill_tree(entry, true);
             }
         }
     }
@@ -986,8 +1123,10 @@ impl ProcessManager {
         let entries: Vec<_> = self.runs.lock().values().cloned().collect();
         let mut stops = tokio::task::JoinSet::new();
         for entry in entries {
-            let Some(pid) = *entry.pid.lock() else { continue };
-            if entry.exited.load(Ordering::Acquire) && !group_alive(pid, &entry) {
+            if entry.pid.lock().is_none() {
+                continue;
+            }
+            if entry.exited.load(Ordering::Acquire) && !current_group_alive(&entry) {
                 continue;
             }
             stops.spawn_blocking(move || {
@@ -996,8 +1135,8 @@ impl ProcessManager {
                 {
                     run_stop_command(stop, &entry);
                 }
-                if group_alive(pid, &entry) {
-                    kill_tree(&entry, pid, true);
+                if current_group_alive(&entry) {
+                    kill_tree(&entry, true);
                 }
             });
         }
@@ -1010,14 +1149,14 @@ impl ProcessManager {
 }
 
 /// Running process trees snapshotted from [`ProcessManager`] to be killed off the caller's thread.
-pub struct DetachedProcessKills(Vec<(Arc<Entry>, u32)>);
+pub struct DetachedProcessKills(Vec<Arc<Entry>>);
 
 impl DetachedProcessKills {
     /// Runs each run's stop command (bounded, side by side) before killing it: what a run set up outside its
     /// process tree (a device's port forward, a container) is undone though the run itself gets no chance to.
     pub fn stop_and_kill(self) {
         std::thread::scope(|scope| {
-            for (entry, _) in &self.0 {
+            for entry in &self.0 {
                 if let Some(stop) = entry.stop.as_ref().filter(|_| !entry.exited.load(Ordering::Acquire)) {
                     scope.spawn(move || run_stop_command(stop, entry));
                 }
@@ -1027,9 +1166,9 @@ impl DetachedProcessKills {
     }
 
     pub fn kill(self) {
-        for (entry, pid) in self.0 {
+        for entry in self.0 {
             if !entry.exited.load(Ordering::Acquire) {
-                kill_tree(&entry, pid, true);
+                kill_tree(&entry, true);
             }
         }
     }
@@ -1075,7 +1214,7 @@ fn run_followup(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0200 | ide_core::process::CREATE_NO_WINDOW);
+        cmd.creation_flags(ide_core::process::CREATE_NO_WINDOW);
     }
     entry.emit_output(OutputChunk::System { text: format!("{}\n", inv.display) });
     let mut child = cmd.spawn()?;
@@ -1156,7 +1295,8 @@ pub(crate) fn env_file_vars(root: &Path, config: &RunConfig) -> IdeResult<BTreeM
     }
     let base: BTreeMap<String, String> =
         if extras.include_system_env { crate::system_env_in(root) } else { BTreeMap::new() };
-    crate::envfile::load(&paths, &base).map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
+    crate::envfile::load_for_launch(&paths, &base)
+        .map_err(|e| IdeError::not_found(format!("cannot load environment file: {e}")))
 }
 
 fn launch_env(root: &Path, config: &RunConfig) -> IdeResult<LaunchEnv> {
@@ -1168,7 +1308,7 @@ fn launch_env(root: &Path, config: &RunConfig) -> IdeResult<LaunchEnv> {
     {
         vars.insert("PYTHONUNBUFFERED".into(), "1".into());
     }
-    vars.extend(config.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+    vars.extend(config.env.iter().map(|(k, v)| (crate::envfile::path_key(k).to_owned(), v.clone())));
     let mut env = LaunchEnv { clear: !extras.include_system_env, vars };
     // `npm.cmd` is found on the login-shell and Windows user PATH, then started by its
     // full path. The script it runs (`node …`) only sees this process's PATH, which
@@ -1196,6 +1336,9 @@ pub(crate) fn inherited_env(root: &Path) -> BTreeMap<String, String> {
 pub(crate) fn resolved_env(root: &Path, config: &RunConfig) -> IdeResult<BTreeMap<String, String>> {
     let env = launch_env(root, config)?;
     let mut vars = if env.clear { BTreeMap::new() } else { inherited_env(root) };
+    if cfg!(windows) && env.vars.contains_key("PATH") {
+        vars.retain(|key, _| !key.eq_ignore_ascii_case("PATH"));
+    }
     vars.extend(env.vars);
     Ok(vars)
 }
@@ -1214,11 +1357,34 @@ fn apply_env(cmd: &mut Command, env: &LaunchEnv) {
     cmd.envs(&env.vars);
 }
 
-/// Runs `stop.line` through the platform shell and waits for it (bounded), echoing it
-/// and any error output to the console.
+/// Runs `stop` and waits for it (bounded), echoing it and any error output to the console.
 fn run_stop_command(stop: &StopCommand, entry: &Entry) {
-    entry.emit_output(OutputChunk::System { text: format!("{}\n", stop.line) });
-    let inv = shell_invocation(&stop.line, cfg!(windows), std::env::var("COMSPEC").ok());
+    let (inv, display) = match &stop.kind {
+        StopKind::Shell(line) => (shell_invocation(line, cfg!(windows), std::env::var("COMSPEC").ok()), line.clone()),
+        StopKind::Direct(direct) => {
+            let program = match &direct.verify {
+                Some(verify) => match verify() {
+                    Ok(pinned) => pinned,
+                    Err(reason) => {
+                        entry.emit_output(OutputChunk::Stderr { text: format!("Stop command refused: {reason}\n") });
+                        return;
+                    }
+                },
+                None => direct.program.clone(),
+            };
+            (
+                Invocation {
+                    program,
+                    args: direct.args.clone(),
+                    raw_args: false,
+                    shell: false,
+                    display: direct.display.clone(),
+                },
+                direct.display.clone(),
+            )
+        }
+    };
+    entry.emit_output(OutputChunk::System { text: format!("{display}\n") });
     let mut cmd = Command::new(&inv.program);
     ide_core::process::prepare(&mut cmd);
     ide_core::process::own_group(&mut cmd);
@@ -1274,6 +1440,13 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+fn current_group_alive(entry: &Entry) -> bool {
+    match *entry.pid.lock() {
+        Some(pid) => group_alive(pid, entry),
+        None => false,
+    }
+}
+
 #[cfg(unix)]
 fn group_alive(pid: u32, _entry: &Entry) -> bool {
     // Signal 0 probes the group; it fails with ESRCH once every member is gone.
@@ -1296,19 +1469,27 @@ fn group_alive(_pid: u32, entry: &Entry) -> bool {
 }
 
 #[cfg(unix)]
-fn kill_tree(entry: &Entry, pid: u32, force: bool) {
-    let _ = entry;
+fn unix_kill(pid: libc::pid_t, sig: libc::c_int) -> libc::c_int {
+    #[cfg(test)]
+    tests::record_kill(pid, sig);
+    // SAFETY: plain syscall; a stale pid yields ESRCH rather than affecting this process.
+    unsafe { libc::kill(pid, sig) }
+}
+
+#[cfg(unix)]
+fn kill_tree(entry: &Entry, force: bool) {
     let sig = if force { libc::SIGKILL } else { libc::SIGINT };
+    // Hold the pid lock so `run_followup` cannot swap in a new leader between the
+    // read and the signal. Only the process group is signaled: once it is gone the
+    // bare pid may already belong to another process. `process_group(0)` makes the
+    // child a group leader before exec, so a live unreaped leader still has a group.
+    let pid = entry.pid.lock();
+    let Some(pid) = *pid else { return };
     let pid = pid as libc::pid_t;
     if pid <= 0 {
         return;
     }
-    unsafe {
-        if libc::kill(-pid, sig) != 0 {
-            // Not a group leader after all (e.g. setpgid raced); signal the process itself.
-            libc::kill(pid, sig);
-        }
-    }
+    unix_kill(-pid, sig);
 }
 
 #[cfg(windows)]
@@ -1325,15 +1506,15 @@ fn add_raw_args(cmd: &mut Command, args: &[String]) {
 }
 
 #[cfg(windows)]
-fn kill_tree(entry: &Entry, pid: u32, _force: bool) {
+fn kill_tree(entry: &Entry, _force: bool) {
     use std::os::windows::process::CommandExt;
     // The job ends the whole launch kernel-side, members included that the launcher
     // started after any snapshot would have been taken.
     if entry.job.as_ref().is_some_and(|job| job.terminate()) {
         return;
     }
-    // Console children have no reliable graceful signal from outside their console, and
-    // without a job the tree can only be found from the tracked root's pid.
+    // Without a job the tree can only be found from the tracked root's pid.
+    let Some(pid) = *entry.pid.lock() else { return };
     let _ = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .creation_flags(ide_core::process::CREATE_NO_WINDOW)
@@ -1445,6 +1626,9 @@ fn spawn_pump(
 
         loop {
             let now = Instant::now();
+            if drain_deadline.is_some_and(|d| now >= d) {
+                break;
+            }
             let wait = [
                 batch_started.map(|t| (t + batch_interval()).saturating_duration_since(now)),
                 held_since.map(|t| (t + batch_interval()).saturating_duration_since(now)),
@@ -1535,11 +1719,8 @@ fn spawn_pump(
         // or the job, which ends this wait.
         #[cfg(unix)]
         {
-            let pid = *entry.pid.lock();
-            if entry.stopping.load(Ordering::Acquire)
-                && let Some(pid) = pid
-            {
-                while group_alive(pid, &entry) {
+            if entry.stopping.load(Ordering::Acquire) {
+                while current_group_alive(&entry) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -1665,6 +1846,53 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[cfg(unix)]
+    static KILL_TRACE: Mutex<Vec<(libc::pid_t, libc::c_int)>> = Mutex::new(Vec::new());
+    #[cfg(unix)]
+    static KILL_TRACE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    pub(super) fn record_kill(pid: libc::pid_t, sig: libc::c_int) {
+        KILL_TRACE.lock().push((pid, sig));
+    }
+
+    #[cfg(unix)]
+    fn take_kill_trace() -> Vec<(libc::pid_t, libc::c_int)> {
+        std::mem::take(&mut *KILL_TRACE.lock())
+    }
+
+    #[cfg(unix)]
+    fn test_entry(pid: Option<u32>) -> Arc<Entry> {
+        Arc::new(Entry {
+            project_root: PathBuf::from("."),
+            test_reports: None,
+            id: RunId::next(),
+            config: bare_config(BTreeMap::new()),
+            config_id: "t".into(),
+            name: "t".into(),
+            pid: Mutex::new(pid),
+            stdin: Mutex::new(None),
+            pty: None,
+            #[cfg(windows)]
+            job: None,
+            stop: None,
+            output: Mutex::new(RunOutputState::new(Arc::new(|_| {}))),
+            sink: Mutex::new(Arc::new(|_| {})),
+            exited: AtomicBool::new(false),
+            code: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(unix)]
+    fn spawn_group_leader(program: &str, args: &[&str]) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.process_group(0);
+        cmd.spawn().expect(program)
+    }
+
+    #[cfg(unix)]
     #[test]
     fn scripts_without_the_execute_bit_run_through_sh() {
         use std::os::unix::fs::PermissionsExt;
@@ -1714,6 +1942,16 @@ mod tests {
     }
 
     #[test]
+    fn quote_leaves_plain_windows_paths_unquoted() {
+        let win_python = r"C:\project\.venv\Scripts\python.exe";
+        assert_eq!(quote_for(win_python, true), win_python);
+        assert_eq!(quote_for(win_python, false), format!("'{win_python}'"));
+        assert_eq!(quote_for(r"C:\Program Files\Python\python.exe", true), r#""C:\Program Files\Python\python.exe""#);
+        assert_eq!(quote_for("a|b", true), r#""a|b""#);
+        assert_eq!(quote_for("", true), r#""""#);
+    }
+
+    #[test]
     fn a_run_inherits_the_path_used_to_resolve_its_program() {
         let dir = tempfile::tempdir().unwrap();
         let config = bare_config(BTreeMap::new());
@@ -1728,8 +1966,51 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = bare_config(BTreeMap::from([("Path".into(), r"C:\tools".into())]));
         let env = launch_env(dir.path(), &config).unwrap();
-        assert_eq!(env.vars.get("Path").map(String::as_str), Some(r"C:\tools"));
+        assert_eq!(env.vars.get(crate::envfile::path_key("Path")).map(String::as_str), Some(r"C:\tools"));
         assert_eq!(env.vars.keys().filter(|k| k.eq_ignore_ascii_case("PATH")).count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conda_uses_one_windows_path_for_lookup_and_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let custom = root.join("tools");
+        let prefix = root.join("envs").join("chosen");
+        let python = prefix.join("python.exe");
+        std::fs::create_dir(&custom).unwrap();
+        std::fs::write(custom.join("uv.exe"), "").unwrap();
+        std::fs::write(root.join(".env"), "PATH=old-tools\nPath=new-tools\nREAD_BACK=${path}\n").unwrap();
+        let mut config = bare_config(BTreeMap::from([("Path".into(), custom.to_string_lossy().into_owned())]));
+        config.kind = "pytest".into();
+        config.command = "uv.exe".into();
+        config.args = vec!["run".into(), "pytest".into()];
+        config.extras.env_files = vec![".env".into()];
+        config.extras.include_system_env = false;
+
+        let mut env = launch_env(root, &config).unwrap();
+        assert_eq!(env.vars["READ_BACK"], "new-tools");
+        crate::python_path::activate_conda(&mut env.vars, &prefix, false, |_| false).unwrap();
+        let search = OsStr::new(&env.vars["PATH"]);
+        let paths: Vec<_> = std::env::split_paths(search).collect();
+        assert!(paths.contains(&prefix.join("Library").join("bin")));
+        assert_eq!(paths.first(), Some(&prefix));
+        assert_eq!(paths.last(), Some(&custom));
+        assert!(!paths.iter().any(|p| p == Path::new("old-tools") || p == Path::new("new-tools")));
+
+        let wrapper = invocation_in(&config, root, Some(search), Some(&python));
+        assert_eq!(wrapper.program, custom.join("uv.exe"));
+        assert_eq!(wrapper.args, ["run", "pytest"]);
+        let mut command = Command::new(wrapper.program);
+        apply_env(&mut command, &env);
+        let path: Vec<_> = command.get_envs().filter(|(key, _)| key.eq_ignore_ascii_case("PATH")).collect();
+        assert_eq!(path, [(OsStr::new("PATH"), Some(search))]);
+
+        config.command = "PyTest.EXE".into();
+        config.args = vec!["tests".into()];
+        let pytest = invocation_in(&config, root, Some(search), Some(&python));
+        assert_eq!(pytest.program, python);
+        assert_eq!(pytest.args, ["-m", "pytest", "tests"]);
     }
 
     #[test]
@@ -1774,6 +2055,14 @@ mod tests {
         };
         let config = config(BTreeMap::from([("Path".to_owned(), path)]));
         assert_eq!(resolve_program("kotlinc", cwd, &config, true), bin.join("kotlinc.bat"));
+        // An activated Conda environment still wins when the working directory contains a Python.
+        for dir in [cwd, bin.as_path()] {
+            std::fs::write(dir.join("python.exe"), "").unwrap();
+        }
+        let activated = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(resolve_program("python.exe", cwd, &config, true), cwd.join("python.exe"));
+        assert_eq!(resolve_program_in("python.exe", cwd, &config, true, Some(&activated)), bin.join("python.exe"));
+        assert_eq!(resolve_program_in("python", cwd, &config, true, Some(&activated)), bin.join("python.exe"));
         // Project wrappers win over an identically named launcher on PATH on Windows only.
         for name in ["gradlew.bat", "mvnw.cmd"] {
             std::fs::write(cwd.join(name), "@echo off\n").unwrap();
@@ -1926,5 +2215,121 @@ mod tests {
         assert!(gone.try_recv().is_err(), "the reader ended while its pump was still there");
         drop(rx);
         gone.recv_timeout(Duration::from_secs(30)).expect("the reader stayed blocked after the pump was gone");
+    }
+
+    fn successful_child_status() -> std::process::ExitStatus {
+        if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/C", "exit", "0"]).status().expect("exit 0")
+        } else {
+            std::process::Command::new("true").status().expect("true")
+        }
+    }
+
+    /// A descendant that keeps filling the queue after exit must not hold the run past
+    /// [`EXIT_DRAIN`]. Mirrors `sh -c '(yes) & exit 0'` when the writer outlives the shell.
+    #[test]
+    fn drain_deadline_finishes_the_pump_while_output_keeps_arriving() {
+        use ide_core::{IdeEvent, SharedSink};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        let (events_tx, events_rx) = mpsc::channel();
+        let sink: SharedSink = Arc::new(move |e: IdeEvent| {
+            let _ = events_tx.send(e);
+        });
+        let id = RunId::next();
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(Entry {
+            project_root: dir.path().to_path_buf(),
+            test_reports: None,
+            id,
+            config: bare_config(BTreeMap::new()),
+            config_id: "t".into(),
+            name: "t".into(),
+            pid: Mutex::new(None),
+            stdin: Mutex::new(None),
+            pty: None,
+            #[cfg(windows)]
+            job: None,
+            stop: None,
+            output: Mutex::new(RunOutputState::new(Arc::new(|_| {}))),
+            sink: Mutex::new(sink),
+            exited: AtomicBool::new(false),
+            code: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+        });
+        // Use a deeper queue than production so Exited can sit ahead of a flood of output.
+        let (tx, rx) = mpsc::sync_channel(10_000);
+        let chunk = vec![b'y'; READ_BUF];
+        std::thread::spawn(move || {
+            for _ in 0..5_000 {
+                tx.send(Msg::Data(Stream::Stdout, chunk.clone())).expect("data");
+            }
+            let status = successful_child_status();
+            tx.send(Msg::Exited(Exit::Pipes(Ok(status)))).expect("exited");
+            loop {
+                let _ = tx.send(Msg::Data(Stream::Stdout, chunk.clone()));
+            }
+        });
+        spawn_pump(rx, entry.clone(), [OutputDecoder::for_pipes(None), OutputDecoder::for_pipes(None)], None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events_rx.recv_timeout(left) {
+                Ok(IdeEvent::RunExited { run, code }) if run == id => {
+                    assert_eq!(code, Some(0));
+                    assert!(Instant::now() < deadline, "RunExited took longer than 2s");
+                    return;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("RunExited did not arrive within 2s"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("event channel disconnected"),
+            }
+        }
+    }
+
+    /// After the leader is reaped the process group is gone. A kill must not fall back
+    /// to the bare pid: that id may already belong to another process.
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_does_not_signal_a_pid_after_its_group_is_gone() {
+        let mut child = spawn_group_leader("true", &[]);
+        let pid = child.id();
+        child.wait().expect("reap group leader");
+        let entry = test_entry(Some(pid));
+        let _trace_guard = KILL_TRACE_LOCK.lock();
+        let _ = take_kill_trace();
+        kill_tree(&entry, true);
+        let trace = take_kill_trace();
+        let bare: Vec<_> = trace.iter().copied().filter(|(target, _)| *target == pid as libc::pid_t).collect();
+        assert!(bare.is_empty(), "kill_tree signaled pid {pid} after its process group was gone: {trace:?}");
+        assert!(
+            trace.iter().any(|(target, sig)| *target == -(pid as libc::pid_t) && *sig == libc::SIGKILL),
+            "kill_tree should still probe the process group: {trace:?}"
+        );
+    }
+
+    /// `run_followup` replaces the build pid. A kill that still uses the reaped id
+    /// misses the live follow-up and may hit a reused pid.
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_uses_the_pid_run_followup_stored() {
+        let mut first = spawn_group_leader("true", &[]);
+        let stale = first.id();
+        first.wait().expect("reap build");
+        let mut live = spawn_group_leader("sleep", &["30"]);
+        let current = live.id();
+        let entry = test_entry(Some(stale));
+        *entry.pid.lock() = Some(current);
+        let _trace_guard = KILL_TRACE_LOCK.lock();
+        let _ = take_kill_trace();
+        kill_tree(&entry, true);
+        let trace = take_kill_trace();
+        let _ = live.kill();
+        let _ = live.wait();
+        let signaled_stale = trace.iter().any(|(target, _)| target.abs() == stale as libc::pid_t);
+        let signaled_current = trace.iter().any(|(target, _)| *target == -(current as libc::pid_t));
+        assert!(!signaled_stale, "kill_tree signaled the reaped build pid {stale}: {trace:?}");
+        assert!(signaled_current, "kill_tree did not signal the follow-up pid {current}: {trace:?}");
     }
 }

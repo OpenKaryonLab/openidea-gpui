@@ -78,6 +78,22 @@ and may not leave it. The other manifest fields are on [Manifest](/en/plugins/ma
   overridden too, but a theme normally leaves them alone so that compact mode and the user's
   font settings keep working.
 
+### A background image
+
+A theme can bring an image that shows through the window while the theme is selected:
+
+```jsonc
+"backgroundImage": {
+  "path": "images/harbor.jpg", // in the package; png, jpg, gif, webp, svg, bmp or avif, at most 8 MiB
+  "opacity": 40, // percent (default 15)
+  "fill": "scale", // "scale" | "plain" | "tile" (default "scale")
+  "anchor": "center", // "center", "top-left", "top", … "bottom-right" (default "center")
+},
+```
+
+`path` is relative to the package directory and may not leave it; the other values are optional.
+An image the user chooses in _Settings › Appearance › Background Image_ replaces the theme's.
+
 ### The editor colour scheme file
 
 ```jsonc
@@ -102,6 +118,11 @@ top of it:
   than the default),
 - an explicit scheme or attribute overrides in **Settings › Editor › Color Scheme**,
 - the appearance options that change only metrics (compact mode).
+
+A theme that paints the editor (it sets `--syn-*` or the editor's attribute tokens) also
+offers those colours as a color scheme in **Settings › Editor › Color Scheme**, named after
+the theme. Choosing it keeps them under any UI theme;
+**Theme default** follows the selected theme.
 
 The selection is remembered. When the plugin is disabled or uninstalled, the built-in theme
 returns.

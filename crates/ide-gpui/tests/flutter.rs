@@ -258,6 +258,28 @@ fn stop_signals_flutter_when_the_app_does_not_stop(cx: &mut TestAppContext) {
     rig.until("Stop to end the tool", |cx| run.read_with(cx, |r, _| r.exit_code(0).is_some()));
 }
 
+/// One configuration runs on a second device beside the first; on the same device it asks before it restarts.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_configuration_runs_on_several_devices_at_once(cx: &mut TestAppContext) {
+    let (mut rig, run, config) = fake_flutter(cx);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.select_flutter_device(Some("chrome".into()), cx)));
+    started_app(&mut rig, &run, config.clone());
+    assert!(run.read_with(&rig.cx, |r, _| r.runs_here(&config)));
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.select_flutter_device(Some("desktop".into()), cx)));
+    assert!(!run.read_with(&rig.cx, |r, _| r.runs_here(&config)), "nothing runs on the second device yet");
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config.clone(), cx)));
+    rig.until("the second app", |cx| {
+        run.read_with(cx, |r, cx| r.view(1).is_some_and(|v| v.read(cx).text().contains("Hello from Flutter!")))
+    });
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.exit_code(0)), None, "the first keeps running");
+    let args = std::fs::read_to_string(rig.project().join("run-args")).unwrap();
+    assert!(args.trim().ends_with("-d desktop"), "{args}");
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config, cx)));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.title().is_some()));
+}
+
 #[cfg(unix)]
 #[gpui_kit::test]
 fn debug_rerun_runs_on_the_device_chosen_since(cx: &mut TestAppContext) {

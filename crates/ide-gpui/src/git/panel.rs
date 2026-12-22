@@ -159,6 +159,19 @@ impl Render for GitBar {
                 action("git-act-rev", "branch", "Checkout Tag or Revision\u{2026}", cx),
             ];
             rows.extend(extra);
+            let backend = self.git.read(cx).backend.clone();
+            for (i, entry) in crate::plugins::ui::git_menu(false, &backend, cx).into_iter().enumerate() {
+                let icon = entry.icon.as_deref().filter(|i| crate::icons::known(i)).unwrap_or("plugin");
+                let selector = format!("git-plugin-{}-{}", entry.plugin, entry.command);
+                let row = crate::titlebar::popup_row(("git-plugin", i), Some(icon), entry.title.clone(), None, cx);
+                rows.push(row.debug_selector(move || selector.clone()).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.open = false;
+                        this.git.update(cx, |g, cx| g.run_plugin_entry(&entry, None, window, cx));
+                        cx.notify();
+                    },
+                )));
+            }
             if repositories.len() > 1 {
                 rows.push(action("git-act-submodules", "refresh", "Update Submodules", cx));
             }
@@ -233,9 +246,8 @@ impl Render for GitBar {
         let (local, remote): (Vec<_>, Vec<_>) =
             branches.into_iter().zip(shown.iter().map(|(_, b)| *b)).partition(|(_, b)| !b.remote);
         let p = *crate::theme::palette(cx);
-        let current = info.head.clone();
         let menu = self.menu.as_ref().map(|(b, at)| {
-            let rows = super::branch_menu_rows(b, current.as_deref(), git.is_favorite(b));
+            let rows = git.branch_rows(b, cx);
             let (me, b) = (cx.entity().downgrade(), b.clone());
             let close = {
                 let me = me.clone();
@@ -314,7 +326,12 @@ impl Render for GitBar {
                 d.child(deferred(
                     crate::titlebar::popup_frame("git-branch-popup", self.up, px(260.), cx)
                         .key_context("BranchPopup")
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+                        // The menu of a branch hangs outside the popup: a press on it is not a press away.
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            if this.menu.is_none() {
+                                this.close(cx)
+                            }
+                        }))
                         .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| this.close(cx)))
                         .child(div().p_1().child(Input::new(&self.search)))
                         .children(actions)

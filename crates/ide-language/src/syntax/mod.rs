@@ -2,12 +2,16 @@
 
 mod bundler_aliases;
 mod cache;
+mod cfml;
 mod configuration;
+mod editor;
 mod external;
 mod folding;
 mod grammars;
 mod highlight;
 mod inheritance;
+mod java_recursion;
+mod java_strings;
 mod java_to_kotlin;
 mod kotlin_actual;
 mod kotlin_refactor;
@@ -17,6 +21,7 @@ pub(crate) mod lines;
 mod literals;
 mod outline;
 mod php_align;
+mod php_quotes;
 mod python_exports;
 mod python_facts;
 mod python_fixtures;
@@ -29,20 +34,25 @@ mod rst;
 mod script_tests;
 mod selection;
 mod sfc;
+mod unity_yaml;
+mod variable_roles;
 mod vue;
 mod web;
 mod yaml;
 mod yaml_names;
 
-use crate::{FoldRange, LanguageConfig, LanguageRegistry, ScriptRegion, SymbolTag};
+use crate::{FoldRange, LanguageConfig, LanguageRegistry, ScriptRegion, SymbolTag, shader_languages, ui_toolkit};
 pub use bundler_aliases::bundler_aliases;
 pub use cache::{MAX_CACHED_TREES, SyntaxCache, SyntaxCacheStats};
 pub use configuration::ConfigurationKey;
+pub use editor::{EditorGrammar, editor_grammars};
 pub use external::{ExternalFold, ExternalSymbol, ExternalSyntax, ExternalToken, set_external_syntax};
 use grammars::{SPECS, Spec};
 pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
 pub use inheritance::ClassBases;
+pub use java_recursion::JavaRecursion;
+pub use java_strings::JavaString;
 pub use java_to_kotlin::JavaToKotlin;
 pub use kotlin_actual::{ActualStub, DeclShape};
 pub use kotlin_refactor::{
@@ -76,6 +86,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use tree_sitter::{Language, Parser, Tree};
+pub use variable_roles::{VariableRole, VariableRoles};
 pub use vue::{VueComponentImport, VueRefAccess, VueRefElement};
 pub use web::{CSS_CLASS, CSS_ID, CSS_VARIABLE, FileReference, WebReference, WebReferenceKind};
 pub use yaml::{YamlAnchor, YamlKeyStep, shape_yaml_outline};
@@ -209,7 +220,9 @@ impl Syntax {
         }
         self.analyze(lang, text, |g, tree, text| {
             let query = g.outline_query()?;
-            Some(outline::outline(g, query, tree, text))
+            Some(outline::outline_nested(g, query, tree, text, &|region_lang, region_text| {
+                self.outline(region_lang, region_text)
+            }))
         })
         .or_else(|| self.builtin_outline(lang, text))
         .unwrap_or_default()
@@ -217,7 +230,27 @@ impl Syntax {
 
     /// Outline for languages without a grammar that have a built-in parser.
     fn builtin_outline(&self, lang: &LanguageId, text: &str) -> Option<Vec<OutlineItem>> {
-        (lang.as_str() == "restructuredtext" && text.len() <= MAX_PARSE_BYTES).then(|| rst::outline(text))
+        if text.len() > MAX_PARSE_BYTES {
+            return None;
+        }
+        match lang.as_str() {
+            "restructuredtext" => Some(rst::outline(text)),
+            "shaderlab" | "hlsl" => Some(shader_languages::outline(lang.as_str(), text)),
+            "uss" => Some(ui_toolkit::outline("uss", text)),
+            "unity-yaml" => Some(unity_yaml::outline(text)),
+            _ => None,
+        }
+    }
+
+    /// Highlighting for languages without a grammar that have a built-in parser.
+    fn builtin_highlights(&self, lang: &LanguageId, text: &str) -> Option<Vec<u32>> {
+        if text.len() > MAX_PARSE_BYTES {
+            return None;
+        }
+        match lang.as_str() {
+            "unity-yaml" => Some(unity_yaml::highlights(text)),
+            _ => None,
+        }
     }
 
     /// Outline of an HTML container document (html, vue, svelte, jsp): `None`
@@ -251,9 +284,14 @@ impl Syntax {
 
     fn folding_with_scripts(&self, g: &Grammar, tree: &Tree, text: &str, lang: &LanguageId) -> Vec<FoldRange> {
         let mut folds = folding::folding(g.spec, g.kinds(), tree, text, self.comment_tokens(lang));
-        if g.spec.name == "html" {
+        let regions = match g.spec.name {
+            "html" => sfc::script_regions(tree, text),
+            "cfml" => cfml::script_regions(tree, text),
+            _ => Vec::new(),
+        };
+        if !regions.is_empty() {
             let lines = lines::LineIndex::new(text);
-            for region in sfc::script_regions(tree, text) {
+            for region in regions {
                 let base_line = lines.line_of(region.base) as u32;
                 folds.extend(self.folding(&region.language, &region.text).into_iter().map(|mut fold| {
                     fold.start_line += base_line;
@@ -283,10 +321,29 @@ impl Syntax {
         let mut tags = self
             .analyze(lang, text, |g, tree, text| {
                 let query = g.outline_query()?;
-                Some(outline::tags(g, query, tree, text))
+                let mut tags = outline::tags(g, query, tree, text);
+                if g.spec.name == "cfml" {
+                    tags.extend(self.script_tags(tree, text));
+                }
+                Some(tags)
             })
             .unwrap_or_default();
         tags.extend(self.web_definitions(lang, text));
+        tags
+    }
+
+    /// Tags of the `<cfscript>` blocks and script-style components of a CFML document, in
+    /// document coordinates.
+    fn script_tags(&self, tree: &Tree, text: &str) -> Vec<SymbolTag> {
+        let lines = lines::LineIndex::new(text);
+        let mut tags = Vec::new();
+        for region in cfml::script_regions(tree, text) {
+            let base = lines.pos(region.base);
+            tags.extend(self.tags(&region.language, &region.text).into_iter().map(|mut tag| {
+                tag.range = shift_range(tag.range, base);
+                tag
+            }));
+        }
         tags
     }
 
@@ -350,11 +407,25 @@ impl Syntax {
         sfc::script_regions(tree, text)
     }
 
-    /// Highlighting from the grammar's own query; `None` without one.
+    /// The reassigned locals and parameters of a Java file, the imported and exported names of a JavaScript or
+    /// TypeScript module: what a language server's tokens do not tell; empty for other languages.
+    pub fn variable_roles(&self, lang: &LanguageId, text: &str) -> VariableRoles {
+        self.analyze(lang, text, |g, tree, text| Some(variable_roles::variable_roles(g.spec.name, tree, text)))
+            .unwrap_or_default()
+    }
+
+    /// Highlighting from the grammar's own query, or the built-in parser for
+    /// languages without a grammar; `None` without either.
     pub fn highlights(&self, lang: &LanguageId, text: &str) -> Option<SyntaxHighlights> {
-        self.analyze(lang, text, |g, tree, text| {
-            Some(SyntaxHighlights::new(highlight::highlights(g.highlight_query()?, tree, text)))
-        })
+        self.analyze(lang, text, |g, tree, text| Some(highlight::highlights(g.highlight_query()?, tree, text)))
+            .or_else(|| self.builtin_highlights(lang, text))
+            .map(SyntaxHighlights::new)
+    }
+
+    /// The edits that swap the quotes of the PHP string literal at `caret` and keep its value; `None` when there is
+    /// none or it can't be swapped.
+    pub fn php_replace_quotes(&self, text: &str, caret: usize) -> Option<Vec<(std::ops::Range<usize>, String)>> {
+        self.analyze(&LanguageId::new("php"), text, |_, tree, text| php_quotes::replace(tree, text, caret))
     }
 
     /// Comments and string literals of `text` (byte ranges, document order);
@@ -366,7 +437,7 @@ impl Syntax {
     /// Comments, string literals and declared names (byte ranges, document
     /// order) for the Typo inspection; `None` like [`Self::literals`].
     pub fn spelling_regions(&self, lang: &LanguageId, text: &str) -> Option<Vec<SpellingRegion>> {
-        self.analyze(lang, text, |_, tree, text| Some(literals::spelling_regions(tree, text)))
+        self.analyze(lang, text, |g, tree, text| literals::spelling_regions(g.spec.name, tree, text, &|| false).ok())
     }
 
     /// Syntax-aware selection ranges for IDEA "Extend Selection" (⌥↑), innermost first.

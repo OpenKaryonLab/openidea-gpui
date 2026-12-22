@@ -5,8 +5,8 @@
 
 use crate::actions::*;
 use crate::debug::{
-    AttachToProcess, EvaluateDialog, RerunDebug, Resume, RunToCursor, ShowExecutionPoint, StartDebug, StepInto,
-    StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
+    AttachToProcess, EvaluateDialog, MoveWatchDown, MoveWatchUp, RerunDebug, Resume, RunToCursor, ShowExecutionPoint,
+    StartDebug, StepInto, StepOut, StepOver, StopDebug, ToggleBreakpoint, ViewBreakpoints,
 };
 use crate::find::{FindInFile, ReplaceInFile};
 use crate::lsp::{
@@ -35,9 +35,88 @@ use gpui_kit::*;
 pub const EDITOR: &str = "Input && mode == editor";
 const WS: &str = "Workspace";
 
+/// The Windows and Linux shortcuts for actions whose macOS shortcut uses Command (Super there), as
+/// listed in docs/en/reference/shortcuts.mdx. Keys another action already has are left out.
+#[cfg(not(target_os = "macos"))]
+fn ctrl_shortcuts() -> Vec<KeyBinding> {
+    let (ws, ed) = (Some(WS), Some(EDITOR));
+    vec![
+        KeyBinding::new("ctrl-alt-left", NavBack, ws),
+        KeyBinding::new("ctrl-alt-right", NavForward, ws),
+        KeyBinding::new("ctrl-n", OpenClass, ws),
+        KeyBinding::new("ctrl-shift-n", OpenFile, ws),
+        KeyBinding::new("ctrl-alt-shift-n", OpenSymbol, ws),
+        KeyBinding::new("ctrl-shift-e", crate::lsp::RecentLocations, ws),
+        KeyBinding::new("ctrl-b", GoToDefinition, ws),
+        KeyBinding::new("ctrl-alt-b", GotoImplementation, ws),
+        KeyBinding::new("ctrl-u", GotoSuperMethod, ws),
+        KeyBinding::new("ctrl-shift-t", crate::gototest::GotoTest, ws),
+        KeyBinding::new("ctrl-alt-f7", ShowUsages, ws),
+        KeyBinding::new("ctrl-f12", FileStructure, ws),
+        KeyBinding::new("f11", crate::bookmarks::ToggleBookmark, ws),
+        KeyBinding::new("shift-f11", crate::bookmarks::ShowBookmarks, ws),
+        KeyBinding::new("ctrl-\\", SplitRight, ws),
+        KeyBinding::new("ctrl-alt-l", FormatDocument, ws),
+        KeyBinding::new("ctrl-alt-shift-p", ReformatWithPrettier, ws),
+        KeyBinding::new("ctrl-alt-shift-i", crate::agent::NewTask, ws),
+        KeyBinding::new("shift-f10", RunSelected, ws),
+        KeyBinding::new("shift-f9", StartDebug, ws),
+        KeyBinding::new("ctrl-f9", BuildProject, ws),
+        KeyBinding::new("ctrl-f8", ToggleBreakpoint, ws),
+        KeyBinding::new("ctrl-shift-f8", ViewBreakpoints, ws),
+        KeyBinding::new("ctrl-alt-f5", AttachToProcess, ws),
+        KeyBinding::new("ctrl-k", GitCommit, ws),
+        KeyBinding::new("ctrl-shift-k", GitPush, ws),
+        KeyBinding::new("ctrl-alt-k", GitCommitAndPush, ws),
+        KeyBinding::new("alt-1", ViewProject, ws),
+        KeyBinding::new("alt-2", ViewBookmarks, ws),
+        KeyBinding::new("alt-3", ViewFind, ws),
+        KeyBinding::new("alt-4", ViewRun, ws),
+        KeyBinding::new("alt-5", ViewDebug, ws),
+        KeyBinding::new("alt-6", ViewProblems, ws),
+        KeyBinding::new("alt-7", ViewStructure, ws),
+        KeyBinding::new("alt-8", crate::services::ViewServices, ws),
+        KeyBinding::new("alt-9", ViewGit, ws),
+        KeyBinding::new("alt-0", ViewCommit, ws),
+        KeyBinding::new("shift-f3", FindPrevious, ed),
+        KeyBinding::new("ctrl-p", ParameterInfo, ed),
+        KeyBinding::new("alt-insert", GenerateCode, ed),
+        KeyBinding::new("ctrl-alt-t", crate::templates::SurroundWith, ed),
+        KeyBinding::new("ctrl-alt-j", crate::templates::SurroundWithLiveTemplate, ed),
+        KeyBinding::new("ctrl-shift-up", MoveStatementUp, ed),
+        KeyBinding::new("ctrl-shift-down", MoveStatementDown, ed),
+        KeyBinding::new("ctrl-shift-u", ToggleCase, ed),
+        KeyBinding::new("ctrl-shift-v", PasteFromHistory, ed),
+        KeyBinding::new("ctrl-alt-shift-c", CopyReference, ed),
+        KeyBinding::new("ctrl-alt-shift-j", SelectAllOccurrences, ed),
+        KeyBinding::new("ctrl-alt-shift-t", RefactorThis, ed),
+        KeyBinding::new("ctrl-alt-v", RefactorVariable, ed),
+        KeyBinding::new("ctrl-alt-m", RefactorMethod, ed),
+        KeyBinding::new("ctrl-alt-c", RefactorConstant, ed),
+        KeyBinding::new("ctrl-alt-f", RefactorField, ed),
+        KeyBinding::new("ctrl-alt-p", RefactorParameter, ed),
+        KeyBinding::new("ctrl-alt-n", RefactorInline, ed),
+        KeyBinding::new("ctrl-f6", RefactorSignature, ed),
+        KeyBinding::new("alt-delete", RefactorSafeDelete, ed),
+        KeyBinding::new("ctrl-alt-shift-k", ConvertJavaToKotlin, ed),
+        KeyBinding::new("ctrl-shift-f10", RunContext, ed),
+        KeyBinding::new("ctrl-enter", crate::db::ExecuteQuery, Some("DbConsole")),
+        KeyBinding::new("ctrl-enter", crate::agent::SendPrompt, Some("AgentComposer")),
+        KeyBinding::new("ctrl-l", crate::agent::FocusComposer, Some("AgentPanel")),
+        KeyBinding::new("ctrl-f", crate::agent::FindInConversation, Some("AgentTimeline")),
+        KeyBinding::new("ctrl-f5", RerunDebug, Some("DebugPanel")),
+        KeyBinding::new("ctrl-shift-t", crate::term::NewTab, Some("Terminal")),
+        KeyBinding::new("ctrl--", tree::CollapseAll, Some("Tree")),
+        KeyBinding::new("ctrl-=", tree::ExpandSelected, Some("Tree")),
+        KeyBinding::new("ctrl--", crate::testtree::CollapseAll, Some("TestTree")),
+        KeyBinding::new("ctrl-=", crate::testtree::ExpandAll, Some("TestTree")),
+    ]
+}
+
 pub fn bind(cx: &mut App) {
     crate::exprfield::bind_keys(cx);
     crate::pyconsole::bind_keys(cx);
+    crate::syntax::register_grammars();
     crate::indent::install_rules(cx);
     let (ws, ed) = (Some(WS), Some(EDITOR));
     let defaults = vec![
@@ -63,6 +142,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-o", OpenFolder, ws),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", crate::everywhere::SearchActions, ws),
+        KeyBinding::new("alt-n", crate::everywhere::ToggleNonProject, Some("QuickOpen")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", CommentLine, ed),
         #[cfg(not(target_os = "macos"))]
@@ -78,6 +158,13 @@ pub fn bind(cx: &mut App) {
         // scratch.new
         KeyBinding::new("cmd-shift-n", crate::scratch::NewScratchFile, ws),
         KeyBinding::new("cmd-enter", crate::db::ExecuteQuery, Some("DbConsole")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", crate::db::DeleteRows, Some("DbGrid")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-delete", crate::db::DeleteRows, Some("DbGrid")),
+        KeyBinding::new("delete", crate::db::DropObjects, Some("DatabasePanel")),
+        KeyBinding::new("cmd-backspace", crate::db::DropObjects, Some("DatabasePanel")),
+        KeyBinding::new("alt-enter", crate::db::ExpandColumnList, Some("DbConsole")),
         KeyBinding::new("cmd-enter", crate::agent::SendPrompt, Some("AgentComposer")),
         // settings.open (IDEA: Cmd+, on macOS, Ctrl+Alt+S elsewhere)
         KeyBinding::new("cmd-,", crate::settings::OpenSettings, ws),
@@ -102,6 +189,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-l", crate::agent::FocusComposer, Some("AgentPanel")),
         // agents.findInConversation
         KeyBinding::new("cmd-f", crate::agent::FindInConversation, Some("AgentTimeline")),
+        KeyBinding::new("cmd-f12", crate::agent::GoToTurn, Some("AgentPanel")),
         // navigate.findAction
         KeyBinding::new("cmd-shift-a", crate::everywhere::SearchActions, ws),
         // navigate.gotoFile, gotoSymbol, gotoLine
@@ -152,6 +240,15 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-{", PrevTab, ws),
         KeyBinding::new("ctrl-right", NextTab, ws),
         KeyBinding::new("ctrl-left", PrevTab, ws),
+        // window.next, window.previous; toolwindow.hideAll, maximize
+        KeyBinding::new("cmd-alt-`", crate::wintabs::NextProjectWindow, ws),
+        KeyBinding::new("cmd-alt-shift-`", crate::wintabs::PreviousProjectWindow, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-]", crate::wintabs::NextProjectWindow, ws),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-[", crate::wintabs::PreviousProjectWindow, ws),
+        KeyBinding::new("cmd-shift-f12", crate::wintabs::HideAllToolWindows, ws),
+        KeyBinding::new("cmd-shift-'", crate::wintabs::MaximizeToolWindow, ws),
         // editor.splitRight, nextSplitter, prevSplitter
         KeyBinding::new("cmd-\\", SplitRight, ws),
         KeyBinding::new("alt-tab", NextSplitter, ws),
@@ -213,6 +310,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-j", JoinLines, ed),
         KeyBinding::new("cmd-shift-u", ToggleCase, ed),
         KeyBinding::new("shift-enter", StartNewLine, ed),
+        KeyBinding::new("shift-enter", crate::notebook::RunCellAndSelectBelow, Some("Notebook")),
+        KeyBinding::new("shift-enter", crate::notebook::RunCellAndSelectBelow, Some("Notebook > Input")),
         KeyBinding::new("cmd-shift-v", PasteFromHistory, ed),
         // editor.copyReference
         KeyBinding::new("cmd-alt-shift-c", CopyReference, ed),
@@ -256,6 +355,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-alt-shift-t", ReopenClosedTab, ws),
         // analyze.inspectFile and Run Inspection by Name, as in IntelliJ
         KeyBinding::new("alt-shift-i", crate::inspect::InspectCurrentFile, ws),
+        KeyBinding::new("cmd-alt-shift-h", crate::inspect::ConfigureCurrentFile, ws),
         KeyBinding::new("cmd-alt-shift-i", crate::inspect::RunInspectionByName, ws),
         KeyBinding::new("alt-enter", crate::inspect::InspectionQuickFixes, Some("InspectionResults")),
         KeyBinding::new("cmd-q", Quit, ws),
@@ -272,12 +372,18 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-f3", crate::bookmarks::ShowBookmarks, ws),
         KeyBinding::new("alt-f3", crate::bookmarks::ToggleBookmarkWithMnemonic, ws),
         KeyBinding::new("alt-enter", crate::problems::ShowQuickFixes, Some("ProblemsPanel")),
+        KeyBinding::new("cmd-c", crate::todo::CopyTodo, Some("TodoPanel")),
+        KeyBinding::new("f4", crate::todo::JumpToTodo, Some("TodoPanel")),
         KeyBinding::new("enter", crate::bookmarks::OpenBookmark, Some("BookmarksPanel")),
+        KeyBinding::new("f4", crate::bookmarks::OpenBookmark, Some("BookmarksPanel")),
+        KeyBinding::new("up", crate::bookmarks::BookmarkUp, Some("BookmarksPanel")),
+        KeyBinding::new("down", crate::bookmarks::BookmarkDown, Some("BookmarksPanel")),
         KeyBinding::new("f2", crate::bookmarks::RenameBookmark, Some("BookmarksPanel")),
         KeyBinding::new("delete", crate::bookmarks::DeleteBookmark, Some("BookmarksPanel")),
         KeyBinding::new("backspace", crate::bookmarks::DeleteBookmark, Some("BookmarksPanel")),
         KeyBinding::new("ctrl-h", crate::hierarchy::TypeHierarchy, ws),
         KeyBinding::new("ctrl-alt-h", crate::hierarchy::CallHierarchy, ws),
+        KeyBinding::new("ctrl-shift-h", crate::hierarchy::MethodHierarchy, ws),
         KeyBinding::new("ctrl-shift-0", crate::bookmarks::ToggleMnemonic0, ws),
         KeyBinding::new("ctrl-0", crate::bookmarks::GotoMnemonic0, ws),
         KeyBinding::new("ctrl-shift-1", crate::bookmarks::ToggleMnemonic1, ws),
@@ -332,6 +438,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-f8", ViewBreakpoints, ws),
         KeyBinding::new("alt-f10", ShowExecutionPoint, ws),
         KeyBinding::new("alt-f8", EvaluateDialog, ws),
+        KeyBinding::new("f3", crate::debug::MarkObject, Some("DebugPanel && !Input")),
+        KeyBinding::new("alt-shift-up", MoveWatchUp, Some("DebugPanel && !Input")),
+        KeyBinding::new("alt-shift-down", MoveWatchDown, Some("DebugPanel && !Input")),
         KeyBinding::new("alt-shift-f5", AttachToProcess, ws),
         // vcs.update, vcs.push, vcs.commit
         KeyBinding::new("cmd-t", GitPull, ws),
@@ -342,6 +451,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-up", crate::difftab::PreviousChange, Some("DiffTab")),
         KeyBinding::new("ctrl-alt-m", crate::git::ToggleAmend, Some("CommitPanel")),
         KeyBinding::new("ctrl-m", crate::git::ShowHistory, Some("CommitPanel")),
+        KeyBinding::new("cmd-alt-l", crate::git::ReformatMessage, Some("CommitPanel")),
+        KeyBinding::new("ctrl-space", crate::git::CompleteMessage, Some("CommitMessage")),
         // project view: project.rename, project.open, project.delete
         KeyBinding::new("enter", tree::Open, Some("Tree")),
         KeyBinding::new("f4", tree::Open, Some("Tree")),
@@ -391,6 +502,10 @@ pub fn bind(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", crate::logcat::CopyLines, Some("Logcat")),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", crate::git::CopyFiles, Some("GitLogFiles")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-c", crate::git::CopyFiles, Some("GitLogFiles")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-a", crate::logcat::SelectAllLines, Some("Logcat")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-a", crate::logcat::SelectAllLines, Some("Logcat")),
@@ -403,10 +518,15 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("left", QuickLeft, Some("QuickOpen > Input")),
         KeyBinding::new("right", QuickRight, Some("QuickOpen > Input")),
         KeyBinding::new("escape", QuickClose, Some("QuickOpen > Input")),
+        KeyBinding::new("tab", crate::quick::TickRow, Some("TickList > Input")),
         KeyBinding::new("up", ResultUp, Some("SearchResults")),
         KeyBinding::new("down", ResultDown, Some("SearchResults")),
         KeyBinding::new("enter", ResultOpen, Some("SearchResults")),
+        KeyBinding::new("f4", ResultOpen, Some("SearchResults")),
     ];
+    // First, so that menus show them and every other binding of the same key wins.
+    #[cfg(not(target_os = "macos"))]
+    let defaults: Vec<_> = ctrl_shortcuts().into_iter().chain(defaults).collect();
     crate::settings::keymap::set_defaults(&defaults, cx);
     cx.bind_keys(defaults);
     // the shell and its programs own these
@@ -417,6 +537,38 @@ pub fn bind(cx: &mut App) {
         "ctrl-w",
         #[cfg(not(target_os = "macos"))]
         "ctrl-e",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-n",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-b",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-u",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-k",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-\\",
+        #[cfg(not(target_os = "macos"))]
+        "f11",
+        #[cfg(not(target_os = "macos"))]
+        "alt-0",
+        #[cfg(not(target_os = "macos"))]
+        "alt-1",
+        #[cfg(not(target_os = "macos"))]
+        "alt-2",
+        #[cfg(not(target_os = "macos"))]
+        "alt-3",
+        #[cfg(not(target_os = "macos"))]
+        "alt-4",
+        #[cfg(not(target_os = "macos"))]
+        "alt-5",
+        #[cfg(not(target_os = "macos"))]
+        "alt-6",
+        #[cfg(not(target_os = "macos"))]
+        "alt-7",
+        #[cfg(not(target_os = "macos"))]
+        "alt-8",
+        #[cfg(not(target_os = "macos"))]
+        "alt-9",
         "ctrl-h",
         "ctrl-alt-h",
         "ctrl-left",
@@ -470,6 +622,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::settings::OpenSettings>("File", "file.settings", "Settings\u{2026}"),
         a::<SaveAll>("File", "file.save", "Save All"),
         a::<ImportJetBrainsSettings>("File", "file.importJetBrainsSettings", "Import JetBrains Settings…"),
+        a::<RenameProject>("File", "file.renameProject", "Rename Project\u{2026}"),
         a::<SaveContext>("File", "context.save", "Save Context…"),
         a::<RestoreContext>("File", "context.restore", "Restore Context…"),
         a::<DeleteContext>("File", "context.delete", "Delete Context…"),
@@ -497,6 +650,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<PrevProblem>("Navigate", "navigate.prevError", "Previous Highlighted Error"),
         a::<crate::hierarchy::TypeHierarchy>("Navigate", "navigate.typeHierarchy", "Type Hierarchy"),
         a::<crate::hierarchy::CallHierarchy>("Navigate", "navigate.callHierarchy", "Call Hierarchy"),
+        a::<crate::hierarchy::MethodHierarchy>("Navigate", "navigate.methodHierarchy", "Method Hierarchy"),
         a::<bm::ToggleBookmark>("Navigate", "navigate.toggleBookmark", "Toggle Bookmark"),
         a::<bm::ToggleBookmarkWithMnemonic>(
             "Navigate",
@@ -504,8 +658,19 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "Toggle Bookmark with Mnemonic",
         ),
         a::<bm::ShowBookmarks>("Navigate", "navigate.showBookmarks", "Show Bookmarks"),
+        a::<bm::BookmarkOpenTabs>("Navigate", "bookmarks.bookmarkOpenTabs", "Bookmark Open Tabs\u{2026}"),
         a::<NextTab>("Window", "editor.nextTab", "Select Next Tab"),
         a::<PrevTab>("Window", "editor.prevTab", "Select Previous Tab"),
+        a::<crate::workspace::GoToTab1>("Window", "editor.goToTab1", "Select Tab 1"),
+        a::<crate::workspace::GoToTab2>("Window", "editor.goToTab2", "Select Tab 2"),
+        a::<crate::workspace::GoToTab3>("Window", "editor.goToTab3", "Select Tab 3"),
+        a::<crate::workspace::GoToTab4>("Window", "editor.goToTab4", "Select Tab 4"),
+        a::<crate::workspace::GoToTab5>("Window", "editor.goToTab5", "Select Tab 5"),
+        a::<crate::workspace::GoToTab6>("Window", "editor.goToTab6", "Select Tab 6"),
+        a::<crate::workspace::GoToTab7>("Window", "editor.goToTab7", "Select Tab 7"),
+        a::<crate::workspace::GoToTab8>("Window", "editor.goToTab8", "Select Tab 8"),
+        a::<crate::workspace::GoToTab9>("Window", "editor.goToTab9", "Select Tab 9"),
+        a::<crate::workspace::GoToLastTab>("Window", "editor.goToLastTab", "Select Last Tab"),
         a::<SplitRight>("Window", "editor.splitRight", "Split Right"),
         a::<NextSplitter>("Window", "editor.nextSplitter", "Next Splitter"),
         a::<PrevSplitter>("Window", "editor.prevSplitter", "Previous Splitter"),
@@ -565,7 +730,17 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<CompareWithClipboard>("Edit", "compare.withClipboard", "Compare with Clipboard"),
         a::<ReformatWithPrettier>("Code", "code.reformatWithPrettier", "Reformat with Prettier"),
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
+        a::<crate::inspect::ConfigureCurrentFile>(
+            "Code",
+            "editor.highlightingLevel",
+            "Configure Current File Analysis\u{2026}",
+        ),
         a::<RearrangeCode>("Code", "code.rearrange", "Rearrange Code"),
+        a::<crate::notebook::RunCellAndSelectBelow>(
+            "Code",
+            "notebook.runCellAndSelectBelow",
+            "Run Cell and Select Below",
+        ),
         a::<GenerateCode>("Code", "code.generate", "Generate\u{2026}"),
         a::<crate::kmpactuals::GenerateMissingActuals>(
             "Code",
@@ -600,6 +775,18 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<MoveStatementDown>("Code", "code.moveStatementDown", "Move Statement Down"),
         a::<JoinLines>("Code", "code.joinLines", "Join Lines"),
         a::<ToggleCase>("Code", "code.toggleCase", "Toggle Case"),
+        a::<EscapeEntities>("Edit", "code.escapeEntities", "Encode XML/HTML Special Characters"),
+        a::<TextStart>("Edit", "editor.textStart", "Move Caret to Text Start"),
+        a::<TextEnd>("Edit", "editor.textEnd", "Move Caret to Text End"),
+        a::<TextStartWithSelection>("Edit", "editor.textStartWithSelection", "Move Caret to Text Start with Selection"),
+        a::<TextEndWithSelection>("Edit", "editor.textEndWithSelection", "Move Caret to Text End with Selection"),
+        a::<CopyPathWithLineNumber>("Edit", "editor.copyPathWithLineNumber", "Copy Path with Line Number"),
+        a::<CopyAbsolutePathWithLineNumber>(
+            "Edit",
+            "editor.copyAbsolutePathWithLineNumber",
+            "Copy Absolute Path with Line Number",
+        ),
+        a::<crate::viewopts::ToggleInlayHints>("View", "editor.toggleInlayHints", "Toggle Inlay Hints Globally"),
         a::<StartNewLine>("Code", "code.startNewLine", "Start New Line"),
         a::<PasteFromHistory>("Code", "code.pasteFromHistory", "Paste from History\u{2026}"),
         a::<crate::jsonstructs::PasteJsonAsStructs>("Code", "rust.pasteJsonAsStructs", "Paste JSON as Structs"),
@@ -631,14 +818,38 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<tree::ConvertToModule>("Refactor", "project.convertToPythonModule", "Convert to Python Module"),
         a::<crate::viewopts::IncreaseFontSize>("View", "editor.increaseFontSize", "Increase Font Size"),
         a::<crate::viewopts::DecreaseFontSize>("View", "editor.decreaseFontSize", "Decrease Font Size"),
+        a::<crate::filetypes::OverrideFileType>("File", "file.overrideFileType", "Override File Type\u{2026}"),
+        a::<crate::viewopts::ResetFontSize>("View", "editor.resetFontSize", "Reset Font Size"),
         a::<crate::viewopts::ZoomIdeIn>("View", "view.zoomIn", "Zoom IDE In"),
         a::<crate::viewopts::ZoomIdeOut>("View", "view.zoomOut", "Zoom IDE Out"),
         a::<crate::viewopts::ZoomIdeReset>("View", "view.resetZoom", "Reset IDE Zoom"),
+        a::<crate::wintabs::NextProjectWindow>("Window", "window.next", "Next Project Window"),
+        a::<crate::wintabs::PreviousProjectWindow>("Window", "window.previous", "Previous Project Window"),
+        a::<crate::wintabs::HideAllToolWindows>("Window", "toolwindow.hideAll", "Hide All Tool Windows"),
+        a::<crate::wintabs::ToggleLeftToolWindows>("Window", "toolwindow.toggleLeft", "Toggle Left Tool Windows"),
+        a::<crate::wintabs::ToggleRightToolWindows>("Window", "toolwindow.toggleRight", "Toggle Right Tool Windows"),
+        a::<crate::wintabs::ToggleBottomToolWindows>("Window", "toolwindow.toggleBottom", "Toggle Bottom Tool Windows"),
+        a::<crate::wintabs::MaximizeToolWindow>("Window", "toolwindow.maximize", "Maximize Tool Window"),
+        a::<crate::wintabs::MaximizeActiveView>("Window", "window.maximizeActiveView", "Maximize Active View"),
         a::<RunSelected>("Run", "run.run", "Run"),
         a::<crate::cargo::ShowPublishOrder>("Run", "cargo.showPublishOrder", "Show Publish Order"),
         a::<InstallCMake>("Run", "run.cmakeInstall", "CMake Install…"),
         a::<ImportIdeaRuns>("Run", "run.importJetBrains", "Import JetBrains Run Configurations…"),
+        a::<crate::testtree::ToggleNavigateWithSingleClick>(
+            "Run",
+            "run.toggleNavigateWithSingleClick",
+            "Navigate with Single Click",
+        ),
         a::<AutoRerunTests>("Run", "run.autoRerunTests", "Rerun Automatically…"),
+        a::<crate::run::ClearConsole>("Run", "console.clearAll", "Clear All in Console"),
+        a::<crate::python::ConfigurePythonInterpreter>(
+            "Tools",
+            "python.interpreterPopup",
+            "Configure Python Interpreter",
+        ),
+        a::<crate::python::PythonInterpreterSettings>("Tools", "python.interpreterSettings", "Interpreter Settings"),
+        a::<crate::pyconsole::ClearPythonConsole>("Tools", "python.console.clear", "Clear Console"),
+        a::<crate::pyconsole::ShowVariables>("Tools", "python.console.showVariables", "Show Variables"),
         a::<FlutterChooseDevice>("Flutter", "run.flutterChooseDevice", "Choose Flutter Device"),
         a::<FlutterRestartDaemon>("Flutter", "run.flutterRestartDaemon", "Restart Flutter Daemon"),
         a::<AndroidAttach>("Run", "debug.androidAttach", "Attach Debugger to Android Process"),
@@ -695,6 +906,9 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<ViewBreakpoints>("Debugger", "debug.viewBreakpoints", "View Breakpoints\u{2026}"),
         a::<ShowExecutionPoint>("Debugger", "debug.showExecutionPoint", "Show Execution Point"),
         a::<EvaluateDialog>("Debugger", "debug.evaluate", "Evaluate Expression\u{2026}"),
+        a::<crate::debug::MarkObject>("Debugger", "debug.markObject", "Mark Object"),
+        a::<MoveWatchUp>("Debugger", "debug.moveWatchUp", "Move Watch Up"),
+        a::<MoveWatchDown>("Debugger", "debug.moveWatchDown", "Move Watch Down"),
         a::<GitCommit>("Version Control", "vcs.commit", "Commit\u{2026}"),
         a::<GitCommitAndPush>("Version Control", "vcs.commitAndPush", "Commit and Push\u{2026}"),
         a::<GitGenerateCommitMessage>(
@@ -702,8 +916,18 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "agents.generateCommitMessage",
             "Generate Commit Message with Agent",
         ),
+        a::<crate::git::ReformatMessage>("Version Control", "vcs.reformatCommitMessage", "Reformat Commit Message"),
         a::<GitPull>("Version Control", "vcs.update", "Update Project\u{2026}"),
         a::<GitPush>("Version Control", "vcs.push", "Push\u{2026}"),
         a::<RecentChanges>("Version Control", "localHistory.recentChanges", "Recent Changes"),
+        a::<crate::db::ExecuteQuery>("Tools", "db.executeQuery", "Execute"),
+        a::<crate::db::ExpandColumnList>("Tools", "db.expandColumnList", "Expand Column List"),
+        a::<crate::db::DeleteRows>("Tools", "db.deleteRows", "Delete Rows"),
+        a::<crate::db::GoToRelatedRows>("Tools", "db.goToRelatedRows", "Go to Related Rows"),
+        a::<crate::db::EditFilterCriteria>("Tools", "db.editFilterCriteria", "Edit Filter Criteria"),
+        a::<crate::db::EditOrdering>("Tools", "db.editOrdering", "Edit Ordering"),
+        a::<crate::db::RunSqlScript>("Tools", "db.runSqlScript", "Run SQL Script\u{2026}"),
+        a::<crate::db::ShowTableSizes>("Tools", "db.showTableSizes", "Show Table Sizes"),
+        a::<crate::db::DropObjects>("Tools", "db.drop", "Drop Tables and Views\u{2026}"),
     ]
 }

@@ -6,7 +6,7 @@ use super::composer::{self, token_at};
 use super::{AgentPanel, Picker};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::{
@@ -217,23 +217,35 @@ impl AgentPanel {
     /// The settings the next message goes with: the shown task's, or for a new task the agent's catalog with the
     /// choices made so far.
     pub fn config_options(&self) -> Vec<AgentConfigOption> {
-        let options = match self.selected_task() {
-            Some(task) => task.config.clone(),
-            None => match &self.catalog {
-                Some(c) if Some(&c.provider) == self.provider.as_ref() => {
-                    let mut config = c.config.clone();
-                    for o in &mut config {
-                        if let Some(v) = self.new_config.get(&o.id) {
-                            o.current = Some(v.clone());
-                        }
-                    }
-                    config
-                }
-                _ => Vec::new(),
-            },
+        let shown = match self.selected_task() {
+            Some(task) => Some(task.config.clone()),
+            None => {
+                self.catalog.as_ref().filter(|c| Some(&c.provider) == self.provider.as_ref()).map(|c| c.config.clone())
+            }
         };
-        let rank = |o: &AgentConfigOption| SETTINGS.iter().position(|c| o.category.as_deref() == Some(c));
-        let mut shown: Vec<_> = options.into_iter().filter(|o| rank(o).is_some() && !o.values.is_empty()).collect();
+        let mut options = shown.unwrap_or_default();
+        if let Some(typed) = self.typed_models().filter(|_| self.selected.is_some() || self.catalog.is_some()) {
+            super::typed::with_typed(&mut options, typed);
+        }
+        if self.selected.is_none() {
+            for o in &mut options {
+                if let Some(v) = self.new_config.get(&o.id) {
+                    o.current = Some(v.clone());
+                }
+            }
+        }
+        let takes_id = self.typed_models().is_some();
+        let rank = |o: &AgentConfigOption| {
+            // Switches follow the lists.
+            let switch = (o.boolean == Some(true)).then_some(SETTINGS.len());
+            SETTINGS.iter().position(|c| o.category.as_deref() == Some(c)).or(switch)
+        };
+        let mut shown: Vec<_> = options
+            .into_iter()
+            .filter(|o| {
+                rank(o).is_some() && (!o.values.is_empty() || takes_id && o.category.as_deref() == Some("model"))
+            })
+            .collect();
         shown.sort_by_key(|o| rank(o));
         shown
     }
@@ -251,6 +263,7 @@ impl AgentPanel {
             }
             None => {
                 self.new_config.insert(option.to_owned(), value);
+                self.remember_new_task(cx);
             }
         }
         cx.notify();
@@ -277,16 +290,22 @@ impl AgentPanel {
         }
         self.catalog_for = Some(provider.clone());
         let call = self.backend.call_trusted(cx, move |host, w| async move {
-            ops::agent::agent_refresh_models(&host, &w, provider, false, None)
+            ops::agent::agent_refresh_models(&host, &w, provider, false, None).await
         });
         self.after(call, |this, catalog: AgentModelCatalog, cx| this.set_catalog(catalog, cx), cx);
     }
 
     pub(super) fn set_catalog(&mut self, catalog: AgentModelCatalog, cx: &mut Context<Self>) {
+        self.automation_catalog(&catalog, cx);
         if self.provider.as_ref() == Some(&catalog.provider) {
-            if self.catalog.as_ref().is_none_or(|c| c.provider != catalog.provider) {
-                self.new_config.clear();
-            }
+            // A remembered choice the agent no longer offers is dropped.
+            let typed = self.typed_models().map(<[String]>::to_vec).unwrap_or_default();
+            self.new_config.retain(|id, value| {
+                if id == "model" && typed.contains(value) {
+                    return true;
+                }
+                catalog.config.iter().any(|o| o.id == *id && o.values.iter().any(|v| v.value == *value))
+            });
             self.catalog = Some(catalog);
             cx.notify();
         }
@@ -332,9 +351,8 @@ impl AgentPanel {
         }
     }
 
-    /// The next new task starts from the defaults again: the settings were the created task's.
+    /// The next new task starts without the created task's overrides; the agent's settings stay as they were chosen.
     pub(super) fn new_task_created(&mut self) {
-        self.new_config.clear();
         self.new_skills.clear();
         self.new_memory = Default::default();
         self.new_mcp.clear();
@@ -346,7 +364,7 @@ impl AgentPanel {
             Some(task) => self.shell_in(task, command, cx),
             None => {
                 let Some(provider) = self.provider.clone() else { return };
-                let prompt = AgentPrompt { text: format!("!{command}"), files: Vec::new(), images: Vec::new() };
+                let prompt = AgentPrompt { text: format!("!{command}"), ..Default::default() };
                 let request = self.new_task_request(prompt, provider, true);
                 let create = self
                     .backend
@@ -467,14 +485,15 @@ impl AgentPanel {
         )
     }
 
-    /// Messages sent during the turn, waiting for it to end.
+    /// Messages sent during the turn: those the agent has yet to take into it, then those waiting for it to end.
     pub(super) fn queue_rows(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let task = self.selected_task()?;
-        if task.queue.is_empty() {
+        if task.queue.is_empty() && task.steering.is_empty() {
             return None;
         }
         let p = *theme::palette(cx);
-        let rows = task.queue.iter().enumerate().map(|(i, q)| {
+        let rows = task.steering.iter().chain(&task.queue).enumerate().map(|(i, q)| {
+            let waiting = i < task.steering.len();
             let (now, remove) = (q.id.clone(), q.id.clone());
             div()
                 .debug_selector(move || format!("agent-queued-{i}"))
@@ -482,6 +501,16 @@ impl AgentPanel {
                 .flex_row()
                 .items_center()
                 .gap_1()
+                .when(waiting, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("agent-queued-waiting-{i}")))
+                            .debug_selector(move || format!("agent-queued-waiting-{i}"))
+                            .flex_none()
+                            .child(crate::icons::icon("clock", metrics::fs_small(), cx))
+                            .tooltip(theme::tooltip(crate::locale::text("Waiting for the agent to pick it up"))),
+                    )
+                })
                 .child(div().flex_1().min_w_0().truncate().text_color(p.fg).child(q.prompt.text.clone()))
                 .child(
                     Button::new(SharedString::from(format!("agent-queued-now-{i}")))
@@ -491,14 +520,16 @@ impl AgentPanel {
                         .label("Send Now")
                         .on_click(cx.listener(move |this, _, _, cx| this.send_queued_now(now.clone(), cx))),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("agent-queued-remove-{i}")))
-                        .debug_selector(move || format!("agent-queued-remove-{i}"))
-                        .xsmall()
-                        .ghost()
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| this.unqueue(remove.clone(), cx))),
-                )
+                .when(!waiting, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!("agent-queued-remove-{i}")))
+                            .debug_selector(move || format!("agent-queued-remove-{i}"))
+                            .xsmall()
+                            .ghost()
+                            .label("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| this.unqueue(remove.clone(), cx))),
+                    )
+                })
         });
         Some(
             div()
@@ -524,6 +555,21 @@ impl AgentPanel {
                     .iter()
                     .find(|v| Some(v.value.as_str()) == current)
                     .map_or_else(|| current.unwrap_or(&o.name).to_owned(), |v| v.name.clone());
+                if o.boolean == Some(true) {
+                    let on = current == Some("true");
+                    let selector = format!("agent-config-{}", o.id);
+                    let state = crate::locale::text(if on { "On" } else { "Off" });
+                    let id = o.id.clone();
+                    return Button::new(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .small()
+                        .ghost()
+                        .selected(on)
+                        .label(format!("{}: {state}", crate::locale::text(&o.name)))
+                        .tooltip(crate::locale::text(o.description.as_deref().unwrap_or(&o.name)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_config(&id, (!on).to_string(), cx)))
+                        .into_any_element();
+                }
                 let category = o.category.clone().unwrap_or_default();
                 Button::new(SharedString::from(format!("agent-config-{category}")))
                     .debug_selector(move || format!("agent-config-{category}"))
@@ -531,7 +577,7 @@ impl AgentPanel {
                     .ghost()
                     .label(format!("{name} \u{25be}"))
                     .tooltip(o.name.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_picker(Picker::Config(i), cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_config_picker(i, window, cx)))
                     .into_any_element()
             })
             .collect();
@@ -550,7 +596,8 @@ impl AgentPanel {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let next = if worktree { Isolation::Local } else { Isolation::Worktree };
-                        this.set_isolation(next, cx)
+                        this.set_isolation(next, cx);
+                        this.remember_new_task(cx);
                     }))
                     .into_any_element(),
             );

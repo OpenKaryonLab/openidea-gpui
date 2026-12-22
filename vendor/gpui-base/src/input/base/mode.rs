@@ -7,8 +7,8 @@ use ropey::Rope;
 
 use super::DisplayMap;
 use crate::input::{
-    DiagnosticSet, EditorLanguage, InputEdit, InputHighlighter, InputHighlighterFactory,
-    LanguageConfig, RopeExt as _, TabSize,
+    DiagnosticSet, EditorLanguage, InputEdit, InputHighlighter, InputHighlighterFactory, LanguageConfig, RopeExt as _,
+    TabSize,
 };
 
 /// What changed, handed to the syntax highlighter.
@@ -33,11 +33,7 @@ pub(crate) enum LayoutMode {
     /// A plain text input mode.
     PlainText { tab: TabSize, rows: usize },
     /// An auto grow input mode.
-    AutoGrow {
-        rows: usize,
-        min_rows: usize,
-        max_rows: usize,
-    },
+    AutoGrow { rows: usize, min_rows: usize, max_rows: usize },
     /// A code editor input mode.
     CodeEditor {
         tab: TabSize,
@@ -68,10 +64,7 @@ impl Default for LayoutMode {
 impl LayoutMode {
     /// Create a plain input mode with default settings.
     pub(super) fn plain_text() -> Self {
-        LayoutMode::PlainText {
-            tab: TabSize::default(),
-            rows: 1,
-        }
+        LayoutMode::PlainText { tab: TabSize::default(), rows: 1 }
     }
 
     /// Create a code editor input mode with default settings.
@@ -97,11 +90,7 @@ impl LayoutMode {
 
     /// Create an auto grow input mode with given min and max rows.
     pub(super) fn auto_grow(min_rows: usize, max_rows: usize) -> Self {
-        LayoutMode::AutoGrow {
-            rows: min_rows,
-            min_rows,
-            max_rows,
-        }
+        LayoutMode::AutoGrow { rows: min_rows, min_rows, max_rows }
     }
 
     /// Return true if this layout is a code editor with folding enabled.
@@ -121,11 +110,7 @@ impl LayoutMode {
         }
     }
 
-    pub(super) fn syntax_context_at(
-        &self,
-        text: &Rope,
-        offset: usize,
-    ) -> crate::input::SyntaxContext {
+    pub(super) fn syntax_context_at(&self, text: &Rope, offset: usize) -> crate::input::SyntaxContext {
         match self {
             Self::CodeEditor { language, .. } => language.context_at(text, offset),
             _ => crate::input::SyntaxContext::Code,
@@ -133,33 +118,15 @@ impl LayoutMode {
     }
 
     pub(super) fn is_auto_close(&self) -> bool {
-        matches!(
-            self,
-            Self::CodeEditor {
-                auto_close: true,
-                ..
-            }
-        )
+        matches!(self, Self::CodeEditor { auto_close: true, .. })
     }
 
     pub(super) fn is_smart_indent(&self) -> bool {
-        matches!(
-            self,
-            Self::CodeEditor {
-                smart_indent: true,
-                ..
-            }
-        )
+        matches!(self, Self::CodeEditor { smart_indent: true, .. })
     }
 
     pub(super) fn is_active_line_only_when_focused(&self) -> bool {
-        matches!(
-            self,
-            Self::CodeEditor {
-                active_line_only_when_focused: true,
-                ..
-            }
-        )
+        matches!(self, Self::CodeEditor { active_line_only_when_focused: true, .. })
     }
 
     pub(super) fn set_auto_close(&mut self, enabled: bool) {
@@ -176,36 +143,25 @@ impl LayoutMode {
 
     pub(super) fn auto_closed_pairs(&self) -> &super::auto_close::AutoClosedPairs {
         match self {
-            Self::CodeEditor {
-                auto_closed_pairs, ..
-            } => auto_closed_pairs,
+            Self::CodeEditor { auto_closed_pairs, .. } => auto_closed_pairs,
             _ => super::auto_close::AutoClosedPairs::empty(),
         }
     }
 
     pub(super) fn restore_auto_closed_pairs(&mut self, pairs: super::auto_close::AutoClosedPairs) {
-        if let Self::CodeEditor {
-            auto_closed_pairs, ..
-        } = self
-        {
+        if let Self::CodeEditor { auto_closed_pairs, .. } = self {
             *auto_closed_pairs = pairs;
         }
     }
 
     pub(super) fn track_auto_closed_pair(&mut self, open: Range<usize>, close: Range<usize>) {
-        if let Self::CodeEditor {
-            auto_closed_pairs, ..
-        } = self
-        {
+        if let Self::CodeEditor { auto_closed_pairs, .. } = self {
             auto_closed_pairs.record(open, close);
         }
     }
 
     pub(super) fn adjust_auto_closed_pair(&mut self, edit: &Range<usize>, new_len: usize) {
-        let Self::CodeEditor {
-            auto_closed_pairs, ..
-        } = self
-        else {
+        let Self::CodeEditor { auto_closed_pairs, .. } = self else {
             return;
         };
         auto_closed_pairs.adjust(edit, new_len);
@@ -224,11 +180,7 @@ impl LayoutMode {
             LayoutMode::CodeEditor { rows, .. } => {
                 *rows = new_rows;
             }
-            LayoutMode::AutoGrow {
-                rows,
-                min_rows,
-                max_rows,
-            } => {
+            LayoutMode::AutoGrow { rows, min_rows, max_rows } => {
                 *rows = new_rows.clamp(*min_rows, *max_rows);
             }
         }
@@ -293,13 +245,7 @@ impl LayoutMode {
         cx: &mut Context<crate::input::InputBaseState<M>>,
     ) {
         match &self {
-            LayoutMode::CodeEditor {
-                language,
-                highlighter,
-                highlighter_factory,
-                folding,
-                ..
-            } => {
+            LayoutMode::CodeEditor { language, highlighter, highlighter_factory, folding, .. } => {
                 if !update.force && highlighter.borrow().is_some() {
                     return;
                 }
@@ -308,12 +254,7 @@ impl LayoutMode {
                 }
 
                 let edit = update.input_edit.unwrap_or_else(|| {
-                    replacement_input_edit(
-                        update.old_text,
-                        update.new_text,
-                        update.selected_range,
-                        update.change_text,
-                    )
+                    replacement_input_edit(update.old_text, update.new_text, update.selected_range, update.change_text)
                 });
                 M::drive_highlighter(highlighter, edit, update.new_text, *folding, window, cx);
             }
@@ -329,14 +270,7 @@ impl LayoutMode {
         window: &mut Window,
         cx: &mut Context<crate::input::InputBaseState<M>>,
     ) {
-        let LayoutMode::CodeEditor {
-            language,
-            highlighter,
-            highlighter_factory,
-            folding,
-            ..
-        } = &self
-        else {
+        let LayoutMode::CodeEditor { language, highlighter, highlighter_factory, folding, .. } = &self else {
             return;
         };
         if !ensure_highlighter(highlighter, highlighter_factory.as_ref(), language) {
@@ -369,23 +303,14 @@ impl LayoutMode {
     }
 
     pub(super) fn set_highlighter_factory(&mut self, factory: InputHighlighterFactory) {
-        if let LayoutMode::CodeEditor {
-            highlighter_factory,
-            highlighter,
-            ..
-        } = self
-        {
+        if let LayoutMode::CodeEditor { highlighter_factory, highlighter, .. } = self {
             *highlighter_factory = Some(factory);
             *highlighter.borrow_mut() = None;
         }
     }
 
     pub(super) fn ensure_highlighter_factory(&mut self, factory: InputHighlighterFactory) {
-        if let LayoutMode::CodeEditor {
-            highlighter_factory,
-            ..
-        } = self
-        {
+        if let LayoutMode::CodeEditor { highlighter_factory, .. } = self {
             if highlighter_factory.is_none() {
                 *highlighter_factory = Some(factory);
             }
@@ -490,10 +415,7 @@ mod tests {
 
     #[test]
     fn test_plain() {
-        let mode = LayoutMode::PlainText {
-            tab: TabSize::default(),
-            rows: 5,
-        };
+        let mode = LayoutMode::PlainText { tab: TabSize::default(), rows: 5 };
         assert_eq!(mode.line_number(), false);
         assert_eq!(mode.rows(), 5);
         assert_eq!(mode.max_rows(), usize::MAX);

@@ -34,6 +34,10 @@ pub struct FileStatus {
     /// Unstaged (working tree) change, if any.
     pub unstaged: Option<ChangeKind>,
     pub renamed_from: Option<String>,
+    /// True when the entry itself is a directory (e.g. a Subversion folder with property changes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[specta(optional)]
+    pub dir: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -263,6 +267,11 @@ pub struct Commit {
     /// Reachability from HEAD, computed independently of the visible filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_current_branch: Option<bool>,
+    /// Local and remote branches whose tip reaches this commit, computed without the visible
+    /// filters. The graph colours a commit by the highest-priority branch here, so a stretch two
+    /// branches share takes the colour of the branch that outranks the other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containing_branches: Vec<String>,
     pub author: String,
     pub email: String,
     #[serde(default)]
@@ -1034,6 +1043,7 @@ mod backend;
 mod bek;
 mod blame;
 mod block_history;
+mod case_rename;
 pub mod changelists;
 mod cherry_pick_plan;
 mod cli;
@@ -1084,7 +1094,7 @@ pub use submodules::SubmoduleRollbackSource;
 mod text_encoding;
 mod write;
 
-pub use backend::{Backend, BackendProvider};
+pub use backend::{Backend, BackendProvider, ExternalUpdate, UpdateSummary, UpdatedItem};
 pub use cherry_pick_plan::CherryPickOptions;
 pub use cli::{
     GitCommandObserver, askpass_env, detected_git_executable, filter_overrides_from, git_version, restrict,
@@ -1190,26 +1200,89 @@ pub fn clone_with_env(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e.into()),
     };
-    let args = clone_args(url, &dest.to_string_lossy(), options)?;
-    // Cloning must not inherit an enclosing project's executable Git settings.
-    let cwd = tempfile::tempdir()?;
-    // No repository's config applies in that empty folder, so the user's git runs as it is.
-    let _scope = ExecutionScope::enter(true);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (k.as_str(), std::ffi::OsStr::new(v))).collect();
-    let result = cli::run_streaming_env(cwd.path(), &args, &env, cancel, on_output);
+    let result = run_clone(url, &dest, options, &env, cancel, on_output);
     if result.is_err() && created && dest.exists() {
         let _ = std::fs::remove_dir_all(&dest);
     }
     result
 }
 
+fn run_clone(
+    url: &str,
+    dest: &Path,
+    options: &CloneOptions,
+    env: &[(&str, &std::ffi::OsStr)],
+    cancel: &CancellationToken,
+    on_output: &dyn Fn(String),
+) -> IdeResult<()> {
+    #[cfg(windows)]
+    if let Some(target) = wsl_clone_target(dest) {
+        let args = clone_args(url, &target.dest, options)?;
+        let mut cmd = cli::wsl_git_command(&target.distro, &target.cwd, env);
+        cmd.args(&args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        return cli::run_streaming_prepared(cmd, &args, cancel, on_output);
+    }
+    let args = clone_args(url, &dest.to_string_lossy(), options)?;
+    // Cloning must not inherit an enclosing project's executable Git settings.
+    let cwd = tempfile::tempdir()?;
+    // No repository's config applies in that empty folder, so the user's git runs as it is.
+    let _scope = ExecutionScope::enter(true);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    cli::run_streaming_env(cwd.path(), &args, env, cancel, on_output)
+}
+
+/// Where a clone into a WSL distro's share (`\\wsl.localhost\<distro>\…`) runs: that distro's
+/// git, in the Linux parent of the destination.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WslCloneTarget {
+    distro: String,
+    cwd: String,
+    dest: String,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wsl_clone_target(dest: &Path) -> Option<WslCloneTarget> {
+    let wsl = ide_core::wsl::parse(dest)?;
+    if !ide_core::wsl::is_valid_distro(&wsl.distro) || wsl.path == "/" {
+        return None;
+    }
+    let cwd = match wsl.path.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_owned(),
+        Some((parent, _)) => parent.to_owned(),
+    };
+    Some(WslCloneTarget { distro: wsl.distro, cwd, dest: wsl.path })
+}
+
 #[cfg(test)]
 mod clone_tests {
-    use super::{CloneOptions, clone_args};
+    use super::{CloneOptions, WslCloneTarget, clone_args, wsl_clone_target};
+    use std::path::Path;
 
     fn options(depth: Option<u32>, branch: Option<&str>, recurse_submodules: bool) -> CloneOptions {
         CloneOptions { depth, branch: branch.map(str::to_owned), recurse_submodules }
+    }
+
+    #[test]
+    fn a_clone_into_a_wsl_share_runs_in_that_distro() {
+        assert_eq!(
+            wsl_clone_target(Path::new(r"\\wsl.localhost\Ubuntu-24.04\home\me\code\app")),
+            Some(WslCloneTarget {
+                distro: "Ubuntu-24.04".into(),
+                cwd: "/home/me/code".into(),
+                dest: "/home/me/code/app".into(),
+            })
+        );
+        assert_eq!(
+            wsl_clone_target(Path::new("//wsl$/Debian/app")),
+            Some(WslCloneTarget { distro: "Debian".into(), cwd: "/".into(), dest: "/app".into() })
+        );
+        assert_eq!(wsl_clone_target(Path::new(r"C:\code\app")), None);
+        assert_eq!(wsl_clone_target(Path::new(r"\\server\share\app")), None);
+        assert_eq!(wsl_clone_target(Path::new(r"\\wsl.localhost\Ubuntu")), None);
+        assert_eq!(wsl_clone_target(Path::new(r"\\wsl.localhost\-x\app")), None);
     }
 
     #[test]
@@ -1254,6 +1327,16 @@ pub fn committer_identity_known(dir: &Path) -> bool {
     cli::run_raw(dir, &["var", "GIT_COMMITTER_IDENT"], None).is_ok_and(|o| o.code == Some(0))
 }
 
+/// Checks a complete reference name using Git's reference naming rules.
+pub fn is_valid_reference_name(reference: &str) -> bool {
+    gix::validate::reference::name(reference.into()).is_ok()
+}
+
+/// Whether `id` is a complete hexadecimal Git object ID.
+pub fn is_full_commit_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Line hunks of `new_text` against `old_text` (CRLF-normalised, Histogram diff), in the
 /// order [`build_partial_patch`] indexes them.
 pub fn diff_hunks(old_text: &str, new_text: &str) -> Vec<LineHunk> {
@@ -1280,6 +1363,13 @@ pub struct Repo {
     conflict_mutation: std::sync::Mutex<()>,
     amend_recovery: std::sync::Mutex<Option<commit_rewrite::PendingAmend>>,
     incoming_observations: std::sync::Mutex<incoming::IncomingObservations>,
+    blames: blame::BlameCache,
+    /// [`Repo::mailmap_files`], until a config file changes.
+    mailmaps: std::sync::Mutex<Option<Vec<PathBuf>>>,
+    /// A watcher saw an edit, even if size and mtime are unchanged. Never block it on a Log walk.
+    mailmap_dirty: std::sync::atomic::AtomicBool,
+    /// CR flag and CRLF-normalized hash of worktree files already read for the status check.
+    line_endings: std::sync::Mutex<status::LineEndingCache>,
 }
 
 impl Repo {
@@ -1309,6 +1399,12 @@ impl Repo {
     pub fn is_stale(&self) -> bool {
         self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
+    /// Whether the full object ID identifies a commit in this repository.
+    pub fn contains_commit_id(&self, id: &str) -> IdeResult<bool> {
+        let _scope = self.execution_scope();
+        let id = gix::ObjectId::from_hex(id.as_bytes()).map_err(repo::gx)?;
+        Ok(self.gix()?.try_find_header(id).map_err(repo::gx)?.is_some_and(|h| h.kind() == gix::object::Kind::Commit))
+    }
     /// git's own folders for this worktree: its git dir and the common one (they differ for a
     /// linked worktree, whose `.git` file points into the main repository).
     pub fn metadata_dirs(&self) -> IdeResult<[PathBuf; 2]> {
@@ -1331,6 +1427,11 @@ impl Repo {
         let _scope = self.execution_scope();
         status::status(self)
     }
+    /// Like [`Self::status`], stopping promptly when `cancel` is cancelled.
+    pub fn status_cancellable(&self, cancel: &CancellationToken) -> IdeResult<Vec<FileStatus>> {
+        let _scope = self.execution_scope();
+        status::status_cancellable(self, Some(cancel))
+    }
     pub fn ignored_files(&self) -> IdeResult<Vec<FileStatus>> {
         let _scope = self.execution_scope();
         status::ignored_files(self)
@@ -1339,17 +1440,37 @@ impl Repo {
     /// dirty-scope refresh after a watcher batch. An empty list is the full status.
     pub fn status_paths(&self, paths: &[PathBuf]) -> IdeResult<Vec<FileStatus>> {
         let _scope = self.execution_scope();
-        // Restricted Mode reads this through git too: `cli::command` strips what the repository's
-        // config could run, and the status call empties its clean/process filters. The full
-        // gitoxide status it used to answer with walked the whole tree for one changed file.
+        // Answered in process, limited by the paths as a pathspec: a `git` process per batch
+        // costs more than the walk itself (see `status::status_paths`).
         if paths.is_empty() {
             return status::status_paths(self, &[]);
         }
-        let rel: Vec<String> = paths.iter().filter_map(|p| self.given_rel_path(p).ok()).collect();
+        let mut rel: Vec<String> = paths.iter().filter_map(|p| self.given_rel_path(p).ok()).collect();
         if rel.is_empty() {
             return Ok(Vec::new());
         }
+        self.include_index_spellings(&mut rel);
         status::status_paths(self, &rel)
+    }
+    /// Like [`Self::status_paths`], stopping promptly when `cancel` is cancelled.
+    pub fn status_paths_cancellable(
+        &self,
+        paths: &[PathBuf],
+        cancel: &CancellationToken,
+    ) -> IdeResult<Vec<FileStatus>> {
+        let _scope = self.execution_scope();
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        if paths.is_empty() {
+            return status::status_paths_cancellable(self, &[], Some(cancel));
+        }
+        let mut rel: Vec<String> = paths.iter().filter_map(|p| self.given_rel_path(p).ok()).collect();
+        if rel.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.include_index_spellings(&mut rel);
+        status::status_paths_cancellable(self, &rel, Some(cancel))
     }
     pub fn branch_info(&self) -> IdeResult<BranchInfo> {
         let _scope = self.execution_scope();
@@ -1415,7 +1536,8 @@ impl Repo {
     /// Deletions have `lines == 0` and `start` = the line of the current text that now
     /// follows the removed block (equal to the line count when removed at the end).
     /// Files absent from the base yield one `Added` hunk; ignored files, binary files and
-    /// paths outside the worktree yield no hunks.
+    /// paths outside the worktree yield no hunks. A staged rename is compared with HEAD's
+    /// copy under the name it was committed as.
     pub fn line_hunks(
         &self,
         path: &Path,
@@ -1430,7 +1552,14 @@ impl Repo {
             return Ok(Vec::new());
         }
         let repo = self.gix()?;
-        let base = repo::blob_at(&repo, &rel, if against_index { ":0" } else { "HEAD" })?;
+        let rev = if against_index { ":0" } else { "HEAD" };
+        let mut base = repo::blob_at(&repo, &rel, rev)?;
+        if base.is_none()
+            && !against_index
+            && let Some(committed) = self.committed_path(&rel)
+        {
+            base = repo::blob_at(&repo, &committed, rev)?;
+        }
         match base {
             Some(base) if text_encoding::is_binary(&base, encoding) => Ok(Vec::new()),
             Some(base) => Ok(diff::line_hunks(&text_encoding::decode(&base, encoding), current_text)),
@@ -1472,6 +1601,62 @@ impl Repo {
     ) -> IdeResult<Vec<BlameLine>> {
         let _scope = self.execution_scope();
         write::blame(self, path, current_text, revision, encoding, options)
+    }
+    /// Drops the revision blames kept for edited text when `changed` touches what they depend
+    /// on: this repository's Git metadata (HEAD, index, refs, config), a `.mailmap`, a
+    /// `.gitattributes` or the file `blame.ignoreRevsFile` names.
+    pub fn forget_blames_on_change(&self, changed: &[PathBuf]) {
+        let _scope = self.execution_scope();
+        if !self.blames.is_empty() && write::blame_inputs_changed(self, changed) {
+            self.blames.forget();
+        }
+    }
+    /// The mailmaps Git reads for this worktree (`.mailmap` at its root and, outside Restricted
+    /// Mode, the file `mailmap.file` names), with their folders resolved as watchers report paths.
+    /// Either may not exist.
+    pub fn mailmap_files(&self) -> Vec<PathBuf> {
+        let mut cached = self.mailmaps.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(files) = &*cached {
+            return files.clone();
+        }
+        let Ok(repo) = self.gix() else { return Vec::new() };
+        let canonical =
+            |file: PathBuf| match (file.parent().and_then(|dir| dunce::canonicalize(dir).ok()), file.file_name()) {
+                (Some(dir), Some(name)) => dir.join(name),
+                _ => file,
+            };
+        let mut files = write::mailmap_files(self, &repo);
+        if !self.execution_allowed.load(std::sync::atomic::Ordering::Acquire) {
+            files.truncate(1);
+        }
+        let mut files: Vec<_> = files.into_iter().map(canonical).collect();
+        // Git follows symlinks for mailmap.file only. Watch both a replaced link and its target.
+        if let Some(file) = files.get(1)
+            && let Ok(target) = dunce::canonicalize(file)
+            && target != *file
+        {
+            files.push(target);
+        }
+        *cached = Some(files.clone());
+        files
+    }
+    /// Whether `changed` touches a mailmap of [`Self::mailmap_files`]: commits already listed then
+    /// show other authors, and the User filter matches other commits. A changed config file
+    /// makes the next call read `mailmap.file` again.
+    pub fn mailmap_changed(&self, changed: &[PathBuf]) -> bool {
+        // A config that names another `mailmap.file` changes the authors as an edit would.
+        let config = changed.iter().any(|p| p.file_name().is_some_and(|n| n == "config" || n == "config.worktree"));
+        let before = if config { self.mailmaps.lock().unwrap_or_else(|p| p.into_inner()).take() } else { None };
+        let renamed = before.is_some_and(|before| before != self.mailmap_files());
+        let files = self.mailmap_files();
+        if !renamed && !files.iter().any(|file| changed.contains(file)) {
+            return false;
+        }
+        if files.get(1).is_some_and(|file| changed.contains(file)) {
+            *self.mailmaps.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+        self.mailmap_dirty.store(true, std::sync::atomic::Ordering::Release);
+        true
     }
     /// Adds `commit` to the list `blame.ignoreRevsFile` names, so annotate skips it; with none
     /// configured, to `.git-blame-ignore-revs` at the worktree root, which the local config then names.
@@ -1564,7 +1749,7 @@ impl Repo {
     /// Reference names and peeled commit ids, including tags and detached HEAD.
     pub fn log_refs(&self) -> IdeResult<std::collections::BTreeMap<String, String>> {
         let repo = self.gix()?;
-        let (decorations, _) = self.ref_decorations(&repo)?;
+        let (decorations, _, _) = self.ref_decorations(&repo)?;
         let mut refs = std::collections::BTreeMap::new();
         for (id, names) in decorations.iter() {
             let id = id.to_string();
@@ -1577,16 +1762,12 @@ impl Repo {
     pub fn log_users(&self) -> IdeResult<Vec<String>> {
         let _scope = self.execution_scope();
         // `%aN <%aE>`: the User filter lists mailmap-mapped identities, so one canonical entry
-        // covers all name variants of the same person.
-        let out = cli::run(self.root(), &["log", "--all", "--format=%aN <%aE>"], None)?;
-        Ok(out
-            .stdout_str()
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect())
+        // covers all name variants of the same person. Newest first: the filter names a person
+        // by the identity they last committed with.
+        let [c, utf8] = cli::UTF8_LOG_OUTPUT;
+        let out = cli::run(self.root(), &[c, utf8, "log", "--all", "--date-order", "--format=%aN <%aE>"], None)?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(out.stdout_str().lines().filter(|line| !line.is_empty() && seen.insert(*line)).map(str::to_string).collect())
     }
     pub fn log_details(&self, revision: &str) -> IdeResult<LogDetails> {
         self.log_details_cancellable(revision, &CancellationToken::new())
@@ -1761,7 +1942,8 @@ impl Repo {
         let rel = path.map(|p| self.rel_path(p)).transpose()?;
         let overrides = cli::filter_overrides(self.root(), cancel)?;
         let mut args: Vec<&str> = overrides.iter().map(String::as_str).collect();
-        args.extend(["--literal-pathspecs", "--no-pager", "diff", "--no-ext-diff", "--no-textconv"]);
+        args.extend(["--literal-pathspecs", "--no-pager", "diff"]);
+        args.extend(patch::DIFF_FORMAT);
         args.extend_from_slice(cli::submodule_guards());
         args.extend([rev, "--"]);
         if let Some(rel) = &rel {
@@ -1831,6 +2013,11 @@ impl Repo {
         let _scope = self.execution_scope();
         write::restore_unstaged(self, paths)
     }
+    /// Replaces the selected worktree files with their content in `source`.
+    pub fn restore_from(&self, source: &str, paths: &[PathBuf]) -> IdeResult<()> {
+        let _scope = self.execution_scope();
+        write::restore_from(self, source, paths)
+    }
     /// Applies a unified-diff patch to the index (partial staging of hunks/lines).
     /// Zero-context patches (see [`build_partial_patch`]) are accepted.
     pub fn stage_patch<E: Into<TextEncoding>>(
@@ -1877,7 +2064,7 @@ impl Repo {
     pub fn commit(&self, message: &str, amend: bool, sign_off: bool) -> IdeResult<String> {
         let _scope = self.execution_scope();
         let options = CommitOptions { amend, sign_off, author: None, run_hooks: true, ..Default::default() };
-        write::commit(self, message, &options, &|_| Ok(encoding_rs::UTF_8.into()))
+        write::commit(self, message, &options, &|_| Ok(encoding_rs::UTF_8.into()), &CancellationToken::new())
     }
     /// Commits with the Commit Options popup's choices.
     pub fn commit_with<E: Into<TextEncoding>>(
@@ -1886,8 +2073,18 @@ impl Repo {
         options: &CommitOptions,
         encoding: &dyn Fn(&Path) -> IdeResult<E>,
     ) -> IdeResult<String> {
+        self.commit_with_cancel(message, options, encoding, &CancellationToken::new())
+    }
+    /// [`commit_with`](Self::commit_with) that stops `git commit` and its hooks when `cancel` fires.
+    pub fn commit_with_cancel<E: Into<TextEncoding>>(
+        &self,
+        message: &str,
+        options: &CommitOptions,
+        encoding: &dyn Fn(&Path) -> IdeResult<E>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<String> {
         let _scope = self.execution_scope();
-        write::commit(self, message, options, &|path| encoding(path).map(Into::into))
+        write::commit(self, message, options, &|path| encoding(path).map(Into::into), cancel)
     }
     /// Appends the commit prepared during a failed earlier Amend.
     pub fn keep_amend_commit(&self, commit: &str) -> IdeResult<String> {
@@ -2627,7 +2824,8 @@ impl Repo {
     }
     pub fn tags(&self) -> IdeResult<Vec<String>> {
         let _scope = self.execution_scope();
-        ops::tags(self)
+        let repo = self.gix()?;
+        self.cached_tags(&repo)
     }
     /// Files that differ between revisions `from` and `to`.
     pub fn diff_revisions(&self, from: &str, to: &str) -> IdeResult<Vec<ChangedFile>> {
@@ -2677,6 +2875,15 @@ impl Repo {
     }
     /// A binary-safe patch of the selected files between two revisions.
     pub fn create_revisions_patch(&self, before: &str, after: &str, paths: &[PathBuf]) -> IdeResult<String> {
+        self.create_comparison_patch(Some(before), Some(after), paths)
+    }
+    /// A file comparison patch, optionally against the working tree on either side.
+    pub fn create_comparison_patch(
+        &self,
+        before: Option<&str>,
+        after: Option<&str>,
+        paths: &[PathBuf],
+    ) -> IdeResult<String> {
         let _scope = self.execution_scope();
         patch::revisions_patch(self, before, after, paths)
     }
@@ -2843,7 +3050,9 @@ impl Repo {
     /// starts without it: only a caller that knows the project is trusted grants it.
     pub fn set_execution_allowed(&self, allowed: bool) {
         let _scope = self.execution_scope();
-        self.execution_allowed.store(allowed, std::sync::atomic::Ordering::Release);
+        if self.execution_allowed.swap(allowed, std::sync::atomic::Ordering::AcqRel) != allowed {
+            *self.mailmaps.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
     }
     /// The git executable from this repository's project settings (`None` or empty: the default,
     /// see [`set_default_git_executable`]). A relative path resolves against the worktree root.

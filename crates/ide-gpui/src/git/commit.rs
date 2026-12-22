@@ -3,14 +3,14 @@
 //! index changes only from Stage and Unstage. With the staging area enabled, the two groups show
 //! the index and working tree separately and Commit takes the index as-is.
 
-use super::{CommitRequest, Git, GitEvent, RepoState, Staging, list_of};
+use super::{CommitRequest, Git, GitEvent, RepoState, Staging, list_of, message};
 use crate::ctxpop::{self, Row as MenuRow};
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -21,13 +21,63 @@ use std::path::{Path, PathBuf};
 
 const UNVERSIONED: &str = "unversioned";
 
-actions!(commit, [CommitAndPush, ToggleAmend, ShowHistory]);
+actions!(commit, [CommitAndPush, ToggleAmend, ShowHistory, ReformatMessage, CompleteMessage]);
+
+/// Completions of the commit message shown at once.
+const COMPLETIONS: usize = 8;
+
+/// The list open at the cursor of the commit message.
+struct Completion {
+    query: message::Query,
+    items: Vec<String>,
+    /// `None` leaves Enter to the text, as for names offered while typing.
+    active: Option<usize>,
+    /// Ctrl+Space asked for it.
+    asked: bool,
+}
+
+/// Files dragged from Staged or Unstaged to the other.
+#[derive(Clone)]
+struct StageDrag {
+    from: Staging,
+    files: Vec<PathBuf>,
+    label: String,
+}
+
+impl Render for StageDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::palette(cx);
+        div()
+            .px_2()
+            .py_1()
+            .rounded(metrics::TAB_RADIUS)
+            .bg(p.popup)
+            .border_1()
+            .border_color(p.border_popup)
+            .text_size(metrics::fs_small())
+            .text_color(p.fg)
+            .child(self.label.clone())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     List { id: String, name: String, active: bool },
     Dir { name: String },
     File { path: PathBuf, rel: String },
+}
+
+/// Changed files dragged out of the list, for an agent's composer.
+#[derive(Clone)]
+pub(crate) struct ChangesDrag {
+    pub paths: Vec<PathBuf>,
+    label: String,
+}
+
+impl Render for ChangesDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::tree::drag_label(&self.label, cx)
+    }
 }
 
 /// One visible row of the changes tree with every file below it.
@@ -161,6 +211,12 @@ fn tree_rows<'a>(
     rows
 }
 
+/// Whether a line of the body is over the limit, which Reformat Commit Message can fix.
+fn long_body(text: &str, c: &ide_core::workflow_settings::CommitSettings) -> bool {
+    let limit = c.body_limit as usize;
+    c.limit_body && limit > 0 && text.lines().skip(1).any(|l| l.encode_utf16().count() > limit)
+}
+
 /// The commit-message inspections of Settings › Version Control › Commit that `text` fails; they
 /// warn and do not block the commit.
 pub fn message_problems(text: &str, c: &ide_core::workflow_settings::CommitSettings) -> Vec<String> {
@@ -222,6 +278,7 @@ mod cmd {
     pub const DELETE_LIST: usize = 11;
     pub const DELETE: usize = 12;
     pub const CREATE_PATCH: usize = 13;
+    pub const ASSOCIATED_APP: usize = 14;
     pub const MOVE: usize = 100;
 }
 
@@ -247,6 +304,9 @@ pub struct CommitPanel {
     stash: Entity<super::StashPanel>,
     workspace: WeakEntity<Workspace>,
     message: Entity<TextareaState>,
+    completion: Option<Completion>,
+    /// Files committed while a diff tab showed their changes: it closes once they have none left.
+    committed_diffs: Vec<PathBuf>,
     amend: bool,
     /// The message Amend filled in and the text it replaced.
     amended: Option<(String, String)>,
@@ -306,7 +366,20 @@ impl CommitPanel {
         let sign_off = Self::sign_off_default(&backend);
         let agent_button = Self::agent_button_shown(&backend);
         let subscriptions = vec![
-            cx.observe(&git, |_, _, cx| cx.notify()),
+            cx.observe(&git, |this, _, cx| {
+                this.close_committed_diffs(cx);
+                cx.notify()
+            }),
+            cx.subscribe_in(&message, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Typed(_) => this.complete(false, cx),
+                InputEvent::Change if this.completion.is_some() => this.complete(false, cx),
+                InputEvent::Blur => {
+                    this.completion = None;
+                    cx.notify();
+                }
+                InputEvent::Focus => this.git.update(cx, |g, cx| g.want_users(cx)),
+                _ => {}
+            }),
             // Settings › Version Control › Git: the Sign-off default follows the setting.
             cx.subscribe(&backend.events, |this, _, event: &crate::backend::BackendEvent, cx| {
                 if let crate::backend::BackendEvent::Ide(ide_core::IdeEvent::SettingsChanged { .. }) = event {
@@ -329,6 +402,11 @@ impl CommitPanel {
             }),
             cx.subscribe_in(&git, window, |this, _, event: &GitEvent, window, cx| match event {
                 GitEvent::Committed => {
+                    let shown =
+                        this.workspace.read_with(cx, |w, cx| w.editors().read(cx).local_diffs(cx)).unwrap_or_default();
+                    let changes = &this.git.read(cx).changes;
+                    this.committed_diffs =
+                        shown.into_iter().filter(|p| changes.iter().any(|c| c.path.0 == *p)).collect();
                     this.amend = false;
                     this.amended = None;
                     // Off, the message just committed stays for the next commit (IDEA's default).
@@ -341,7 +419,10 @@ impl CommitPanel {
                         this.message.update(cx, |m, cx| m.set_value(text.clone(), window, cx));
                     }
                 }
-                GitEvent::TextFilterCleared | GitEvent::Pushed(_) | GitEvent::RemotesChanged => {}
+                GitEvent::CommittedClean(_)
+                | GitEvent::TextFilterCleared
+                | GitEvent::Pushed(_)
+                | GitEvent::RemotesChanged => {}
             }),
         ];
         Self {
@@ -351,6 +432,8 @@ impl CommitPanel {
             git,
             workspace,
             message,
+            completion: None,
+            committed_diffs: Vec::new(),
             amend: false,
             amended: None,
             sign_off,
@@ -650,6 +733,183 @@ impl CommitPanel {
         self.sign_off
     }
 
+    /// A committed file with no changes left has nothing to show: its diff tab goes, others stay.
+    fn close_committed_diffs(&mut self, cx: &mut Context<Self>) {
+        if self.committed_diffs.is_empty() {
+            return;
+        }
+        let changes = &self.git.read(cx).changes;
+        let (kept, gone): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.committed_diffs).into_iter().partition(|p| changes.iter().any(|c| c.path.0 == *p));
+        self.committed_diffs = kept;
+        if gone.is_empty() {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |w, cx| {
+                    w.editors().update(cx, |a, cx| gone.iter().for_each(|p| a.close_local_diffs(p, cx)))
+                })
+                .ok();
+        });
+    }
+
+    /// Reformat Commit Message: wraps the body at the limit of the settings, as one undoable edit.
+    pub fn reformat_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let c = &self.settings.commit;
+        let (on, limit) = (c.limit_body, c.body_limit as usize);
+        let text = self.message.read(cx).value().to_string();
+        let wrapped = message::reformat(&text, limit);
+        if !on || wrapped == text {
+            return;
+        }
+        self.message.update(cx, |m, cx| {
+            let mut caret = m.cursor().min(wrapped.len());
+            while !wrapped.is_char_boundary(caret) {
+                caret -= 1;
+            }
+            m.replace_text_in_ranges(&[(0..text.len(), wrapped)], window, cx);
+            m.set_selected_range(caret..caret, cx);
+        });
+        cx.notify();
+    }
+
+    /// Opens, narrows or closes the list at the cursor of the message; `ask` is Ctrl+Space.
+    fn complete(&mut self, ask: bool, cx: &mut Context<Self>) {
+        let state = self.message.read(cx);
+        let (text, caret) = (state.value().to_string(), state.cursor());
+        let idle = state.selected_range().is_empty() && !state.is_composing();
+        let before = self.completion.take();
+        cx.notify();
+        if !idle {
+            return;
+        }
+        let Some(query) = message::query(&text, caret.min(text.len())) else { return };
+        let asked = ask || before.is_some_and(|b| b.asked && b.query.range.start == query.range.start);
+        if query.kind == message::Kind::Author {
+            self.git.update(cx, |g, cx| g.want_users(cx));
+        }
+        let git = self.git.read(cx);
+        let names: Vec<String> = match query.kind {
+            message::Kind::Author => git.users.clone(),
+            message::Kind::File => git
+                .changes
+                .iter()
+                .filter(|c| {
+                    if self.settings.git.staging_area { c.staged.is_some() } else { self.checked.contains(&c.path.0) }
+                })
+                .map(|c| c.rel_path.clone())
+                .collect(),
+        };
+        let items = message::matches(&query, &names, asked);
+        if !items.is_empty() {
+            let active = (asked || query.kind == message::Kind::Author).then_some(0);
+            self.completion = Some(Completion { query, items, active, asked });
+        }
+    }
+
+    /// The names offered at the cursor of the message and the one Enter takes.
+    pub fn completions(&self) -> (Vec<String>, Option<usize>) {
+        self.completion.as_ref().map(|c| (c.items.clone(), c.active)).unwrap_or_default()
+    }
+
+    fn accept_completion(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.completion.take() else { return };
+        if let Some(name) = c.items.get(i) {
+            let text = message::accepted(&c.query, name);
+            let end = c.query.range.start + text.len();
+            self.message.update(cx, |m, cx| {
+                m.replace_text_in_ranges(&[(c.query.range, text)], window, cx);
+                m.set_selected_range(end..end, cx);
+                m.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn step_completion(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(c) = &mut self.completion else { return cx.propagate() };
+        let n = c.items.len();
+        c.active = Some(match (c.active, down) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn take_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.completion.as_ref().and_then(|c| c.active) {
+            Some(i) => {
+                cx.stop_propagation();
+                self.accept_completion(i, window, cx);
+            }
+            None => cx.propagate(),
+        }
+    }
+
+    /// The message field with the list that completes at its cursor.
+    fn message_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::base::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+        div()
+            .key_context("CommitMessage")
+            .on_action(cx.listener(|this, _: &CompleteMessage, _, cx| this.complete(true, cx)))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_completion(false, cx)))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_completion(true, cx)))
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| this.take_completion(window, cx)))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.take_completion(window, cx)))
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.completion.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .child(Textarea::new(&self.message).h(px(64.)))
+            .children(self.completion_list(cx))
+    }
+
+    fn completion_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = self.completion.as_ref()?;
+        let p = *theme::palette(cx);
+        let start = c.query.range.start;
+        let at = self.message.read(cx).range_to_bounds(&(start..start))?.bottom_left();
+        let first = c.active.map_or(0, |i| i.saturating_sub(COMPLETIONS - 1));
+        let rows = c.items.iter().enumerate().skip(first).take(COMPLETIONS).map(|(i, name)| {
+            div()
+                .id(("commit-complete", i))
+                .debug_selector(move || format!("commit-complete-{i}"))
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(metrics::control_radius())
+                .cursor_pointer()
+                .when(c.active == Some(i), |d| d.bg(p.selected))
+                .hover(|d| d.bg(p.hover))
+                .child(div().truncate().child(name.clone()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.accept_completion(i, window, cx);
+                    }),
+                )
+                .into_any_element()
+        });
+        let list = ctxpop::frame(rows.collect(), cx).max_w(px(420.));
+        Some(
+            deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(list))
+                .with_priority(2)
+                .into_any_element(),
+        )
+    }
+
     /// The commit-message inspections the message fails.
     pub fn message_problems(&self, cx: &App) -> Vec<String> {
         message_problems(&self.message.read(cx).value(), &self.settings.commit)
@@ -919,10 +1179,12 @@ impl CommitPanel {
         let mut rows = vec![
             MenuRow::item(cmd::SHOW_DIFF, "Show Diff").when(menu.files.len() == 1),
             MenuRow::item(cmd::JUMP, "Jump to Source").when(menu.files.len() == 1),
+            MenuRow::item(cmd::ASSOCIATED_APP, "Open in Associated Application")
+                .when(!self.selected_files(menu.staging).is_empty()),
         ];
         common(&mut rows);
         rows.push(MenuRow::item(cmd::CREATE_PATCH, "Create Patch\u{2026}").when(!status.is_empty()));
-        let on_disk = !menu.files.is_empty() && menu.files.iter().all(|f| f.exists());
+        let on_disk = !menu.files.is_empty() && menu.files.iter().all(|f| git.backend.exists(f));
         rows.push(MenuRow::item(cmd::DELETE, "Delete\u{2026}").hint("\u{232B}").when(on_disk));
         rows.push(MenuRow::Sep);
         rows.push(MenuRow::item(cmd::COPY_PATH, "Copy Path"));
@@ -936,6 +1198,20 @@ impl CommitPanel {
         moves.push(MenuRow::item(cmd::NEW_LIST, "New Changelist\u{2026}"));
         rows.push(MenuRow::Sub { label: "Move to Another Changelist".into(), rows: moves });
         rows
+    }
+
+    /// The files of the selected file rows that are on disk.
+    fn selected_files(&self, staging: Staging) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self
+            .rows
+            .iter()
+            .filter(|r| r.staging == staging && self.selected.contains(&r.key))
+            .filter_map(|r| if let Item::File { path, .. } = &r.item { Some(path.clone()) } else { None })
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        files.dedup();
+        files
     }
 
     pub fn run_command(&mut self, command: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -953,6 +1229,18 @@ impl CommitPanel {
             cmd::JUMP => {
                 if let Some(path) = menu.files.first().cloned() {
                     self.workspace.update(cx, |w, cx| w.open_file(path, None, window, cx)).ok();
+                }
+            }
+            cmd::ASSOCIATED_APP => {
+                for path in self.selected_files(menu.staging) {
+                    if let Err(e) = crate::tree::open_with_system(&path) {
+                        let text = crate::locale::messages(
+                            "Cannot open {file} with its application: {error}",
+                            &[("file", &path.display().to_string()), ("error", &e.to_string())],
+                        );
+                        self.workspace.update(cx, |w, cx| w.notify(crate::prompt::Level::Error, text, cx)).ok();
+                        break;
+                    }
                 }
             }
             cmd::STAGE => {
@@ -1062,6 +1350,30 @@ impl CommitPanel {
         }
     }
 
+    /// Whether the panel is too narrow for the name and the folder of a file row.
+    fn cut_off(&self, row: &TreeRow, label: &str, hint: &str, window: &Window) -> bool {
+        let width = |text: &str, size: Pixels| {
+            let run = window.text_style().to_run(text.len());
+            window.text_system().shape_line(text.to_owned().into(), size, &[run], None).width
+        };
+        let list = self.scroll.0.borrow().base_handle.bounds().size.width;
+        // The paddings, the icon, the checkbox and the gaps between them.
+        let rest = px(6. + 16. * row.depth as f32 + 8. + 3. * 4.) + metrics::ICON * 2.;
+        list > px(0.) && width(label, metrics::fs_ui()) + width(hint, metrics::fs_small()) + rest > list
+    }
+
+    /// The path a hover over the file row `rel` shows: only of a row the panel cuts off.
+    pub fn row_tooltip(&self, rel: &str, window: &Window) -> Option<String> {
+        self.rows.iter().find_map(|r| match &r.item {
+            Item::File { path, rel: own } if own == rel => {
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                let dir = Path::new(rel).parent().filter(|_| !self.by_dir).map(|d| d.display().to_string());
+                self.cut_off(r, &name, &dir.unwrap_or_default(), window).then(|| own.clone())
+            }
+            _ => None,
+        })
+    }
+
     fn row_view(&self, i: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = *theme::palette(cx);
         let row = &self.rows[i];
@@ -1156,6 +1468,20 @@ impl CommitPanel {
         };
         let path = if let Item::File { path, .. } = &row.item { Some(path.clone()) } else { None };
         let (collapsed, focused) = (row.collapsed, self.focus.contains_focused(window, cx));
+        let whole = match &row.item {
+            Item::File { rel, .. } if self.cut_off(row, &label, &hint, window) => Some(rel.clone()),
+            _ => None,
+        };
+        let staging = row.staging;
+        let drag = (staging != Staging::All && !row.files.is_empty()).then(|| {
+            let from = self.rows.iter().filter(|r| r.staging == staging && self.selected.contains(&r.key));
+            let mut files: Vec<PathBuf> =
+                if selected { from.flat_map(|r| r.files.iter().cloned()).collect() } else { row.files.clone() };
+            files.sort();
+            files.dedup();
+            let label = if files.len() == 1 { label.clone() } else { file_count(files.len()) };
+            StageDrag { from: staging, files, label }
+        });
         div()
             .id(("commit-row", i))
             .debug_selector(move || sel.clone())
@@ -1170,6 +1496,17 @@ impl CommitPanel {
             .cursor_pointer()
             .when(selected, |d| d.bg(if focused { p.selected } else { p.selected_inactive }))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+            .when_some(whole, |d, rel| d.tooltip(theme::tooltip_raw(rel)))
+            .when_some(drag, |d, drag| d.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())))
+            .when(staging != Staging::All, |d| {
+                d.can_drop(move |any, _, _| any.downcast_ref::<StageDrag>().is_some_and(|d| d.from != staging))
+                    .drag_over::<StageDrag>(move |d, _, _, _| d.bg(p.hover))
+                    .on_drop(
+                        cx.listener(|this, drag: &StageDrag, _, cx| {
+                            this.change_stage(drag.files.clone(), drag.from, cx)
+                        }),
+                    )
+            })
             .child(icon)
             .child(action)
             .child(div().truncate().text_color(if is_file { tone } else { p.fg }).child(label))
@@ -1185,6 +1522,9 @@ impl CommitPanel {
                     this.fold(&click_key, !collapsed, cx);
                 }
             }))
+            .when(!row.files.is_empty(), |d| {
+                d.on_drag(self.dragged(row, selected), |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1193,6 +1533,23 @@ impl CommitPanel {
                 }),
             )
             .into_any_element()
+    }
+
+    /// What a drag of `row` carries: every selected file when the row is one of them.
+    fn dragged(&self, row: &TreeRow, selected: bool) -> ChangesDrag {
+        let mut paths = Vec::new();
+        for r in self.rows.iter().filter(|r| if selected { self.selected.contains(&r.key) } else { r.key == row.key }) {
+            for file in &r.files {
+                if !paths.contains(file) {
+                    paths.push(file.clone());
+                }
+            }
+        }
+        let label = match paths.as_slice() {
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            many => file_count(many.len()),
+        };
+        ChangesDrag { paths, label }
     }
 
     fn view_menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1344,6 +1701,7 @@ impl CommitPanel {
 
     fn commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.message.read(cx).value().to_string();
+        let field = self.message_field(cx).into_any_element();
         let git = self.git.read(cx);
         let count = if self.settings.git.staging_area { git.staged().len() } else { self.checked.len() };
         let block = git.commit_block_for(&text, self.amend, count);
@@ -1388,7 +1746,7 @@ impl CommitPanel {
             .p_2()
             .border_t_1()
             .border_color(theme.border)
-            .child(Textarea::new(&self.message).h(px(64.)))
+            .child(field)
             .children(message_problems(&text, &self.settings.commit).into_iter().enumerate().map(|(i, problem)| {
                 div()
                     .debug_selector(move || format!("commit-message-problem-{i}"))
@@ -1396,6 +1754,23 @@ impl CommitPanel {
                     .text_color(crate::theme::palette(cx).warning)
                     .child(problem)
             }))
+            .when(long_body(&text, &self.settings.commit), |d| {
+                d.child(
+                    div().flex().child(
+                        div().debug_selector(|| "commit-reformat".to_owned()).child(
+                            Button::new("commit-reformat")
+                                .ghost()
+                                .small()
+                                .label(crate::locale::text("Reformat"))
+                                .tooltip(crate::locale::text("Reformat Commit Message"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reformat_message(window, cx);
+                                    this.focus_message(window, cx);
+                                })),
+                        ),
+                    ),
+                )
+            })
             .children(self.workspace.upgrade().and_then(|w| {
                 crate::gitlab::references::reference_row("git-commit-references", &text, w.read(cx).gitlab(), cx)
             }))
@@ -1403,6 +1778,7 @@ impl CommitPanel {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(div().debug_selector(|| "git-amend".to_owned()).child(
@@ -1509,21 +1885,36 @@ impl CommitPanel {
                         ),
                 )
             })
-            .child(div().flex().flex_row().gap_2().child(button("commit-button", "Commit", false)).child(button(
-                "commit-push-button",
-                "Commit and Push",
-                true,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button("commit-button", "Commit", false))
+                    .child(button("commit-push-button", "Commit and Push", true)),
+            )
             .children(
                 block.map(|reason| {
                     div().text_sm().text_color(theme.muted_foreground).child(crate::locale::text(reason))
                 }),
             )
-            .children(
-                git.busy
-                    .clone()
-                    .map(|b| div().text_sm().child(format!("{} {}", crate::locale::text(&b), git.progress))),
-            )
+            .children(git.busy.clone().map(|b| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_1().truncate().child(format!("{} {}", crate::locale::text(&b), git.progress)))
+                    .when(git.committing(), |d| {
+                        d.child(div().debug_selector(|| "commit-cancel".to_owned()).child(
+                            Button::new("commit-cancel").ghost().small().label(crate::locale::text("Cancel")).on_click(
+                                cx.listener(|this, _, _, cx| this.git.update(cx, |g, cx| g.cancel_commit(cx))),
+                            ),
+                        ))
+                    })
+            }))
             .when(!git.output.is_empty(), |d| {
                 d.child(
                     div()
@@ -1609,6 +2000,7 @@ impl Render for CommitPanel {
             .on_action(cx.listener(|this, _: &CommitAndPush, window, cx| this.commit_and_push(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleAmend, window, cx| this.set_amend(!this.amend, window, cx)))
             .on_action(cx.listener(|this, _: &ShowHistory, _, cx| this.toggle_history(cx)))
+            .on_action(cx.listener(|this, _: &ReformatMessage, window, cx| this.reformat_message(window, cx)))
             .child(self.tabs(cx))
             .child(
                 div()
@@ -1621,7 +2013,7 @@ impl Render for CommitPanel {
                     .px_2()
                     .child(
                         tool("commit-refresh", "refresh", "Refresh", false, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.git.update(cx, |g, cx| g.refresh(cx)))),
+                            .on_click(cx.listener(|this, _, _, cx| this.git.update(cx, |g, cx| g.refresh_roots(cx)))),
                     )
                     .child(
                         tool("commit-commit", "commit", "Commit\u{2026}", false, cx)

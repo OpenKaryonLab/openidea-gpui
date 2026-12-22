@@ -14,9 +14,11 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/highlighter/registry.rs`, `languages/rust/highlights.scm` | highlight names `constant.builtin` (number colour), `function.call`, `function.macro`, `function.method` (default colour); Rust calls are captured as `function.call` | literals and calls coloured as the web (A2, B26) |
 | `Cargo.toml`, `src/highlighter/languages.rs`, `languages/kotlin/highlights.scm` | Kotlin uses tree-sitter-kotlin-ng and a query written for it | both Kotlin crates export `tree_sitter_kotlin`; the linker picked ng, so the sg query did not compile and Kotlin had no colours |
 | `src/highlighter/highlighter.rs` | `SyntaxHighlighter::try_new` | a test sees a query that does not compile (it fell back to plain text silently) |
+| `src/highlighter/languages.rs`, `languages/java/injections.scm` | Java has an injections query | SQL in MyBatis annotations is highlighted |
 | `src/highlighter/languages.rs` | tsx uses the patched typescript query and the javascript injections; lua and scala have no locals query, scala 0.26.3 like `ide-language` (two versions exported `tree_sitter_scala`), scala method calls are `function.call` | tsx methods and calls had no function colour; a Lua function declaration was coloured as a local definition |
 | `src/highlighter/registry.rs`, `src/input/input.rs` | `HighlightThemeStyle::editor_gutter_border` (`editor.gutter.border`) | gutter border (B8) |
 | `src/button/button.rs` | the focus ring is drawn only while the last input was the keyboard (`window.last_input_was_keyboard()`) | web `:focus-visible`: no ring after a mouse click (A20) |
+| `src/diff/mod.rs` | `Diff::code_size(Pixels)`: text size and row height of the code | the unified diff follows the editor zoom |
 
 ## gpui-base 0.12.0
 
@@ -24,7 +26,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 |---|---|---|
 | `src/input/editor/lsp/completions.rs`, `gpui-component/src/input/popovers/{completion_menu,caret_anchored}.rs` | `CompletionMenuOptions::kind_icon` (the host draws the kind icon, the Lucide ones were not served); no empty documentation panel; the popup is shifted left to fit the window instead of squeezed | completion popup look (B28) |
 | `src/input/editor/spacers.rs` | `refresh_semantic_tokens` | asked again when the server becomes ready |
-| `src/input/base/state.rs`, `base/element.rs`, `base/tab_stops.rs`, `editor/display_map/inline_line.rs` | `InlayHint` (offset + label) on the state: `set_inlay_hints`, shifted through every edit, drawn as an empty-range inline fragment; tab stops of the piece after a hint start at its x; a click on a hint resolves to its offset | inlay hints (B13) |
+| `src/input/base/state.rs`, `base/element.rs`, `base/tab_stops.rs`, `editor/display_map/inline_line.rs` | `InlayHint` (offset + label, and a colour for a swatch) on the state: `set_inlay_hints`, shifted through every edit, drawn as an empty-range inline fragment; tab stops of the piece after a hint start at its x; a click on a hint resolves to its offset | inlay hints (B13) |
 | `src/input/editor/lsp/{mod,semantic_tokens}.rs`, `editor/mod.rs`, `base/kind.rs`, `base/state.rs` | the semantic token cache survives an edit and is moved through it (`adjust_annotations` gets the old text); `semantic_tokens_cache()` | colours keep their place until the next answer |
 | `src/input/editor/lsp/{completions,overlay}.rs`, `base/{kind,state}.rs`, `editor/mod.rs` | `CompletionMenuOptions::row_height`, `CompletionProvider::resolve_item`, selection and `focused` in `CompletionMenuState`, a typed commit character accepts the selected item when the user navigated (`before_text_typed`) | completion commit characters and resolve (B28) |
 | `src/input/editor/lsp/{completions,mod}.rs`, `gpui-component/src/input/popovers/code_action_menu.rs` | `Lsp::code_action_menu` (`CodeActionMenuOptions`: UI font, text size, row height, icon per action); preferred rows bold, a divider between quick fixes and the other actions | quick-fix popup look (B33) |
@@ -43,6 +45,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/input/base/element.rs` | fold column 16 px (was 18), chevrons only on gutter hover or when folded, not on the current line | web fold gutter (B4) |
 | `src/input/base/state.rs`, `src/input/editor/lsp/overlay.rs` | `InputEvent::CompletionAccepted(data)` after an item is inserted | kotlin-lsp items carry no text: the host runs their command (B30) |
 | `src/input/base/state.rs` | `InputEvent::Typed(text)` after typed (not replayed) text, also when a typed closer only moves the caret | the host formats a statement as it is typed (#476) |
+| `src/input/editor/language_config.rs`, `src/input/base/state.rs` | `LanguageConfig::{dedent_after, quote_prefixes}`: a line that ends a block, words that may stand before an automatically closed quote | the `[editing]` rules of language definitions |
 | `src/input/mod.rs` | `LanguageConfig` is `pub` | `set_language_config` could not be called from outside the kit: YAML indent rule (B24) |
 | `src/input/base/{state,element}.rs` | `set_overview_lane_width` / `overview_lane_width`; overview mark minimum height 3 px (was 6) | 12 px lane with the web's own 6 px thumb and 3 px marks (B9) |
 | `gpui-base/src/input/editor/highlighting.rs`, `gpui-component/src/highlighter/input_adapter.rs`, `src/input/base/state.rs` | `InputHighlighter::{is_string_or_comment, tag_names_at}` (default no), `EditorState::{in_string_or_comment, tag_names_at}` read from the syntax tree | brackets in strings and comments do not pair, HTML / JSX tag names pair (B16) |
@@ -53,7 +56,13 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | `src/highlighter/input_adapter.rs`, `src/input/base/element.rs` | the closer row of a brace fold goes with the fold, the placeholder repeats it after the chip | fold keeps `}` on the folded line as the web (screen-4 #3) |
 | `gpui-component/src/input/popovers/completion_menu.rs`, `src/list/list.rs` | the docs panel goes beside the list or below it by the list's painted width (`List::painted_width`), at 480 px, with the whole markdown in a scrolling box capped at the list's height and reset to the top per item; the popup flips above the caret by the list's height alone (`CaretAnchoredPopup::fit_height`) | docs panel empty or cut off in a normal window (N18) |
 | `src/input/base/state.rs`, `src/input/editor/indent.rs`, `src/input/base/element.rs` | `set_indent_guide_colors` / `indent_guide_colors`: level k of the indent guides is painted in colour k mod n (none: the border colour as before) | rainbow indent guides (#120) |
+| `src/input/base/state.rs`, `src/input/editor/indent.rs`, `src/input/base/element.rs` | `set_indent_level_fills` / `indent_level_fills`: the whitespace of indent level k is filled with colour k mod n | rainbow indent guides, Fill indent levels |
+| `src/input/base/{state,element}.rs`, `src/input/editor/highlighting.rs`, `gpui-component/src/input/input.rs` | `set_fold_end_arrows`, `fold_ending_at`, `fold_end_icon_renderer`: a chevron at the last line of an open block collapses it | bottom folding arrows |
 | `src/input/editor/decorations.rs`, `src/input/base/element.rs` | `RangeDecorationStyle::Rule`: a 1 px line across the text area at the top of the decoration's first row; `TextDecorationCollection::get` | method separators (#120); tests read the rainbow bracket colours |
+| `gpui-component/src/highlighter/{registry,highlighter}.rs`, `gpui-base/src/input/editor/{highlighting,mod}.rs`, `lsp/semantic_tokens.rs` | `HighlightStyleResolver::style_in(language, name)`, `SyntaxColors::{languages, others}`, `ThemeStyle::underline`: styles for one language, names beyond the fixed list, underlined names; unset parts come from the parent name | C#, Rust, Java, Kotlin and JSON attributes of the Color Scheme |
+| `src/input/editor/highlighting.rs`, `src/input/base/state.rs`, `gpui-component/src/highlighter/input_adapter.rs` | `InputHighlighter::syntax_nodes`, `EditorState::syntax_nodes`: the tree's nodes over byte ranges, none while a background parse runs | plugins that colour text from the syntax tree |
+| `src/input/base/{state,element}.rs` | `InlayHint::color`: the text colour, without the chip | messages plugins write after line ends |
+| `src/input/editor/lsp/{mod,hover,overlay}.rs`, `gpui-component/src/input/{overlay,popovers/hover_popover}.rs` | `Lsp::hover_card` draws the host's buttons over its own hover, which loads no images; `replace_hover`; a hover with a new text at the same range is built again | hover cards of plugins |
 
 ## gpui-pre 0.3.15 (the `gpui` of gpui-kit's default feature)
 
@@ -69,4 +78,5 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | file | what | why |
 |---|---|---|
 | `src/native_menu/macos.rs` | the popup position is multiplied by `Window::ui_zoom()` | AppKit places the menu in unzoomed view points |
+| `src/highlighter/input_adapter.rs` | `next_branch_row`: a Svelte block folds up to its next `{:else}`, `{:then}` or `{:catch}` | each branch folds on its own |
 | `src/menu/popup_menu.rs` | the menu height limit reads `viewport_size` (zoomed) instead of `window_bounds` (OS points) | menu height under IDE zoom |

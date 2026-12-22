@@ -22,6 +22,7 @@ fn paths(dir: &Path) -> AgentPaths {
         store_dir: dir.join("store"),
         worktrees_dir: dir.join("worktrees"),
         models_file: dir.join("models.json"),
+        cli_dir: dir.join("agent-cli"),
         custom_agents_dir: None,
         home_dir: None,
         env_secrets: None,
@@ -106,7 +107,7 @@ fn errors(mgr: &AgentManager, id: &str) -> Vec<String> {
         .unwrap()
         .into_iter()
         .filter_map(|e| match e {
-            AgentEntry::Error { message } => Some(message),
+            AgentEntry::Error { message, .. } => Some(message),
             _ => None,
         })
         .collect()

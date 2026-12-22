@@ -116,7 +116,7 @@ async fn editor_ops_merge_the_fixture_format_selection_and_execute_owned_command
     let links = ops::lsp::lsp_document_links(&host, "main", doc.id).await.unwrap();
     assert_eq!(links.len(), 2);
     assert_eq!(links[0].path.as_ref().unwrap().0, root.join("next.txt"));
-    let lenses = ops::lsp::lsp_code_lens(&host, "main", doc.id).await.unwrap();
+    let lenses = ops::lsp::lsp_code_lens(&host, "main", doc.id, true).await.unwrap();
     assert_eq!(lenses.len(), 1, "undeclared command was dropped");
     ops::lsp::lsp_execute_command(&host, "main", doc.id, lenses[0].command.clone().unwrap()).await.unwrap();
     assert_eq!(p.run_command(ID, "state", None, Invocation::default()).unwrap().as_deref(), Some("lens"));
@@ -236,6 +236,7 @@ fn formatting_uses_the_command_budget_while_editor_calls_can_expire() {
     assert_eq!(
         p.language_format(
             ID,
+            None,
             &doc,
             None,
             ide_plugin::language_features::FormatOptions { tab_size: 4, insert_spaces: true }
@@ -425,7 +426,7 @@ fn gutter_actions_see_the_editors_window_project() {
         text: "build\n".into(),
     };
     let argument = |project: Option<&Path>| {
-        let actions = p.language_gutter_actions(&doc, project);
+        let actions = p.language_gutter_actions(&doc, project).0;
         assert_eq!(actions.len(), 1);
         actions[0].1.argument.clone().unwrap()
     };
@@ -436,4 +437,31 @@ fn gutter_actions_see_the_editors_window_project() {
     // No window, or a root that is no open project: no invoking project.
     assert_eq!(argument(None), "gutter");
     assert_eq!(argument(Some(&tmp.path().join("elsewhere"))), "gutter");
+}
+
+/// A gutter-actions call dropped by the edit-path budget is reported by plugin, not answered as
+/// "no actions": the editor asks again instead of showing none.
+#[test]
+fn gutter_actions_report_the_plugins_too_late_to_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = PluginHost::new(
+        tmp.path().join("plugins"),
+        Arc::new(|_: Option<&str>, _| {}),
+        Limits { edit_soft: Duration::ZERO, ..Default::default() },
+    )
+    .unwrap();
+    p.install_from_dir(&fixture(), &Consent::all()).unwrap();
+    let doc = ProviderDocument {
+        path: tmp.path().join("a.txt"),
+        language: "text".into(),
+        version: 1,
+        text: "build\n".into(),
+    };
+    let (actions, late) = p.language_gutter_actions(&doc, None);
+    assert!(actions.is_empty());
+    assert_eq!(late, [ID]);
+    // In time: answered, nothing late.
+    let on_time = tempfile::tempdir().unwrap();
+    let (actions, late) = plugins(on_time.path()).language_gutter_actions(&doc, None);
+    assert_eq!((actions.len(), late.len()), (1, 0));
 }

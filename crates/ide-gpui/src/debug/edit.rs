@@ -170,6 +170,7 @@ mod tests {
             column: 0,
             presentation_hint: None,
             instruction_pointer_reference: None,
+            adapter_source: false,
         });
         let mut local = Node::text("value", "1".into());
         local.variable = Some("1".into());

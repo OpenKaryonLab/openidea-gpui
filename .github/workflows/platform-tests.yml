@@ -2,16 +2,28 @@ name: Windows and macOS tests
 # The tests ci.yml does not run: the whole workspace on Windows and macOS, each test binary built, run and
 # deleted on its own (.github/scripts/cargo-test-each.sh) so a target that fails to build or crashes does not
 # hide the others. On macOS ide-gpui skips the Linux exclusions, which ci.yml's macOS job runs.
+# Started by hand with `targets`, only those test targets run, on one runner of `os`.
 on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      targets:
+        description: "Only these, e.g. ide-gpui:ontype ide-sdk:lib (package:test file, or lib); empty: everything"
+        default: ""
+      repeat:
+        description: "How often each of the targets runs"
+        default: "1"
+      os:
+        description: "Runner for the targets"
+        type: choice
+        options: [windows-2025, macos-15]
 
 permissions:
   contents: read
 
 concurrency:
-  group: platform-tests-${{ github.ref }}
+  group: platform-tests-${{ github.ref }}-${{ inputs.os }}-${{ inputs.targets }}
   cancel-in-progress: true
 
 env:
@@ -26,15 +38,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: Windows workspace 1/2, os: windows-2025, part: workspace, shard: 1/2, minutes: 150 }
-          - { name: Windows workspace 2/2, os: windows-2025, part: workspace, shard: 2/2, minutes: 150 }
-          - { name: Windows ide-gpui 1/3, os: windows-2025, part: gpui, shard: 1/3, minutes: 150, save: true }
-          - { name: Windows ide-gpui 2/3, os: windows-2025, part: gpui, shard: 2/3, minutes: 240 }
-          - { name: Windows ide-gpui 3/3, os: windows-2025, part: gpui, shard: 3/3, minutes: 150 }
-          - { name: macOS workspace, os: macos-15, part: workspace, shard: 1/1, minutes: 150 }
-          - { name: macOS ide-gpui 1/2, os: macos-15, part: gpui, shard: 1/2, minutes: 150 }
-          - { name: macOS ide-gpui 2/2, os: macos-15, part: gpui, shard: 2/2, minutes: 90 }
+        include: >-
+          ${{ fromJSON(inputs.targets && format('[{{"name":"Chosen targets","os":"{0}","part":"chosen","shard":"1/1","minutes":150}}]', inputs.os) || '[
+          {"name": "Windows workspace 1/2", "os": "windows-2025", "part": "workspace", "shard": "1/2", "minutes": 150},
+          {"name": "Windows workspace 2/2", "os": "windows-2025", "part": "workspace", "shard": "2/2", "minutes": 150},
+          {"name": "Windows ide-gpui 1/3", "os": "windows-2025", "part": "gpui", "shard": "1/3", "minutes": 150, "save": true},
+          {"name": "Windows ide-gpui 2/3", "os": "windows-2025", "part": "gpui", "shard": "2/3", "minutes": 240},
+          {"name": "Windows ide-gpui 3/3", "os": "windows-2025", "part": "gpui", "shard": "3/3", "minutes": 150},
+          {"name": "macOS workspace", "os": "macos-15", "part": "workspace", "shard": "1/1", "minutes": 150},
+          {"name": "macOS ide-gpui 1/2", "os": "macos-15", "part": "gpui", "shard": "1/2", "minutes": 150},
+          {"name": "macOS ide-gpui 2/2", "os": "macos-15", "part": "gpui", "shard": "2/2", "minutes": 90}
+          ]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
     defaults:
@@ -87,7 +101,12 @@ jobs:
             # Ahead of the image's LLVM, whose lldb-dap crashes on Rust frames.
             echo 'C:\lldb\bin' >> "$GITHUB_PATH"
           fi
+      - uses: ./.github/actions/dotnet-tools
+        if: matrix.part != 'gpui'
       - name: Test
+        env:
+          TARGETS: ${{ inputs.targets }}
+          REPEAT: ${{ inputs.repeat || 1 }}
         run: |
           unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
           if [ "$RUNNER_OS" = Windows ]; then
@@ -99,13 +118,31 @@ jobs:
           log="test-logs/${{ matrix.part }}-${shard/\//of}.log"
           echo "LOG=$log" >> "$GITHUB_ENV"
           each=(bash .github/scripts/cargo-test-each.sh --shard "${{ matrix.shard }}")
-          if [ "${{ matrix.part }}" = workspace ]; then
+          if [ "${{ matrix.part }}" = chosen ]; then
+            each=(chosen)
+          elif [ "${{ matrix.part }}" = workspace ]; then
             mapfile -t pkgs < <(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[].name' | tr -d '\r' | grep -vx ide-gpui | sort)
             each+=("${pkgs[@]}")
           else
             [ "$RUNNER_OS" != macOS ] || each+=(--skips .github/linux-test-skips.txt)
             each+=(ide-gpui)
           fi
+          chosen() {
+            local target name failed=0 i
+            for target in $TARGETS; do
+              name=${target#*:}
+              if [ "$name" = lib ]; then name=--lib; else name="--test=$name"; fi
+              for ((i = 1; i <= REPEAT; i++)); do
+                echo "::group::${target%%:*} $name, run $i"
+                cargo test --locked -p "${target%%:*}" "$name" || failed=1
+                echo "::endgroup::"
+              done
+            done
+            return "$failed"
+          }
+          # Job control: without it bash starts a background command with SIGINT ignored, and so does every program
+          # the tests start; a stopped run would then never end.
+          set -m
           # Into a file, not through a pipe: processes the tests leave behind (adb, docker, python) would hold a
           # pipe open and the step with it. The step ends with the script.
           "${each[@]}" < /dev/null > "$log" 2>&1 &

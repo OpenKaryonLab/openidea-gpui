@@ -19,6 +19,7 @@ pub(crate) const SOURCES: &[(&str, &str)] = generators![
     "quarkus",
     "micronaut",
     "ktor",
+    "android",
     "scala",
     // Python
     "python",
@@ -35,6 +36,9 @@ pub(crate) const SOURCES: &[(&str, &str)] = generators![
     "astro",
     "nestjs",
     "express",
+    "fastify",
+    "hono",
+    "elysia",
     "vue",
     "expo",
     "electron",
@@ -43,12 +47,15 @@ pub(crate) const SOURCES: &[(&str, &str)] = generators![
     "rust",
     "cpp",
     "zig",
+    "odin",
     // .NET
     "dotnet",
     // PHP
     "php",
     "laravel",
     "symfony",
+    "codeigniter",
+    "cakephp",
     // Ruby
     "ruby",
     "rails",
@@ -60,8 +67,11 @@ pub(crate) const SOURCES: &[(&str, &str)] = generators![
     "apple-framework",
     "elixir",
     "phoenix",
+    "gleam",
     "haskell",
     "html",
+    // IDE
+    "openidea-plugin",
 ];
 
 pub(crate) fn parse(id: &str, source: &str) -> Result<Def, String> {
@@ -176,6 +186,7 @@ mod tests {
             match arg {
                 ArgDef::Plain(a) => out.push(a),
                 ArgDef::When { args, .. } => out.extend(args.iter().map(String::as_str)),
+                ArgDef::Options { .. } => {}
             }
         }
         out.extend(step.env.values().map(String::as_str));
