@@ -452,7 +452,14 @@ impl Render for Grid {
             .font_family(theme::CODE_FONT)
             .text_size(metrics::fs_ui())
             .text_color(p.fg)
-            .child(div().flex().flex_col().min_w_full().child(header).children(rows));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_full()
+                    .children((!self.columns.is_empty()).then_some(header))
+                    .children(rows),
+            );
         let menu = self.coloring.map(|at| self.coloring_menu(at, cx));
         let panel = self.details.open.then(|| self.details_panel(cx));
         div()

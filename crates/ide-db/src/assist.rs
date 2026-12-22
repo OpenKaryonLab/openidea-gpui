@@ -516,13 +516,12 @@ pub fn insert_columns(text: &str, driver: DbDriver, model: Option<&CompletionMod
 fn split_items(tokens: &[Token], from: usize, to: usize, parent: Option<usize>) -> Vec<(usize, usize)> {
     let mut items = Vec::new();
     let mut start = from;
-    for i in from..=to {
-        if i == to || tokens[i].punct(",") && tokens[i].parent == parent {
-            if start < i {
-                items.push((start, i));
-            }
-            start = i + 1;
+    let commas = (from..to).filter(|&i| tokens[i].punct(",") && tokens[i].parent == parent);
+    for end in commas.chain([to]) {
+        if start < end {
+            items.push((start, end));
         }
+        start = end + 1;
     }
     items
 }

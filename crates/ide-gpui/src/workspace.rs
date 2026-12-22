@@ -4570,6 +4570,9 @@ impl Workspace {
                     if !trusted && decision != crate::trust::Decision::Restricted {
                         this.notify(Level::Warning, STILL_RESTRICTED, cx);
                     }
+                    if trusted {
+                        this.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
+                    }
                     cx.notify();
                 }
                 Err(e) => this.notify(Level::Error, format!("Cannot record the trust decision: {}", e.message), cx),
