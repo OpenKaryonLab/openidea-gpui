@@ -279,8 +279,9 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
     Ok(bin)
 }
 
-pub(super) const PORTS: &str =
-    "if command -v ss >/dev/null; then ss -H -lnt | awk '{print $4}'; else lsof -nP -iTCP -sTCP:LISTEN -Fn; fi";
+pub(super) const PORTS: &str = "if command -v ss >/dev/null && command -v awk >/dev/null; then ss -H -lnt | awk '{print $4}'; \
+     elif [ -r /proc/net/tcp ]; then cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null || true; \
+     else lsof -nP -iTCP -sTCP:LISTEN -Fn; fi";
 
 /// Ask the selected host's own socket table, without making any network probes.
 pub async fn ports(session: Arc<Session>) -> IdeResult<BTreeSet<u16>> {
@@ -289,7 +290,17 @@ pub async fn ports(session: Arc<Session>) -> IdeResult<BTreeSet<u16>> {
 }
 
 pub(super) fn parse_ports(output: &str) -> BTreeSet<u16> {
-    output.lines().filter_map(|line| line.trim().rsplit_once(':')?.1.parse().ok()).filter(|&p| p > 0).collect()
+    // `/proc/net/tcp`: "0: 0100007F:1F90 00000000:0000 0A …", where 0A is a listening socket.
+    let port = |line: &str| {
+        let mut fields = line.split_whitespace();
+        if let (Some(_), Some(local), Some(_), Some(state)) =
+            (fields.next().filter(|n| n.ends_with(':')), fields.next(), fields.next(), fields.next())
+        {
+            return u16::from_str_radix(local.rsplit_once(':')?.1, 16).ok().filter(|_| state == "0A");
+        }
+        line.trim().rsplit_once(':')?.1.parse().ok()
+    };
+    output.lines().filter_map(port).filter(|&p| p > 0).collect()
 }
 
 #[cfg(test)]
@@ -307,6 +318,10 @@ mod tests {
             BTreeSet::from(["box".into(), "dev".into()])
         );
         assert_eq!(parse_ports("*:3000\n[::1]:8080\nn127.0.0.1:3000\np35\n*:0\n"), BTreeSet::from([3000, 8080]));
+        let proc = "  sl  local_address rem_address   st tx_queue rx_queue\n   \
+                    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000\n   \
+                    1: 0100007F:2328 0100007F:1F90 01 00000000:00000000\n";
+        assert_eq!(parse_ports(proc), BTreeSet::from([8080]), "the connection is no listener");
         assert!(server_binary(Path::new("/"), "Linux ../../etc").is_none());
     }
 

@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext};
+use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, px};
 use ide_gpui::plugins::ui::RunCommand;
 use ide_gpui::prompt::Level;
 use ide_gpui::workspace::ToolId;
@@ -25,6 +25,8 @@ fn with_plugin(cx: &mut TestAppContext, files: &[(&str, &[u8])], fixture: &str) 
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     rig.trust();
     let ws = rig.ws.clone();
+    // This one only provides colours.
+    let commands = fixture != "syntax-decorations";
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures").join(fixture);
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(fixture, window, cx)));
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
@@ -36,7 +38,9 @@ fn with_plugin(cx: &mut TestAppContext, files: &[(&str, &[u8])], fixture: &str) 
         })
     });
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Install", window, cx)));
-    rig.until("its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+    if commands {
+        rig.until("its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+    }
     rig
 }
 
@@ -443,7 +447,7 @@ fn the_database_tree_has_a_menu_with_the_plugins_entries(cx: &mut TestAppContext
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
     let key = ide_gpui::db::console_key(&source);
     let tab = editors.read_with(&rig.cx, |e, _| e.extra(&key)).expect("the console");
-    let console = tab.downcast::<ide_gpui::db::Console>().expect("a console");
+    let console = tab.downcast::<ide_gpui::db::Console>().ok().expect("a console");
     rig.cx.update(|window, cx| {
         console.update(cx, |c, cx| {
             c.set_text("create table people(id integer primary key, name text)", window, cx);
@@ -586,4 +590,257 @@ fn a_pane_of_a_plugin_groups_the_project_view(cx: &mut TestAppContext) {
     // Back to the built-in pane.
     rig.cx.update(|_, cx| tree.update(cx, |t, cx| t.choose_pane(None, cx)));
     wait(&mut rig, &["sub", "mod_c.go", "mod_a.go", "mod_b.go", "other.go"]);
+}
+
+fn view_panel(rig: &Rig, key: &str) -> gpui_kit::Entity<ide_gpui::plugins::view::PluginViewPanel> {
+    let ws = rig.ws.clone();
+    ws.read_with(&rig.cx, |w, _| w.plugin_panel(key).cloned()).expect("the plugin's tool window")
+}
+
+#[gpui_kit::test]
+fn a_view_of_a_plugin_is_a_tool_window(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[("a.txt", b"one"), ("b.rs", b"fn b() {}")]);
+    let ws = rig.ws.clone();
+    let stripe = |rig: &mut Rig, key: &str| {
+        let selector: &'static str = Box::leak(format!("stripe-plugin.test.window-ui.{key}").into_boxed_str());
+        rig.cx.debug_bounds(selector).is_some()
+    };
+    assert!(stripe(&mut rig, "outline") && stripe(&mut rig, "group:data"));
+    assert!(!stripe(&mut rig, "rust-only"), "its `when` does not hold");
+
+    click(&mut rig, "stripe-plugin.test.window-ui.outline");
+    let outline = view_panel(&rig, "plugin.test.window-ui.outline");
+    let panel = outline.clone();
+    rig.until("the tree", |cx| panel.read_with(cx, |p, _| p.labels() == ["Group", "Other"]));
+    // The arrow asks the plugin, which gives the children.
+    click(&mut rig, "plugin-view-fold-group:1");
+    rig.until("the children", |cx| panel.read_with(cx, |p, _| p.labels() == ["Group", "  Leaf", "Other"]));
+    click(&mut rig, "plugin-view-row-leaf:1");
+    expect(&mut rig, r#"outline Select("leaf:1")"#);
+    // The keyboard: Left goes to the parent, then closes it.
+    rig.cx.simulate_keystrokes("left");
+    expect(&mut rig, r#"outline Select("group:1")"#);
+    rig.cx.simulate_keystrokes("left");
+    expect(&mut rig, r#"outline Collapse("group:1")"#);
+    rig.until("the closed tree", |cx| panel.read_with(cx, |p, _| p.labels() == ["Group", "Other"]));
+    rig.cx.simulate_keystrokes("down enter");
+    expect(&mut rig, r#"outline Activate("leaf:2")"#);
+    // The menu of an item has the entries declared for its kind, told its key.
+    press(&mut rig, "plugin-view-row-group:1", MouseButton::Right);
+    assert!(rig.cx.debug_bounds("plugin-view-menu-100").is_none(), "nothing for a group");
+    press(&mut rig, "plugin-view-row-leaf:2", MouseButton::Right);
+    click(&mut rig, "plugin-view-menu-100");
+    expect(&mut rig, "about: leaf:2");
+    click(&mut rig, "plugin-view-button-reset");
+    expect(&mut rig, r#"outline Button("reset")"#);
+
+    // Without its plugin the window is gone; it opens again with it.
+    let host = ws.read_with(&rig.cx, |w, _| w.backend().plugins()).expect("the plugin host");
+    let open = |rig: &Rig| ws.read_with(&rig.cx, |w, _| w.open_right().map(|t| t.name()));
+    for (on, wanted) in [(false, None), (true, Some("plugin.test.window-ui.outline"))] {
+        host.set_enabled(PLUGIN, on).unwrap();
+        for _ in 0..100 {
+            if open(&rig) == wanted {
+                break;
+            }
+            rig.settle(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(open(&rig), wanted);
+    }
+
+    // A `when` that starts to hold brings its view.
+    let file = rig.project().join("b.rs");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    for _ in 0..100 {
+        if stripe(&mut rig, "rust-only") {
+            break;
+        }
+        rig.settle(std::time::Duration::from_millis(50));
+    }
+    assert!(stripe(&mut rig, "rust-only"));
+}
+
+#[gpui_kit::test]
+fn grouped_views_are_tabs_with_a_badge_a_form_and_a_table(cx: &mut TestAppContext) {
+    let mut rig = installed(cx, &[("a.txt", b"one")]);
+    let ws = rig.ws.clone();
+    let key = "plugin.test.window-ui.group:data";
+    let tool = ws.read_with(&rig.cx, |w, _| w.tools().into_iter().find(|t| t.name() == key)).expect("the group");
+    // A badge shows without the window having been opened.
+    run(&mut rig, "badge", Some("form=3"));
+    run(&mut rig, "badge", Some("numbers=4"));
+    rig.until("the sum", |cx| ws.read_with(cx, |w, cx| w.badge(tool, cx).as_deref() == Some("7")));
+
+    click(&mut rig, "stripe-plugin.test.window-ui.group:data");
+    let panel = view_panel(&rig, key);
+    let form = |p: &ide_gpui::plugins::view::PluginViewPanel, name: &str| match p.content().map(|c| &c.body) {
+        Some(ide_plugin::ViewBody::Form(f)) => f[0].value == ide_plugin::FieldValue::Text(name.into()),
+        _ => false,
+    };
+    rig.until("the form", |cx| panel.read_with(cx, |p, _| form(p, "")));
+    click(&mut rig, "plugin-field-name");
+    rig.cx.simulate_input("Ada");
+    rig.cx.simulate_keystrokes("enter");
+    expect(&mut rig, r#"form Field("name", "Ada")"#);
+    rig.until("the kept name", |cx| panel.read_with(cx, |p, _| form(p, "Ada")));
+    click(&mut rig, "plugin-field-on");
+    expect(&mut rig, r#"form Field("on", "true")"#);
+
+    // The plugin brings up the other tab: a table read as it scrolls, sorted by its headers, edited in place.
+    run(&mut rig, "reveal", Some("numbers"));
+    let rows = |p: &ide_gpui::plugins::view::PluginViewPanel| match p.content().map(|c| &c.body) {
+        Some(ide_plugin::ViewBody::Table(t)) => Some((t.total_rows, t.rows.len(), t.sort.map(|s| s.descending))),
+        _ => None,
+    };
+    rig.until("the table", |cx| panel.read_with(cx, |p, _| rows(p).is_some_and(|r| r.0 == 1000)));
+    click(&mut rig, "plugin-column-0");
+    rig.until("the other order", |cx| panel.read_with(cx, |p, _| rows(p).is_some_and(|r| r.2 == Some(true))));
+    let at = rig.cx.debug_bounds("plugin-cell-1-1").expect("a cell").center();
+    for click_count in [1, 2] {
+        let (position, modifiers, button) = (at, Modifiers::none(), MouseButton::Left);
+        rig.cx.simulate_event(gpui_kit::MouseDownEvent {
+            position,
+            modifiers,
+            button,
+            click_count,
+            first_mouse: false,
+        });
+        rig.cx.simulate_event(gpui_kit::MouseUpEvent { position, modifiers, button, click_count });
+    }
+    rig.cx.simulate_input("9");
+    rig.cx.simulate_keystrokes("enter");
+    expect(&mut rig, r#"numbers Cell { row: 1, column: 1, value: "9" }"#);
+    press(&mut rig, "plugin-table-row-2", MouseButton::Right);
+    click(&mut rig, "plugin-view-menu-2");
+    expect(&mut rig, "numbers DeleteRows([2])");
+
+    // Hidden stays hidden, and closing keeps the button.
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.toggle_tool(tool, cx)));
+    assert!(ws.read_with(&rig.cx, |w, _| w.pinned(tool) && w.open_tools().1 != Some(tool)));
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.hide_stripe_button(tool, cx)));
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.refresh_plugins(cx)));
+    rig.settle(std::time::Duration::from_millis(100));
+    assert!(!ws.read_with(&rig.cx, |w, _| w.pinned(tool)));
+}
+
+#[gpui_kit::test]
+fn a_plugin_marks_text_and_its_card_has_buttons(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[("a.txt", b"let value = 1;\nnext\n")], "decorations");
+    let ws = rig.ws.clone();
+    let path = rig.project().join("a.txt");
+    let command = |rig: &mut Rig, command: &str| {
+        let run = RunCommand {
+            plugin: "decorations".into(),
+            command: command.into(),
+            arg: Some(path.to_string_lossy().into_owned()),
+            ..RunCommand::default()
+        };
+        rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    };
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+    rig.until("the editor", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let messages = |cx: &gpui_kit::VisualTestContext| {
+        state.read_with(cx, |s, _| {
+            s.inlay_hints().iter().map(|h| (h.offset, h.label.to_string(), h.color.is_some())).collect::<Vec<_>>()
+        })
+    };
+    command(&mut rig, "thread");
+    rig.until("the message", |cx| messages(cx) == [(14, "1 comment".to_owned(), true)]);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [4..9]);
+
+    // The mark follows the text; what is typed at the end of the line goes before the message, a new line under it.
+    let caret = |rig: &mut Rig, column| {
+        rig.cx.update(|window, cx| {
+            state.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_cursor_position(gpui_kit::component::input::Position::new(0, column), window, cx);
+            })
+        });
+    };
+    caret(&mut rig, 0);
+    rig.cx.simulate_input("  ");
+    caret(&mut rig, 16);
+    rig.cx.simulate_input("x\n");
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [6..11]);
+    assert_eq!(messages(&rig.cx), [(17, "1 comment".to_owned(), true)]);
+
+    let card = |cx: &gpui_kit::VisualTestContext| {
+        state.read_with(cx, |s, _| {
+            s.hover_popover().map(|h| match &h.hover.contents {
+                lsp_types::HoverContents::Markup(m) => m.value.clone(),
+                _ => String::new(),
+            })
+        })
+    };
+    let point_at = |rig: &mut Rig, at: gpui_kit::Point<gpui_kit::Pixels>| {
+        rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+        rig.cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        rig.cx.run_until_parked();
+    };
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let bounds = |rig: &Rig, r: std::ops::Range<usize>| state.read_with(&rig.cx, |s, _| s.range_to_bounds(&r).unwrap());
+    // Beside the message there is no card, on it there is.
+    let end = bounds(&rig, 17..17);
+    let row = end.top() + px(8.);
+    point_at(&mut rig, gpui_kit::point(end.right() + px(60.), row));
+    assert_eq!(card(&rig.cx), None);
+    point_at(&mut rig, gpui_kit::point(end.right() - px(12.), row));
+    assert_eq!(card(&rig.cx).as_deref(), Some("**Rename this**"));
+    // The card holds while the pointer rests, and shows what the plugin publishes meanwhile.
+    command(&mut rig, "reply");
+    rig.until("the new text", |cx| card(cx).as_deref() == Some("**Fixed**"));
+    command(&mut rig, "thread");
+    rig.until("the old text", |cx| card(cx).as_deref() == Some("**Rename this**"));
+
+    let word = bounds(&rig, 4..9).center();
+    point_at(&mut rig, word);
+    assert_eq!(card(&rig.cx).as_deref(), Some("**Rename this**"));
+    click(&mut rig, "plugin-card-action-0");
+    assert_eq!(card(&rig.cx), None, "a button closes the card");
+    rig.until("the reply", |cx| messages(cx).iter().any(|m| m.1 == "2 comments"));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-badge-0").is_some(), "the file has the plugin's badge");
+}
+
+#[gpui_kit::test]
+fn a_plugin_colours_text_from_the_syntax_tree(cx: &mut TestAppContext) {
+    let files: [(&str, &[u8]); 2] = [("a.js", b"const a = 1;\n"), ("a.py", b"a = 1\n")];
+    let mut rig = with_plugin(cx, &files, "syntax-decorations");
+    let ws = rig.ws.clone();
+    let open = |rig: &mut Rig, name: &str| {
+        let path = rig.project().join(name);
+        rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+        rig.until("the editor", |cx| {
+            ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == path))
+        });
+        ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap()
+    };
+    let view = open(&mut rig, "a.js");
+    let coloured = |cx: &gpui_kit::VisualTestContext| view.read_with(cx, |v, cx| v.plugin_coloured(cx));
+    // The fixture colours the first node inside another, the `const` keyword, once the text was edited.
+    rig.cx.update(|window, cx| {
+        view.read(cx).state.clone().update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_cursor_position(gpui_kit::component::input::Position::new(0, 0), window, cx);
+        })
+    });
+    rig.cx.simulate_input("  ");
+    rig.until("the colour", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        coloured(cx) == [2..7]
+    });
+    rig.cx.simulate_input("/**/ ");
+    rig.until("the colour of the new tree", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        coloured(cx) == [2..6]
+    });
+
+    let other = open(&mut rig, "a.py");
+    rig.settle(std::time::Duration::from_millis(300));
+    assert!(other.read_with(&rig.cx, |v, cx| v.plugin_coloured(cx)).is_empty(), "not a language of the plugin");
 }

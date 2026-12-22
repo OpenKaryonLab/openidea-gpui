@@ -315,13 +315,24 @@ impl Git {
     }
 
     pub fn ask_new_branch(&mut self, start: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_new_branch_named(start, String::new(), window, cx);
+    }
+
+    /// [`Self::ask_new_branch`] with `name` in the field.
+    pub fn ask_new_branch_named(
+        &mut self,
+        start: Option<String>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let git = cx.entity();
         let prompt = Prompt {
             title: start
                 .as_ref()
                 .map_or_else(|| "New branch".into(), |s| crate::locale::message("New branch from {start}", "start", s)),
             body: "Name of the new branch; it is checked out.".into(),
-            input: Some(String::new()),
+            input: Some(name),
             choices: vec![
                 Choice::new("Create", move |name, _, cx| {
                     let name = name.unwrap_or_default();
@@ -527,10 +538,14 @@ async fn write_document(
     let changes = ide_core::ChangeSet {
         changes: vec![ide_core::TextChange { from: 0, to: info.text.encode_utf16().count() as u32, insert }],
     };
-    // The user resolves this file on purpose: a library lock (not a file permission) gives way.
-    let documents = host.project(window)?.documents.clone();
     let (doc, base, edited) = (info.id, info.version, changes.clone());
-    let version = host.blocking(move || documents.edit_library(doc, base, edited)).await?;
+    let version = if host.remote_link().is_some() {
+        doc::doc_edit(host, window, doc, base, edited).await?
+    } else {
+        // The user resolves this file on purpose: a library lock (not a file permission) gives way.
+        let documents = host.project(window)?.documents.clone();
+        host.blocking(move || documents.edit_library(doc, base, edited)).await?
+    };
     // A plain edit raises no event: tell the tabs that show the file, before a save that may fail.
     events.emit(ide_core::IdeEvent::DocPatched {
         doc: info.id,

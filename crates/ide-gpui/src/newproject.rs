@@ -238,10 +238,10 @@ impl NewProjectDialog {
         let values = self.collect(cx);
         let dirs = self.tool_dirs(cx);
         self.requirements = None;
-        // Changing an option can trigger a probe of the interpreter typed into the form.
-        let task = if generator == "python" {
+        // Changing an option can trigger a probe of the interpreter typed into the form; the host knows the Go to use.
+        let task = if generator == "python" || ide_scaffold::needs_program(&generator, &values, "go") {
             self.backend.call(cx, move |host, w| async move {
-                ops::scaffold::scaffold_requirements(&host, &w, generator, values).await
+                ops::scaffold::scaffold_requirements(&host, &w, generator, values, dirs).await
             })
         } else {
             cx.background_spawn(async move { ide_scaffold::requirements_in(&generator, &values, &dirs) })

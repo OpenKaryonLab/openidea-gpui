@@ -38,6 +38,9 @@ pub struct Tools {
     /// The tool windows whose stripe button stays; `None` in a session from before.
     #[serde(default)]
     pub pinned: Option<Vec<String>>,
+    /// The plugins' tool windows whose stripe button was hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
     /// Where the window was: x, y, width, height.
     #[serde(default)]
     pub window: Option<[f32; 4]>,

@@ -28,6 +28,7 @@ pub struct RunCommand {
 /// The UI contributions of the live plugins, their names, and what each window's editor is.
 #[derive(Default)]
 struct Declared {
+    tools: BTreeMap<Arc<str>, Vec<crate::workspace::ToolId>>,
     ui: Arc<Vec<UiContribution>>,
     names: BTreeMap<String, String>,
     titles: BTreeMap<(String, String), (String, Option<String>)>,
@@ -231,9 +232,7 @@ pub fn run_toolbar(
 /// The rows of `entries`, numbered from `first`: those of one plugin that name the same submenu are collected under it,
 /// a submenu of one row is that row.
 pub fn rows(entries: &[MenuEntry], first: usize) -> Vec<Row> {
-    /// The plugin and its submenu, with the rows below it.
-    type Group<'a> = (Option<(&'a str, &'a str)>, Vec<Row>);
-    let mut out: Vec<Group> = Vec::new();
+    let mut out: Vec<(Option<(&str, &str)>, Vec<Row>)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         let row = Row::data(first + i, e.title.clone());
         let group = e.submenu.as_deref().map(|s| (e.plugin.as_str(), s));
@@ -323,6 +322,15 @@ pub fn file_menu(
     let facts = facts(backend, cx);
     let about = [resource_facts(paths, is_dir)];
     (menu(kind, &facts, &about, cx), menu("openIn", &facts, &about, cx))
+}
+
+/// Remembers the plugins' tool windows of `window`, for the lists of tool windows other views show.
+pub fn set_tools(window: &Arc<str>, tools: Vec<crate::workspace::ToolId>, cx: &mut App) {
+    cx.default_global::<Declared>().tools.insert(window.clone(), tools);
+}
+
+pub fn tools(window: &Arc<str>, cx: &App) -> Vec<crate::workspace::ToolId> {
+    cx.try_global::<Declared>().and_then(|all| all.tools.get(window).cloned()).unwrap_or_default()
 }
 
 /// A pane a plugin adds to the Project view.

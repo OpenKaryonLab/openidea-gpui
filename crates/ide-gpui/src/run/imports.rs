@@ -33,8 +33,7 @@ impl Run {
                     run.update(cx, |r, cx| r.import_idea(window, cx)).ok();
                 };
                 let text = "This project has run configurations from IntelliJ IDEA (.run, .idea). Import them to run them here.";
-                type Offered = (&'static str, Rc<dyn Fn(&mut Window, &mut App)>);
-                let actions: Vec<Offered> =
+                let actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)> =
                     vec![("Import\u{2026}", Rc::new(import))];
                 r.workspace
                     .update(cx, |w, cx| {

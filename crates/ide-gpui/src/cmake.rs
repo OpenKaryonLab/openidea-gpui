@@ -37,6 +37,12 @@ pub fn configure_key(root: &str, config: &RunConfig) -> String {
     serde_json::json!([root, config.id, config.command, config.args, config.env]).to_string()
 }
 
+/// Whether opening the project runs `config` by itself: a configure of the root project whose build directory was
+/// never described. A nested project (one of several repositories in a folder) is only configured on request.
+pub fn configures_itself(config: &RunConfig) -> bool {
+    config.extras.module.is_none() && config.extras.params.get(NEEDS_CONFIGURE).is_some_and(|v| v == "true")
+}
+
 /// The configure configurations of the active profile (one per CMake project of the window).
 pub fn configure_configs(configs: &[RunConfig]) -> Vec<&RunConfig> {
     configs
@@ -164,6 +170,16 @@ mod tests {
         let ids: Vec<&str> = configure_configs(&configs).iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["configure", "preset"]);
         assert!(is_build(&configs[0]) && is_build(&configs[1]) && !is_build(&configs[2]));
+    }
+
+    #[test]
+    fn a_nested_project_is_not_configured_by_itself() {
+        let mut c = cmake("cmake:build:configure", &["-S", ".", "-B", "build"], Some("build"));
+        assert!(!configures_itself(&c));
+        c.extras.params.insert(NEEDS_CONFIGURE.into(), "true".into());
+        assert!(configures_itself(&c));
+        c.extras.module = Some("subproj".into());
+        assert!(!configures_itself(&c));
     }
 
     #[test]

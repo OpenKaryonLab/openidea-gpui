@@ -1,4 +1,3 @@
-
 // Debug launch of a Gradle build: the forked test workers and the run / bootRun JVM listen for a debugger on a free port.
 def agent = { task ->
     task.debug = false

@@ -145,6 +145,14 @@ pub enum IdeEvent {
     FlutterDevices {
         list: FlutterDeviceList,
     },
+    /// The Unity Editor that has the project open started, stopped, or changed state.
+    UnityEditor {
+        state: UnityEditorState,
+    },
+    /// The running Unity Editor's com.unity.pipeline service changed state.
+    UnityPipeline {
+        state: UnityPipelineState,
+    },
     /// Files or directories changed on disk (after debouncing, ignore rules applied).
     FsChanged {
         created: Vec<crate::IpcPath>,
@@ -250,11 +258,6 @@ pub enum IdeEvent {
     VcsChanged {
         root: crate::IpcPath,
     },
-    /// A mailmap of the repository at `root` changed: the Log shows other authors for the same
-    /// commits and its User filter matches others.
-    MailmapChanged {
-        root: crate::IpcPath,
-    },
     /// The Git Log's Branch and Paths filters were set (by an MCP tool); the window of the
     /// project at `root` replaces each filter it is given and keeps the others.
     VcsLogFilterChanged {
@@ -265,6 +268,11 @@ pub enum IdeEvent {
         /// Repository roots or file/directory paths of the Paths filter; an empty list clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<crate::IpcPath>>,
+    },
+    /// A mailmap of the repository at `root` changed: the Log shows other authors for the same
+    /// commits and its User filter matches others.
+    MailmapChanged {
+        root: crate::IpcPath,
     },
     LanguageServer {
         server: ServerId,
@@ -439,6 +447,65 @@ pub struct FlutterDeviceList {
     #[serde(default)]
     #[specta(optional)]
     pub emulators: Vec<FlutterEmulator>,
+}
+
+/// The connection to the Unity Editor that has the project open (its OpenIDEA package answers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UnityEditorState {
+    /// No Unity Editor has the project open.
+    #[default]
+    NotRunning,
+    /// Unity runs without an answer: no package, an older one, or another script editor selected.
+    NotConnected,
+    /// Unity answered a moment ago: it reloads scripts, enters Play mode or is busy.
+    Reconnecting,
+    Connected {
+        playing: bool,
+        paused: bool,
+        compiling: bool,
+        /// The scripts don't compile, so Unity refuses to enter Play mode.
+        compile_errors: bool,
+    },
+}
+
+/// Unity Editor play mode, as the pipeline service reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum UnityPlayMode {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// The running Unity Editor's com.unity.pipeline service for the project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UnityPipelineState {
+    /// No pipeline service answers for this project.
+    #[default]
+    NotConnected,
+    /// The service answered before and is restarting or reloading the domain.
+    Reconnecting,
+    Connected {
+        play_mode: UnityPlayMode,
+        compiling: bool,
+        /// Unity is reloading the editor domain after compiling or entering Play mode.
+        domain_reload: bool,
+    },
+}
+
+/// The outcome of a Recompile Scripts command sent through the pipeline service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UnityRecompileResult {
+    Completed,
+    UpToDate,
+    Failed {
+        /// Number of compiler errors Unity reported.
+        errors: u32,
+    },
 }
 
 /// See [`IdeEvent::Direnv`].
@@ -666,13 +733,6 @@ mod tests {
     }
 
     #[test]
-    fn exited_event_signal_is_optional() {
-        let exited = |code, signal| serde_json::to_value(DebugEvent::Exited { code, signal }).unwrap();
-        assert_eq!(exited(0, None), json!({"kind": "exited", "code": 0, "signal": null}));
-        assert_eq!(exited(143, Some(15)), json!({"kind": "exited", "code": 143, "signal": 15}));
-    }
-
-    #[test]
     fn open_file_request_without_range_focus_and_preview_still_parses() {
         let request: McpUiRequest =
             serde_json::from_value(json!({"type": "openFile", "path": "/p/a.rs", "line": 1, "column": 1})).unwrap();
@@ -681,6 +741,13 @@ mod tests {
         };
         assert_eq!((line, column), (Some(1), Some(1)));
         assert_eq!((end_line, end_column, focus, preview), (None, None, None, None));
+    }
+
+    #[test]
+    fn exited_event_signal_is_optional() {
+        let exited = |code, signal| serde_json::to_value(DebugEvent::Exited { code, signal }).unwrap();
+        assert_eq!(exited(0, None), json!({"kind": "exited", "code": 0, "signal": null}));
+        assert_eq!(exited(143, Some(15)), json!({"kind": "exited", "code": 143, "signal": 15}));
     }
 
     #[test]

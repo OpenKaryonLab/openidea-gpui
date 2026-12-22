@@ -2699,3 +2699,56 @@ fn a_session_starts_with_the_exception_filters_chosen_before_it(cx: &mut TestApp
     dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
     rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
 }
+
+fn value(name: &str, value: &str, type_name: &str) -> ide_gpui::debug::Node {
+    ide_gpui::debug::Node {
+        name: name.into(),
+        value: value.into(),
+        type_name: Some(type_name.into()),
+        reference: 0,
+        children: None,
+        open: false,
+        memory: None,
+        variable: None,
+        evaluate_name: None,
+        read_only: true,
+    }
+}
+
+#[gpui_kit::test]
+fn a_marked_jvm_object_shows_its_label_wherever_it_appears_until_it_is_unmarked(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = write_project(&rig);
+    open(&mut rig, &file);
+    let dbg = debugger(&mut rig);
+    show_debug(&mut rig);
+    let locals = vec![value("order", "Order@31", "Order"), value("same", "Order@31", "Object"), value("n", "3", "int")];
+    let scope = ide_gpui::debug::Node { reference: 1, children: Some(locals), open: true, ..value("Local", "", "") };
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stand_in_jvm(file.clone(), 0, vec![scope], cx)));
+
+    // From the row's menu.
+    let row = at(&mut rig, "dbg-var-1").center();
+    rig.cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    rig.cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::none());
+    let item = at(&mut rig, "dbg-menu-31").center();
+    rig.cx.simulate_click(item, Modifiers::none());
+    rig.cx.run_until_parked();
+    rig.cx.simulate_input("first");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    let marks =
+        |rig: &Rig| dbg.read_with(&rig.cx, |d, _| d.current_rows().into_iter().map(|r| r.mark).collect::<Vec<_>>());
+    assert_eq!(marks(&rig), [None, Some("first".into()), Some("first".into()), None]);
+    let shown = dbg.read_with(&rig.cx, |d, _| d.variable_rows());
+    assert_eq!(shown[1].2, "[first] Order@31");
+    at(&mut rig, "dbg-var-mark-2");
+
+    // F3 on the selected row takes it away.
+    let row = at(&mut rig, "dbg-var-2").center();
+    rig.cx.simulate_click(row, Modifiers::none());
+    rig.cx.simulate_keystrokes("f3");
+    rig.cx.run_until_parked();
+    assert_eq!(marks(&rig), [None, None, None, None]);
+}

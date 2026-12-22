@@ -50,7 +50,7 @@ pub async fn term_spawn(
                 let (cwd, env) = (options.cwd.clone(), &mut options.env);
                 ide_sdk::apply::apply_terminal_sdks(&project.root, &cwd, &tools, &settings, &shell, env);
             }
-            // Python › "Activate virtualenv": for the same shell the PTY starts.
+            // Python › "Activate virtualenv": typed into the same shell the PTY starts.
             let activation = ide_sdk::apply::terminal_activation(&project.root, &settings, &shell);
             Ok((options, activation))
         })

@@ -117,6 +117,14 @@ pub fn requirements(id: &str, values: &Values) -> IdeResult<Vec<Requirement>> {
     requirements_in(id, values, &[])
 }
 
+/// Whether generator `id` runs `program` for `values`.
+pub fn needs_program(id: &str, values: &Values, program: &str) -> bool {
+    def(id).is_some_and(|def| {
+        let values = with_defaults(def, "app", values);
+        def.requires.iter().any(|r| matches(&r.when, &values) && render(&r.program, &values) == program)
+    })
+}
+
 /// [`requirements`], looking in `tool_dirs` before `PATH` as [`create`] does with [`CreateRequest::tool_dirs`].
 pub fn requirements_in(id: &str, values: &Values, tool_dirs: &[PathBuf]) -> IdeResult<Vec<Requirement>> {
     let def = def(id).ok_or_else(|| unknown(id))?;

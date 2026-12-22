@@ -2389,6 +2389,24 @@ pub fn nextest(host: &ide_host::Host, window: &str) -> bool {
     crate::backend::effective_settings(host, window).languages.rust.test_runner == "nextest"
 }
 
+/// The `Test` task of the source set holding `file`, when it is another one than `test`: a JVM test suite or a
+/// source set the build script of `module` declares (`src/integrationTest/java`), whose task has its name.
+fn gradle_test_task(module: &Path, file: &Path) -> Option<String> {
+    let mut parts = file.strip_prefix(module).ok()?.iter().map(|p| p.to_string_lossy());
+    let (src, set, language) = (parts.next()?, parts.next()?, parts.next()?);
+    if src != "src" || matches!(&*set, "main" | "test") || !matches!(&*language, "java" | "kotlin" | "groovy") {
+        return None;
+    }
+    let script =
+        ["build.gradle.kts", "build.gradle"].iter().find_map(|f| std::fs::read_to_string(module.join(f)).ok())?;
+    // Multiplatform and Android builds name their test tasks after the target and the variant.
+    if script.contains("multiplatform") || script.contains("com.android") {
+        return None;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    script.split(|c| !word(c)).any(|w| w == set).then(|| set.into_owned())
+}
+
 /// The configuration that runs `target`; `file` is the absolute path, `rel` the one inside the project.
 pub fn config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
     config_in(target, file, rel, None)
@@ -2552,7 +2570,8 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                         .strip_prefix(build)
                         .map(|m| m.components().map(|c| format!(":{}", c.as_os_str().to_string_lossy())).collect())
                         .unwrap_or_default();
-                    let task = if module.is_empty() { "test".to_owned() } else { format!("{module}:test") };
+                    let test = gradle_test_task(root, file).unwrap_or_else(|| "test".into());
+                    let task = if module.is_empty() { test } else { format!("{module}:{test}") };
                     ("gradle", "gradle", vec![task, "--tests".into(), selector.replace('#', ".")], true, Some(build))
                 }
             }
@@ -3602,6 +3621,14 @@ class OrderSpec : BehaviorSpec({
         let c = config(test, &file, rel).unwrap();
         assert_eq!(c.cwd.as_ref().unwrap().0, dir.path(), "runs where the wrapper is");
         assert_eq!(c.args[..2], [":feature:billing:test", "--tests"]);
+        // Another source set's tests run with its own task, once the build script declares it.
+        let it = module.join("src/integrationTest/kotlin/MoneyTest.kt");
+        let it_rel = "feature/billing/src/integrationTest/kotlin/MoneyTest.kt";
+        assert_eq!(config(test, &it, it_rel).unwrap().args[0], ":feature:billing:test");
+        let suites = "testing { suites { register<JvmTestSuite>(\"integrationTest\") } }\n";
+        std::fs::write(module.join("build.gradle.kts"), suites).unwrap();
+        assert_eq!(config(test, &it, it_rel).unwrap().args[0], ":feature:billing:integrationTest");
+        assert_eq!(config(test, &file, rel).unwrap().args[0], ":feature:billing:test");
         let main = find("feature/billing/src/main/kotlin/Main.kt", "package shop.billing\n\nfun main() {\n}\n");
         let c = config(&main[0], &module.join("src/main/kotlin/Main.kt"), "feature/billing/src/main/kotlin/Main.kt")
             .unwrap();

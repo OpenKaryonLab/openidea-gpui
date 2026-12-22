@@ -130,7 +130,6 @@ fn assert_close_frees_documents(detached: bool) {
         "detached={detached}: the language registry of a closed project is still alive"
     );
 }
-
 /// `begin_close` runs on the UI thread; it must not wait on the `operations`
 /// mutex while a workspace edit is in flight.
 #[test]

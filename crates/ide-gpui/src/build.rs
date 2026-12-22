@@ -120,6 +120,70 @@ fn counts(errors: usize, warnings: usize) -> String {
 
 const SHOW_WARNINGS_KEY: &str = "build-show-warnings";
 
+/// What the Build window runs, and runs again with Rebuild Last.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    /// Builds the project; `cmake` names a CMake build configuration (a target's), else everything builds.
+    Project {
+        kind: BuildKind,
+        cmake: Option<String>,
+    },
+    /// `dotnet format` of a solution or project; `verify` only reports what it would change.
+    DotnetFormat {
+        file: PathBuf,
+        verify: bool,
+    },
+    /// `dotnet build` of the project a run configuration starts.
+    DotnetBuild {
+        file: PathBuf,
+        options: Vec<String>,
+    },
+    DotnetPublish {
+        file: PathBuf,
+        options: Vec<String>,
+    },
+    DotnetEf {
+        file: PathBuf,
+        startup: PathBuf,
+        framework: String,
+        configuration: String,
+        build: bool,
+        args: Vec<String>,
+    },
+    T4 {
+        file: PathBuf,
+    },
+}
+
+impl Job {
+    /// The job leaves compiled classes behind: HotSwap and run configurations look at them.
+    fn compiles(&self) -> bool {
+        matches!(self, Job::Project { .. } | Job::DotnetBuild { .. })
+    }
+
+    fn running(&self) -> &'static str {
+        match self {
+            Job::Project { .. } | Job::DotnetBuild { .. } => "Building\u{2026}",
+            Job::DotnetFormat { .. } => "Formatting\u{2026}",
+            Job::DotnetPublish { .. } => "Publishing\u{2026}",
+            Job::DotnetEf { .. } => "Running dotnet ef\u{2026}",
+            Job::T4 { .. } => "Running T4 template\u{2026}",
+        }
+    }
+
+    /// The name in the status bar's background tasks.
+    fn title(&self) -> &'static str {
+        match self {
+            Job::Project { kind: BuildKind::Rebuild, .. } => "Rebuild Project",
+            Job::Project { .. } | Job::DotnetBuild { .. } => "Build Project",
+            Job::DotnetFormat { .. } => "Format Code",
+            Job::DotnetPublish { .. } => "Publish",
+            Job::DotnetEf { .. } => "Run dotnet ef",
+            Job::T4 { .. } => "Run T4 Template",
+        }
+    }
+}
+
 /// Whether `when`, a value of the Compiler settings (`always` | `onError` | `never`), covers this moment.
 fn covers(when: &str, failed: bool) -> bool {
     when == "always" || (when == "onError" && failed)
@@ -162,70 +226,6 @@ impl Progress {
 impl Drop for Progress {
     fn drop(&mut self) {
         self.say(self.title, None, true);
-    }
-}
-
-/// What the Build window runs, and runs again with Rebuild Last.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Job {
-    /// Builds the project; `cmake` names a CMake build configuration (a target's), else everything builds.
-    Project {
-        kind: BuildKind,
-        cmake: Option<String>,
-    },
-    /// `dotnet format` of a solution or project; `verify` only reports what it would change.
-    DotnetFormat {
-        file: PathBuf,
-        verify: bool,
-    },
-    /// `dotnet build` of the project a run configuration starts.
-    DotnetBuild {
-        file: PathBuf,
-        options: Vec<String>,
-    },
-    DotnetPublish {
-        file: PathBuf,
-        options: Vec<String>,
-    },
-    DotnetEf {
-        file: PathBuf,
-        startup: PathBuf,
-        framework: String,
-        configuration: String,
-        build: bool,
-        args: Vec<String>,
-    },
-    T4 {
-        file: PathBuf,
-    },
-}
-
-impl Job {
-    /// The job leaves compiled classes behind: HotSwap and run configurations look at them.
-    fn compiles(&self) -> bool {
-        matches!(self, Job::Project { .. } | Job::DotnetBuild { .. })
-    }
-
-    /// Its name among the background tasks.
-    fn title(&self) -> &'static str {
-        match self {
-            Job::Project { kind: BuildKind::Rebuild, .. } => "Rebuild Project",
-            Job::Project { .. } | Job::DotnetBuild { .. } => "Build Project",
-            Job::DotnetFormat { .. } => "dotnet format",
-            Job::DotnetPublish { .. } => "dotnet publish",
-            Job::DotnetEf { .. } => "dotnet ef",
-            Job::T4 { .. } => "T4 template",
-        }
-    }
-
-    fn running(&self) -> &'static str {
-        match self {
-            Job::Project { .. } | Job::DotnetBuild { .. } => "Building\u{2026}",
-            Job::DotnetFormat { .. } => "Formatting\u{2026}",
-            Job::DotnetPublish { .. } => "Publishing\u{2026}",
-            Job::DotnetEf { .. } => "Running dotnet ef\u{2026}",
-            Job::T4 { .. } => "Running T4 template\u{2026}",
-        }
     }
 }
 
@@ -355,7 +355,7 @@ impl BuildPanel {
             }
             BuildEvent::Progress { message, .. } => {
                 if let Some(p) = &self.progress {
-                    p.say(self.title.as_deref().unwrap_or(p.title), Some(message.clone()), false);
+                    p.say(self.title.as_deref().unwrap_or("Build Project"), Some(message.clone()), false);
                 }
                 self.status = Some(message);
             }
@@ -412,7 +412,7 @@ impl BuildPanel {
         self.begin(Job::Project { kind, cmake }, Some(then), false, cx);
     }
 
-    /// Runs `job` and tells `then` whether it succeeded; the caller says what came of it.
+    /// Runs `job` and tells `then` whether it succeeded.
     pub fn run_job(&mut self, job: Job, then: BuildCallback, cx: &mut Context<Self>) {
         self.begin(job, Some(then), false, cx);
     }
@@ -770,13 +770,6 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
-    fn the_compiler_settings_cover_the_start_and_the_failure() {
-        assert!(covers("always", false) && covers("always", true));
-        assert!(!covers("onError", false) && covers("onError", true));
-        assert!(!covers("never", false) && !covers("never", true));
-    }
-
-    #[test]
     fn without_warnings_a_file_that_has_only_warnings_is_left_out() {
         let message = |path: Option<&str>, severity| BuildMessage {
             severity,
@@ -800,6 +793,13 @@ mod tests {
             [("/b".into(), vec![2])]
         );
         assert_eq!(general, [4]);
+    }
+
+    #[test]
+    fn the_compiler_settings_cover_the_start_and_the_failure() {
+        assert!(covers("always", false) && covers("always", true));
+        assert!(!covers("onError", false) && covers("onError", true));
+        assert!(!covers("never", false) && !covers("never", true));
     }
 
     #[test]

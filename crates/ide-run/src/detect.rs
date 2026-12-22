@@ -107,32 +107,7 @@ fn detect_with_cmake_settings(
         skip_dir,
         &mut out,
     );
-    for dir in ide_core::project_roots::discover_skipping(root, &["CMakeLists.txt"], skip_dir) {
-        let start = out.len();
-        if dir == root {
-            cmake::detect(&dir, profiles, &mut out);
-        } else {
-            // The settings' own profiles describe the root project's build directories only.
-            let nested = cmake_settings.and_then(|(settings, toolchains)| {
-                let presets_only = ide_core::settings::CMakeSettings { profiles: None, ..settings.clone() };
-                cmake::presets::profiles(&dir, &presets_only, toolchains)
-            });
-            cmake::detect(&dir, nested.as_deref(), &mut out);
-        }
-        if dir != root {
-            let scope = Scope::new(root, &dir);
-            for config in &mut out[start..] {
-                config.id = scope.id(&config.id);
-                config.name = scope.name(&config.name);
-                for task in &mut config.extras.before_launch {
-                    if matches!(task.kind.as_str(), "run" | "build") && !task.target.is_empty() {
-                        task.target = scope.id(&task.target);
-                    }
-                }
-                crate::scope::rebase(config, &dir, Some(root));
-            }
-        }
-    }
+    detect_cmake_projects(root, profiles, cmake_settings, skip_dir, &mut out);
     for dir in ide_core::project_roots::discover_matching_skipping(
         root,
         ide_core::project_roots::SEARCH_DEPTH,
@@ -174,6 +149,57 @@ fn detect_with_cmake_settings(
     let mut seen = HashSet::new();
     out.retain(|c| seen.insert(c.id.clone()));
     out
+}
+
+/// Detects only CMake configurations (root profile/presets plus nested CMake projects),
+/// avoiding unrelated language detectors and SDK queries when planning a CMake build.
+pub(crate) fn detect_cmake_only(
+    root: &Path,
+    settings: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    let profiles = cmake::presets::profiles(root, settings, toolchains);
+    let mut out = Vec::new();
+    detect_cmake_projects(root, profiles.as_deref(), Some((settings, toolchains)), skip_dir, &mut out);
+    let mut seen = HashSet::new();
+    out.retain(|c| seen.insert(c.id.clone()));
+    out
+}
+
+fn detect_cmake_projects(
+    root: &Path,
+    profiles: Option<&[ide_core::settings::CMakeProfile]>,
+    cmake_settings: Option<(&ide_core::settings::CMakeSettings, &[ide_core::settings::Toolchain])>,
+    skip_dir: &dyn Fn(&Path) -> bool,
+    out: &mut Vec<RunConfig>,
+) {
+    for dir in ide_core::project_roots::discover_skipping(root, &["CMakeLists.txt"], skip_dir) {
+        let start = out.len();
+        if dir == root {
+            cmake::detect(&dir, profiles, out);
+        } else {
+            // The settings' own profiles describe the root project's build directories only.
+            let nested = cmake_settings.and_then(|(settings, toolchains)| {
+                let presets_only = ide_core::settings::CMakeSettings { profiles: None, ..settings.clone() };
+                cmake::presets::profiles(&dir, &presets_only, toolchains)
+            });
+            cmake::detect(&dir, nested.as_deref(), out);
+        }
+        if dir != root {
+            let scope = Scope::new(root, &dir);
+            for config in &mut out[start..] {
+                config.id = scope.id(&config.id);
+                config.name = scope.name(&config.name);
+                for task in &mut config.extras.before_launch {
+                    if matches!(task.kind.as_str(), "run" | "build") && !task.target.is_empty() {
+                        task.target = scope.id(&task.target);
+                    }
+                }
+                crate::scope::rebase(config, &dir, Some(root));
+            }
+        }
+    }
 }
 
 fn detect_projects(
@@ -406,6 +432,10 @@ fn push_scripts(
         let runner = scripts[script].as_str().and_then(script_test_runner);
         if is_test_script(script) || runner.is_some() {
             c = c.test();
+        } else {
+            // npm scripts prompt and read keys like a shell command: run them on a PTY (TERM set), so an
+            // interactive script asks instead of erroring on a pipe stdin. Test scripts keep pipes for reporting.
+            c.extras.emulate_terminal = true;
         }
         if let Some(runner) = runner {
             c.extras.test_runner = Some(runner.to_owned());

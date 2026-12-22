@@ -22,19 +22,23 @@ use ide_jsonrpc::{Handler, Peer, RpcError, codes};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use settings::Settings;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use translate::{Translator, Update};
 
+use crate::SESSION_STATE_UPDATE;
 use crate::provider::ProviderSpec;
 
 /// How long the CLI gets to answer a control request.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long command and model discovery may take. Claude Code loads its plugins, hooks and
+/// settings before it answers `initialize`, which takes well over five seconds on some setups.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(60);
 /// A stop that arrives this long before its prompt (the two race) still stops it.
 const EARLY_CANCEL: Duration = Duration::from_secs(2);
 
@@ -81,7 +85,7 @@ pub(crate) struct Discovered {
 /// Discover the slash commands and the model, mode, effort and ultracode options without a
 /// prompt, ACP session, or pending session file.
 pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discovered, String> {
-    tokio::time::timeout(Duration::from_secs(5), async move {
+    tokio::time::timeout(DISCOVER_TIMEOUT, async move {
         let spec = tokio::task::spawn_blocking(move || {
             let spec = spec.resolve_for_launch(&cwd).prepare_node(&cwd)?;
             Ok::<_, ide_core::IdeError>((spec, cwd))
@@ -91,29 +95,50 @@ pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discove
         args.extend(Start::New { id: uuid::Uuid::new_v4().to_string() }.args());
         // Metadata discovery must not launch project-configured MCP servers.
         args.extend(["--strict-mcp-config".into(), "--mcp-config".into(), "{\"mcpServers\":{}}".into()]);
-        let launch = Launch { program: spec.command, args, cwd, env: spec.env };
-        let mut io = cli::Process.launch(&launch, Arc::new(|_| {})).map_err(|e| e.to_string())?;
-        let _stop = io.kill.clone().drop_guard();
-        let mut lines = BufReader::new(io.stdout).lines();
-        let init = control(
-            &mut io.stdin,
-            &mut lines,
-            "commands",
-            json!({ "subtype": "initialize", "perTaskStopAffordance": true }),
-        )
-        .await?
-        .ok_or("Claude Code did not initialize")?;
+        let mut launch = Launch { program: spec.command, args, cwd, env: spec.env };
+        let mut no_bypass = false;
+        let (init, mut stdin, _stop, mut reader, mut line_buf) = loop {
+            let output = Arc::new(Mutex::new(VecDeque::new()));
+            let on_stderr: OnStderr = {
+                let output = output.clone();
+                Arc::new(move |line: String| keep_output(&output, &line))
+            };
+            let mut io = cli::Process.launch(&launch, on_stderr.clone()).map_err(|e| e.to_string())?;
+            let stop = io.kill.clone().drop_guard();
+            let mut reader = BufReader::new(io.stdout);
+            let mut line_buf = Vec::new();
+            let init = control(
+                &mut io.stdin,
+                &mut reader,
+                &mut line_buf,
+                "commands",
+                json!({ "subtype": "initialize", "perTaskStopAffordance": true }),
+                Some(&on_stderr),
+            )
+            .await;
+            match init {
+                Err(_) if !no_bypass && refused_root(&output).await => {
+                    no_bypass = true;
+                    launch.args.retain(|a| a != cli::ALLOW_BYPASS);
+                }
+                init => {
+                    let init = init?.ok_or("Claude Code did not initialize")?;
+                    break (init, io.stdin, stop, reader, line_buf);
+                }
+            }
+        };
         // The effort and model the user configured; without them the options show the defaults.
         let applied = tokio::time::timeout(
             Duration::from_secs(2),
-            control(&mut io.stdin, &mut lines, "settings", json!({ "subtype": "get_settings" })),
+            control(&mut stdin, &mut reader, &mut line_buf, "settings", json!({ "subtype": "get_settings" }), None),
         )
         .await
         .ok()
         .and_then(Result::ok)
         .flatten()
         .unwrap_or_default();
-        let settings = Settings::from_cli(&init, &applied);
+        let mut settings = Settings::from_cli(&init, &applied);
+        settings.no_bypass = no_bypass;
         Ok(Discovered {
             commands: settings.commands.clone(),
             options: settings.options(),
@@ -125,17 +150,24 @@ pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discove
 }
 
 /// Sends one control request and waits for its response; `None` when the CLI answered with an error.
-async fn control(
+async fn control<R: AsyncRead + Unpin>(
     stdin: &mut (impl AsyncWriteExt + Unpin),
-    lines: &mut tokio::io::Lines<impl AsyncBufReadExt + Unpin>,
+    reader: &mut BufReader<R>,
+    line_buf: &mut Vec<u8>,
     id: &str,
     request: Value,
+    log: Option<&OnStderr>,
 ) -> Result<Option<Value>, String> {
     let line = json!({ "type": "control_request", "request_id": id, "request": request });
     stdin.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
     stdin.flush().await.map_err(|e| e.to_string())?;
-    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+    while read_stdout_line(reader, line_buf).await {
+        let Ok(msg) = serde_json::from_slice::<Value>(line_buf) else {
+            if let Some(on_stderr) = log {
+                emit_stdout_diagnostic(line_buf, on_stderr);
+            }
+            continue;
+        };
         if msg["type"] == "control_response" && msg["response"]["request_id"] == id {
             let response = &msg["response"];
             return Ok((response["subtype"] == "success").then(|| response["response"].clone()));
@@ -192,6 +224,9 @@ pub(super) struct Shim {
     /// The client shows subagents as sessions (`clientCapabilities.subagents`).
     subagents: AtomicBool,
     closed: AtomicBool,
+    /// Claude Code refused `--allow-dangerously-skip-permissions` (it runs as root): later
+    /// processes start without it.
+    no_bypass: AtomicBool,
 }
 
 struct Session {
@@ -229,6 +264,8 @@ struct State {
     chosen: Vec<(String, String)>,
     tr: Translator,
     turn: Option<Turn>,
+    /// Claude is working without a client prompt to own the turn.
+    autonomous: bool,
     /// A stop that came while no turn ran.
     cancel_at: Option<Instant>,
     /// When the usage limit the CLI last reported as reached resets.
@@ -280,12 +317,68 @@ enum TurnEnd {
 
 struct Proc {
     tx: mpsc::UnboundedSender<String>,
+    /// The process's last lines of output that aren't protocol messages (stderr, a crash).
+    output: Arc<Mutex<VecDeque<String>>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     /// Client permission requests in flight, by the CLI's request id.
     asks: Mutex<HashMap<String, CancellationToken>>,
     kill: CancellationToken,
     next: AtomicU64,
     gone: AtomicBool,
+}
+
+/// Lines of the process's own output kept for the message when it exits.
+const OUTPUT_TAIL: usize = 20;
+
+fn keep_output(output: &Mutex<VecDeque<String>>, line: &str) {
+    let mut output = output.lock();
+    if output.len() == OUTPUT_TAIL {
+        output.pop_front();
+    }
+    output.push_back(line.trim_end().to_owned());
+}
+
+/// One stdout line as raw bytes. `false` on EOF or I/O error (not on invalid UTF-8).
+async fn read_stdout_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, buf: &mut Vec<u8>) -> bool {
+    buf.clear();
+    match reader.read_until(b'\n', buf).await {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn stdout_diagnostic(line: &[u8]) -> Option<String> {
+    let text = ide_jsonrpc::output::decode(ide_jsonrpc::output::trim_line_end(line));
+    if text.trim().is_empty() { None } else { Some(text) }
+}
+
+fn emit_stdout_diagnostic(line: &[u8], on_stderr: &OnStderr) {
+    if let Some(text) = stdout_diagnostic(line) {
+        on_stderr(text);
+    }
+}
+
+/// Whether the exited process said it refuses bypass mode as root. Its stderr is read apart from
+/// stdout, so the line may arrive just after stdout ended.
+async fn refused_root(output: &Mutex<VecDeque<String>>) -> bool {
+    for _ in 0..10 {
+        if cli::refuses_root(output.lock().iter()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// "Claude Code exited.", with its last lines of output when it printed any (why it stopped:
+/// not signed in, a crash, a missing dependency).
+fn exit_message(output: &VecDeque<String>) -> String {
+    if output.is_empty() {
+        "Claude Code exited.".into()
+    } else {
+        format!("Claude Code exited:\n{}", output.iter().map(String::as_str).collect::<Vec<_>>().join("\n"))
+    }
 }
 
 type RpcResult = Result<Value, (i64, String, Option<Value>)>;
@@ -296,6 +389,32 @@ fn invalid(message: impl Into<String>) -> (i64, String, Option<Value>) {
 
 fn internal(message: impl Into<String>) -> (i64, String, Option<Value>) {
     (codes::INTERNAL_ERROR, message.into(), None)
+}
+
+/// Kills a process started in [`Session::launch`] when the handshake fails before it is stored.
+struct LaunchGuard {
+    proc: Arc<Proc>,
+    kill: CancellationToken,
+    armed: bool,
+}
+
+impl LaunchGuard {
+    fn new(proc: Arc<Proc>, kill: CancellationToken) -> Self {
+        Self { proc, kill, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.kill.cancel();
+            self.proc.end();
+        }
+    }
 }
 
 impl Proc {
@@ -344,6 +463,7 @@ impl Shim {
             sessions: Mutex::new(HashMap::new()),
             subagents: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            no_bypass: AtomicBool::new(false),
         })
     }
 
@@ -373,13 +493,15 @@ impl Shim {
     }
 
     fn pending_path(&self, id: &str) -> PathBuf {
-        self.config.pending_dir.join(format!("{id}.json"))
+        let name: String =
+            id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        self.config.pending_dir.join(format!("{name}.json"))
     }
 
     fn save_pending(&self, id: &str, start: Option<&Start>) {
         let path = self.pending_path(id);
         let result = match start {
-            Some(s) => std::fs::create_dir_all(&self.config.pending_dir)
+            Some(s) => create_private_dir(&self.config.pending_dir)
                 .and_then(|()| std::fs::write(&path, serde_json::to_vec(&start_json(s)).unwrap_or_default())),
             None => std::fs::remove_file(&path).or_else(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => Ok(()),
@@ -477,6 +599,7 @@ impl Shim {
                 chosen: Vec::new(),
                 tr: Translator::new(id, cwd.clone(), self.subagents.load(Ordering::Acquire)),
                 turn: None,
+                autonomous: false,
                 cancel_at: None,
                 limit_resets_ms: None,
                 terminal_only: Vec::new(),
@@ -896,6 +1019,10 @@ impl Session {
             args.push("--no-session-persistence".to_owned());
         }
         args.extend(start.args());
+        let no_bypass = shim.no_bypass.load(Ordering::Acquire);
+        if no_bypass {
+            args.retain(|a| a != cli::ALLOW_BYPASS);
+        }
         let mut env = shim.config.env.clone();
         if self.additional_dirs_claude_md
             && !env.iter().any(|(k, _)| k == "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD")
@@ -903,19 +1030,29 @@ impl Session {
             env.push(("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD".to_owned(), "1".to_owned()));
         }
         let launch = Launch { program: shim.config.program.clone(), args, cwd: self.cwd.clone(), env };
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let on_stderr: OnStderr = {
+            let (output, forward) = (output.clone(), shim.on_stderr.clone());
+            Arc::new(move |line: String| {
+                keep_output(&output, &line);
+                forward(line);
+            })
+        };
         let io = shim
             .cli
-            .launch(&launch, shim.on_stderr.clone())
+            .launch(&launch, on_stderr)
             .map_err(|e| format!("Couldn't start Claude Code (`{}`): {e}", shim.config.program))?;
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let proc = Arc::new(Proc {
             tx,
+            output,
             pending: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
             kill: io.kill.clone(),
             next: AtomicU64::new(1),
             gone: AtomicBool::new(false),
         });
+        let mut guard = LaunchGuard::new(proc.clone(), io.kill.clone());
         let mut stdin = io.stdin;
         let kill = io.kill.clone();
         tokio::spawn(async move {
@@ -939,18 +1076,22 @@ impl Session {
         let stdout = io.stdout;
         let kill = io.kill.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
+            let mut line_buf = Vec::new();
             loop {
-                let line = tokio::select! {
-                    l = lines.next_line() => l.ok().flatten(),
-                    _ = kill.cancelled() => None,
+                let read = tokio::select! {
+                    r = read_stdout_line(&mut reader, &mut line_buf) => r,
+                    _ = kill.cancelled() => false,
                 };
-                let Some(line) = line else { break };
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                    if !line.trim().is_empty()
-                        && let Some(s) = weak.upgrade().and_then(|s| s.shim())
-                    {
-                        (s.on_stderr)(line);
+                if !read {
+                    break;
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(&line_buf) else {
+                    if let Some(text) = stdout_diagnostic(&line_buf) {
+                        keep_output(&reader_proc.output, &text);
+                        if let Some(s) = weak.upgrade().and_then(|s| s.shim()) {
+                            (s.on_stderr)(text);
+                        }
                     }
                     continue;
                 };
@@ -963,15 +1104,26 @@ impl Session {
             }
         });
         // Stop ends the turn only: the client stops background tasks one by one.
-        let init = proc.control(json!({ "subtype": "initialize", "perTaskStopAffordance": true })).await?;
+        let init = match proc.control(json!({ "subtype": "initialize", "perTaskStopAffordance": true })).await {
+            Ok(init) => init,
+            Err(_) if !no_bypass && refused_root(&proc.output).await => {
+                tracing::info!("claude session {}: Claude Code runs as root; starting it without bypass mode", self.id);
+                shim.no_bypass.store(true, Ordering::Release);
+                drop(guard);
+                return Box::pin(self.launch(start)).await;
+            }
+            Err(e) => return Err(e),
+        };
         let applied = proc.control(json!({ "subtype": "get_settings" })).await.unwrap_or_default();
         let chosen = {
             let mut st = self.st.lock();
             st.settings = Settings::from_cli(&init, &applied);
+            st.settings.no_bypass = no_bypass;
             st.proc = Some(proc.clone());
             st.start = start;
             st.chosen.clone()
         };
+        guard.disarm();
         for (option, value) in chosen {
             if let Err(e) = self.apply(&proc, &option, &value).await {
                 tracing::warn!("claude session {}: setting {option} to {value}: {e}", self.id);
@@ -1149,16 +1301,13 @@ impl Session {
     fn cancel(&self) {
         let proc = {
             let mut st = self.st.lock();
-            match st.turn.as_mut() {
-                Some(t) => {
-                    t.cancelled = true;
-                    st.proc.clone()
-                }
-                None => {
-                    st.cancel_at = Some(Instant::now());
-                    None
-                }
+            if let Some(turn) = st.turn.as_mut() {
+                turn.cancelled = true;
+            } else if !st.autonomous {
+                st.cancel_at = Some(Instant::now());
+                return;
             }
+            st.proc.clone()
         };
         if let (Some(proc), Some(shim)) = (proc, self.shim()) {
             shim.rt.spawn(async move {
@@ -1223,7 +1372,7 @@ impl Session {
         };
         let Some(shim) = self.shim() else { return };
         shim.notify(updates);
-        self.fail_turn("Claude Code exited.");
+        self.fail_turn(&exit_message(&proc.output.lock()));
         if !shim.closed.load(Ordering::Acquire)
             && let Some(client) = shim.client.get()
         {
@@ -1269,6 +1418,17 @@ impl Session {
         {
             let mut st = self.st.lock();
             let st = &mut *st;
+            if st.turn.is_none()
+                && let Some(running) = autonomous_state(&msg)
+                && running != st.autonomous
+            {
+                st.autonomous = running;
+                let state = if running { "running" } else { "idle" };
+                updates.push(Update {
+                    session: self.id.clone(),
+                    update: json!({ "sessionUpdate": SESSION_STATE_UPDATE, "state": state }),
+                });
+            }
             match kind {
                 "system" => match msg.get("subtype").and_then(Value::as_str) {
                     Some("compact_boundary") => {
@@ -1305,9 +1465,10 @@ impl Session {
                             update: json!({ "sessionUpdate": "available_commands_update", "availableCommands": st.settings.commands }),
                         });
                     }
-                    Some("session_state_changed") if msg.get("state").and_then(Value::as_str) == Some("idle") => {
-                        // A stopped turn whose result never came (stopped before it started).
-                        if st.turn.as_ref().is_some_and(|t| t.cancelled) {
+                    Some("session_state_changed") => {
+                        let state = msg.get("state").and_then(Value::as_str);
+                        if state == Some("idle") && st.turn.as_ref().is_some_and(|t| t.cancelled) {
+                            // A stopped turn whose result never came (stopped before it started).
                             finished = st.turn.take().map(|t| (t, TurnEnd::Stop("cancelled")));
                         }
                     }
@@ -1651,6 +1812,24 @@ fn join_answers(items: &[&str]) -> String {
         .join(", ")
 }
 
+/// Some CLI versions omit `session_state_changed`. A background notification alone
+/// needn't wake Claude, but a new model request does. Its result also ends a stopped turn.
+fn autonomous_state(msg: &Value) -> Option<bool> {
+    if msg.get("parent_tool_use_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    match (msg["type"].as_str()?, msg["subtype"].as_str()) {
+        ("system", Some("session_state_changed")) => match msg["state"].as_str()? {
+            "running" => Some(true),
+            "idle" => Some(false),
+            _ => None,
+        },
+        ("system", Some("status")) if msg["status"] == "requesting" => Some(true),
+        ("result", _) if msg["origin"]["kind"] != "human" => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether `result` ends `turn`: it answers a message after which the turn is over, or
 /// (stopped) any of its messages, or names none (the CLI's own error before the turn began).
 fn belongs(turn: &Turn, result: &Value) -> bool {
@@ -1951,4 +2130,12 @@ fn mcp_config(params: &Value) -> Option<String> {
         out.insert(name.to_owned(), entry);
     }
     (!out.is_empty()).then(|| json!({ "mcpServers": out }).to_string())
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }

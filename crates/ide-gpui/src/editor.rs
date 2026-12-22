@@ -212,7 +212,7 @@ pub struct DocView {
     /// A Gemfile: its bundle's check and the locked versions (`bundler.rs`).
     pub bundle: Option<Entity<crate::bundler::Bundle>>,
     /// Counts edit events, so an answer to a question asked before an edit can tell the text moved.
-    edits: u64,
+    pub(crate) edits: u64,
     /// `edits` at the last save: a `go.mod` saved with edits since then may need `go mod tidy`.
     edits_at_save: u64,
     /// A `go.mod` was edited and saved since the last `go mod tidy`: its banner offers to run it.
@@ -227,6 +227,8 @@ pub struct DocView {
     pub hier: Option<crate::pullup::Dialog>,
     pub sig: Option<crate::javadlg::SignatureCard>,
     pub iface: Option<crate::javadlg::InterfaceCard>,
+    /// Move of a Python module's top-level elements (`pymove.rs`).
+    pub moving: Option<crate::pymove::MoveCard>,
     pub intro: Option<crate::javadlg::IntroduceCard>,
     pub chooser: Option<crate::memberchooser::Chooser>,
     pub(crate) cpp: crate::cppcode::State,
@@ -237,6 +239,8 @@ pub struct DocView {
     sync: DocSync,
     /// The connection to the project's machine is gone: nothing is sent, the document may be another one there.
     offline: bool,
+    /// The connection is back and the file is being opened again: a save waits for that.
+    reopening: bool,
     pub(crate) provider: Option<Rc<Provider>>,
     /// Newer versions of the dependencies of a Gradle script or version catalog.
     pub updates: crate::depupdates::Updates,
@@ -293,6 +297,7 @@ pub struct DocView {
     /// The import block folds once, when the parser has found the folds.
     fold_open: bool,
     pub decor: Decor,
+    pub(crate) plugin_marks: crate::plugins::decorations::Marks,
     pub lens: Lens,
     jumped: bool,
     pub(crate) menu: Option<crate::ctxmenu::Menu>,
@@ -507,6 +512,7 @@ impl DocView {
         let mut decor = state.update(cx, Decor::new);
         Self::fold_chip(&state, &decor.fold_tints, cx);
         decor.look = crate::rainbow::Look::of(&settings);
+        let plugin_marks = state.update(cx, crate::plugins::decorations::Marks::new);
         let lens = Lens::default();
         if provider.is_some() {
             state.update(cx, |state, cx| lens.install(state, cx));
@@ -519,6 +525,7 @@ impl DocView {
                 bookmarks.clone(),
                 debugger.clone(),
                 decor.marks.clone(),
+                &language,
                 cx,
             )
         });
@@ -571,8 +578,11 @@ impl DocView {
                 cx.notify()
             }),
             cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
-                Self::fold_chip(&this.state, &this.decor.fold_tints, cx)
+                Self::fold_chip(&this.state, &this.decor.fold_tints, cx);
+                this.plugin_marks.paint(cx);
+                this.show_plugin_messages(cx);
             }),
+            crate::plugins::decorations::observe(cx, |this, cx| this.load_plugin_marks(cx)),
         ];
         let load_changes = crate::loadchanges::applies(&info.path).then_some(load_changes);
         subscriptions.extend(load_changes.as_ref().map(|l| cx.observe(l, |_, _, cx| cx.notify())));
@@ -596,6 +606,7 @@ impl DocView {
             cx.new(|cx| crate::blame::Blame::new(info.path.to_path_buf(), info.id, state.clone(), backend.clone(), cx));
         let mut this = Self {
             blame,
+            plugin_marks,
             delimited: delimited::State::load(&info.path, &backend.dirs.data),
             path: info.path.to_path_buf(),
             root: None,
@@ -622,6 +633,7 @@ impl DocView {
             sig: None,
             intro: None,
             iface: None,
+            moving: None,
             chooser: None,
             note: if info.too_large {
                 Some("The file is too large: editing and code insight are disabled.")
@@ -694,6 +706,7 @@ impl DocView {
             quiet: Vec::new(),
             unsent: Rc::default(),
             offline: false,
+            reopening: false,
             siblings: Vec::new(),
             save_wanted: false,
             save_auto: false,
@@ -719,6 +732,7 @@ impl DocView {
             _subscriptions: subscriptions,
         };
         this.refresh_diags(cx);
+        this.load_plugin_marks(cx);
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
         crate::pydantic::schedule(&mut this, true, cx);
@@ -821,6 +835,28 @@ impl DocView {
                 })
                 .collect();
         self.hints_mut().set_values(values, &state, cx);
+    }
+
+    fn load_plugin_marks(&mut self, cx: &mut Context<Self>) {
+        let (path, state) = (self.path.clone(), self.state.clone());
+        self.plugin_marks.load(&path, &state, cx);
+        self.show_plugin_messages(cx);
+    }
+
+    /// The byte ranges plugins marked.
+    pub fn plugin_marked(&self) -> Vec<std::ops::Range<usize>> {
+        self.plugin_marks.ranges()
+    }
+
+    /// The byte ranges plugins coloured from the syntax tree.
+    pub fn plugin_coloured(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.plugin_marks.coloured(cx)
+    }
+
+    fn show_plugin_messages(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let messages = self.plugin_marks.messages(state.read(cx).text(), cx);
+        self.hints.set_plugins(messages, &state, cx);
     }
 
     pub fn hints(&self) -> &Hints {
@@ -2486,6 +2522,7 @@ impl DocView {
         self.edits += 1;
         // The cards hold a caret offset and the host's answer was computed on the text before this edit.
         (self.hier, self.sig, self.iface, self.intro) = (None, None, None, None);
+        self.moving = None;
         if self.chooser.as_ref().is_some_and(|c| !c.busy) {
             self.close_chooser(window, cx);
         }
@@ -2512,6 +2549,8 @@ impl DocView {
             let path = self.path.clone();
             crate::rename::edited(self, edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             decor::shifted(self, row_edit);
+            self.hints.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
+            self.plugin_marks.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             self.blame.update(cx, |b, cx| b.edited(row_edit.start.0, row_edit.old_end.0, row_edit.new_end.0, cx));
             breakpoints.update(cx, |b, cx| b.shift(&path, row_edit, cx));
             bookmarks.update(cx, |b, cx| b.shift(&path, row_edit, cx));
@@ -2632,6 +2671,10 @@ impl DocView {
             p.menu_is_open(self.state.read(cx).completion_menu_state().open);
         }
         decor::edited(self, cx);
+        if !self.plugin_marks.is_empty() || self.hints.has_plugins() {
+            self.plugin_marks.paint(cx);
+            self.show_plugin_messages(cx);
+        }
         self.recovery_touch(cx);
         if typed_here && !std::mem::take(&mut self.idle_skip) {
             self.schedule_idle_save(cx);
@@ -3275,6 +3318,7 @@ impl DocView {
             cx.notify();
         }
         if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
+            self.plugin_marks.ask_again();
             let settings = self.backend.effective();
             self.features = theme::code_features(settings.editor.ligatures);
             let (known, editorconfig, detected) = &self.format_inputs;
@@ -3642,8 +3686,14 @@ impl DocView {
 
     /// The project's machine is out of reach: edits stay here until [`DocView::reopened`].
     pub fn set_offline(&mut self) {
-        self.offline = true;
+        (self.offline, self.reopening) = (true, false);
         (self.saving, self.save_steps) = (false, None);
+    }
+
+    /// The file could not be opened again: a save that waited for it is refused.
+    fn reopen_failed(&mut self, cx: &mut Context<Self>) {
+        self.reopening = false;
+        self.pump(cx);
     }
 
     /// The project's machine is back and has the file open as `info`: the same document, or a fresh one when its
@@ -3651,12 +3701,13 @@ impl DocView {
     pub(crate) fn reopened(
         &mut self,
         info: &ide_workspace::DocumentInfo,
+        restarted: bool,
         keep: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.offline = false;
-        if info.id == self.doc {
+        (self.offline, self.reopening) = (false, false);
+        if info.id == self.doc && !restarted {
             self.sync.resync();
         } else {
             self.doc = info.id;
@@ -3671,6 +3722,9 @@ impl DocView {
     /// Sends what is due: the next sync request, then a wanted reload or save once the backend has
     /// everything the editor has typed.
     fn pump(&mut self, cx: &mut Context<Self>) {
+        if self.reopening {
+            return;
+        }
         if self.offline {
             self.reload_wanted = false;
             if std::mem::take(&mut self.save_wanted) && !std::mem::take(&mut self.save_auto) {
@@ -3956,6 +4010,7 @@ impl Render for DocView {
         crate::rename::tick(self, window, cx);
         decor::tick(self, cx);
         crate::rainbow::tick(self, cx);
+        crate::plugins::decorations::tick(self, cx);
         crate::vim::tick(self, cx);
         lens::tick(self, cx);
         crate::find::tick(self, cx);
@@ -4044,7 +4099,13 @@ impl Render for DocView {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefactorThis, w, cx| this.actions_only(Only::Refactor, w, cx)))
-            .on_action(cx.listener(|this, _: &RefactorMove, w, cx| this.actions_only(Only::Move, w, cx)))
+            .on_action(cx.listener(|this, _: &RefactorMove, w, cx| {
+                if this.language == "python" {
+                    this.start_python_move(w, cx)
+                } else {
+                    this.actions_only(Only::Move, w, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &RefactorVariable, w, cx| this.actions_only(Only::Variable, w, cx)))
             .on_action(cx.listener(|this, _: &RefactorConstant, w, cx| this.actions_only(Only::Constant, w, cx)))
             .on_action(cx.listener(|this, _: &RefactorMethod, w, cx| this.actions_only(Only::Method, w, cx)))
@@ -4222,6 +4283,10 @@ impl Render for DocView {
                         this.close_python_card(window, cx);
                         cx.stop_propagation();
                     }
+                    if this.moving.is_some() {
+                        this.close_move_card(window, cx);
+                        cx.stop_propagation();
+                    }
                     let closed = this.hints.close_signature() | this.quick.close_unpinned() | this.macros.close();
                     let editing = this.state.read(cx).focus_handle(cx).is_focused(window);
                     if closed
@@ -4286,6 +4351,7 @@ impl Render for DocView {
                                 .children(token_panel)
                                 .children(self.hierarchy_view(cx))
                                 .children(self.java_card_view(cx))
+                                .children(self.move_card_view(cx))
                                 .children(self.chooser_view(cx))
                                 .children(crate::cppcode::chooser_view(self, cx))
                                 .children(deco_ui::overlays(self, cx))
@@ -5039,29 +5105,39 @@ impl EditorArea {
         }
     }
 
+    fn views_of(&self, doc: DocId, path: &Path, cx: &App) -> Vec<Entity<DocView>> {
+        let views = self.views().into_iter().chain(self.diff_views());
+        views.filter(|v| v.read(cx).doc == doc && v.read(cx).path == path).collect()
+    }
+
     /// The project's machine is back: every document is opened again there. A server that kept running answers
     /// with the same document; a new one gets the unsaved text.
-    pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reconnected(&mut self, restarted: bool, window: &mut Window, cx: &mut Context<Self>) {
         for tab in self.tabs.clone() {
             let (path, doc) = (tab.read(cx).path.clone(), tab.read(cx).doc);
             let (reply, answer) = futures::channel::oneshot::channel();
+            for view in self.views_of(doc, &path, cx) {
+                view.update(cx, |v, _| v.reopening = v.offline);
+            }
             self.docs.push(DocOp::Open(path.clone(), None, reply));
             cx.spawn_in(window, async move |this, cx| {
                 let opened = answer.await.unwrap_or_else(|_| Err(ide_core::IdeError::cancelled()));
                 this.update_in(cx, |this, window, cx| {
+                    let of_file = this.views_of(doc, &path, cx);
                     let info = match opened {
                         Ok((info, ..)) => info,
                         Err(e) => {
+                            for view in of_file {
+                                view.update(cx, |v, cx| v.reopen_failed(cx));
+                            }
                             let message = format!("Cannot open {}: {}", path.display(), e.message);
                             return this.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
                         }
                     };
-                    if info.id == doc || !this.tabs.contains(&tab) {
+                    if (info.id == doc && !restarted) || !this.tabs.contains(&tab) {
                         // The document had its reference already, or its tab was closed meanwhile.
                         this.docs.push(DocOp::Close(info.id));
                     }
-                    let views = this.views().into_iter().chain(this.diff_views());
-                    let of_file: Vec<_> = views.filter(|v| v.read(cx).doc == doc && v.read(cx).path == path).collect();
                     let unsent = |v: &Entity<DocView>, cx: &App| !v.read(cx).sync.is_idle();
                     // One view sends the unsaved text to a new server; the others receive it as its edit.
                     let keeper = of_file
@@ -5071,7 +5147,7 @@ impl EditorArea {
                     let keeper = keeper.cloned();
                     for view in of_file {
                         let keep = keeper.as_ref() == Some(&view);
-                        view.update(cx, |v, cx| v.reopened(&info, keep, window, cx));
+                        view.update(cx, |v, cx| v.reopened(&info, restarted, keep, window, cx));
                     }
                     this.changed(cx);
                 })

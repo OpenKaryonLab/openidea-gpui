@@ -164,6 +164,7 @@ pub struct AgentSettings {
     /// Minutes an idle resumable agent stays alive after its turn before being stopped (at most
     /// 1440); 0 disables automatic idle release (the agent still stops on archive, window close,
     /// or quit). User settings only.
+    #[serde(deserialize_with = "agent_idle_release_minutes")]
     pub idle_release_minutes: u32,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
@@ -500,6 +501,14 @@ where
     T: serde::de::DeserializeOwned + Default,
 {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+/// A value that is not a number of minutes reads as the default, never as 0 (idle release off).
+fn agent_idle_release_minutes<'de, D>(d: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or(DEFAULT_AGENT_IDLE_RELEASE_MINUTES))
 }
 
 /// The built-in themes that were removed (#2981; the One Dark Pro plugin
@@ -1154,6 +1163,8 @@ pub struct GeneralSettings {
     pub close_tabs_with_window: bool,
     /// Where Open… puts a project while one is open: `ask` | `new` | `same` | `attach`.
     pub open_project_in: String,
+    /// What closing a remote development window does with its backend: `ask` | `keep` | `stop`.
+    pub close_remote_window: String,
     /// Initial folder of the Open / Clone dialogs; empty = the OS default.
     pub default_project_directory: String,
     /// Save all files after `idle_seconds` without input.
@@ -1184,6 +1195,7 @@ impl Default for GeneralSettings {
             close_without_welcome: false,
             close_tabs_with_window: false,
             open_project_in: "ask".into(),
+            close_remote_window: "ask".into(),
             default_project_directory: String::new(),
             save_on_idle: false,
             idle_seconds: 15,
@@ -1761,6 +1773,7 @@ pub struct LanguagesSettings {
     pub zig: ZigSettings,
     pub flutter: FlutterSettings,
     pub swift: SwiftSettings,
+    pub unity: UnitySettings,
 }
 
 impl Default for LanguagesSettings {
@@ -1797,6 +1810,7 @@ impl Default for LanguagesSettings {
             zig: ZigSettings::default(),
             flutter: FlutterSettings::default(),
             swift: SwiftSettings::default(),
+            unity: UnitySettings::default(),
         }
     }
 }
@@ -2165,6 +2179,20 @@ pub struct FlutterSettings {
     /// Flutter SDK root (holding `bin/flutter`); its `flutter` and Dart replace the ones on
     /// `PATH`. Empty = `PATH`.
     pub sdk: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnitySettings {
+    /// The running Unity Editor imports changes after a file of the project is saved, as its own
+    /// Auto Refresh preference allows.
+    pub refresh_on_save: bool,
+}
+
+impl Default for UnitySettings {
+    fn default() -> Self {
+        Self { refresh_on_save: true }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]

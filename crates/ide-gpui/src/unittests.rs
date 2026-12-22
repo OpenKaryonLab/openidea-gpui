@@ -123,9 +123,6 @@ pub struct Tests {
     before: HashMap<NodePath, Option<Status>>,
 }
 
-/// The tests of a project, as (class, method); `None` for the whole project.
-type Selected = Option<Vec<(String, String)>>;
-
 impl Tests {
     fn set_projects(&mut self, mut projects: Vec<Project>) {
         for p in &mut projects {
@@ -189,7 +186,7 @@ impl Tests {
         }
     }
 
-    /// The tests below `paths` by project, as (class, method); `None` for a whole project.
+    /// The tests below `paths` by project, in the order they are listed.
     fn selection(&self, paths: &[NodePath]) -> Vec<(&Project, Selected)> {
         let mut out: Vec<(&Project, Selected)> = Vec::new();
         for path in paths {
@@ -388,6 +385,9 @@ pub struct UnitTestsPanel {
     stacked: bool,
     _events: [Subscription; 2],
 }
+
+/// The tests picked of a project, as (class, method); `None` for all of them.
+type Selected = Option<Vec<(String, String)>>;
 
 impl UnitTestsPanel {
     pub fn new(backend: Backend, run: Entity<Run>, cx: &mut Context<Self>) -> Self {

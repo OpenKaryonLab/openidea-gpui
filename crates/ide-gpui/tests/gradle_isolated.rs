@@ -64,7 +64,7 @@ fn debug_and_profile_scripts_configure_each_project() {
                 let out = run(gradle, &root, profile, &[":app:run"]);
                 assert!(out.contains("APP vm=1"), "{name}: the JVM starts with the profiler's options\n{out}");
                 // The debugged JVM would wait for a debugger: configuring the build is what Isolated Projects refused.
-                run(gradle, &root, jvmagent::GRADLE_SCRIPT, &[":app:run", "--dry-run"]);
+                run(gradle, &root, &jvmagent::gradle_script(), &[":app:run", "--dry-run"]);
             });
         }
     });

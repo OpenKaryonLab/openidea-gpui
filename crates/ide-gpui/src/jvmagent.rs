@@ -5,10 +5,11 @@ use ide_run::RunConfig;
 use regex::Regex;
 use std::sync::LazyLock;
 
-/// Head of the init scripts that change each project's tasks: `each` and `afterProjects`, which also work
-/// in a build with Isolated Projects.
-pub const GRADLE_PROJECTS: &str = include_str!("jvmprojects.gradle");
-pub const GRADLE_SCRIPT: &str = concat!(include_str!("jvmprojects.gradle"), include_str!("jvmagent.gradle"));
+/// The init script of a debug launch.
+pub fn gradle_script() -> String {
+    format!("{}{}", ide_run::gradle_jvm::PROJECTS, include_str!("jvmagent.gradle"))
+}
+
 pub const GRADLE_SCRIPT_NAME: &str = "openidea-gradle-debug";
 const GRADLE_FLAG: &str = "-Dopenidea.run.debug=true";
 const AGENT: &str = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0";

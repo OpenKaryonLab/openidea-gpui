@@ -249,6 +249,28 @@ async fn reads_unsaved_text_and_searches_the_overlay_with_a_limit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn external_library_reads_require_project_trust() {
+    let h = Harness::new();
+    let library = h.tmp.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let file = library.join("fixture.txt");
+    std::fs::write(&file, "library text").unwrap();
+    let project = h.host.project("main").unwrap();
+    project
+        .settings
+        .set(
+            ide_workspace::SettingsScope::Project,
+            "projectStructure.libraries",
+            json!([{"name": "sample", "sources": [library]}]),
+        )
+        .unwrap();
+    assert!(h.error("read_file", json!({"file_path": file})).await.contains("outside"));
+    assert!(h.error("list_directory_tree", json!({"directoryPath": library})).await.contains("outside"));
+    h.trust().await;
+    assert_eq!(h.call("read_file", json!({"file_path": file})).await, "L1: library text");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn every_match_of_a_long_line_is_found_once() {
     let h = Harness::new();
     std::fs::write(
@@ -271,6 +293,7 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
         Some(FocusedEditor {
             path: path.clone().into(),
             selection: Range::new(Pos::new(1, 2), Pos::new(1, 4)),
+            agent_fallback: false,
             selected_text: "ed".into(),
         }),
         true,
@@ -290,6 +313,7 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
     let focused = h.json("get_current_file", json!({})).await;
     assert_eq!(focused["selectedText"], "ed");
     assert_eq!(focused["selection"]["startColumn"], 3);
+    assert_eq!(focused["visible"], true);
     let problems = h.json("get_file_problems", json!({"filePath":"src/a.txt","errorsOnly":false})).await;
     assert_eq!(problems["errors"][0]["description"], "reported warning");
     assert_eq!(h.json("get_project_problems", json!({})).await["files"], json!([]), "errors only by default");
@@ -303,6 +327,31 @@ async fn window_reports_supply_editor_selection_and_problems_then_disappear_on_c
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn agent_tab_selection_is_current_only_in_its_window_and_does_not_claim_focus() {
+    let h = Harness::new();
+    h.host.open_project("other", &h.root).unwrap();
+    let reports = &h.host.mcp_reports;
+    reports.set_focused_editor(
+        "main",
+        Some(FocusedEditor {
+            path: h.root.join("src/a.txt").into(),
+            selection: Range::new(Pos::new(1, 2), Pos::new(1, 4)),
+            selected_text: "ed".into(),
+            agent_fallback: true,
+        }),
+        true,
+    );
+    let current = h.json("get_current_file", json!({})).await;
+    assert_eq!(current["filePath"], "src/a.txt");
+    assert_eq!(current["visible"], false);
+    assert_eq!(current["selectedText"], "ed");
+    assert_eq!(current["selection"]["startColumn"], 3);
+    assert_eq!(h.json("get_all_open_file_paths", json!({})).await["activeFilePath"], Value::Null);
+    reports.set_focused_editor("other", None, true);
+    assert_eq!(h.json("get_current_file", json!({})).await, json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn editor_tools_answer_for_the_window_of_the_project_used_last() {
     let h = Harness::new();
     h.host.open_project("twin", &h.root).unwrap();
@@ -313,6 +362,7 @@ async fn editor_tools_answer_for_the_window_of_the_project_used_last() {
                 path: h.root.join(file).into(),
                 selection: Range::new(Pos::new(0, 0), Pos::new(0, 0)),
                 selected_text: String::new(),
+                agent_fallback: false,
             }),
             true,
         );
@@ -1494,6 +1544,25 @@ async fn brave_mode_runs_tools_without_asking_only_from_the_global_settings() {
     .unwrap();
     assert!(!format!("{result:?}").contains("denied"), "{result:?}");
     assert!(!h.events.lock().unwrap().iter().any(|(_, e)| matches!(e, IdeEvent::McpRequest { .. })), "nothing asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_files_reports_the_managed_vue_release_missing_from_the_project() {
+    let h = Harness::new();
+    std::fs::write(h.root.join("package.json"), r#"{"dependencies":{"vue":"^2.7.16"}}"#).unwrap();
+    std::fs::write(h.root.join("src/App.vue"), "<template><div /></template>").unwrap();
+    h.trust().await;
+
+    let result = h.json("check_files", json!({"filePaths": ["src/App.vue"], "timeout": 5000})).await;
+    let vue = result["files"][0]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "vue-language-server")
+        .expect("Vue language server");
+    assert_eq!(vue["status"], "missing", "{vue}");
+    let message = vue["message"].as_str().unwrap();
+    assert!(message.contains("3.0.x") && !message.contains("npm i -g"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

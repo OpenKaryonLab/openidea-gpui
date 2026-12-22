@@ -147,11 +147,11 @@ impl Run {
             return;
         }
         let key = self.key.clone();
-        let task = self.backend.call_trusted(cx, move |host, _| async move {
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
             match change {
                 Some((id, true)) => ops::ios::ios_simulator_boot(&host, id).await,
                 Some((id, false)) => ops::ios::ios_simulator_shutdown(&host, id).await,
-                None => ops::ios::ios_simulator_open_app(&host).await,
+                None => ops::ios::ios_simulator_open_app(&host, &w).await,
             }
         });
         cx.spawn(async move |this, cx| {

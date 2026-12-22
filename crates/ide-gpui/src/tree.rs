@@ -133,6 +133,7 @@ pub mod cmd {
     pub const SYNC_REQUIREMENTS: usize = 63;
     pub const INSTALL_DEPENDENCIES: usize = 80;
     pub const ADD_MAVEN: usize = 81;
+    pub const UNITY_META: usize = 85;
     /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
     pub const DOTNET: usize = 110;
     pub const UNMARK: usize = 82;
@@ -182,6 +183,7 @@ struct Options {
     nesting_rules: nesting::Rules,
     /// The plugin and the id of the pane shown instead of the built-in one.
     pane: Option<(String, String)>,
+    unity_meta_warnings: bool,
 }
 
 impl Default for Options {
@@ -201,6 +203,7 @@ impl Default for Options {
             nesting: false,
             nesting_rules: vec![(".js".into(), ".js.map".into()), (".css".into(), ".css.map".into())],
             pane: None,
+            unity_meta_warnings: true,
         }
     }
 }
@@ -446,6 +449,11 @@ struct Extra {
 /// The path of the virtual External Libraries row.
 fn libraries_node() -> &'static Path {
     Path::new("External Libraries")
+}
+
+fn tip(marks: &[(String, ide_plugin::FileDecoration)]) -> Option<String> {
+    let lines: Vec<&str> = marks.iter().filter_map(|(_, m)| m.tooltip.as_deref()).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 pub(crate) fn status_colour(kind: ChangeKind, p: &theme::Palette) -> Hsla {
@@ -700,6 +708,9 @@ pub struct Tree {
     folded_files: HashSet<PathBuf>,
     nesting_rules: nesting::Rules,
     panes: panes::Panes,
+    /// Set while a Unity project is open.
+    unity: Option<crate::unitytree::Marks>,
+    unity_meta_warnings: bool,
     sort: Sort,
     folders_first: bool,
     show_hidden: bool,
@@ -740,6 +751,7 @@ pub struct Tree {
     sticky: Option<usize>,
     /// The last rename (`refactor_move_files`), which Undo takes back with the references it updated.
     renamed: Option<Renamed>,
+    _plugin_marks: Subscription,
     _subscription: Subscription,
     _area: Subscription,
 }
@@ -843,6 +855,8 @@ impl Tree {
             nesting: o.nesting,
             nesting_rules: o.nesting_rules,
             panes: panes::Panes::new(o.pane),
+            unity: None,
+            unity_meta_warnings: o.unity_meta_warnings,
             nested_parents: HashSet::new(),
             folded_files: HashSet::new(),
             sort: o.sort,
@@ -878,6 +892,7 @@ impl Tree {
             sticky: sticky_setting(cx),
             renamed: None,
             _subscription: subscription,
+            _plugin_marks: crate::plugins::decorations::observe(cx, |_, cx| cx.notify()),
             _area: area,
         }
     }
@@ -1073,6 +1088,7 @@ impl Tree {
                     match result {
                         Ok(entries) => {
                             this.children.insert(dir.clone(), entries);
+                            this.mark_unity(&dir, cx);
                             this.prefetch(&dir, window, cx);
                         }
                         Err(e) => {
@@ -1097,8 +1113,9 @@ impl Tree {
     }
 
     /// The branch after the name of a repository root, with its commits to push and pull and a mark for local changes.
-    fn root_branch(&self, i: usize, path: &Path, cx: &App) -> Option<Div> {
+    fn root_branch(&self, row: &str, path: &Path, cx: &App) -> Option<Div> {
         let b = self.root_branches.get(path)?;
+        let selector = format!("tree-branch-{row}");
         let p = *theme::palette(cx);
         let count = |icon: &str, n: u32| {
             (n > 0).then(|| {
@@ -1110,36 +1127,69 @@ impl Tree {
                     .child(n.to_string())
             })
         };
-        Some(
-            div()
-                .debug_selector(move || format!("tree-branch-{i}"))
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.))
-                .text_size(metrics::fs_small())
-                .text_color(p.fg_muted)
-                .child(div().min_w_0().truncate().child(b.branch.clone()))
-                .children(count("vcs-outgoing", b.outgoing))
-                .children(count("vcs-incoming", b.incoming))
-                .children((b.changed > 0).then(|| {
-                    div()
-                        .id(("tree-branch-changed", i))
-                        .flex_none()
-                        .text_color(p.vcs_modified)
-                        .tooltip(theme::tooltip_raw(crate::locale::message(
-                            "{n} changed files",
-                            "n",
-                            &b.changed.to_string(),
-                        )))
-                        .child("*")
-                })),
-        )
+        // The path after it gives way first.
+        let label = div()
+            .debug_selector(move || selector)
+            .flex_none()
+            .max_w(relative(0.6))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .text_size(metrics::fs_small())
+            .text_color(p.fg_muted)
+            .child(div().min_w_0().truncate().child(b.branch.clone()))
+            .children(count("vcs-outgoing", b.outgoing))
+            .children(count("vcs-incoming", b.incoming))
+            .children((b.changed > 0).then(|| {
+                div()
+                    .id(SharedString::from(format!("tree-branch-changed-{row}")))
+                    .flex_none()
+                    .text_color(p.vcs_modified)
+                    .tooltip(theme::tooltip_raw(crate::locale::message(
+                        "{n} changed files",
+                        "n",
+                        &b.changed.to_string(),
+                    )))
+                    .child("*")
+            }));
+        Some(label)
     }
 
     pub fn set_svn_roots(&mut self, roots: Vec<PathBuf>) {
         self.svn_roots = roots;
+    }
+
+    /// Whether the project that opens next is a Unity project.
+    pub fn set_unity(&mut self, unity: bool) {
+        self.unity = unity.then(Default::default);
+    }
+
+    fn mark_unity(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let (Some(root), Some(marks)) = (self.root.clone(), self.unity.as_mut()) else { return };
+        for path in marks.folder(&root, dir, &self.children) {
+            let file = path.clone();
+            let task =
+                self.backend.call(cx, move |host, w| async move { ops::fs::fs_read_text(&host, &w, file).await });
+            let root = root.clone();
+            cx.spawn(async move |this, cx| {
+                let Ok(text) = task.await else { return };
+                this.update(cx, |this, cx| {
+                    if let Some(marks) = this.unity.as_mut().filter(|_| this.root.as_ref() == Some(&root)) {
+                        marks.set_name(path, &text);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// What the tree shows beside `path` in a Unity project: a missing `.meta` file and its assembly's name.
+    pub fn unity_marks(&self, path: &Path) -> (bool, Option<String>) {
+        let Some(marks) = &self.unity else { return (false, None) };
+        (self.unity_meta_warnings && marks.missing_meta(path), marks.assembly(path).map(str::to_owned))
     }
 
     /// Colours the names of the files git reports as changed.
@@ -1495,10 +1545,11 @@ impl Tree {
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
         let known = self.libs.is_some();
-        let caches = self.caches.clone();
+        let mut caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
             let project = host.project(&w).ok();
+            caches.build_cache = project.as_ref().map(|p| p.build_cache_dir());
             Ok(tokio::task::spawn_blocking(move || {
                 // The last good roots stay while a manifest is half-typed or has merge markers.
                 if known && crate::modules::manifests_unreadable(&root) {
@@ -3036,6 +3087,11 @@ impl Tree {
             MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
             MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
             MenuRow::item(STICKY, "Sticky Folders").hint(mark(self.sticky.is_some())),
+        ]);
+        if self.unity.is_some() {
+            rows.push(MenuRow::item(UNITY_META, "Show Missing Meta Warnings").hint(mark(self.unity_meta_warnings)));
+        }
+        rows.extend([
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
@@ -3396,6 +3452,7 @@ impl Tree {
             SHOW_ROOT_PATHS => self.show_root_paths = !self.show_root_paths,
             FILE_DETAILS => self.file_details = !self.file_details,
             COMPACT => self.compact = !self.compact,
+            UNITY_META => self.unity_meta_warnings = !self.unity_meta_warnings,
             FILE_NESTING => {
                 self.nesting = !self.nesting;
                 self.folded_files.clear();
@@ -3440,7 +3497,7 @@ impl Tree {
         }
         if (AUTOSCROLL..=SORT_MODIFIED).contains(&command)
             || (SHOW_HIDDEN..=FILE_DETAILS).contains(&command)
-            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING)
+            || matches!(command, COMPACT | PREVIEW_TAB | FILE_NESTING | UNITY_META)
         {
             self.save_options();
         }
@@ -3464,6 +3521,7 @@ impl Tree {
             nesting: self.nesting,
             nesting_rules: self.nesting_rules.clone(),
             pane: self.panes.chosen.clone(),
+            unity_meta_warnings: self.unity_meta_warnings,
         };
         crate::session::ui_store(&self.backend.dirs.data, "tree", &options);
     }
@@ -3725,6 +3783,7 @@ impl Render for Tree {
                 .child(icons::icon(if open { "chevron-down" } else { "chevron-right" }, metrics::ICON, cx))
                 .child(icons::folder_icon(icons::FolderKind::Plain, metrics::ICON, cx))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                .children(self.root_branch("root", &root, cx))
                 .when(show_root_paths, |d| {
                     d.child(
                         div().min_w_0().truncate().text_size(metrics::fs_small()).text_color(p.fg_subtle).child(path),
@@ -3790,6 +3849,14 @@ impl Render for Tree {
                             .get(&row.path)
                             .or_else(|| this.dirs.get(&row.path))
                             .map(|k| status_colour(*k, &p));
+                        let marks = match &this.root {
+                            Some(root) => crate::plugins::decorations::of_file(root, &row.path, cx),
+                            None => Vec::new(),
+                        };
+                        let colour = marks
+                            .iter()
+                            .find_map(|(_, m)| crate::plugins::decorations::style_color(&m.style, &p))
+                            .or(colour);
                         let details = (this.file_details && !row.dir)
                             .then(|| {
                                 let entry =
@@ -3797,6 +3864,7 @@ impl Render for Tree {
                                 Some(file_details(entry.size, entry.mtime_ms))
                             })
                             .flatten();
+                        let (no_meta, assembly) = this.unity_marks(&row.path);
                         let lower = row.name.to_lowercase();
                         let hit = (!q.is_empty())
                             .then(|| lower.find(&q))
@@ -3867,12 +3935,37 @@ impl Render for Tree {
                             )
                             .child(if let Some(icon) = this.virtual_icon(&row.path) {
                                 icons::icon(icon, metrics::ICON, cx)
+                            } else if let Some(icon) = crate::plugins::decorations::file_icon(&marks, &this.backend, cx)
+                            {
+                                icon
                             } else if row.dir {
                                 icons::folder_icon(row.kind, metrics::ICON, cx)
                             } else {
                                 icons::file_icon(&row.name, metrics::ICON, cx)
                             })
                             .child(name)
+                            .children(this.root_branch(&i.to_string(), &row.path, cx))
+                            .when(no_meta, |d| {
+                                d.child(
+                                    div()
+                                        .id(("no-meta", i))
+                                        .flex_none()
+                                        .child(icons::icon("warning", metrics::ICON, cx))
+                                        .tooltip(theme::tooltip("This asset has no .meta file")),
+                                )
+                            })
+                            .when_some(assembly, |d, name| {
+                                d.child(
+                                    div()
+                                        .id(("assembly", i))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(metrics::fs_small())
+                                        .text_color(p.fg_subtle)
+                                        .child(name.clone())
+                                        .tooltip(theme::tooltip_raw(name)),
+                                )
+                            })
                             .when_some(row.detail.clone().filter(|_| this.show_root_paths), |d, text| {
                                 d.child(
                                     div()
@@ -3883,7 +3976,22 @@ impl Render for Tree {
                                         .child(text),
                                 )
                             })
-                            .children(this.root_branch(i, &row.path, cx))
+                            .children(marks.iter().filter_map(|(_, m)| m.note.clone()).map(|note| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(metrics::fs_small())
+                                    .text_color(p.fg_subtle)
+                                    .child(note)
+                            }))
+                            .children(marks.iter().filter_map(|(_, m)| m.badge.clone()).map(|badge| {
+                                div()
+                                    .flex_none()
+                                    .debug_selector(move || format!("tree-badge-{i}"))
+                                    .text_size(metrics::fs_small())
+                                    .child(badge)
+                            }))
+                            .when_some(tip(&marks), |d, tip| d.tooltip(theme::tooltip_raw(tip)))
                             .on_drag(
                                 TreeDrag {
                                     paths: if selected { this.selection() } else { vec![row.path.clone()] },

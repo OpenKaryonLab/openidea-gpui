@@ -3,30 +3,6 @@ use crate::{CancellationToken, project_roots};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-/// The module folders a `go.work` in `root` uses that hold a go.mod.
-pub fn work_dirs(root: &Path) -> Vec<PathBuf> {
-    let used = std::fs::read_to_string(root.join("go.work")).map(|t| work_modules(&t));
-    used.unwrap_or_default()
-        .into_iter()
-        .map(|d| root.join(d).components().collect::<PathBuf>())
-        .filter(|d| d.join("go.mod").is_file())
-        .collect()
-}
-
-/// The folders Go tools run in for `root`: the modules of its `go.work`, its own module, the modules
-/// below it, else the project folder.
-pub fn run_dirs(root: &Path) -> Vec<PathBuf> {
-    let is_module = |d: &PathBuf| d.join("go.mod").is_file();
-    let mut dirs = work_dirs(root);
-    if dirs.is_empty() && is_module(&root.to_path_buf()) {
-        return vec![root.to_path_buf()];
-    }
-    if dirs.is_empty() {
-        dirs = discover_modules(root, &|_| false, &CancellationToken::new());
-    }
-    if dirs.is_empty() { vec![root.to_path_buf()] } else { dirs }
-}
-
 /// Without a go.work, a go.mod can be anywhere, including under src/ or another module.
 /// Search breadth first so a large subtree cannot consume the budget ahead of its siblings.
 pub fn discover_modules(root: &Path, skip_dir: &dyn Fn(&Path) -> bool, cancel: &CancellationToken) -> Vec<PathBuf> {
@@ -88,6 +64,30 @@ fn discover_with_limits(
     modules.sort_unstable();
     modules.dedup();
     modules
+}
+
+/// The module folders a `go.work` in `root` uses that hold a go.mod.
+pub fn work_dirs(root: &Path) -> Vec<PathBuf> {
+    let used = std::fs::read_to_string(root.join("go.work")).map(|t| work_modules(&t));
+    used.unwrap_or_default()
+        .into_iter()
+        .map(|d| root.join(d).components().collect::<PathBuf>())
+        .filter(|d| d.join("go.mod").is_file())
+        .collect()
+}
+
+/// The folders Go tools run in for `root`: the modules of its `go.work`, its own module, the modules
+/// below it, else the project folder.
+pub fn run_dirs(root: &Path) -> Vec<PathBuf> {
+    let is_module = |d: &PathBuf| d.join("go.mod").is_file();
+    let mut dirs = work_dirs(root);
+    if dirs.is_empty() && is_module(&root.to_path_buf()) {
+        return vec![root.to_path_buf()];
+    }
+    if dirs.is_empty() {
+        dirs = discover_modules(root, &|_| false, &CancellationToken::new());
+    }
+    if dirs.is_empty() { vec![root.to_path_buf()] } else { dirs }
 }
 
 /// Module directories from a go.work file. Quoted paths and comments follow Go's file syntax.

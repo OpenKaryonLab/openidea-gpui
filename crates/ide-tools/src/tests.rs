@@ -76,15 +76,15 @@ fn bundled_lombok_replaces_legacy_installs_on_every_platform_without_downloads()
             fs::create_dir_all(legacy.parent().unwrap()).unwrap();
             fs::write(&legacy, b"old official agent").unwrap();
             fs::write(env.root.join("lombok").join(MANIFEST), r#"{"version":"1.18.48"}"#).unwrap();
-            let previous = env.root.join("lombok/bin/lombok-1.18.48-openidea.2.jar");
+            let previous = env.root.join("lombok/bin/lombok-1.18.48-openidea.3.jar");
             fs::write(&previous, b"previous bundled agent").unwrap();
             let tools = Tools::with_paths(env.root.clone(), OsString::new(), Platform { os, arch });
             let info = tools.info("lombok", &[]).unwrap();
             let path = managed_bundle(env.root.parent().unwrap(), "lombok").unwrap();
             assert_eq!(info.status, ToolStatus::Installed);
-            assert_eq!(info.version.as_deref(), Some("1.18.48-openidea.3"));
+            assert_eq!(info.version.as_deref(), Some("1.18.48-openidea.4"));
             assert_eq!(info.path, Some(path.clone().into()));
-            assert_eq!(path.file_name().unwrap(), "lombok-1.18.48-openidea.3.jar");
+            assert_eq!(path.file_name().unwrap(), "lombok-1.18.48-openidea.4.jar");
             assert!(!info.can_install && !info.can_uninstall);
             assert_eq!(tools.unavailable_reason(registry::find("lombok").unwrap()), None);
             assert_eq!(fs::read(&legacy).unwrap(), b"old official agent", "other windows may still use it");
@@ -292,6 +292,21 @@ fn managed_tools_win_over_path_and_report_manifest_versions() {
     assert!(!env.root.join("marksman").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_located_debug_adapter_off_the_path_is_available() {
+    let env = Env::new();
+    let xcode = env.sys.parent().unwrap().join("Xcode/usr/bin");
+    env.script(&xcode, "lldb-dap", "exit 0");
+    let located = xcode.join("lldb-dap");
+    assert_eq!(find(&env.tools().list(&langs()), "lldb-dap").status, ToolStatus::Missing);
+    let tools = env.tools().with_locator(move |command| (command == "lldb-dap").then(|| located.clone()));
+    let list = tools.list(&langs());
+    let info = find(&list, "lldb-dap");
+    assert_eq!(info.status, ToolStatus::OnPath);
+    assert_eq!(info.path.as_deref().map(Path::new), Some(xcode.join("lldb-dap").as_path()));
+}
+
 #[test]
 fn bin_dirs_cover_every_managed_layout() {
     let root = Path::new("/data/tools");
@@ -398,6 +413,127 @@ fn install_joined_after_it_finished_returns_the_result() {
     slot.finish(Ok(ok));
     let info = join_install(&slot, &CancellationToken::new(), &|_| {}).unwrap();
     assert_eq!(info.version.as_deref(), Some("1.0"));
+}
+
+/// A slow joiner emit must not be dropped when its 256-slot queue fills; it still needs the result.
+#[test]
+fn joined_install_survives_a_full_event_queue() {
+    let slot = match install_slot("full-queue-join-slot", &CancellationToken::new()) {
+        Ok(slot) => slot,
+        Err(_) => panic!("no install is running"),
+    };
+    let ok = ToolInfo {
+        name: "test-tool".into(),
+        display_name: "Test Tool".into(),
+        kind: ToolKind::LanguageServer,
+        command: "test-tool".into(),
+        languages: vec![],
+        status: ToolStatus::Installed,
+        path: None,
+        version: Some("2.0".into()),
+        install_method: None,
+        can_install: true,
+        unavailable_reason: None,
+        can_uninstall: true,
+        install_hint: None,
+        homepage: None,
+        custom_error: None,
+        default_args: vec![],
+        default_initialization_options: None,
+        alternatives: vec![],
+        companion: false,
+    };
+    // Subscribe before the flood: broadcasting first can finish 1_000 sends before the joiner
+    // is on `listeners`, and the old drop-on-full bug never runs.
+    let joiner = {
+        let slot = slot.clone();
+        std::thread::spawn(move || {
+            join_install(&slot, &CancellationToken::new(), &|e| {
+                if matches!(e, InstallEvent::Line { .. }) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while slot.listeners.lock().is_empty() {
+        if std::time::Instant::now() > deadline {
+            panic!("joiner did not subscribe");
+        }
+        std::thread::yield_now();
+    }
+    for i in 0..1000 {
+        slot.broadcast(InstallEvent::Line { text: format!("line {i}") });
+    }
+    // Stay "installing" long enough for a slow joiner to drain a dropped listener and
+    // mistake Disconnected for finish while `result` is still empty.
+    std::thread::sleep(Duration::from_millis(500));
+    release_install_slot("full-queue-join-slot", &slot);
+    slot.finish(Ok(ok));
+    let info = joiner.join().unwrap().unwrap();
+    assert_eq!(info.version.as_deref(), Some("2.0"));
+    match install_slot("full-queue-join-slot", &CancellationToken::new()) {
+        Ok(fresh) => release_install_slot("full-queue-join-slot", &fresh),
+        Err(_) => panic!("the finished install still holds its slot"),
+    }
+}
+
+/// Finish must still deliver the result when it lands while the joiner queue is full.
+#[test]
+fn joined_install_gets_the_result_when_finish_races_a_full_queue() {
+    let slot = match install_slot("full-queue-finish-slot", &CancellationToken::new()) {
+        Ok(slot) => slot,
+        Err(_) => panic!("no install is running"),
+    };
+    let ok = ToolInfo {
+        name: "test-tool".into(),
+        display_name: "Test Tool".into(),
+        kind: ToolKind::LanguageServer,
+        command: "test-tool".into(),
+        languages: vec![],
+        status: ToolStatus::Installed,
+        path: None,
+        version: Some("3.0".into()),
+        install_method: None,
+        can_install: true,
+        unavailable_reason: None,
+        can_uninstall: true,
+        install_hint: None,
+        homepage: None,
+        custom_error: None,
+        default_args: vec![],
+        default_initialization_options: None,
+        alternatives: vec![],
+        companion: false,
+    };
+    let joiner = {
+        let slot = slot.clone();
+        std::thread::spawn(move || {
+            join_install(&slot, &CancellationToken::new(), &|e| {
+                if matches!(e, InstallEvent::Line { .. }) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while slot.listeners.lock().is_empty() {
+        if std::time::Instant::now() > deadline {
+            panic!("joiner did not subscribe");
+        }
+        std::thread::yield_now();
+    }
+    for i in 0..1000 {
+        slot.broadcast(InstallEvent::Line { text: format!("line {i}") });
+    }
+    release_install_slot("full-queue-finish-slot", &slot);
+    slot.finish(Ok(ok));
+    let info = joiner.join().unwrap().expect("joiner hung or lost the finish result");
+    assert_eq!(info.version.as_deref(), Some("3.0"));
+    match install_slot("full-queue-finish-slot", &CancellationToken::new()) {
+        Ok(fresh) => release_install_slot("full-queue-finish-slot", &fresh),
+        Err(_) => panic!("the finished install still holds its slot"),
+    }
 }
 
 /// Full release install through a fake `curl` that serves a local release JSON and archive.
@@ -676,6 +812,13 @@ printf '#!/bin/sh\necho %s\n' "$version" > "$prefix/node_modules/.bin/vue-langua
         .with_downloads(ToolDownloadSettings { vue_language_server_version: "3.1.2".into(), ..Default::default() });
     let install = |tools: &Tools| tools.install(vue::SERVER, &langs(), &CancellationToken::new(), &|_| {}).unwrap();
     let stable_info = install(&tools);
+    // The default server is installed, but neither isolated release is available yet.
+    for (selected, release) in [(&legacy, "3.0.x"), (&manual, "3.1.2")] {
+        let info = selected.info(vue::SERVER, &langs()).unwrap();
+        assert_eq!(info.status, ToolStatus::Missing);
+        let hint = info.install_hint.unwrap();
+        assert!(hint.contains(release) && !hint.contains("npm i -g"), "{hint}");
+    }
     let legacy_info = install(&legacy);
     let manual_info = install(&manual);
     assert_eq!(stable_info.version.as_deref(), Some("3.2.0"));
@@ -1000,6 +1143,7 @@ fn dotnet_tool_falls_back_to_the_newest_version_the_sdk_runs() {
     assert_eq!(info.status, ToolStatus::Installed);
     assert_eq!(info.version.as_deref(), Some("0.28.0"));
     let call = fs::read_to_string(&calls).unwrap();
+    assert!(call.contains("--add-source https://api.nuget.org/v3/index.json --ignore-failed-sources"), "{call}");
     assert!(call.trim_end().ends_with("--verbosity normal --version 0.28.0"), "{call}");
     let said = events.into_inner().into_iter().any(|e| {
         matches!(e, InstallEvent::Line { text } if text == "csharp-ls 0.29.0 needs the .NET 11 SDK, found 10.0.403; installing 0.28.0, the newest version that runs on it")
@@ -1016,6 +1160,18 @@ fn dotnet_tool_installs_the_latest_on_a_new_enough_sdk() {
     env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &|_| {}).unwrap();
     let call = fs::read_to_string(&calls).unwrap();
     assert!(!call.contains("--version"), "{call}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_tool_install_keeps_to_the_configured_sources_when_asked() {
+    let _serial = CSHARP_LS_INSTALL.lock();
+    let env = Env::new();
+    let calls = dotnet_with_nuget(&env, "11.0.100", FAKE_TOOL_INSTALL);
+    let downloads = ToolDownloadSettings { configured_registries_only: true, ..Default::default() };
+    env.tools().with_downloads(downloads).install("csharp-ls", &langs(), &CancellationToken::new(), &|_| {}).unwrap();
+    let call = fs::read_to_string(&calls).unwrap();
+    assert!(!call.contains("--add-source"), "{call}");
 }
 
 #[cfg(unix)]
@@ -1408,6 +1564,36 @@ fn a_cancelled_install_leaves_the_previous_one_in_place() {
     assert!(aside.join("old").exists(), "the previous install is moved aside");
 }
 
+#[test]
+fn moving_a_locked_tool_folder_is_retried_until_it_is_free() {
+    let cancel = CancellationToken::new();
+    let delays = [std::time::Duration::ZERO; 3];
+    let locked = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let mut tries = 0;
+    let result = retry_while_locked(&cancel, &delays, locked, || {
+        tries += 1;
+        if tries < 3 { Err(denied()) } else { Ok(tries) }
+    });
+    assert_eq!(result.unwrap(), 3);
+
+    let mut tries = 0;
+    let result: std::io::Result<()> = retry_while_locked(&cancel, &delays, locked, || {
+        tries += 1;
+        Err(denied())
+    });
+    assert!(result.is_err());
+    assert_eq!(tries, 4, "the first try and one per delay");
+
+    let mut tries = 0;
+    let result: std::io::Result<()> = retry_while_locked(&cancel, &delays, locked, || {
+        tries += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    });
+    assert!(result.is_err());
+    assert_eq!(tries, 1, "other errors are not retried");
+}
+
 /// An npm tool the IDE installed is offered the version the user's npm registry has now.
 #[cfg(unix)]
 #[test]
@@ -1505,6 +1691,27 @@ esac"#,
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn advertised_checksum_must_be_read_and_match_an_entry() {
+    let env = Env::new();
+    let cancel = CancellationToken::new();
+    let download = sources::Download {
+        version: "1".into(),
+        name: "tool.zip".into(),
+        url: "https://example.test/tool.zip".into(),
+        size: None,
+        sha256: None,
+        checksum_url: Some("https://example.test/checksums".into()),
+    };
+    for script in ["exit 1", "echo missing"] {
+        env.script(&env.sys, "curl", script);
+        let http = env.tools().http().unwrap();
+        assert!(expected_sha256(&http, &download, &cancel).is_err());
+        assert!(http.get_text("http://example.test/tool.zip", &cancel).unwrap_err().message.contains("HTTPS"));
+    }
+}
+
 /// A mirror may only deliver bytes something can vouch for; the official host may not.
 #[test]
 fn a_mirror_never_installs_what_it_alone_vouches_for() {
@@ -1598,6 +1805,53 @@ fn an_npm_tsserver_plugin_is_installed_at_its_pinned_version_only() {
     assert_eq!(managed_npm_plugin(app_data, "css-modules-kit"), None);
 }
 
+/// The Rust server fallback languages use: listed with their language, installable
+/// from GitHub releases, and covered for every platform they publish a build for.
+#[test]
+fn rust_server_fallbacks_are_listed_with_their_language_and_installable() {
+    let env = Env::new();
+    env.script(&env.sys, "curl", "exit 0");
+    let tools = env.tools();
+    let list = tools.list(&langs());
+    let (name, command, language, homepage) = ("shuck", "shuck", "Shell Script", "https://github.com/ewhauser/shuck");
+    let info = find(&list, name);
+    assert_eq!(info.command, command, "{name}");
+    assert_eq!(info.languages, [language], "{name}");
+    assert_eq!(info.homepage.as_deref(), Some(homepage), "{name}");
+    assert_eq!(info.status, ToolStatus::Missing, "{name}");
+    assert!(info.can_install, "{name}: {}", info.unavailable_reason.clone().unwrap_or_default());
+    assert!(!info.alternatives.is_empty(), "{name}: the primary server it stands in for");
+}
+
+/// Asset rules stay honest: every rule picks a file the server actually publishes,
+/// and platforms without a native build (shuck on x64 macOS) are not installable.
+#[test]
+fn rust_server_release_assets_match_published_builds() {
+    let mac_arm = Platform { os: Os::Mac, arch: platform::Arch::Arm64 };
+    let mac_x64 = Platform { os: Os::Mac, arch: platform::Arch::X64 };
+    let linux_arm = Platform { os: Os::Linux, arch: platform::Arch::Arm64 };
+    let linux_x64 = Platform { os: Os::Linux, arch: platform::Arch::X64 };
+    let win_x64 = Platform { os: Os::Windows, arch: platform::Arch::X64 };
+
+    let published = |spec_name: &str, platform: Platform| {
+        let spec = registry::find(spec_name).unwrap();
+        let Method::Release { assets, .. } = spec.method else { panic!("{spec_name} is not a release tool") };
+        assets
+            .iter()
+            .filter(|r| r.os == platform.os && r.arch.is_none_or(|a| a == platform.arch))
+            .map(|r| r.pattern)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    // shuck publishes no x64 macOS build: nothing must be selected there.
+    assert_eq!(published("shuck", mac_x64), "");
+    assert!(published("shuck", mac_arm).contains("shuck-cli-aarch64-apple-darwin.tar.xz"));
+    assert!(published("shuck", linux_arm).contains("shuck-cli-aarch64-unknown-linux-gnu.tar.xz"));
+    assert!(published("shuck", linux_x64).contains("shuck-cli-x86_64-unknown-linux-gnu.tar.xz"));
+    assert!(published("shuck", win_x64).contains("shuck-cli-x86_64-pc-windows-msvc.zip"));
+}
+
 #[test]
 fn netcoredbg_is_installable_only_where_samsung_publishes_a_build() {
     for (os, arch, no_build) in [
@@ -1663,49 +1917,47 @@ fn netcoredbg_on_path_or_in_settings_is_used_without_a_prebuilt_release() {
     assert_eq!(info.path, Some(chosen.into()));
 }
 
-/// The Rust server fallback languages use: listed with their language, installable
-/// from GitHub releases, and covered for every platform they publish a build for.
 #[test]
-fn rust_server_fallbacks_are_listed_with_their_language_and_installable() {
+fn requires_env_marks_server_missing_until_set() {
     let env = Env::new();
-    env.script(&env.sys, "curl", "exit 0");
-    let tools = env.tools();
-    let list = tools.list(&langs());
-    let (name, command, language, homepage) = ("shuck", "shuck", "Shell Script", "https://github.com/ewhauser/shuck");
-    let info = find(&list, name);
-    assert_eq!(info.command, command, "{name}");
-    assert_eq!(info.languages, [language], "{name}");
-    assert_eq!(info.homepage.as_deref(), Some(homepage), "{name}");
-    assert_eq!(info.status, ToolStatus::Missing, "{name}");
-    assert!(info.can_install, "{name}: {}", info.unavailable_reason.clone().unwrap_or_default());
-    assert!(!info.alternatives.is_empty(), "{name}: the primary server it stands in for");
-}
+    env.script(&env.sys, "pwsh", "echo 7.5.0");
+    let mut ls = langs();
+    let ps_idx = ls.iter().position(|l| l.id.as_str() == "powershell").unwrap();
+    assert_eq!(ls[ps_idx].language_servers[0].name, "powershell-editor-services");
+    ls[ps_idx].language_servers[0].requires_env = vec!["OPENIDEA_TEST_PSES_BUNDLE_PATH_UNSET".into()];
 
-/// Asset rules stay honest: every rule picks a file the server actually publishes,
-/// and platforms without a native build (shuck on x64 macOS) are not installable.
-#[test]
-fn rust_server_release_assets_match_published_builds() {
-    let mac_arm = Platform { os: Os::Mac, arch: platform::Arch::Arm64 };
-    let mac_x64 = Platform { os: Os::Mac, arch: platform::Arch::X64 };
-    let linux_arm = Platform { os: Os::Linux, arch: platform::Arch::Arm64 };
-    let linux_x64 = Platform { os: Os::Linux, arch: platform::Arch::X64 };
-    let win_x64 = Platform { os: Os::Windows, arch: platform::Arch::X64 };
+    // Even when `pwsh` is on PATH, missing requires-env makes the server Missing (not OnPath).
+    let list = env.tools().list(&ls);
+    let info = find(&list, "powershell-editor-services");
+    assert_eq!(info.status, ToolStatus::Missing);
+    assert_eq!(info.path, None);
+    assert!(!info.can_install);
+    assert!(info.install_hint.as_deref().is_some_and(|h| h.contains("PSES_BUNDLE_PATH")));
 
-    let published = |spec_name: &str, platform: Platform| {
-        let spec = registry::find(spec_name).unwrap();
-        let Method::Release { assets, .. } = spec.method else { panic!("{spec_name} is not a release tool") };
-        assets
-            .iter()
-            .filter(|r| r.os == platform.os && r.arch.is_none_or(|a| a == platform.arch))
-            .map(|r| r.pattern)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    // A custom executable path alone does not satisfy requires-env.
+    let custom_pwsh = env.sys.join(if cfg!(windows) { "pwsh.cmd" } else { "pwsh" });
+    let with_custom = env.tools().with_custom_paths(BTreeMap::from([("pwsh".into(), custom_pwsh.clone())]));
+    let list = with_custom.list(&ls);
+    let info = find(&list, "powershell-editor-services");
+    assert_eq!(info.status, ToolStatus::Missing);
+    assert_eq!(info.path, None);
 
-    // shuck publishes no x64 macOS build: nothing must be selected there.
-    assert_eq!(published("shuck", mac_x64), "");
-    assert!(published("shuck", mac_arm).contains("shuck-cli-aarch64-apple-darwin.tar.xz"));
-    assert!(published("shuck", linux_arm).contains("shuck-cli-aarch64-unknown-linux-gnu.tar.xz"));
-    assert!(published("shuck", linux_x64).contains("shuck-cli-x86_64-unknown-linux-gnu.tar.xz"));
-    assert!(published("shuck", win_x64).contains("shuck-cli-x86_64-pc-windows-msvc.zip"));
+    // An empty value in server.env still counts as missing.
+    ls[ps_idx].language_servers[0].env.insert("OPENIDEA_TEST_PSES_BUNDLE_PATH_UNSET".into(), String::new());
+    let list = env.tools().list(&ls);
+    let info = find(&list, "powershell-editor-services");
+    assert_eq!(info.status, ToolStatus::Missing);
+    assert_eq!(info.path, None);
+
+    // Once the required env var is set in server.env, it resolves normally.
+    ls[ps_idx].language_servers[0].env.insert("OPENIDEA_TEST_PSES_BUNDLE_PATH_UNSET".into(), "/opt/pses".into());
+    let list = env.tools().list(&ls);
+    let info = find(&list, "powershell-editor-services");
+    assert_eq!(info.status, ToolStatus::OnPath);
+    assert!(info.path.is_some());
+
+    let list = with_custom.list(&ls);
+    let info = find(&list, "powershell-editor-services");
+    assert_eq!(info.status, ToolStatus::Custom);
+    assert_eq!(info.path, Some(custom_pwsh.into()));
 }

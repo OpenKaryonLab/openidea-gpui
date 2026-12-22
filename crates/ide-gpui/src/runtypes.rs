@@ -1554,11 +1554,6 @@ pub fn android_display(q: &Params) -> String {
     )
 }
 
-/// The run cache folder. Its plain name when it cannot be made: the compile step reports why.
-fn run_cache() -> std::path::PathBuf {
-    ide_sdk::locate::compile_dir().unwrap_or_else(|_| std::env::temp_dir().join("openidea-run"))
-}
-
 /// A file of the run cache named after `file` and its path's hash, so equal names in two folders do not meet; `salt`
 /// keeps two outputs of one file apart.
 fn compiled(file: &str, salt: &str, ext: &str) -> String {
@@ -1570,7 +1565,17 @@ fn compiled(file: &str, salt: &str, ext: &str) -> String {
         salt.hash(&mut hasher);
     }
     let name = format!("{stem}-{:08x}{ext}", hasher.finish() as u32);
-    run_cache().join(name).to_string_lossy().into_owned()
+    run_dir().join(name).to_string_lossy().into_owned()
+}
+
+/// The folder compiled single files run from.
+pub fn run_dir() -> std::path::PathBuf {
+    ide_sdk::locate::compile_dir().unwrap_or_else(|_| first_run_dir())
+}
+
+/// [`run_dir`] of the first versions, still named by the steps saved then.
+fn first_run_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("openidea-run")
 }
 
 fn exe() -> &'static str {
@@ -1621,7 +1626,7 @@ fn cc_words(q: &Params) -> Vec<Word> {
 /// `words` as the line that creates the run cache folder and then runs them, for `sh` or for `cmd`. `legacy` quotes
 /// every word as the first versions did, to recognise a step saved then.
 fn compile_line(words: &[Word], windows: bool, legacy: bool) -> String {
-    let dir = run_cache().to_string_lossy().into_owned();
+    let dir = run_dir().to_string_lossy().into_owned();
     if windows {
         let (compiler, args) = words.split_first().expect("the compiler");
         let words: Vec<String> = std::iter::once(cmd_path(&compiler.0))
@@ -1644,7 +1649,8 @@ fn sh_arg(word: &str, strict: bool) -> String {
     if plain { word.to_owned() } else { format!("{home}{}", sh_quote(rest)) }
 }
 
-/// The compile steps a configuration of type `id` with `q` had under any earlier quoting, for either shell.
+/// The compile steps a configuration of type `id` with `q` had under any earlier quoting or run folder, for either
+/// shell.
 fn step_lines(id: &str, q: &Params) -> Vec<String> {
     let words = match id {
         "cc" => cc_words(q),
@@ -1657,7 +1663,9 @@ fn step_lines(id: &str, q: &Params) -> Vec<String> {
     }
     [(false, false), (true, false), (false, true), (true, true)]
         .map(|(windows, legacy)| compile_line(&words, windows, legacy))
-        .to_vec()
+        .into_iter()
+        .flat_map(|line| [line.replace(&*run_dir().to_string_lossy(), &first_run_dir().to_string_lossy()), line])
+        .collect()
 }
 
 /// The jar a Kotlin File configuration compiles the `.kt` file `file` into, in the run cache.
@@ -2640,7 +2648,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_sweep_keeps_the_folder_of_a_live_owner() {
-        let base = ide_sdk::locate::compile_dir().unwrap();
+        let base = run_dir();
         let mine = base.join(format!("{RUN_DIR}{}-900000", std::process::id()));
         let gone = base.join(format!("{RUN_DIR}4000000000-1"));
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
@@ -2659,7 +2667,7 @@ mod tests {
     fn each_launch_of_a_rust_single_file_has_a_folder_that_goes_with_its_guard() {
         let (a, b) = (RunDir::create().unwrap(), RunDir::create().unwrap());
         assert_ne!(a.path(), b.path());
-        assert!(a.path().starts_with(run_cache()));
+        assert!(a.path().starts_with(run_dir()));
         let binary = a.binary("/p/my file.rs");
         assert!(binary.ends_with(if cfg!(windows) { "my_file.exe" } else { "my_file" }), "{binary}");
         std::fs::write(&binary, "").unwrap();

@@ -1,6 +1,5 @@
 //! A link to a folder is one item. What is behind it is not in the working copy, so it is
 //! neither listed nor written or removed through the link.
-#![cfg(unix)]
 
 mod common;
 

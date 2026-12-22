@@ -44,6 +44,9 @@ pub struct AdapterSpec {
     pub env: Vec<(String, String)>,
     /// Host of an adapter that is already running (`debugServer`); `None` is the loopback interface.
     pub server_host: Option<String>,
+    /// What a connection to that running adapter sends before its first message (java-debug
+    /// 0.60.1+ authenticates each connection with a session token).
+    pub server_preamble: Option<String>,
     /// `host:port` of an adapter inside another program (the Godot editor): connected to
     /// when it accepts, else `command` is started.
     pub connect: Option<String>,
@@ -51,6 +54,8 @@ pub struct AdapterSpec {
     pub pinned: Option<ProgramPin>,
     /// See [`DebuggerConfig::resolve_lazy_variables`].
     pub resolve_lazy_variables: bool,
+    /// Connect to the one lldb-dap server every such session shares ([`crate::lldb_server`]).
+    pub shared: bool,
 }
 
 /// A Windows adapter's exit code, for the error of one that ended during startup. One that could not start at
@@ -205,9 +210,11 @@ pub fn resolve(config: &DebuggerConfig, cwd: PathBuf) -> AdapterSpec {
         cwd,
         env: Vec::new(),
         server_host: None,
+        server_preamble: None,
         connect: config.connect.clone(),
         pinned: config.pinned.clone(),
         resolve_lazy_variables: config.resolve_lazy_variables,
+        shared: false,
     }
 }
 
@@ -313,7 +320,7 @@ fn managed_dirs(root: &Path) -> Vec<PathBuf> {
 /// The `PATH` an adapter runs with, unless its launch sets one: the search path language servers
 /// get, so what it starts in turn (js-debug's wrapper runs `node`, Delve runs `go build`) is
 /// found like Run finds it, even when the login shell's `PATH` didn't reach the app.
-fn adapter_path(env: &[(String, String)], cwd: &Path) -> Option<std::ffi::OsString> {
+pub(crate) fn adapter_path(env: &[(String, String)], cwd: &Path) -> Option<std::ffi::OsString> {
     let own = env.iter().any(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" });
     (!own).then(|| ide_core::tool_path::search_path_in(cwd))
 }
@@ -703,7 +710,13 @@ impl AdapterLauncher for ProcessLauncher {
                     Some(host) => (host, CONNECT_TIMEOUT),
                     None => (LOOPBACK, Duration::from_secs(5)),
                 };
-                let stream = connect_with_retries(host, port, None, timeout).await?;
+                let mut stream = connect_with_retries(host, port, None, timeout).await?;
+                if let Some(preamble) = &spec.server_preamble {
+                    use tokio::io::AsyncWriteExt;
+                    stream.write_all(preamble.as_bytes()).await.map_err(|e| {
+                        IdeError::unavailable(format!("could not connect to debug adapter at {host}:{port}: {e}"))
+                    })?;
+                }
                 let (r, w) = stream.into_split();
                 return Ok(AdapterIo {
                     launch_after_configuration: false,
@@ -759,6 +772,18 @@ impl AdapterLauncher for ProcessLauncher {
                         .ok_or_else(|| missing(&spec))?
                 }
             };
+            #[cfg(target_os = "macos")]
+            if spec.shared && spec.transport == Transport::Stdio && spec.connect.is_none() && spec.args.is_empty() {
+                match crate::lldb_server::connect(&spec, &binary).await {
+                    Ok(Some(io)) => return Ok(io),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(
+                        target: "ide_dap::adapter",
+                        "no shared lldb-dap server ({}); starting one for this session",
+                        e.message
+                    ),
+                }
+            }
             let launch_after_configuration =
                 if spec.adapter == "gdb" { prepare_gdb(&spec, &binary).await? } else { false };
             let base_args = substitute_root(&spec.args, &spec.cwd);
@@ -923,7 +948,7 @@ fn is_port_race(err: &IdeError) -> bool {
         || message.contains("exited before accepting connections")
 }
 
-fn pump_lines<R: AsyncRead + Unpin + Send + 'static>(
+pub(crate) fn pump_lines<R: AsyncRead + Unpin + Send + 'static>(
     stream: R,
     name: String,
     sink: Arc<parking_lot::Mutex<Vec<String>>>,
@@ -1132,6 +1157,24 @@ mod tests {
         assert!(gdb.install_hint.as_deref().is_some_and(|h| h.contains("14")), "{gdb:?}");
         assert_eq!(default_type("gdb"), Some("gdb"));
         assert!(builtin("nope").is_none());
+    }
+
+    /// java-debug 0.60.1+ reads a `JavaDebug-Auth` line before the first DAP message.
+    #[tokio::test]
+    async fn a_running_adapter_gets_the_preamble_before_any_message() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut spec = resolve(&builtin("java-debug").unwrap(), PathBuf::new());
+        spec.server_preamble = Some("JavaDebug-Auth: abc123\r\n\r\n".into());
+        let (io, accepted) = tokio::join!(ProcessLauncher.launch(spec, Some(port)), listener.accept());
+        let mut io = io.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut io.writer, b"Content-Length: 2\r\n\r\n{}").await.unwrap();
+        let (mut server, _) = accepted.unwrap();
+        let expected = b"JavaDebug-Auth: abc123\r\n\r\nContent-Length: 2\r\n\r\n{}";
+        let mut received = vec![0; expected.len()];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
     }
 
     #[cfg(unix)]

@@ -1,6 +1,7 @@
 //! Git › GitHub Issues. Every request addresses the selected repository and
 //! goes through the same project-account-aware gh transport as pull requests.
 use crate::backend::Backend;
+use crate::ctxpop::{self, Row};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -13,6 +14,55 @@ use ide_host::{Host, ops};
 use serde_json::{Value, json};
 
 type Remote = (String, String);
+
+/// The filters by person: the name of the button and the qualifier of GitHub's search.
+const WHOSE: [(&str, &str); 2] = [("Your issues", "author:@me"), ("Assigned to you", "assignee:@me")];
+
+/// The entries of an issue's menu.
+mod cmd {
+    pub const OPEN: usize = 0;
+    pub const COPY_URL: usize = 1;
+    pub const BRANCH: usize = 2;
+}
+
+/// `issue-12-the-title-in-short`, the name New Branch from Issue suggests.
+pub fn branch_name(number: u64, title: &str) -> String {
+    let mut slug = String::new();
+    for c in title.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.chars().take(48).collect();
+    [format!("issue-{number}"), slug.trim_end_matches('-').to_owned()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The second line of a row: `#12 · created 2026-12-01 10:20, by ann`.
+fn info(issue: &Value) -> String {
+    let number = issue["number"].as_u64().unwrap_or_default().to_string();
+    let created = issue["created_at"].as_str().and_then(|t| t.parse::<jiff::Timestamp>().ok());
+    let by = issue["user"]["login"].as_str().unwrap_or("Deleted user");
+    match created {
+        None => format!("#{number}"),
+        Some(t) => {
+            let date = crate::difftab::stamp(t.as_millisecond() as f64);
+            crate::locale::messages(
+                "#{number} \u{b7} created {date}, by {login}",
+                &[("number", &number), ("date", &date), ("login", by)],
+            )
+        }
+    }
+}
+
+fn names<'a>(issue: &'a Value, list: &str, key: &str) -> Vec<&'a str> {
+    issue[list].as_array().into_iter().flatten().filter_map(|v| v[key].as_str()).collect()
+}
 
 fn repository(url: &str) -> Option<String> {
     let (owner, name) = ide_host::github_auth::parse_github_owner_repo(url)?;
@@ -195,6 +245,11 @@ pub struct Issues {
     state: &'static str,
     /// What the list was searched for on GitHub; `None` lists every issue in `state`.
     query: Option<String>,
+    /// The qualifier of [`WHOSE`] the list is limited by, or an empty text.
+    whose: &'static str,
+    git: Option<Entity<crate::git::Git>>,
+    /// The issue whose menu is open, and where.
+    menu: Option<(u64, Point<Pixels>)>,
     next: Option<u32>,
     /// Loaded issues that left the list's state since its last page: the later pages moved up as many places.
     shifted: u32,
@@ -234,6 +289,9 @@ pub fn open(backend: Backend, window: &mut Window, cx: &mut App) -> Entity<Issue
             items: vec![],
             state: "open",
             query: None,
+            whose: "",
+            git: None,
+            menu: None,
             next: None,
             shifted: 0,
             cancel: CancellationToken::new(),
@@ -295,6 +353,90 @@ impl Issues {
 
     pub fn has_more(&self) -> bool {
         self.next.is_some()
+    }
+
+    /// The repository New Branch from Issue works on.
+    pub fn set_git(&mut self, git: Entity<crate::git::Git>) {
+        self.git = Some(git);
+    }
+
+    /// What GitHub is searched for: the text of the field, or a number, and whose issues. `None` lists them all.
+    fn search_text(&self) -> Option<String> {
+        let text = self.query.as_deref().unwrap_or_default();
+        if self.whose.is_empty() || issue_number(text).is_some() {
+            return self.query.clone();
+        }
+        Some(format!("{} {text}", self.whose).trim_end().to_owned())
+    }
+
+    fn show_whose(&mut self, whose: &'static str, cx: &mut Context<Self>) {
+        if self.sending || self.compose.is_some() {
+            return;
+        }
+        self.whose = if self.whose == whose { "" } else { whose };
+        if let Some(remote) = self.remote.clone() {
+            self.fetch(remote.1, None, cx);
+        }
+        cx.notify();
+    }
+
+    fn url(&self, number: u64) -> Option<String> {
+        self.remote.as_ref().map(|r| format!("https://github.com/{}/issues/{number}", r.1))
+    }
+
+    fn run(&mut self, id: usize, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        match id {
+            cmd::OPEN => {
+                if let Some(url) = self.url(number) {
+                    cx.open_url(&url);
+                }
+            }
+            cmd::COPY_URL => {
+                if let Some(url) = self.url(number) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url));
+                }
+            }
+            cmd::BRANCH => {
+                let Some(git) = self.git.clone() else { return };
+                if !self.may_close(window, cx) {
+                    return;
+                }
+                let title = self.items.iter().find(|i| i["number"] == number).and_then(|i| i["title"].as_str());
+                let name = branch_name(number, title.unwrap_or_default());
+                window.defer(cx, move |window, cx| {
+                    window.close_dialog(cx);
+                    git.update(cx, |g, cx| g.ask_new_branch_named(None, name, window, cx));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn open_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (number, at) = self.menu?;
+        let rows = [
+            Row::item(cmd::OPEN, "Open in Browser"),
+            Row::item(cmd::COPY_URL, "Copy URL"),
+            Row::Sep,
+            Row::item(cmd::BRANCH, "New Branch from Issue\u{2026}").when(self.git.is_some()),
+        ];
+        let (me, page) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let pick = move |id| -> ctxpop::Pick {
+            let me = me.clone();
+            Box::new(move |_, window, cx| {
+                me.update(cx, |t, cx| t.run(id, number, window, cx)).ok();
+            })
+        };
+        let close = move |_: &mut Window, cx: &mut App| {
+            page.update(cx, |t, cx| {
+                t.menu = None;
+                cx.notify();
+            })
+            .ok();
+        };
+        Some(ctxpop::menu("issue-menu", at, &rows, pick, close, cx).into_any_element())
     }
 
     fn has_draft(&self, cx: &App) -> bool {
@@ -404,7 +546,7 @@ impl Issues {
             self.shifted = 0;
         }
         let state = self.state;
-        let query = self.query.clone();
+        let query = self.search_text();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if let Some(n) = number {
                 let comments = pages(&host, &w, &repo, &format!("/issues/{n}/comments"), &cancel).await?;
@@ -448,7 +590,7 @@ impl Issues {
         let seq = self.seq;
         self.loading = true;
         self.error = None;
-        let (state, query) = (self.state, self.query.clone());
+        let (state, query) = (self.state, self.search_text());
         // The first issue not loaded yet moved up by as many places as loaded ones left the list.
         let page = ((page - 1) * 100).saturating_sub(self.shifted) / 100 + 1;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
@@ -652,6 +794,15 @@ impl Render for Issues {
                     .label(state)
                     .on_click(cx.listener(move |this, _, _, cx| this.show_state(state, cx)))
             })))
+            .child(div().flex().gap_1().children(WHOSE.into_iter().enumerate().map(|(i, (label, whose))| {
+                Button::new(("issues-whose", i))
+                    .debug_selector(move || format!("issues-whose-{i}"))
+                    .small()
+                    .when(self.whose == whose, |b| b.primary())
+                    .disabled(self.sending || composing)
+                    .label(crate::locale::text(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_whose(whose, cx)))
+            })))
             .child(div().flex_1().min_h_0().id("issues-list").overflow_y_scroll().children(
                 self.items.iter().filter(|issue| matches_issue(issue, self.state, &needle)).map(|issue| {
                     let n = issue["number"].as_u64().unwrap_or_default();
@@ -665,7 +816,39 @@ impl Render for Issues {
                         .rounded_md()
                         .hover(|d| d.bg(p.hover))
                         .when(self.selected == Some(n), |d| d.bg(p.selected))
-                        .child(format!("#{n}  {title}"))
+                        .child(div().truncate().child(title.to_owned()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .text_size(metrics::fs_small())
+                                .text_color(p.fg_muted)
+                                .child(div().flex_none().child(info(issue)))
+                                .when_some(issue["comments"].as_u64().filter(|c| *c > 0), |d, count| {
+                                    d.child(format!(
+                                        "\u{b7} {}",
+                                        crate::locale::message("{n} comments", "n", &count.to_string())
+                                    ))
+                                }),
+                        )
+                        .when(!names(issue, "labels", "name").is_empty(), |d| {
+                            d.child(
+                                div().flex().flex_wrap().gap_1().children(
+                                    names(issue, "labels", "name")
+                                        .into_iter()
+                                        .map(|l| super::pulls::badge(l.to_owned(), &p)),
+                                ),
+                            )
+                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                this.menu = Some((n, e.position));
+                                cx.notify();
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.sending && this.compose.is_none() {
                                 this.fetch(repo.clone(), Some(n), cx)
@@ -695,6 +878,15 @@ impl Render for Issues {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(format!("#{n}  {}", issue["title"].as_str().unwrap_or_default())),
                 )
+                .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(info(issue)))
+                .when(!names(issue, "assignees", "login").is_empty(), |d| {
+                    let who = names(issue, "assignees", "login").join(", ");
+                    d.child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(crate::locale::message(
+                        "Assigned to {names}",
+                        "names",
+                        &who,
+                    )))
+                })
                 .child(div().my_2().child(issue["body"].as_str().unwrap_or_default().to_owned()))
                 .child(
                     div()
@@ -719,6 +911,13 @@ impl Render for Issues {
                                 .disabled(busy || !self.writable || self.compose.is_some())
                                 .label("Comment")
                                 .on_click(cx.listener(|this, _, window, cx| this.compose(false, window, cx))),
+                        )
+                        .child(
+                            Button::new("issue-browser")
+                                .small()
+                                .ghost()
+                                .label(crate::locale::text("Open in Browser"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.run(cmd::OPEN, n, window, cx))),
                         ),
                 );
         }
@@ -791,6 +990,7 @@ impl Render for Issues {
             })
             .when_some(self.error.clone(), |d, e| d.child(div().text_color(p.danger).child(e)))
             .child(div().flex_1().min_h_0().flex().child(list).child(detail))
+            .children(self.open_menu(cx))
     }
 }
 
@@ -809,6 +1009,12 @@ mod tests {
         assert!(matches_issue(&items[0], "open", "loss"));
         assert!(!matches_issue(&items[0], "closed", "crash"));
         assert!(matches_issue(&items[0], "all", "#5"));
+    }
+    #[test]
+    fn the_branch_of_an_issue_is_named_after_its_title() {
+        assert_eq!(branch_name(12, "Crash: can't open *.rs (macOS)"), "issue-12-crash-can-t-open-rs-macos");
+        assert_eq!(branch_name(3, "\u{2026}"), "issue-3");
+        assert_eq!(branch_name(4, &"word ".repeat(20)), format!("issue-4-{}wor", "word-".repeat(9)));
     }
     #[test]
     fn a_search_names_an_issue_or_asks_github_across_the_repository() {

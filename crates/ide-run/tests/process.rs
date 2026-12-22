@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
 use ide_core::{IdeEvent, RunId, SharedSink};
+#[cfg(unix)]
+use ide_run::CondaEnvironment;
+use ide_run::junit::ReportSnapshot;
 use ide_run::{OutputChunk, ProcessManager, RunConfig, RunInfo, StartOptions};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -55,7 +58,7 @@ fn start(h: &Harness, config: &RunConfig) -> (RunId, Chunks) {
     (info.id, chunks)
 }
 
-/// Starts `config` without expecting it to be running yet: a short command may have exited already.
+/// [`start`] of a program that may have ended already.
 fn start_short(h: &Harness, config: &RunConfig) -> (RunId, Chunks) {
     let (info, chunks) = launch(h, config);
     (info.id, chunks)
@@ -171,18 +174,52 @@ fn test_reports_belong_to_the_completed_run_and_project() {
         &["-c", r#"printf '%s' '<testcase classname="New" name="fresh"/>' > target/surefire-reports/TEST-fresh.xml"#],
     );
     config.cwd = Some(PathBuf::from("module").into());
-    let options = StartOptions { capture_junit_reports: true, ..Default::default() };
-    let id = h.pm.start(h.root.path(), &config, &options, h.sink.clone(), Box::new(|_| {})).unwrap().id;
+    let options = || StartOptions {
+        junit_report_snapshot: Some(Arc::new(ReportSnapshot::capture(&h.root.path().join("module"), &[]))),
+        ..Default::default()
+    };
+    let id = h.pm.start(h.root.path(), &config, &options(), h.sink.clone(), Box::new(|_| {})).unwrap().id;
     assert_eq!(wait_exit(&h, id, Duration::from_secs(10)), Some(0));
     let since = std::time::SystemTime::UNIX_EPOCH;
     let reports = h.pm.test_reports(id, h.root.path(), since);
     assert_eq!(reports.into_iter().map(|r| r.name).collect::<Vec<_>>(), ["fresh"]);
     assert!(h.pm.test_reports(id, &h.root.path().join("another-project"), since).is_empty());
 
-    let rerun = h.pm.start(h.root.path(), &config, &options, h.sink.clone(), Box::new(|_| {})).unwrap().id;
+    let rerun = h.pm.start(h.root.path(), &config, &options(), h.sink.clone(), Box::new(|_| {})).unwrap().id;
     assert_ne!(id, rerun);
     assert_eq!(wait_exit(&h, rerun, Duration::from_secs(10)), Some(0));
     assert!(h.pm.test_reports(id, h.root.path(), since).is_empty(), "a replaced run can't read the new run's reports");
+}
+
+#[test]
+fn test_reports_include_modules_of_the_completed_build() {
+    let h = harness();
+    let module = h.root.path().join("module");
+    let nested = module.join("nested");
+    let unrelated = h.root.path().join("unrelated");
+    for dir in [&module, &nested, &unrelated] {
+        std::fs::create_dir_all(dir.join("target/surefire-reports")).unwrap();
+        std::fs::write(dir.join("target/surefire-reports/TEST-old.xml"), r#"<testcase classname="Old" name="old"/>"#)
+            .unwrap();
+    }
+    let script = r#"
+        printf '%s' '<testcase classname="A" name="maven"/>' > module/target/surefire-reports/TEST-new.xml
+        mkdir -p module/nested/build/test-results/test
+        printf '%s' '<testcase classname="B" name="gradle"/>' > module/nested/build/test-results/test/TEST-new.xml
+        printf '%s' '<testcase classname="Other" name="unrelated"/>' > unrelated/target/surefire-reports/TEST-new.xml
+    "#;
+    let config = cfg("t:module-reports", "/bin/sh", &["-ec", script]);
+    let options = StartOptions {
+        junit_report_snapshot: Some(Arc::new(ReportSnapshot::capture(
+            h.root.path(),
+            &[module.clone(), nested, module],
+        ))),
+        ..Default::default()
+    };
+    let id = h.pm.start(h.root.path(), &config, &options, h.sink.clone(), Box::new(|_| {})).unwrap().id;
+    assert_eq!(wait_exit(&h, id, Duration::from_secs(10)), Some(0));
+    let reports = h.pm.test_reports(id, h.root.path(), std::time::SystemTime::UNIX_EPOCH);
+    assert_eq!(reports.into_iter().map(|r| r.name).collect::<Vec<_>>(), ["gradle", "maven"]);
 }
 
 #[test]
@@ -1020,4 +1057,102 @@ fn go_file_tests_use_build_selected_sources_and_only_the_selected_test_file() {
     assert!(text(&out, stdout).contains("TestExternal"));
     assert!(!text(&out, stdout).contains("TestChosen"));
     assert!(!text(&out, stdout).contains("TestOutside"));
+}
+
+#[cfg(unix)]
+fn fake_python(dir: &Path, marker: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("python");
+    std::fs::write(&path, format!("#!/bin/sh\nprintf '{marker}\\n'\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn python_config(id: &str, path: &Path) -> RunConfig {
+    let mut config = cfg(id, "python", &["-m", "pytest"]);
+    config.kind = "pytest".into();
+    config.env.insert("PATH".into(), path.to_string_lossy().into_owned());
+    config
+}
+
+#[cfg(unix)]
+fn run_python(h: &Harness, config: &RunConfig, conda: Option<CondaEnvironment>) -> (Option<i32>, String) {
+    let chunks: Chunks = Arc::default();
+    let out = chunks.clone();
+    let options = StartOptions { conda, ..Default::default() };
+    let info =
+        h.pm.start(h.root.path(), config, &options, h.sink.clone(), Box::new(move |c| out.lock().push(c)))
+            .expect("start");
+    let code = wait_exit(h, info.id, Duration::from_secs(10));
+    (code, text(&chunks, stdout))
+}
+
+#[test]
+#[cfg(unix)]
+fn a_conda_env_interpreter_replaces_a_base_python_from_path() {
+    let h = harness();
+    let base = h.root.path().join("base-bin");
+    fake_python(&base, "base-python");
+    let prefix = h.root.path().join("miniforge3").join("envs").join("langchain");
+    std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+    let interpreter = fake_python(&prefix.join("bin"), "conda-python");
+    let conda = CondaEnvironment { interpreter, prefix };
+    for kind in ["python", "pytest"] {
+        let mut config = python_config("t:conda-python", &base);
+        config.kind = kind.into();
+        if kind == "python" {
+            config.args = vec!["main.py".into()];
+        }
+        let (code, out) = run_python(&h, &config, Some(conda.clone()));
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "conda-python\n", "{kind} must start the selected conda interpreter");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn without_a_conda_env_the_path_interpreter_is_unchanged() {
+    let h = harness();
+    let base = h.root.path().join("base-bin");
+    fake_python(&base, "base-python");
+    let config = python_config("t:plain-python", &base);
+    let (code, out) = run_python(&h, &config, None);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, "base-python\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn generic_conda_launchers_use_the_selected_interpreter() {
+    let h = harness();
+    let root = h.root.path();
+    let base = root.join("base-bin");
+    let prefix = root.join("envs").join("chosen");
+    for command in ["python3", "pytest", "py.test", "uv"] {
+        let fake = fake_python(&base, command);
+        std::fs::rename(fake, base.join(command)).unwrap();
+    }
+    let bin = prefix.join("bin");
+    let python = fake_python(&bin, "other-conda-python");
+    let selected = bin.join("python3.12");
+    std::fs::copy(python, &selected).unwrap();
+    std::fs::write(&selected, "#!/bin/sh\nprintf '%s|%s\\n' \"$CONDA_DEFAULT_ENV\" \"$*\"\n").unwrap();
+    let explicit = fake_python(&root.join("explicit"), "explicit-python");
+    let conda = CondaEnvironment { prefix, interpreter: selected };
+    for (command, args, expected) in [
+        ("pytest", &["tests"][..], "chosen|-m pytest tests\n"),
+        ("py.test", &["tests"], "chosen|-m pytest tests\n"),
+        ("python3", &["-m", "pytest", "tests"], "chosen|-m pytest tests\n"),
+        (explicit.to_str().unwrap(), &["-m", "pytest"], "explicit-python\n"),
+        ("uv", &["run", "pytest"], "uv\n"),
+    ] {
+        let mut config = python_config("t:conda-launchers", &base);
+        config.command = command.into();
+        config.args = args.iter().map(|s| (*s).to_owned()).collect();
+        let (code, out) = run_python(&h, &config, Some(conda.clone()));
+        assert_eq!(code, Some(0), "{command}");
+        assert_eq!(out, expected, "{command}");
+    }
 }

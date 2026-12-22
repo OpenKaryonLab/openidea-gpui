@@ -101,10 +101,7 @@ impl UndoManager {
         if self.ignoring {
             return false;
         }
-        if change.token_delta.is_none()
-            && change.old_range == change.new_range
-            && change.old_text == change.new_text
-        {
+        if change.token_delta.is_none() && change.old_range == change.new_range && change.old_text == change.new_text {
             self.break_transaction_coalescing();
             return false;
         }
@@ -196,10 +193,7 @@ impl UndoManager {
             });
 
         if can_coalesce {
-            let previous = self
-                .undo_transactions
-                .last_mut()
-                .expect("coalescing requires a previous transaction");
+            let previous = self.undo_transactions.last_mut().expect("coalescing requires a previous transaction");
             previous.last_batch_len = changes.len();
             previous.recorded_changes += changes.len();
             // Adjacent single-cursor keystrokes form one contiguous insertion.
@@ -209,8 +203,7 @@ impl UndoManager {
                 && let [change] = changes.as_slice()
                 && let Some(last) = previous.changes.last_mut()
             {
-                last.new_text
-                    .truncate(change.old_range.start - last.new_range.start);
+                last.new_text.truncate(change.old_range.start - last.new_range.start);
                 last.new_text.push_str(&change.new_text);
                 last.new_range.end = change.new_range.end;
                 return;
@@ -240,11 +233,7 @@ impl UndoManager {
     ///
     /// A transaction keeps the cursors it was entered with, so a coalescing
     /// burst of keystrokes still undoes to where the burst began.
-    pub(super) fn record_selections(
-        &mut self,
-        before: Vec<CursorSelection>,
-        after: Vec<CursorSelection>,
-    ) {
+    pub(super) fn record_selections(&mut self, before: Vec<CursorSelection>, after: Vec<CursorSelection>) {
         if self.ignoring {
             return;
         }
@@ -252,11 +241,7 @@ impl UndoManager {
         self.record_selections_after(after);
     }
 
-    pub(super) fn record_auto_closed_pairs(
-        &mut self,
-        before: AutoClosedPairs,
-        after: AutoClosedPairs,
-    ) {
+    pub(super) fn record_auto_closed_pairs(&mut self, before: AutoClosedPairs, after: AutoClosedPairs) {
         if self.ignoring {
             return;
         }
@@ -404,9 +389,7 @@ fn is_noop_batch(changes: &[Change]) -> bool {
 
     let mut last = first;
     for change in &changes[1..] {
-        if last.new_range.start != change.old_range.start
-            || last.new_range.end != change.old_range.end
-        {
+        if last.new_range.start != change.old_range.start || last.new_range.end != change.old_range.end {
             return false;
         }
         last = change;
@@ -594,14 +577,8 @@ mod tests {
 
         // Each run is merged into one insertion, but the split still happens
         // after the same number of keystrokes.
-        assert_eq!(
-            manager.undo().unwrap().changes,
-            [typing_change(MAX_CHANGES_PER_TRANSACTION, &"a".repeat(100))]
-        );
-        assert_eq!(
-            manager.undo().unwrap().changes,
-            [typing_change(0, &"a".repeat(MAX_CHANGES_PER_TRANSACTION))]
-        );
+        assert_eq!(manager.undo().unwrap().changes, [typing_change(MAX_CHANGES_PER_TRANSACTION, &"a".repeat(100))]);
+        assert_eq!(manager.undo().unwrap().changes, [typing_change(0, &"a".repeat(MAX_CHANGES_PER_TRANSACTION))]);
         assert!(manager.undo().is_none());
     }
 }

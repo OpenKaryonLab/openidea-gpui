@@ -96,12 +96,15 @@ fn worktree_common_dir(dir: &Path) -> Option<PathBuf> {
     Some(if common.is_absolute() { common.to_path_buf() } else { gitdir.join(common) })
 }
 
-/// Whether `dir`, a linked worktree below the opened `root`, belongs to a repository that
+/// Whether `dir` is a linked worktree below the opened `root` that belongs to a repository that
 /// itself lives inside `root` (placed inside that repository or in a container subfolder).
 /// Such worktrees are copies of an in-tree checkout and are pruned from discovery. Worktrees
 /// whose main checkout lies outside `root` are independent projects: a folder collecting
 /// sibling worktrees of different repositories stays fully discoverable (#11173).
-fn is_nested_worktree(root: &Path, dir: &Path) -> bool {
+pub fn is_nested_worktree(root: &Path, dir: &Path) -> bool {
+    if dir == root || !is_linked_worktree(dir) {
+        return false;
+    }
     let Some(common) = worktree_common_dir(dir) else { return true };
     let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_common = dunce::canonicalize(&common).unwrap_or(common);
@@ -121,7 +124,7 @@ fn is_nested_worktree(root: &Path, dir: &Path) -> bool {
 /// of a repository that itself lives inside the opened folder, not top-level sibling
 /// worktrees whose main checkout lies elsewhere (#11173).
 pub fn discover_jvm(root: &Path, markers: &[&str], skip_dir: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
-    discover_skipping(root, markers, |dir| skip_dir(dir) || is_linked_worktree(dir) && is_nested_worktree(root, dir))
+    discover_skipping(root, markers, |dir| skip_dir(dir) || is_nested_worktree(root, dir))
 }
 
 pub fn discover_matching(

@@ -45,10 +45,7 @@ struct LanguageSettings {
 
 impl Default for LanguageSettings {
     fn default() -> Self {
-        Self {
-            provider: Rc::new(DefaultLanguages::default()),
-            configs: Vec::new(),
-        }
+        Self { provider: Rc::new(DefaultLanguages::default()), configs: Vec::new() }
     }
 }
 
@@ -80,9 +77,7 @@ pub fn set_language_config(language: impl AsRef<str>, config: LanguageConfig, cx
     let languages = Languages::global(cx);
     let name: SharedString = language.as_ref().to_string().into();
     let mut settings = languages.0.borrow_mut();
-    settings
-        .configs
-        .retain(|(registered, _)| *registered != name);
+    settings.configs.retain(|(registered, _)| *registered != name);
     settings.configs.push((name, Rc::new(config)));
 }
 
@@ -102,11 +97,7 @@ pub(crate) struct EditorLanguage {
 
 impl EditorLanguage {
     pub(crate) fn new(cx: &mut App) -> Self {
-        Self {
-            name: SharedString::default(),
-            languages: Languages::global(cx),
-            syntax: Rc::default(),
-        }
+        Self { name: SharedString::default(), languages: Languages::global(cx), syntax: Rc::default() }
     }
 
     pub(crate) fn name(&self) -> SharedString {
@@ -136,20 +127,12 @@ impl EditorLanguage {
     pub(crate) fn context_at(&self, text: &Rope, offset: usize) -> SyntaxContext {
         let source = self.languages.0.borrow().provider.clone();
         let mut syntax = self.syntax.borrow_mut();
-        if syntax
-            .as_ref()
-            .is_none_or(|cached| !Rc::ptr_eq(&cached.source, &source))
-        {
+        if syntax.as_ref().is_none_or(|cached| !Rc::ptr_eq(&cached.source, &source)) {
             let name = source.language_name(&self.name);
-            *syntax = Some(LanguageSyntax {
-                provider: source.syntax_context_provider(&name),
-                source,
-            });
+            *syntax = Some(LanguageSyntax { provider: source.syntax_context_provider(&name), source });
         }
         let provider = syntax.as_ref().and_then(|syntax| syntax.provider.clone());
         drop(syntax);
-        provider.map_or(SyntaxContext::Code, |provider| {
-            provider.context_at(text, offset)
-        })
+        provider.map_or(SyntaxContext::Code, |provider| provider.context_at(text, offset))
     }
 }

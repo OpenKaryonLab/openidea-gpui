@@ -1,7 +1,5 @@
 use anyhow::Result;
-use gpui::{
-    App, Context, HighlightStyle, Hitbox, MouseDownEvent, Task, UnderlineStyle, Window, px,
-};
+use gpui::{App, Context, HighlightStyle, Hitbox, MouseDownEvent, Task, UnderlineStyle, Window, px};
 use ropey::Rope;
 use std::{ops::Range, rc::Rc};
 
@@ -31,11 +29,7 @@ pub(crate) struct HoverDefinition {
 }
 
 impl HoverDefinition {
-    pub(crate) fn update(
-        &mut self,
-        symbol_range: Range<usize>,
-        locations: Vec<lsp_types::LocationLink>,
-    ) {
+    pub(crate) fn update(&mut self, symbol_range: Range<usize>, locations: Vec<lsp_types::LocationLink>) {
         self.clear();
         self.symbol_range = symbol_range;
         self.locations = Rc::new(locations);
@@ -56,12 +50,7 @@ impl HoverDefinition {
 }
 
 impl InputBaseState<EditorMode> {
-    pub(crate) fn handle_hover_definition(
-        &mut self,
-        offset: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn handle_hover_definition(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(provider) = self.extras.lsp.definition_provider.clone() else {
             return;
         };
@@ -89,10 +78,7 @@ impl InputBaseState<EditorMode> {
                         }
                     }
 
-                    editor
-                        .extras
-                        .hover_definition
-                        .update(symbol_range.clone(), locations.clone());
+                    editor.extras.hover_definition.update(symbol_range.clone(), locations.clone());
                 }
                 cx.notify();
             });
@@ -121,10 +107,7 @@ impl InputBaseState<EditorMode> {
             let _blur_subscription = blur_subscription;
             let locations = response.await?;
             editor.update_in(cx, |editor, window, cx| {
-                if editor.cursor() != offset
-                    || editor.text != text
-                    || !editor.focus_handle.is_focused(window)
-                {
+                if editor.cursor() != offset || editor.text != text || !editor.focus_handle.is_focused(window) {
                     return;
                 }
                 if let Some(location) = locations.first() {
@@ -169,11 +152,8 @@ impl InputBaseState<EditorMode> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let external = location
-            .target_uri
-            .scheme()
-            .map(|s| s.as_str() == "https" || s.as_str() == "http")
-            == Some(true);
+        let external =
+            location.target_uri.scheme().map(|s| s.as_str() == "https" || s.as_str() == "http") == Some(true);
 
         // Give the host a chance to show the document first (window/showDocument),
         // e.g. to open virtual/external documents (stdlib docs) in an app window.
@@ -215,15 +195,9 @@ impl InputBaseState<EditorMode> {
 
         let mut highlight_style = editor.editor_style.highlight_styles.style("link_text")?;
 
-        highlight_style.underline = Some(UnderlineStyle {
-            thickness: px(1.),
-            ..UnderlineStyle::default()
-        });
+        highlight_style.underline = Some(UnderlineStyle { thickness: px(1.), ..UnderlineStyle::default() });
 
-        Some((
-            editor.extras.hover_definition.symbol_range.clone(),
-            highlight_style,
-        ))
+        Some((editor.extras.hover_definition.symbol_range.clone(), highlight_style))
     }
 
     /// The hitbox that makes a Cmd-hovered symbol clickable.
@@ -233,8 +207,7 @@ impl InputBaseState<EditorMode> {
             return None;
         };
 
-        let Some(bounds) = editor.range_to_bounds(&editor.extras.hover_definition.symbol_range)
-        else {
+        let Some(bounds) = editor.range_to_bounds(&editor.extras.hover_definition.symbol_range) else {
             return None;
         };
 

@@ -469,16 +469,9 @@ async fn type_hierarchy(call: Call) -> IdeResult<Output> {
     let path = call.resolve_readable(&call.str("filePath")?).await?;
     let opened = open_at(&call, path).await?;
     let request = super::tool::request_id();
-    let cancel = call.host.begin_request(request);
-    let work = async {
-        tokio::select! {
-            found = crate::ops::lsp::lsp_type_hierarchy(&call.host, &call.window, opened.doc, opened.pos, direction) => found,
-            _ = cancel.cancelled() => Err(IdeError::cancelled()),
-        }
-    };
-    let found = race(&call, request, work, "type hierarchy timed out. Retry when analysis finishes.").await;
-    call.host.end_request(request);
-    let found = found?;
+    let work =
+        crate::ops::lsp::lsp_type_hierarchy(&call.host, &call.window, request, opened.doc, opened.pos, direction);
+    let found = race(&call, request, work, "type hierarchy timed out. Retry when analysis finishes.").await?;
     drop(opened);
     call.host
         .clone()

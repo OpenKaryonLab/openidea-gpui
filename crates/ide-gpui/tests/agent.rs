@@ -2741,19 +2741,17 @@ fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
     let log = a.rig.dir.path().join("alternate.log");
     backend
         .host
-        .runtime
-        .block_on(ide_host::ops::agent::agent_custom_save(
-            &backend.host,
-            &backend.window,
-            ide_agent::CustomAgentInput {
-                id: "alternate".into(),
-                base: None,
-                name: "Alternate".into(),
-                command: "python3".into(),
-                args: vec![rig::script("fake_acp.py"), log.display().to_string()],
-                env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
-            },
-        ))
+        .project(&backend.window)
+        .unwrap()
+        .agents
+        .save_custom_agent(ide_agent::CustomAgentInput {
+            id: "alternate".into(),
+            base: None,
+            name: "Alternate".into(),
+            command: "python3".into(),
+            args: vec![rig::script("fake_acp.py"), log.display().to_string()],
+            env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
+        })
         .unwrap();
     a.update(|p, _, cx| p.load_providers(cx));
     a.wait("the alternate agent", |p| p.providers.iter().any(|p| p.id == "alternate" && p.installed));
@@ -3213,13 +3211,13 @@ fn the_conversation_text_has_its_own_size(cx: &mut TestAppContext) {
 fn a_turn_is_picked_from_the_outline(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
     a.new_task("echo first question");
-    assert!(!rig::shown(a.cx(), "agent-turns"), "one turn needs no outline");
     for n in 0..12 {
         a.turn(&format!("echo question {n}"));
     }
     rig::refresh(a.cx());
     assert!(a.cx().debug_bounds("agent-entry-0").is_none(), "the start is scrolled away");
-    click(a.cx(), "agent-turns");
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-6");
     let ws = a.rig.ws.clone();
     let chooser = ws.read_with(a.cx(), |w, _| w.chooser().clone());
     assert!(chooser.read_with(a.cx(), |c, _| c.is_open()));
@@ -3231,4 +3229,44 @@ fn a_turn_is_picked_from_the_outline(cx: &mut TestAppContext) {
     a.cx().simulate_keystrokes("enter");
     rig::refresh(a.cx());
     assert!(a.cx().debug_bounds("agent-entry-0").is_some());
+}
+
+#[gpui_kit::test]
+fn a_task_a_plugin_starts_waits_with_its_prompt_in_the_message_field(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    // The fixture asks for no permission to start tasks: a copy that does.
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/misbehave");
+    let plugin = a.rig.dir.path().join("starter");
+    std::fs::create_dir_all(plugin.join("dist")).unwrap();
+    std::fs::copy(from.join("dist/plugin.wasm"), plugin.join("dist/plugin.wasm")).unwrap();
+    let manifest = std::fs::read_to_string(from.join("plugin.toml")).unwrap();
+    let manifest = manifest
+        .replace("required = [\"project.read\"]", "required = [\"project.read\", \"agents\"]")
+        .replace("engines.openidea = \"^1.0\"", "engines.openidea = \"^1.21\"");
+    std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    let ws = a.rig.ws.clone();
+    a.cx().update(|window, cx| ws.update(cx, |w, cx| w.install_plugin(plugin, window, cx)));
+    let overlay = ws.read_with(a.cx(), |w, _| w.overlay().clone());
+    let o = overlay.clone();
+    until(a.cx(), "the consent question", |cx| o.read_with(cx, |o, _| o.title().is_some()));
+    a.cx().update(|window, cx| overlay.update(cx, |o, cx| o.choose("Install", window, cx)));
+    until(a.cx(), "its commands", |cx| cx.read(|cx| !ide_gpui::plugins::commands(cx).is_empty()));
+
+    a.type_text("a note for no task");
+    let provider = a.read(|p, _| p.provider.clone()).unwrap();
+    let run = ide_gpui::plugins::ui::RunCommand {
+        plugin: "misbehave".into(),
+        command: "start-task".into(),
+        arg: Some(format!("{provider} look at the README")),
+        ..Default::default()
+    };
+    a.cx().update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    a.wait("the plugin's task", |p| p.selected_task().is_some_and(|t| t.title == "look at the README"));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "look at the README");
+    assert_eq!(a.status(), Some(AgentStatus::Ready));
+    assert!(a.entries().is_empty(), "nothing is sent before the user does");
+    a.update(|p, _, cx| p.select(None, cx));
+    a.cx().run_until_parked();
+    assert_eq!(a.composer_text(), "a note for no task", "what was being typed is kept");
 }

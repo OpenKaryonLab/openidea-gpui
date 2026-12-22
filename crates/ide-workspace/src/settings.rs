@@ -2418,6 +2418,138 @@ mod tests {
     }
 
     #[test]
+    fn claude_status_line_is_user_only_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        let key = "agents.showClaudeStatusLine";
+        assert!(!settings.effective().agents.show_claude_status_line);
+        assert!(settings.set(SettingsScope::Project, key, json!(true)).is_err());
+
+        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nshowClaudeStatusLine = true\n").unwrap();
+        let reloaded = SettingsStore::load(&config, Some(&project));
+        assert!(!reloaded.effective().agents.show_claude_status_line);
+
+        let updated = reloaded.set(SettingsScope::Global, key, json!(true)).unwrap();
+        assert!(updated.agents.show_claude_status_line);
+        let again = SettingsStore::load(&config, Some(&project));
+        assert!(again.effective().agents.show_claude_status_line);
+    }
+
+    #[test]
+    fn typescript_version_defaults_to_auto_and_preserves_explicit_choices_across_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        assert_eq!(store.effective().languages.typescript.version, "auto");
+
+        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("bundled")).unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "bundled");
+
+        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("/opt/ts/lib")).unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "/opt/ts/lib");
+
+        // Project `auto` overrides a Global `bundled` choice across reload.
+        store.set(SettingsScope::Global, "languages.typescript.version", serde_json::json!("bundled")).unwrap();
+        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("auto")).unwrap();
+        assert_eq!(SettingsStore::load(&cfg, None).effective().languages.typescript.version, "bundled");
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "auto");
+    }
+
+    #[test]
+    fn quick_lists_round_trip_globally_and_reject_project_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        assert!(store.effective().quick_lists.is_empty());
+
+        store
+            .set(
+                SettingsScope::Global,
+                "quickLists",
+                json!([
+                    {
+                        "id": "my-tools",
+                        "name": "My Tools",
+                        "description": "Frequent actions",
+                        "actions": ["editor.formatDocument", "-", "vcs.commit"]
+                    }
+                ]),
+            )
+            .unwrap();
+
+        let reloaded = SettingsStore::load(&cfg, Some(&proj));
+        assert_eq!(reloaded.effective().quick_lists.len(), 1);
+        assert_eq!(reloaded.effective().quick_lists[0].id, "my-tools");
+        assert_eq!(reloaded.effective().quick_lists[0].name, "My Tools");
+        assert_eq!(reloaded.effective().quick_lists[0].description, "Frequent actions");
+        assert_eq!(reloaded.effective().quick_lists[0].actions, vec!["editor.formatDocument", "-", "vcs.commit"]);
+
+        assert!(
+            reloaded
+                .set(
+                    SettingsScope::Project,
+                    "quickLists",
+                    json!([{"id": "evil", "name": "Evil", "description": "", "actions": ["file.save"]}]),
+                )
+                .is_err()
+        );
+
+        // Even if hand-edited into a project settings file, project quickLists must not override global ones.
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        std::fs::write(
+            proj.join(".openidea/settings.toml"),
+            "[[quickLists]]\nid = \"proj\"\nname = \"Proj\"\nactions = [\"file.save\"]\n",
+        )
+        .unwrap();
+        let loaded_with_proj = SettingsStore::load(&cfg, Some(&proj));
+        assert_eq!(loaded_with_proj.effective().quick_lists.len(), 1);
+        assert_eq!(loaded_with_proj.effective().quick_lists[0].id, "my-tools");
+    }
+
+    #[test]
+    fn agent_idle_release_minutes_is_user_only_persists_and_falls_back_on_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        // A project file cannot override agents.idleReleaseMinutes.
+        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nidleReleaseMinutes = 0\n").unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        assert_eq!(settings.effective().agents.idle_release_minutes, 5);
+        assert!(settings.set(SettingsScope::Project, "agents.idleReleaseMinutes", json!(0)).is_err());
+
+        // Global scope persists 0 (disabled) and custom positive values across reloads.
+        let s = settings.set(SettingsScope::Global, "agents.idleReleaseMinutes", json!(0)).unwrap();
+        assert_eq!(s.agents.idle_release_minutes, 0);
+        assert_eq!(SettingsStore::load(&config, Some(&project)).effective().agents.idle_release_minutes, 0);
+
+        let s = settings.set(SettingsScope::Global, "agents.idleReleaseMinutes", json!(30)).unwrap();
+        assert_eq!(s.agents.idle_release_minutes, 30);
+        assert_eq!(SettingsStore::load(&config, Some(&project)).effective().agents.idle_release_minutes, 30);
+
+        // Invalid values in global settings.toml drop to the default (5), never silently to 0 (off).
+        for bad in ["\"off\"", "-1"] {
+            std::fs::write(
+                config.join("settings.toml"),
+                format!("[agents]\nshowCost = true\nidleReleaseMinutes = {bad}\n"),
+            )
+            .unwrap();
+            let loaded = SettingsStore::load(&config, Some(&project));
+            assert_eq!(loaded.effective().agents.idle_release_minutes, 5, "bad={bad}");
+            assert!(loaded.effective().agents.show_cost, "other valid keys stay: bad={bad}");
+        }
+    }
+
+    #[test]
     fn a_bad_value_falls_back_to_its_default_without_discarding_the_settings_file() {
         let cfg = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2555,137 +2687,5 @@ editor.tabSize = 8"#,
         std::fs::write(project, "").unwrap();
         store.reload();
         assert!(store.warnings().is_empty());
-    }
-
-    #[test]
-    fn claude_status_line_is_user_only_and_persists() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config = tmp.path().join("config");
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::create_dir_all(project.join(".openidea")).unwrap();
-        let settings = SettingsStore::load(&config, Some(&project));
-        let key = "agents.showClaudeStatusLine";
-        assert!(!settings.effective().agents.show_claude_status_line);
-        assert!(settings.set(SettingsScope::Project, key, json!(true)).is_err());
-
-        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nshowClaudeStatusLine = true\n").unwrap();
-        let reloaded = SettingsStore::load(&config, Some(&project));
-        assert!(!reloaded.effective().agents.show_claude_status_line);
-
-        let updated = reloaded.set(SettingsScope::Global, key, json!(true)).unwrap();
-        assert!(updated.agents.show_claude_status_line);
-        let again = SettingsStore::load(&config, Some(&project));
-        assert!(again.effective().agents.show_claude_status_line);
-    }
-
-    #[test]
-    fn typescript_version_defaults_to_auto_and_preserves_explicit_choices_across_reload() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = tmp.path().join("cfg");
-        let proj = tmp.path().join("proj");
-        std::fs::create_dir_all(&proj).unwrap();
-
-        let store = SettingsStore::load(&cfg, Some(&proj));
-        assert_eq!(store.effective().languages.typescript.version, "auto");
-
-        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("bundled")).unwrap();
-        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "bundled");
-
-        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("/opt/ts/lib")).unwrap();
-        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "/opt/ts/lib");
-
-        // Project `auto` overrides a Global `bundled` choice across reload.
-        store.set(SettingsScope::Global, "languages.typescript.version", serde_json::json!("bundled")).unwrap();
-        store.set(SettingsScope::Project, "languages.typescript.version", serde_json::json!("auto")).unwrap();
-        assert_eq!(SettingsStore::load(&cfg, None).effective().languages.typescript.version, "bundled");
-        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).effective().languages.typescript.version, "auto");
-    }
-
-    #[test]
-    fn quick_lists_round_trip_globally_and_reject_project_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = tmp.path().join("cfg");
-        let proj = tmp.path().join("proj");
-        let store = SettingsStore::load(&cfg, Some(&proj));
-        assert!(store.effective().quick_lists.is_empty());
-
-        store
-            .set(
-                SettingsScope::Global,
-                "quickLists",
-                json!([
-                    {
-                        "id": "my-tools",
-                        "name": "My Tools",
-                        "description": "Frequent actions",
-                        "actions": ["editor.formatDocument", "-", "vcs.commit"]
-                    }
-                ]),
-            )
-            .unwrap();
-
-        let reloaded = SettingsStore::load(&cfg, Some(&proj));
-        assert_eq!(reloaded.effective().quick_lists.len(), 1);
-        assert_eq!(reloaded.effective().quick_lists[0].id, "my-tools");
-        assert_eq!(reloaded.effective().quick_lists[0].name, "My Tools");
-        assert_eq!(reloaded.effective().quick_lists[0].description, "Frequent actions");
-        assert_eq!(reloaded.effective().quick_lists[0].actions, vec!["editor.formatDocument", "-", "vcs.commit"]);
-
-        assert!(
-            reloaded
-                .set(
-                    SettingsScope::Project,
-                    "quickLists",
-                    json!([{"id": "evil", "name": "Evil", "description": "", "actions": ["file.save"]}]),
-                )
-                .is_err()
-        );
-
-        // Even if hand-edited into a project settings file, project quickLists must not override global ones.
-        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
-        std::fs::write(
-            proj.join(".openidea/settings.toml"),
-            "[[quickLists]]\nid = \"proj\"\nname = \"Proj\"\nactions = [\"file.save\"]\n",
-        )
-        .unwrap();
-        let loaded_with_proj = SettingsStore::load(&cfg, Some(&proj));
-        assert_eq!(loaded_with_proj.effective().quick_lists.len(), 1);
-        assert_eq!(loaded_with_proj.effective().quick_lists[0].id, "my-tools");
-    }
-
-    #[test]
-    fn agent_idle_release_minutes_is_user_only_persists_and_falls_back_on_invalid() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config = tmp.path().join("config");
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::create_dir_all(project.join(".openidea")).unwrap();
-        // A project file cannot override agents.idleReleaseMinutes.
-        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nidleReleaseMinutes = 0\n").unwrap();
-        let settings = SettingsStore::load(&config, Some(&project));
-        assert_eq!(settings.effective().agents.idle_release_minutes, 5);
-        assert!(settings.set(SettingsScope::Project, "agents.idleReleaseMinutes", json!(0)).is_err());
-
-        // Global scope persists 0 (disabled) and custom positive values across reloads.
-        let s = settings.set(SettingsScope::Global, "agents.idleReleaseMinutes", json!(0)).unwrap();
-        assert_eq!(s.agents.idle_release_minutes, 0);
-        assert_eq!(SettingsStore::load(&config, Some(&project)).effective().agents.idle_release_minutes, 0);
-
-        let s = settings.set(SettingsScope::Global, "agents.idleReleaseMinutes", json!(30)).unwrap();
-        assert_eq!(s.agents.idle_release_minutes, 30);
-        assert_eq!(SettingsStore::load(&config, Some(&project)).effective().agents.idle_release_minutes, 30);
-
-        // Invalid values in global settings.toml drop to the default (5), never silently to 0 (off).
-        for bad in ["\"off\"", "-1"] {
-            std::fs::write(
-                config.join("settings.toml"),
-                format!("[agents]\nshowCost = true\nidleReleaseMinutes = {bad}\n"),
-            )
-            .unwrap();
-            let loaded = SettingsStore::load(&config, Some(&project));
-            assert_eq!(loaded.effective().agents.idle_release_minutes, 5, "bad={bad}");
-            assert!(loaded.effective().agents.show_cost, "other valid keys stay: bad={bad}");
-        }
     }
 }

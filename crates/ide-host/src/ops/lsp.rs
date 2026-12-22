@@ -763,16 +763,12 @@ fn without_generated_helpers(locations: Vec<Location>) -> Vec<Location> {
 
 /// Gutter markers of plugin `line-markers` providers for an open document.
 #[command(trust = trusted)]
-pub async fn plugin_line_markers(
-    host: &Host,
-    window: &str,
-    doc: DocId,
-) -> IdeResult<Vec<crate::plugins::LineMarkerInfo>> {
+pub async fn plugin_line_markers(host: &Host, window: &str, doc: DocId) -> IdeResult<crate::plugins::LineMarkers> {
     let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::LineMarkers) else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
-    let markers = plugin_call(move || plugins.provide_line_markers(&d)).await.unwrap_or_default();
-    Ok(markers
+    let (markers, late) = plugin_call(move || plugins.provide_line_markers(&d)).await.unwrap_or_default();
+    let markers = markers
         .into_iter()
         .map(|(plugin_id, m)| crate::plugins::LineMarkerInfo {
             plugin_id,
@@ -781,7 +777,25 @@ pub async fn plugin_line_markers(
             tooltip: m.tooltip,
             target: m.target.map(|l| Location { path: l.path.into(), range: l.range, uri: None }),
         })
-        .collect())
+        .collect();
+    Ok(crate::plugins::LineMarkers { markers, late })
+}
+
+/// The languages whose plugin line markers a save of `path` can change: those a plugin declares for
+/// `line-markers` along with the file's language (`"*"` for every language). Does not load plugin
+/// code. By path, not document: closing a tab saves it and then closes its document.
+#[command(trust = trusted)]
+pub async fn plugin_line_marker_languages(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+) -> IdeResult<Vec<String>> {
+    let Some(plugins) = editor_providers(ProviderKind::LineMarkers) else {
+        return Ok(Vec::new());
+    };
+    let project = host.project(window)?;
+    let language = blocking(move || Ok(project.documents.language_of(&path, None).language.0)).await?;
+    Ok(plugins.line_marker_languages_with(&language))
 }
 
 /// Where other files import the document's file (Find Usages on a file, a Vue component's
@@ -1060,7 +1074,7 @@ pub async fn lsp_can_download_sources(host: &Host, window: &str, uri: String) ->
         let repository = ide_sdk::apply::maven_local_repository(&project.root, &settings)
             .or_else(ide_build::maven::default_local_repo);
         Ok(repository.is_some_and(|repo| ide_build::maven::sources::artifact(&jar, &repo).is_some())
-            && ide_build::maven::has_projects(&project.root, &settings.languages.java.maven))
+            && super::build::has_maven_projects(&project.root, &settings))
     })
     .await
 }
@@ -1131,6 +1145,17 @@ pub async fn lsp_resolve_class_file(host: &Host, window: &str, path: std::path::
     host.project(window)?.lsp.java_class_file(&path, archive, read_internal_class_name(&path)).await
 }
 
+/// The archive entry behind a library file in java-analyzer's cache, for selecting it under
+/// External Libraries. `None` for other files and servers without the request.
+#[command(trust = trusted)]
+pub async fn lsp_library_source_origin(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+) -> IdeResult<Option<LibrarySourceOrigin>> {
+    host.project(window)?.lsp.java_source_origin(&path).await
+}
+
 async fn read_internal_class_name(path: &Path) -> IdeResult<String> {
     let bytes = tokio::fs::read(path).await?;
     ide_build::jbuild::class_file_name(&bytes)
@@ -1170,7 +1195,7 @@ pub async fn lsp_references(
             let snapshot = symbol.clone();
             let cancellation = cancel.clone();
             blocking(move || validate_indexed_symbol(&project, &snapshot, Some(&cancellation))).await?;
-            let _ = on_partial.send(merge_indexed_references(References::default(), symbol));
+            let _ = on_partial.send(merge_indexed_references(References::default(), symbol, include_declaration));
         }
         let result = lsp
             .references_streaming(
@@ -1181,8 +1206,10 @@ pub async fn lsp_references(
                 libraries,
                 cancel.clone(),
                 Some(&|refs| {
-                    let refs =
-                        symbol.as_ref().map_or_else(|| refs.clone(), |s| merge_indexed_references(refs.clone(), s));
+                    let refs = symbol.as_ref().map_or_else(
+                        || refs.clone(),
+                        |s| merge_indexed_references(refs.clone(), s, include_declaration),
+                    );
                     let _ = on_partial.send(refs);
                 }),
             )
@@ -1199,7 +1226,7 @@ pub async fn lsp_references(
                 };
                 blocking(move || {
                     validate_indexed_symbol(&project, &symbol, Some(&cancel))?;
-                    Ok(merge_indexed_references(server, &symbol))
+                    Ok(merge_indexed_references(server, &symbol, include_declaration))
                 })
                 .await
             }
@@ -1284,12 +1311,18 @@ fn validate_indexed_symbol(
     Ok(())
 }
 
-fn merge_indexed_references(mut server: References, symbol: &crate::plugins::navigation::IndexedSymbol) -> References {
+/// `include_declaration` off: the ranges a plugin indexed as definitions are left out, as the
+/// language server leaves out its own declaration.
+fn merge_indexed_references(
+    mut server: References,
+    symbol: &crate::plugins::navigation::IndexedSymbol,
+    include_declaration: bool,
+) -> References {
     let key =
         |location: &Location| (dunce::simplified(&location.path).to_path_buf(), location.range, location.uri.clone());
     let mut seen: std::collections::HashSet<_> = server.locations.iter().map(key).collect();
     for file in &symbol.files {
-        for range in &file.ranges {
+        for range in file.ranges.iter().filter(|r| include_declaration || !file.definitions.contains(r)) {
             let location = Location::file(file.path.clone(), *range);
             if seen.insert(key(&location)) {
                 server.locations.push(location);
@@ -1959,9 +1992,15 @@ pub async fn lsp_java_move_destinations(
 ) -> IdeResult<Vec<String>> {
     // Where a Java Move code action of `kind` can go; `args` (JSON) carries the code action's own
     // arguments back unchanged, and each destination comes back as JSON.
+    // For Python (`python_move`), the movable names of the module.
     let args = json_argument(&args)?;
     let project = host.project(window)?;
     let cancel = host.begin_request(request);
+    if project.documents.snapshot(doc)?.language.as_str() == "python" {
+        let found = crate::python_move::symbols(host, window, doc, args, cancel).await;
+        host.end_request(request);
+        return found.map(json_strings);
+    }
     let result = project.lsp.java_move_destinations(doc, kind, args, cancel).await;
     host.end_request(request);
     result.map(json_strings)
@@ -1998,7 +2037,11 @@ pub async fn lsp_java_move(
     let args = json_argument(&args)?;
     let project = host.project(window)?;
     let cancel = host.begin_request(request);
-    let result = project.lsp.java_move(doc, kind, args, confirmation, cancel).await;
+    let result = if project.documents.snapshot(doc)?.language.as_str() == "python" {
+        crate::python_move::move_symbols(host, window, doc, args, confirmation, cancel).await
+    } else {
+        project.lsp.java_move(doc, kind, args, confirmation, cancel).await
+    };
     host.end_request(request);
     let mut moved = result?;
     blocking(move || {
@@ -2595,8 +2638,8 @@ pub async fn lsp_semantic_tokens_range(
 }
 
 #[command(trust = trusted)]
-pub async fn lsp_code_lens(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<CodeLens>> {
-    let server = host.project(window)?.lsp.code_lens(doc).await;
+pub async fn lsp_code_lens(host: &Host, window: &str, doc: DocId, implementations: bool) -> IdeResult<Vec<CodeLens>> {
+    let server = host.project(window)?.lsp.code_lens(doc, implementations).await;
     let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::CodeLenses) else {
         return server;
     };
@@ -2682,11 +2725,15 @@ pub async fn lsp_call_hierarchy(
 pub async fn lsp_type_hierarchy(
     host: &Host,
     window: &str,
+    request: RequestId,
     doc: DocId,
     pos: Pos,
     direction: HierarchyDirection,
 ) -> IdeResult<Vec<HierarchyItem>> {
-    let served = host.project(window)?.lsp.type_hierarchy(doc, pos, direction).await;
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let served = lsp.type_hierarchy(doc, pos, direction, cancel).await;
+    host.end_request(request);
     if matches!(&served, Ok(items) if !items.is_empty()) || !super::ts_types::applies(&doc_path(host, window, doc)?) {
         return served;
     }
@@ -3016,6 +3063,9 @@ pub struct PluginLanguageVisuals {
     pub colors: Vec<(String, ide_plugin::language_features::ColorInfo)>,
     pub gutter_actions: Vec<(String, ide_plugin::language_features::GutterAction)>,
     pub hover_actions: Vec<(String, ide_plugin::language_features::HoverAction)>,
+    /// Plugins whose gutter-actions call ran past the edit-path budget and was dropped: they
+    /// gave no answer, so the editor asks again.
+    pub late_gutter_actions: Vec<String>,
 }
 #[command(trust = trusted)]
 pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> IdeResult<PluginLanguageVisuals> {
@@ -3036,13 +3086,14 @@ pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> I
             colors: vec![],
             gutter_actions: vec![],
             hover_actions: vec![],
+            late_gutter_actions: vec![],
         };
         if d.text.len() <= crate::plugins::navigation::MAX_DOCUMENT_BYTES
             && let Some(plugins) = crate::plugins::editor_plugin_host()
         {
             out.injections = plugins.provide_injections(&d);
             out.colors = plugins.language_colors(&d);
-            out.gutter_actions = plugins.language_gutter_actions(&d, Some(&root));
+            (out.gutter_actions, out.late_gutter_actions) = plugins.language_gutter_actions(&d, Some(&root));
             out.hover_actions = plugins.language_hover_actions(&d, Some(&root));
         }
         project.lsp.set_injections_at(
@@ -3058,6 +3109,37 @@ pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> I
             generation,
         );
         Ok(out)
+    })
+    .await
+}
+/// The gutter actions of plugin language visuals alone: asking again for the plugins that were
+/// too late leaves the document's injections, colors and hover actions as they are.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginGutterActions {
+    pub actions: Vec<(String, ide_plugin::language_features::GutterAction)>,
+    /// As [`PluginLanguageVisuals::late_gutter_actions`].
+    pub late: Vec<String>,
+}
+#[command(trust = trusted)]
+pub async fn plugin_gutter_actions(host: &Host, window: &str, doc: DocId) -> IdeResult<PluginGutterActions> {
+    let project = host.project(window)?;
+    let snap = project.documents.snapshot(doc)?;
+    let root = project.root.clone();
+    blocking(move || {
+        let d = ProviderDocument {
+            path: snap.path.0,
+            language: snap.language.0,
+            version: u64::from(snap.version),
+            text: snap.text,
+        };
+        let (actions, late) = match crate::plugins::editor_plugin_host() {
+            Some(plugins) if d.text.len() <= crate::plugins::navigation::MAX_DOCUMENT_BYTES => {
+                plugins.language_gutter_actions(&d, Some(&root))
+            }
+            _ => Default::default(),
+        };
+        Ok(PluginGutterActions { actions, late })
     })
     .await
 }
@@ -3329,6 +3411,7 @@ mod tests {
                 version: None,
                 hash: blake3::hash(b"old old"),
                 ranges: vec![range, other],
+                definitions: vec![range],
             }],
         };
         let server_shared = dunce::simplified(&shared).to_path_buf();
@@ -3345,8 +3428,15 @@ mod tests {
                 ..Default::default()
             },
             &symbol,
+            true,
         );
         assert_eq!(merged.locations, vec![location, native_location, Location::file(shared.clone(), other)]);
+        // Without the declaration (Find Usages), a range the plugin indexed as a definition is
+        // left out, as the server leaves out its own (#9487).
+        let usages = merge_indexed_references(References::default(), &symbol, false);
+        assert_eq!(usages.locations, vec![Location::file(shared.clone(), other)]);
+        let with_declaration = merge_indexed_references(References::default(), &symbol, true);
+        assert_eq!(with_declaration.locations.len(), 2);
         assert_eq!(merged.incomplete, Some(ReferencesIncomplete::Indexing));
         assert!(merged.libraries_skipped);
         let edit = |path, range| FileEdit::Edit {
@@ -3434,6 +3524,7 @@ mod tests {
                 version: None,
                 hash: blake3::hash(b"old old"),
                 ranges: vec![range],
+                definitions: vec![],
             }],
         };
         let docs = ide_workspace::Documents::new(
@@ -4042,6 +4133,7 @@ ide_command::domain!(
     lsp_java_move,
     lsp_java_move_destinations,
     lsp_java_source_types,
+    lsp_library_source_origin,
     lsp_library_sources,
     lsp_message_request_answer,
     lsp_prepare_rename,
@@ -4071,6 +4163,8 @@ ide_command::domain!(
     plugin_color_presentations,
     plugin_formatters,
     plugin_language_visuals,
+    plugin_gutter_actions,
+    plugin_line_marker_languages,
     plugin_line_markers,
     prepare_workspace_edit,
     redo_workspace_edit,

@@ -122,8 +122,7 @@ pub fn gradle_script(options: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}
-// Profile launch of a Gradle build: the run / bootRun JVM and the test workers start with the profiler.
+        "{}// Profile launch of a Gradle build: the run / bootRun JVM and the test workers start with the profiler.
 def options = [{list}]
 afterProjects {{ p ->
     each(p.tasks.withType(Test)) {{ Test task ->
@@ -135,7 +134,7 @@ afterProjects {{ p ->
     }}
 }}
 ",
-        crate::jvmagent::GRADLE_PROJECTS
+        ide_run::gradle_jvm::PROJECTS
     )
 }
 

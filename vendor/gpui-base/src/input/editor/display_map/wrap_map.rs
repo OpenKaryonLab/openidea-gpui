@@ -24,9 +24,7 @@ pub(super) struct WrapMap {
 
 impl WrapMap {
     pub(super) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
-        Self {
-            wrapper: TextWrapper::new(font, font_size, wrap_width),
-        }
+        Self { wrapper: TextWrapper::new(font, font_size, wrap_width) }
     }
 
     /// Get total number of wrap rows (visual rows after soft-wrapping)
@@ -49,11 +47,7 @@ impl WrapMap {
         let line = line.min(self.buffer_line_count().saturating_sub(1));
         let line_item = self.wrapper.line(line);
 
-        let col = if let Some(line_item) = line_item {
-            col.min(line_item.len())
-        } else {
-            0
-        };
+        let col = if let Some(line_item) = line_item { col.min(line_item.len()) } else { 0 };
 
         // Calculate offset in rope
         let line_start_offset = self.wrapper.text().line_start_offset(line);
@@ -100,13 +94,7 @@ impl WrapMap {
     }
 
     /// Update text (incremental or full)
-    pub(super) fn on_text_changed(
-        &mut self,
-        changed_text: &Rope,
-        range: &Range<usize>,
-        new_text: &Rope,
-        cx: &mut App,
-    ) {
+    pub(super) fn on_text_changed(&mut self, changed_text: &Rope, range: &Range<usize>, new_text: &Rope, cx: &mut App) {
         self.wrapper.adjust_inline_metrics(range, new_text.len());
         self.wrapper.adjust_font_spans(range, new_text.len());
         // Before the first layout the font is still the window default; layout shapes it all.
@@ -126,11 +114,7 @@ impl WrapMap {
         self.wrapper.set_inline_metrics(metrics, cx);
     }
 
-    pub(super) fn set_inlay_metrics(
-        &mut self,
-        metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>,
-        cx: &mut App,
-    ) {
+    pub(super) fn set_inlay_metrics(&mut self, metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>, cx: &mut App) {
         self.wrapper.set_inlay_metrics(metrics, cx);
     }
 
@@ -192,8 +176,6 @@ impl WrapMap {
     /// Calculate how many wrap rows of a buffer line are visible (not folded)
     pub(super) fn visible_wrap_row_count_for_line(&self, line: usize, fold_map: &FoldMap) -> usize {
         let wrap_range = self.buffer_line_to_wrap_row_range(line);
-        wrap_range
-            .filter(|&wr| fold_map.wrap_row_to_display_row(wr).is_some())
-            .count()
+        wrap_range.filter(|&wr| fold_map.wrap_row_to_display_row(wr).is_some()).count()
     }
 }

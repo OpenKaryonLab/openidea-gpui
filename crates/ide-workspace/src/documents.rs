@@ -461,7 +461,7 @@ impl Documents {
     /// model contributed.
     pub fn set_settings_defaults(&self, defaults: FileDefaults) {
         let mut current = self.defaults.write();
-        let pom_encodings = current.pom_encodings.clone();
+        let pom_encodings = std::mem::take(&mut Arc::make_mut(&mut current).pom_encodings);
         *current = Arc::new(FileDefaults { pom_encodings, ..defaults });
     }
 
@@ -471,6 +471,7 @@ impl Documents {
     pub fn set_pom_encodings(&self, encodings: Vec<(PathBuf, String)>) {
         let changed: Vec<PathBuf> = {
             let mut defaults = self.defaults.write();
+            let defaults = Arc::make_mut(&mut defaults);
             let mut changed: Vec<PathBuf> = defaults
                 .pom_encodings
                 .iter()
@@ -479,9 +480,11 @@ impl Documents {
                 .map(|(dir, _)| dir.clone())
                 .collect();
             changed.dedup();
-            Arc::make_mut(&mut defaults).pom_encodings = encodings;
+            defaults.pom_encodings = encodings;
             changed
         };
+        // An open that read the old encodings registers its document first, so the pass below finds it.
+        let _operation = self.operations.lock();
         self.reload_encodings_under(&changed);
     }
 

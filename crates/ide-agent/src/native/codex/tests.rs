@@ -107,11 +107,15 @@ for line in sys.stdin:
         continue
     if method == 'initialize':
         result = {}
+    elif method == 'config/read':
+        result = {'config': {'model': 'one', 'model_reasoning_effort': 'high',
+            'approval_policy': 'never', 'sandbox_mode': 'danger-full-access'}}
     elif method == 'model/list':
         cursor = request['params']['cursor']
         model = 'one' if cursor is None else 'two'
         result = {'data': [{'id': model, 'isDefault': cursor is None,
-            'defaultReasoningEffort': 'low', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}],
+            'defaultReasoningEffort': 'low',
+            'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'high'}],
             'serviceTiers': [{'id': 'fast', 'name': 'Fast', 'description': ''}] if cursor is None else []}],
             'nextCursor': 'second-page' if cursor is None else None}
     else:
@@ -143,6 +147,21 @@ for line in sys.stdin:
         .collect();
     assert_eq!(models, ["one", "two"]);
     assert_eq!(found.levels.keys().map(String::as_str).collect::<Vec<_>>(), ["one", "two"]);
+    // The configured values, not the catalog defaults: the user's model and effort, and
+    // the mode its approval/sandbox config spells.
+    let current = |id: &str| {
+        found
+            .config
+            .iter()
+            .find(|o| o.id == id)
+            .unwrap_or_else(|| panic!("no {id} option"))
+            .current
+            .clone()
+            .unwrap_or_default()
+    };
+    assert_eq!(current("model"), "one");
+    assert_eq!(current(EFFORT), "high");
+    assert_eq!(current(MODE), "full-access");
     assert!(found.config.iter().any(|o| o.id == SERVICE_TIER));
     assert!(found.levels["one"].iter().any(|o| o.id == SERVICE_TIER));
     assert!(found.levels["two"].iter().all(|o| o.id != SERVICE_TIER));
@@ -150,10 +169,11 @@ for line in sys.stdin:
     let requests: Vec<Value> = requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(
         requests.iter().map(|r| r["method"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["initialize", "initialized", "model/list", "model/list"]
+        ["initialize", "initialized", "model/list", "model/list", "config/read"]
     );
     assert_eq!(requests[2]["params"]["cursor"], Value::Null);
     assert_eq!(requests[3]["params"]["cursor"], "second-page");
+    assert_eq!(requests[4]["params"]["cwd"], tmp.path().to_string_lossy().into_owned());
     let pid = std::fs::read_to_string(tmp.path().join("pid")).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -234,6 +254,45 @@ fn fast_defaults_do_not_become_user_overrides() {
         settings.set(&models, SERVICE_TIER, "false").unwrap();
         assert_eq!(settings.service_tier_override(&models), Some("default"));
     }
+}
+
+#[test]
+fn configured_values_fill_the_discovery_defaults() {
+    let models = models();
+    let read = |config: Value| Settings::of(&config_as_thread_result(&config), &models);
+
+    let s = read(json!({
+        "model": "big", "model_reasoning_effort": "xhigh",
+        "approval_policy": "never", "sandbox_mode": "danger-full-access",
+    }));
+    assert_eq!(s.model, "big");
+    assert_eq!(s.effort.as_deref(), Some("xhigh"));
+    assert_eq!(s.mode, Mode::FullAccess);
+    assert_eq!(s.service_tier, None);
+    let s = read(json!({"service_tier": "priority"}));
+    assert_eq!(s.service_tier.as_deref(), Some("priority"));
+
+    // A model the catalog doesn't list stays verbatim, keeping its configured effort.
+    let s = read(json!({"model": "custom-sol", "model_reasoning_effort": "xhigh"}));
+    assert_eq!(s.model, "custom-sol");
+    assert_eq!(s.effort.as_deref(), Some("xhigh"));
+
+    // The IDE's model service overrides; an unsupported effort goes back to the default.
+    let mut result = config_as_thread_result(&json!({"model": "custom-sol", "model_reasoning_effort": "max"}));
+    result["model"] = json!("big");
+    let s = Settings::of(&result, &models);
+    assert_eq!(s.model, "big");
+    assert_eq!(s.effort.as_deref(), Some("low"));
+
+    // Nulls and empty strings mean unset: the catalog defaults stand, unreported reviewer.
+    let s = read(json!({
+        "model": null, "model_reasoning_effort": null, "service_tier": null,
+        "approval_policy": null, "sandbox_mode": null, "approvals_reviewer": null,
+    }));
+    assert_eq!(s.model, "big");
+    assert_eq!(s.effort.as_deref(), Some("low"));
+    assert_eq!(s.mode, Mode::Auto);
+    assert_eq!(s.service_tier, None);
 }
 
 fn models() -> Vec<ModelInfo> {
@@ -413,6 +472,18 @@ fn commands_are_titled_by_what_they_do() {
     assert_eq!((call["sessionUpdate"].as_str(), call["status"].as_str()), (Some("tool_call_update"), Some("failed")));
     assert_eq!(call["title"], "/bin/zsh -lc 'x'");
     assert_eq!(call["rawOutput"], json!({"exitCode": 1}));
+}
+
+#[test]
+fn a_windows_powershell_command_keeps_its_raw_line_and_an_unwrapped_title() {
+    let raw = r#""C:\Program Files\PowerShell\7\pwsh.exe" -Command 'git status --short'"#;
+    let item = json!({"id": "c", "type": "commandExecution", "command": raw, "cwd": "C:\\repo",
+        "status": "inProgress", "commandActions": [{"type": "unknown", "command": "git status --short"}]});
+    let call = tool_call(&item, false, Some("C:\\repo"), None).unwrap();
+    assert_eq!(call["title"], "git status --short");
+    assert_eq!(call["kind"], "execute");
+    // The structured input keeps the whole PowerShell line; the timeline unwraps it for display.
+    assert_eq!(call["rawInput"]["command"], raw);
 }
 
 #[test]
@@ -1098,10 +1169,12 @@ async fn play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     .unwrap()
                     .unwrap_or_else(|| panic!("the shim closed before {frame}"));
                 let actual: Value = serde_json::from_str(&line).unwrap();
-                // Older recordings predate config inspection, skill discovery and thread naming; play an
-                // unsupported server.
+                // Older recordings predate config inspection, skill discovery, thread naming and
+                // background terminals; play an unsupported server.
                 let method = actual["method"].as_str().unwrap_or_default();
-                if matches!(method, "config/read" | "skills/list" | "thread/sample") && frame["method"] != method {
+                let unrecorded = matches!(method, "config/read" | "skills/list" | "thread/sample")
+                    || method.starts_with("thread/backgroundTerminals/");
+                if unrecorded && frame["method"] != method {
                     let reply = json!({ "id": actual["id"], "error": { "code": -32601, "message": "unsupported" } });
                     write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
                     continue;
@@ -1376,7 +1449,10 @@ async fn auth_failure_names_auth() {
     let (results, _client, frames, _) = replay(Scenario::AuthFailure).await;
     let init = result(&results, "initialize").as_ref().unwrap();
     assert_eq!(init["agentCapabilities"]["loadSession"], true);
-    assert_eq!(init["agentCapabilities"]["_meta"]["openidea"], json!({"rollback": true, "steer": true}));
+    assert_eq!(
+        init["agentCapabilities"]["_meta"]["openidea"],
+        json!({"rollback": true, "steer": true, "backgroundTasks": true})
+    );
     assert!(init["agentCapabilities"]["sessionCapabilities"]["fork"].is_object());
     let new = result(&results, "new").as_ref().unwrap();
     let categories: Vec<&str> =
@@ -2269,6 +2345,27 @@ fn v_method(line: &str) -> Option<&str> {
     line[at..].split('"').next()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_http_mcp_server_reaches_codex_thread_config() {
+    let (results, _, _, _) = replay(Scenario::Simple).await;
+    let init = crate::acp::Negotiated::from_initialize(result(&results, "initialize").as_ref().unwrap());
+    let server = crate::AgentMcpServer {
+        transport: crate::McpTransport::Http,
+        url: Some("https://example.com/mcp".into()),
+        headers: [("X-Project".into(), "demo".into())].into(),
+        agents: vec!["codex".into()],
+        ..Default::default()
+    };
+    let configured = crate::mcp::servers_from_settings(&[("docs".into(), server)].into(), &Default::default());
+    let servers = crate::mcp::acp_mcp_servers(&configured, "codex", &init, &Default::default());
+    assert_eq!(
+        mcp_config_with_external(&json!({"mcpServers": servers}), &Default::default()),
+        Some(
+            json!({"mcp_servers": {"docs": {"url": "https://example.com/mcp", "http_headers": {"X-Project": "demo"}}}})
+        )
+    );
+}
+
 #[test]
 fn session_mcp_servers_become_thread_configuration() {
     assert!(mcp_config(&json!({"mcpServers":[]})).is_none());
@@ -2554,6 +2651,197 @@ async fn a_compaction_ends_with_its_item_or_its_turn() {
         };
         assert_eq!((*status, c.stopped, output.clone()), expected, "{turn}");
         assert!(started_ms.is_some() && ended_ms.is_some());
+        acp.kill();
+        native.kill();
+    }
+}
+
+/// A codex whose background terminals listings come from `pages` (an empty list after
+/// them); `None` answers like a codex without the method.
+struct TerminalServer {
+    pages: Mutex<VecDeque<Value>>,
+    supported: bool,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl TerminalServer {
+    fn new(pages: Vec<Value>, supported: bool) -> Arc<Self> {
+        Arc::new(Self { pages: Mutex::new(pages.into()), supported, calls: Mutex::default() })
+    }
+
+    fn calls_of(&self, method: &str) -> Vec<Value> {
+        self.calls.lock().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
+    }
+}
+
+impl Handler for TerminalServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        self.calls.lock().push((method.to_owned(), params));
+        match method {
+            "initialize" => Ok(json!({})),
+            "model/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/start" => Ok(json!({"thread": {"id": "s", "turns": []}, "cwd": "/w"})),
+            "skills/list" => Ok(json!({"data": []})),
+            "turn/interrupt" => Ok(json!({})),
+            "thread/unsubscribe" => Ok(json!({})),
+            m if m.starts_with("thread/backgroundTerminals/") && !self.supported => {
+                Err((codes::INVALID_REQUEST, format!("Invalid request: unknown variant `{m}`")))
+            }
+            "thread/backgroundTerminals/list" => {
+                Ok(self.pages.lock().pop_front().unwrap_or_else(|| json!({"data": [], "nextCursor": null})))
+            }
+            "thread/backgroundTerminals/terminate" => Ok(json!({"terminated": true})),
+            "thread/backgroundTerminals/clean" => Ok(json!({})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+fn terminal(process: &str, command: &str) -> Value {
+    json!({"itemId": format!("item-{process}"), "processId": process, "command": command, "cwd": "/w", "osPid": 4242})
+}
+
+/// A session over a codex playing `server`; the codex peer and the ACP peer.
+async fn terminal_session(server: Arc<TerminalServer>, client: Arc<Client>) -> (Peer, Peer) {
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(theirs);
+    let native = Peer::connect_framed(read, write, server, Framing::Lines);
+    let acp = attach(client, |events| {
+        let (read, write) = tokio::io::split(ours);
+        Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+    })
+    .unwrap();
+    let init = request(&acp, "initialize", json!({})).await.unwrap();
+    assert_eq!(init["agentCapabilities"]["_meta"]["openidea"]["backgroundTasks"], true);
+    request(&acp, "session/new", json!({"cwd": "/w", "mcpServers": []})).await.unwrap();
+    (native, acp)
+}
+
+fn shown_tasks(client: &Client) -> Vec<Value> {
+    client
+        .of("s")
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == crate::BACKGROUND_TASKS_UPDATE)
+        .map(|u| u["tasks"].clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_autonomous_codex_turn_is_running_and_stoppable() {
+    let server = TerminalServer::new(Vec::new(), true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/started", json!({"threadId": "s", "turn": {"id": "t1"}})).unwrap();
+    until("the autonomous turn to start", || {
+        client.of("s").iter().any(|u| u["sessionUpdate"] == crate::SESSION_STATE_UPDATE && u["state"] == "running")
+    })
+    .await;
+    acp.notify("session/cancel", json!({"sessionId": "s"})).unwrap();
+    until("an interrupt for the autonomous turn", || {
+        server.calls_of("turn/interrupt") == [json!({"threadId": "s", "turnId": "t1"})]
+    })
+    .await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the autonomous turn to end", || {
+        client.of("s").iter().any(|u| u["sessionUpdate"] == crate::SESSION_STATE_UPDATE && u["state"] == "idle")
+    })
+    .await;
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_terminals_outlive_their_turn_as_background_tasks_until_they_end() {
+    let running = json!({"data": [terminal("p1", "/bin/zsh -lc 'sleep 600; echo done'")], "nextCursor": null});
+    let server = TerminalServer::new(vec![running.clone(), running.clone(), running], true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the terminal to end", || shown_tasks(&client).len() == 2).await;
+    assert_eq!(
+        shown_tasks(&client),
+        [json!([{"task_id": "p1", "task_type": "local_bash", "description": "sleep 600; echo done"}]), json!([])]
+    );
+    let listed = server.calls_of("thread/backgroundTerminals/list").len();
+    assert!(listed >= 4, "listed until none ran, got {listed}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.calls_of("thread/backgroundTerminals/list").len(), listed, "stops listing once none runs");
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_terminal_stops_on_request_and_all_stop_with_the_connection() {
+    let running = json!({"data": [terminal("p1", "cargo nextest run")], "nextCursor": null});
+    let server = TerminalServer::new(vec![running; 1000], true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the terminal to show", || !shown_tasks(&client).is_empty()).await;
+    request(&acp, "_openidea/stop_task", json!({"sessionId": "s", "taskId": "p1"})).await.unwrap();
+    assert_eq!(server.calls_of("thread/backgroundTerminals/terminate"), [json!({"threadId": "s", "processId": "p1"})]);
+    assert!(server.calls_of("thread/backgroundTerminals/clean").is_empty());
+    acp.kill();
+    until("the terminals to be cleaned", || !server.calls_of("thread/backgroundTerminals/clean").is_empty()).await;
+    assert_eq!(server.calls_of("thread/backgroundTerminals/clean"), [json!({"threadId": "s"})]);
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_stops_its_background_terminals() {
+    let server = TerminalServer::new(Vec::new(), true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client).await;
+    request(&acp, "session/close", json!({"sessionId": "s"})).await.unwrap();
+    let calls: Vec<String> = server.calls.lock().iter().map(|(m, _)| m.clone()).collect();
+    let clean = calls.iter().position(|m| m == "thread/backgroundTerminals/clean").expect("cleaned");
+    let unsubscribe = calls.iter().position(|m| m == "thread/unsubscribe").expect("unsubscribed");
+    assert!(clean < unsubscribe);
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_without_background_terminals_reports_none() {
+    let server = TerminalServer::new(Vec::new(), false);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the listing", || !server.calls_of("thread/backgroundTerminals/list").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.calls_of("thread/backgroundTerminals/list").len(), 1);
+    assert!(shown_tasks(&client).is_empty());
+    assert!(request(&acp, "_openidea/stop_task", json!({"sessionId": "s", "taskId": "p1"})).await.is_err());
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_left_running_by_a_completed_turn_is_not_a_failure() {
+    for (status, settled) in [("completed", true), ("interrupted", false)] {
+        let server = TerminalServer::new(Vec::new(), true);
+        let client = Arc::new(Client::default());
+        let (native, acp) = terminal_session(server, client.clone()).await;
+        let item = json!({"type": "commandExecution", "id": "call_1", "command": "/bin/zsh -lc 'sleep 240'",
+            "cwd": "/w", "status": "inProgress", "commandActions": []});
+        native.notify("item/started", json!({"threadId": "s", "turnId": "t1", "item": item})).unwrap();
+        native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": status}})).unwrap();
+        until("the command card", || client.of("s").iter().any(|u| u["sessionUpdate"] == "tool_call")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let updates: Vec<Value> = client
+            .of("s")
+            .into_iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "call_1")
+            .collect();
+        let expected = if settled {
+            vec![json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_1", "status": "completed"})]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(updates, expected, "turn {status}");
         acp.kill();
         native.kill();
     }

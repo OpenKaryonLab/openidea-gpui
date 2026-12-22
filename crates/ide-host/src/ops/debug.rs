@@ -55,7 +55,7 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         None => {}
     }
     let config = add_java_agents(config, &agents.options);
-    let mut config = start_java_attach_listener(config, cfg!(windows));
+    let mut config = keep_vm_argfiles_on_command_line(start_java_attach_listener(config, cfg!(windows)));
     if config.adapter == "debugpy"
         && config.request == "launch"
         && let Ok(project) = host.project(window)
@@ -195,6 +195,9 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         verify_plugin_run(host, window, run, None).await?;
     }
     let server_port = debug_server_port(&config);
+    if let Some(port) = server_port {
+        add_debug_server_preamble(host, window, &mut config, port);
+    }
     let exception_classes = server_port.and_then(|port| exception_class_backend(host, window, port));
     let result = host.debugger.start_with_cancel(config, owner, custom, exception_classes, cancel).await;
     flush_output();
@@ -300,6 +303,16 @@ fn debug_server_port(config: &LaunchConfig) -> Option<u16> {
     }
     let extra: serde_json::Value = serde_json::from_str(config.extra_json.as_deref()?).ok()?;
     extra.get("debugServer")?.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0)
+}
+
+/// java-debug 0.60.1+ authenticates each connection with the token jdtls handed out with the
+/// port; older java-debug hands out none and takes the connection as it is.
+fn add_debug_server_preamble(host: &Host, window: &str, config: &mut LaunchConfig, port: u16) {
+    let Some(token) = host.project(window).ok().and_then(|p| p.lsp.java_debug_server_token(port)) else { return };
+    let mut extra: serde_json::Map<String, serde_json::Value> =
+        config.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok()).unwrap_or_default();
+    extra.insert(ide_dap::DEBUG_SERVER_PREAMBLE.into(), ide_lsp::jdtls::java_debug_auth_preamble(&token).into());
+    config.extra_json = Some(serde_json::Value::Object(extra).to_string());
 }
 
 /// Lets the session ask the jdtls that runs it about its JVM. Without a module (no jdtls, or a
@@ -437,6 +450,35 @@ fn start_java_attach_listener(mut config: LaunchConfig, windows: bool) -> Launch
     config
 }
 
+/// java-debug's `argfile` shortening writes the VM options into its own argument file, and the
+/// `java` launcher does not expand an `@file` inside one: `@options.vmoptions` became the main
+/// class. With such an option the classpath moves into a JAR manifest instead, which leaves the
+/// VM options on the command line.
+fn keep_vm_argfiles_on_command_line(mut config: LaunchConfig) -> LaunchConfig {
+    if config.adapter != "java-debug" || config.request != "launch" {
+        return config;
+    }
+    let Some(serde_json::Value::Object(mut extra)) =
+        config.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok())
+    else {
+        return config;
+    };
+    if extra.get("shortenCommandLine").and_then(|v| v.as_str()) != Some("argfile") {
+        return config;
+    }
+    let is_argfile = |arg: &str| arg.trim_start_matches(['"', '\'']).starts_with('@');
+    let has_argfile = match extra.get("vmArgs") {
+        Some(serde_json::Value::String(text)) => text.split_whitespace().any(is_argfile),
+        Some(serde_json::Value::Array(list)) => list.iter().filter_map(|v| v.as_str()).any(is_argfile),
+        _ => false,
+    };
+    if has_argfile {
+        extra.insert("shortenCommandLine".into(), "jarmanifest".into());
+        config.extra_json = Some(serde_json::Value::Object(extra).to_string());
+    }
+    config
+}
+
 /// The project's source and test roots, as the IDE detects them (no Maven / Gradle import needed).
 fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
     use ide_workspace::roots::RootKind;
@@ -471,10 +513,42 @@ fn add_java_source_paths(mut config: LaunchConfig, roots: &[PathBuf]) -> LaunchC
     if extra.get("sourcePaths").is_some_and(|v| !v.is_null()) {
         return config;
     }
-    let paths: Vec<String> = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+    let paths: Vec<String> = own_roots_first(roots, &extra, config.cwd.as_ref().map(|c| c.0.as_path()))
+        .iter()
+        .map(|r| r.to_string_lossy().into_owned())
+        .collect();
     extra.insert("sourcePaths".into(), paths.into());
     config.extra_json = Some(serde_json::Value::Object(extra).to_string());
     config
+}
+
+/// `roots` with those of the module the session runs first: the debuggers take the first source
+/// path that has a frame's file, and a sibling project opened in the same folder may have one at
+/// the same package path (#8786). A root's module is the folder above its `src`; it runs when
+/// the launch's class path, output folders or working directory lie inside it.
+fn own_roots_first(
+    roots: &[PathBuf],
+    extra: &serde_json::Map<String, serde_json::Value>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let strings = |key: &str| {
+        extra.get(key).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).map(PathBuf::from)
+    };
+    let anchors: Vec<PathBuf> =
+        strings("classPaths").chain(strings("outputDirs")).chain(cwd.map(Path::to_path_buf)).collect();
+    let module = |root: &Path| -> PathBuf {
+        root.ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "src"))
+            .and_then(Path::parent)
+            .unwrap_or(root)
+            .to_path_buf()
+    };
+    let (mut own, others): (Vec<PathBuf>, Vec<PathBuf>) = roots.iter().cloned().partition(|root| {
+        let module = module(root);
+        anchors.iter().any(|a| a.starts_with(&module))
+    });
+    own.extend(others);
+    own
 }
 
 /// java-debug in a module with Kotlin sources steps over the JDK and the Kotlin runtime, and
@@ -1140,6 +1214,32 @@ mod tests {
     }
 
     #[test]
+    fn java_debug_sessions_look_up_their_own_modules_sources_first() {
+        // A folder holding similar projects: the debugged one's roots come first (#8786).
+        let roots =
+            ["/w/a/src/main/java", "/w/b/src/main/java", "/w/b/src/test/java", "/w/c/src/main/java"].map(PathBuf::from);
+        let source_paths = |extra: serde_json::Value, cwd: Option<&str>| {
+            let mut config = launch("java-debug", "launch", extra);
+            config.cwd = cwd.map(|c| ide_core::IpcPath::from(PathBuf::from(c)));
+            let config = add_java_source_paths(config, &roots);
+            serde_json::from_str::<serde_json::Value>(config.extra_json.as_deref().unwrap()).unwrap()["sourcePaths"]
+                .clone()
+        };
+        let b_first =
+            serde_json::json!(["/w/b/src/main/java", "/w/b/src/test/java", "/w/a/src/main/java", "/w/c/src/main/java"]);
+        let launch = serde_json::json!({"classPaths": ["/w/b/target/classes", "/m2/lib.jar"]});
+        assert_eq!(source_paths(launch, Some("/w")), b_first);
+        let analyzer = serde_json::json!({"outputDirs": ["/w/b/target/classes"]});
+        assert_eq!(source_paths(analyzer, None), b_first);
+        assert_eq!(source_paths(serde_json::json!({"port": 5005}), Some("/w/b")), b_first);
+        // Nothing says which one runs: the order stays.
+        assert_eq!(
+            source_paths(serde_json::json!({"port": 5005}), Some("/w")),
+            serde_json::json!(["/w/a/src/main/java", "/w/b/src/main/java", "/w/b/src/test/java", "/w/c/src/main/java"])
+        );
+    }
+
+    #[test]
     fn java_debug_launches_on_windows_write_utf8() {
         let extra =
             serde_json::json!({"mainClass": "org.dromara.DromaraApplication", "vmArgs": "-Xmx1g", "debugServer": 1});
@@ -1192,6 +1292,30 @@ mod tests {
         assert_eq!(mixed, (format!("-Dfile.encoding=GBK {}", streams("UTF-8")), None));
         // A configuration's own `encoding` is kept as it is.
         assert_eq!(decoded_as("", Some("GBK")), (streams("GBK"), Some("GBK".into())));
+    }
+
+    #[test]
+    fn vm_option_argfiles_stay_out_of_java_debugs_argfile() {
+        let shortening = |adapter: &str, request: &str, extra: serde_json::Value| {
+            let config = keep_vm_argfiles_on_command_line(launch(adapter, request, extra));
+            let extra: serde_json::Value = serde_json::from_str(config.extra_json.as_deref().unwrap()).unwrap();
+            extra["shortenCommandLine"].as_str().map(str::to_owned)
+        };
+        let argfile = |vm: serde_json::Value| serde_json::json!({"vmArgs": vm, "shortenCommandLine": "argfile"});
+        for vm in [
+            serde_json::json!(r"-Dspring.output.ansi.enabled=always @D:\Project\code\temp.vmoptions"),
+            serde_json::json!(r#""@C:\my options\app.vmoptions""#),
+            serde_json::json!(["-Xmx1g", "@opts.txt"]),
+        ] {
+            assert_eq!(shortening("java-debug", "launch", argfile(vm)).as_deref(), Some("jarmanifest"));
+        }
+        // Nothing to keep out, a shortening that leaves VM options alone, or another adapter.
+        assert_eq!(shortening("java-debug", "launch", argfile("-Dk=@v -Xmx1g".into())).as_deref(), Some("argfile"));
+        let none = serde_json::json!({"vmArgs": "@opts", "shortenCommandLine": "none"});
+        assert_eq!(shortening("java-debug", "launch", none).as_deref(), Some("none"));
+        assert_eq!(shortening("java-debug", "attach", argfile("@opts".into())).as_deref(), Some("argfile"));
+        let analyzer = shortening(ide_dap::adapter::JAVA_ANALYZER, "launch", argfile("@opts".into()));
+        assert_eq!(analyzer.as_deref(), Some("argfile"));
     }
 
     /// The flag as added for a JVM on macOS or Linux.

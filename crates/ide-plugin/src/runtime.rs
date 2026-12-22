@@ -3,6 +3,8 @@
 //! sandbox goes through [`HostApi`], implemented by the host; the imports
 //! themselves are in `wit_host`.
 
+use crate::limiter::PluginLimiter;
+use crate::plugin_stderr::{DrainedStderr, LOG_CAP, PluginStderr};
 use crate::types::{
     CodeAction, CommitDraft, CommitProblem, CompletionItem, ConsoleLinkRule, FileOperation, InlineSuggestion,
     LineMarker, Location, PluginCompletionItemRef, PluginHover, PluginInlayHint, PluginResolvableCompletionList,
@@ -42,8 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, Linker, Resource, ResourceTable};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
-use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
+use wasmtime::{Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::wit_host::execution_configurations_bindings::exports::openidea::plugin::execution_configurations as wit_exec;
@@ -77,7 +78,7 @@ pub(crate) const MAX_TEXT: usize = 1 << 20;
 /// The most text, and the most PNG bytes, `ui.read-clipboard` returns.
 pub const MAX_CLIPBOARD_BYTES: usize = 16 << 20;
 pub(crate) const MAX_TITLE: usize = 256;
-const STDERR_CAPACITY: usize = 256 << 10;
+const STDERR_CAPACITY: usize = LOG_CAP;
 /// Message of a call interrupted through [`Runtime::cancel_handle`].
 pub const CANCELLED: &str = "was cancelled";
 
@@ -1034,9 +1035,8 @@ pub struct StoreData {
     pub(crate) limits: Limits,
     wasi: WasiCtx,
     pub(crate) table: ResourceTable,
-    store_limits: StoreLimits,
-    stderr: MemoryOutputPipe,
-    stderr_seen: usize,
+    limiter: PluginLimiter,
+    stderr: PluginStderr,
     pub(crate) plugin_id: String,
     pub(crate) granted: Vec<Capability>,
     pub(crate) subject: ide_extension::ledger::Subject,
@@ -1070,11 +1070,8 @@ impl WasiView for StoreData {
 
 impl StoreData {
     /// New guest stderr output since the last call (panic messages, eprintln!).
-    fn drain_stderr(&mut self) -> String {
-        let all = self.stderr.contents();
-        let new = String::from_utf8_lossy(&all[self.stderr_seen.min(all.len())..]).into_owned();
-        self.stderr_seen = all.len();
-        new
+    fn drain_stderr(&mut self) -> DrainedStderr {
+        self.stderr.drain()
     }
 }
 
@@ -1316,16 +1313,9 @@ fn event_to_wit(e: WorkbenchEvent) -> wit_events::Event {
 
 impl Runtime {
     pub fn instantiate(engine: &PluginEngine, component: &Component, setup: RuntimeSetup) -> Result<Self, String> {
-        let stderr = MemoryOutputPipe::new(STDERR_CAPACITY);
+        let stderr = PluginStderr::new();
         // No preopened dirs, env, args or network: host imports are the only way out.
         let wasi = WasiCtx::builder().stderr(stderr.clone()).build();
-        let store_limits = StoreLimitsBuilder::new()
-            .memory_size(setup.limits.memory_bytes)
-            .instances(32)
-            .tables(64)
-            .memories(8)
-            .trap_on_grow_failure(true)
-            .build();
         let now = Instant::now();
         let data = StoreData {
             deadline: now + setup.limits.timeout,
@@ -1335,9 +1325,8 @@ impl Runtime {
             limits: setup.limits,
             wasi,
             table: ResourceTable::new(),
-            store_limits,
+            limiter: PluginLimiter::new(&setup.limits),
             stderr,
-            stderr_seen: 0,
             plugin_id: setup.plugin_id,
             granted: setup.granted,
             subject: setup.subject,
@@ -1354,7 +1343,7 @@ impl Runtime {
             active_fuel: setup.limits.fuel,
         };
         let mut store = Store::new(&engine.engine, data);
-        store.limiter(|d| &mut d.store_limits);
+        store.limiter(|d| &mut d.limiter);
         // Checked every epoch tick: the per-call deadline and cancellation.
         store.epoch_deadline_callback(|ctx| {
             let data = ctx.data();
@@ -2675,8 +2664,8 @@ impl Runtime {
             data.host.task_end(id);
         }
         let stderr = data.drain_stderr();
-        if !stderr.trim().is_empty() {
-            tracing::info!(plugin = %data.plugin_id, "stderr: {}", stderr.trim_end());
+        if !stderr.log.trim().is_empty() {
+            tracing::info!(plugin = %data.plugin_id, "stderr: {}", clip(stderr.log, STDERR_CAPACITY).trim_end());
         }
         let active_fuel = data.active_fuel;
         match result {
@@ -2684,10 +2673,8 @@ impl Runtime {
             Err(e) => {
                 let mut msg = describe_trap(&e, &self.limits, active_fuel);
                 // Typically the panic message: "panicked at src/lib.rs:1:2:\nboom".
-                let detail: Vec<&str> =
-                    stderr.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("note:")).collect();
-                if !detail.is_empty() {
-                    let tail = detail[detail.len().saturating_sub(4)..].join("\n");
+                if !stderr.tail.is_empty() {
+                    let tail = stderr.tail.join("\n");
                     msg = format!("{msg}\n{}", clip(tail, 1024));
                 }
                 Err(CallError::Trap(msg))
@@ -2811,7 +2798,9 @@ fn describe_trap(e: &wasmtime::Error, limits: &Limits, active_fuel: u64) -> Stri
         Some(trap) => format!("trapped: {trap}"),
         None => {
             let root = e.root_cause().to_string();
-            if root.contains("memory") {
+            if root.contains("table elements") {
+                format!("{root} (table limit {} elements)", limits.table_elements)
+            } else if root.contains("memory") {
                 format!("{root} (memory limit {} MiB)", limits.memory_bytes >> 20)
             } else {
                 root
@@ -3317,6 +3306,7 @@ impl Runtime {
     }
     pub fn language_format(
         &mut self,
+        project: Option<&Path>,
         doc: &ProviderDocument,
         range: Option<ide_core::Range>,
         options: crate::language_features::FormatOptions,
@@ -3328,7 +3318,7 @@ impl Runtime {
             version: doc.version,
             text: doc.text.clone(),
         };
-        let result = self.language_feature_call(timeout, |p, s| {
+        let result = self.language_feature_call_in(project, timeout, |p, s| {
             p.call_format(
                 s,
                 &d,
@@ -3631,6 +3621,18 @@ mod tests {
                     (result (result (error $view-error))))))))"#;
         let component = engine.compile_bytes(&wat::parse_str(fixture).unwrap()).unwrap();
         engine.linker.instantiate_pre(&component).unwrap();
+    }
+
+    #[test]
+    fn describe_trap_reports_plugin_limits() {
+        use wasmtime::ResourceLimiter;
+
+        let limits = Limits { memory_bytes: 32 << 20, table_elements: 100, ..Limits::default() };
+        let mut limiter = PluginLimiter::new(&limits);
+        let memory = limiter.memory_growing(0, limits.memory_bytes + 1, None).unwrap_err();
+        let table = limiter.table_growing(0, limits.table_elements + 1, None).unwrap_err();
+        assert!(describe_trap(&memory, &limits, limits.fuel).contains("(memory limit 32 MiB)"));
+        assert!(describe_trap(&table, &limits, limits.fuel).contains("(table limit 100 elements)"));
     }
 
     /// The second compile of the same component loads the cached one instead of compiling and

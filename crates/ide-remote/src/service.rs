@@ -342,6 +342,14 @@ impl RemoteService {
         r
     }
 
+    /// Resolves `path` (`~`, `~/…`, or absolute) on `connection` to an absolute remote path.
+    pub async fn resolve_path(&self, connection: &FsConnection, path: &str) -> IdeResult<String> {
+        let fs = self.fs(connection).await?;
+        let r = fs.resolve(path).await;
+        fs.close().await;
+        r
+    }
+
     /// Remote Host › Download to…: `remotes` (folders recursively) into the local folder `dir`,
     /// each under its own name, without the server path above it. Existing files are replaced.
     pub async fn download_into(
@@ -844,8 +852,9 @@ pub async fn download_into(
             report.fail(remote.clone(), e.into());
             continue;
         }
-        match fs.download(remote, local).await {
+        match fs.download_cancellable(remote, local, cancel).await {
             Ok(()) => report.files += 1,
+            Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
             Err(e) => report.fail(remote.clone(), e),
         }
     }

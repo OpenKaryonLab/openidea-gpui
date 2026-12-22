@@ -58,6 +58,9 @@ pub struct ServerInfo {
     pub os: String,
     pub arch: String,
     pub home: String,
+    /// Names the running host: another one gives the ids of documents, terminals and runs out anew.
+    #[serde(default)]
+    pub instance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_policy: Option<RemoteIdlePolicy>,
 }
@@ -375,6 +378,8 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::ProjectTrustChanged { .. }
         | IdeEvent::Direnv { .. }
         | IdeEvent::FlutterDevices { .. }
+        | IdeEvent::UnityEditor { .. }
+        | IdeEvent::UnityPipeline { .. }
         | IdeEvent::FsChanged { .. }
         | IdeEvent::ExcludedDirsChanged { .. }
         | IdeEvent::DocPatched { .. }
@@ -388,8 +393,8 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::Task { .. }
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
-        | IdeEvent::MailmapChanged { .. }
         | IdeEvent::VcsLogFilterChanged { .. }
+        | IdeEvent::MailmapChanged { .. }
         | IdeEvent::LanguageServer { .. }
         | IdeEvent::LanguageServerWarning { .. }
         | IdeEvent::LanguageServerRemoved { .. }
@@ -429,8 +434,9 @@ struct ServerHandler {
     daemon: Option<(ide_core::CancellationToken, RemoteIdlePolicy)>,
 }
 
-pub(crate) fn server_info(idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
+pub(crate) fn server_info(host: &Host, idle_policy: Option<RemoteIdlePolicy>) -> ServerInfo {
     ServerInfo {
+        instance: host.instance.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         protocol: PROTOCOL_VERSION,
         os: std::env::consts::OS.into(),
@@ -455,7 +461,8 @@ impl Handler for ServerHandler {
         let internal = |e: serde_json::Error| (codes::INTERNAL_ERROR, e.to_string());
         match method {
             "initialize" => {
-                serde_json::to_value(server_info(self.daemon.as_ref().map(|(_, policy)| *policy))).map_err(internal)
+                serde_json::to_value(server_info(&self.host, self.daemon.as_ref().map(|(_, policy)| *policy)))
+                    .map_err(internal)
             }
             "commands" => serde_json::to_value(self.dispatcher.commands()).map_err(internal),
             "shutdown" => Ok(Value::Null),

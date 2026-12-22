@@ -570,6 +570,7 @@ pub struct BuildSettings {
 
 impl Default for BuildSettings {
     fn default() -> Self {
+        // Focus stays where it is.
         Self {
             open_tool_window: "onError".into(),
             focus_tool_window: "never".into(),
