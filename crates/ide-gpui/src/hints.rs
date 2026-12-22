@@ -911,7 +911,7 @@ pub fn goto_items(found: &[ide_core::Location]) -> Vec<(String, std::path::PathB
 }
 
 /// The usages as chooser rows: the text of the line, then file and line; the files are read once each.
-pub fn usage_items(found: &[ide_core::Location]) -> Vec<crate::quick::Item> {
+pub fn usage_items(host: &ide_host::Host, found: &[ide_core::Location]) -> Vec<crate::quick::Item> {
     let mut files: std::collections::HashMap<std::path::PathBuf, Vec<String>> = Default::default();
     found
         .iter()
@@ -919,7 +919,9 @@ pub fn usage_items(found: &[ide_core::Location]) -> Vec<crate::quick::Item> {
         .map(|l| {
             let path = l.path.to_path_buf();
             let lines = files.entry(path.clone()).or_insert_with(|| {
-                std::fs::read_to_string(&path).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default()
+                crate::backend::read_text(host, &path)
+                    .map(|t| t.lines().map(str::to_owned).collect())
+                    .unwrap_or_default()
             });
             let label = lines.get(l.range.start.line as usize).map_or(String::new(), |t| t.trim().to_owned());
             let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -937,10 +939,14 @@ pub fn usage_items(found: &[ide_core::Location]) -> Vec<crate::quick::Item> {
 }
 
 /// Where the supertype `s` declares `method`: a line of its range with `method(` in it.
-pub fn method_in(s: &ide_lsp::types::HierarchyItem, method: &str) -> Option<(String, std::path::PathBuf, Pos)> {
+pub fn method_in(
+    host: &ide_host::Host,
+    s: &ide_lsp::types::HierarchyItem,
+    method: &str,
+) -> Option<(String, std::path::PathBuf, Pos)> {
     // jdtls names a method with its parameter types (`charge(String, Money)`).
     let method = method.split('(').next().unwrap_or(method).trim();
-    let text = std::fs::read_to_string(&s.path).ok()?;
+    let text = crate::backend::read_text(host, &s.path).ok()?;
     let (from, to) = (s.range.start.line as usize, s.range.end.line as usize);
     text.lines().enumerate().skip(from).take(to + 1 - from).find_map(|(row, line)| {
         let col = line.match_indices(method).find_map(|(i, _)| {
@@ -976,7 +982,7 @@ pub async fn super_methods(
     let supers =
         ide_host::ops::lsp::lsp_type_hierarchy(host, window, doc, owner, ide_lsp::types::HierarchyDirection::Incoming)
             .await?;
-    Ok(supers.iter().filter(|s| s.uri.is_none()).filter_map(|s| method_in(s, name)).collect())
+    Ok(supers.iter().filter(|s| s.uri.is_none()).filter_map(|s| method_in(host, s, name)).collect())
 }
 
 pub const GOTO_IMPLEMENTATION: GotoKind = GotoKind::Implementation;
@@ -1024,6 +1030,9 @@ mod tests {
     #[test]
     fn a_java_method_name_with_parameter_types_finds_the_kotlin_declaration() {
         let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let (host, _) = crate::remote::testing::server_host(dir.path());
         let file = dir.path().join("PaymentGateway.kt");
         std::fs::write(&file, "interface PaymentGateway {\n    fun charge(orderId: String, amount: Money): Int\n}\n")
             .unwrap();
@@ -1038,7 +1047,7 @@ mod tests {
             from_ranges: Vec::new(),
             from_path: None,
         };
-        let found = method_in(&item, "charge(String, Money)").unwrap();
+        let found = method_in(&host, &item, "charge(String, Money)").unwrap();
         assert_eq!((found.1, found.2), (file, Pos::new(1, 8)));
     }
 

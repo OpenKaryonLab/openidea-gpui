@@ -329,7 +329,7 @@ impl CoveragePanel {
     }
 
     fn root(&self) -> PathBuf {
-        self.backend.host.project(&self.backend.window).map(|p| p.root.clone()).unwrap_or_default()
+        self.backend.host.project_root(&self.backend.window).unwrap_or_default()
     }
 
     /// The shown suite's tree, sorted.

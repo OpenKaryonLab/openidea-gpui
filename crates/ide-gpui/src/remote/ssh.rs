@@ -1,7 +1,6 @@
 //! SSH is used only to reach an explicitly chosen host, bootstrap its server and forward selected ports.
 
-use super::client::{self, Event, RemoteBackend};
-use futures::channel::mpsc::UnboundedReceiver;
+use super::client;
 use ide_core::remote_settings::{SshAuth, SshConfiguration};
 use ide_core::{IdeError, IdeResult};
 use ide_host::Host;
@@ -135,14 +134,15 @@ pub struct Prepared {
     pub location: String,
 }
 
-pub struct Connected {
-    pub server: Arc<RemoteBackend>,
-    pub events: UnboundedReceiver<Event>,
-    pub session: Arc<Session>,
-}
-
 impl Prepared {
-    pub async fn connect(self, host: &Host, data: PathBuf) -> IdeResult<Connected> {
+    /// Installs the server when needed and opens the folder in `remote`, the host of `window`.
+    pub async fn connect(
+        self,
+        host: &Host,
+        data: PathBuf,
+        remote: &Arc<Host>,
+        window: &str,
+    ) -> IdeResult<Arc<Session>> {
         client::check_trust(&host.trust, &self.location)?;
         let bin = ensure_server(&self.session, &data).await?;
         let cmd = format!("{} --attach {} 2>&1", quote(&bin), quote(&self.root));
@@ -152,14 +152,8 @@ impl Prepared {
             .await
             .map_err(|e| IdeError::unavailable(format!("Cannot start openidea-server: {e}")))?;
         let (reader, writer) = tokio::io::split(stream);
-        let (server, events) = RemoteBackend::open(
-            |handler| Ok(Peer::connect(reader, writer, handler)),
-            host.trust.clone(),
-            self.location,
-            self.root,
-        )
-        .await?;
-        Ok(Connected { server, events, session: self.session })
+        client::open(remote, window, &self.root, |handler| Ok(Peer::connect(reader, writer, handler))).await?;
+        Ok(self.session)
     }
 }
 
@@ -447,7 +441,8 @@ mod tests {
         assert!(target.folders(&host).await.unwrap().contains(&"/project/child".to_string()));
         let prepared = target.prepare(&host).await.unwrap();
         let session = prepared.session.clone();
-        let err = prepared.connect(&host, base.to_owned()).await.err().unwrap();
+        let host = Arc::new(host);
+        let err = prepared.connect(&host, base.to_owned(), &host, "w").await.err().unwrap();
         assert!(err.message.contains("Trust this remote project"));
         assert_eq!(ports(session.clone()).await.unwrap(), BTreeSet::from([port]));
         let tunnel = ide_ssh::Tunnel::listen_on(session, None, "127.0.0.1", port).await.unwrap();

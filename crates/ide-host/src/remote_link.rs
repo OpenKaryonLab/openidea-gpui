@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -54,9 +55,19 @@ pub struct RemoteLink {
     authorize: Authorize,
     sink: SharedSink,
     on_event: Box<dyn Fn(LinkEvent) + Send + Sync>,
+    /// The project's folder over there, once it was opened.
+    root: RwLock<Option<PathBuf>>,
 }
 
 impl RemoteLink {
+    pub fn root(&self) -> Option<PathBuf> {
+        self.root.read().clone()
+    }
+
+    pub fn set_root(&self, root: PathBuf) {
+        *self.root.write() = Some(root);
+    }
+
     /// A link without a connection. `sink` gets the project's events, in order.
     pub fn new(
         runtime: tokio::runtime::Handle,
@@ -71,6 +82,7 @@ impl RemoteLink {
             }
         });
         Arc::new(Self {
+            root: RwLock::default(),
             peer: RwLock::default(),
             generation: AtomicU64::new(0),
             channels: Mutex::default(),
@@ -168,6 +180,12 @@ impl RemoteLink {
             .ok_or_else(|| IdeError::unavailable("The remote project is not connected."))?;
         let call = Invoke { window: SERVER_WINDOW.into(), cmd: name.into(), args };
         peer.request("invoke", call, None).await.map_err(rpc::error_from_reply)
+    }
+}
+
+impl Drop for RemoteLink {
+    fn drop(&mut self) {
+        self.drop_peer(None);
     }
 }
 

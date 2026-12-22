@@ -234,17 +234,19 @@ impl QuickOpen {
         let Some(pos) = item.pos else { return };
         let (path, line) = (item.path.clone(), pos.line as usize);
         let open = self.open_text.as_ref().and_then(|f| f(&path, cx));
-        let (generation, selected) = (self.generation, self.selected);
+        let (generation, selected, host) = (self.generation, self.selected, self.backend.host.clone());
         self.preview_task = Some(cx.spawn(async move |this, cx| {
             let found = cx
                 .background_spawn(async move {
                     let text = match open {
                         Some(text) => text,
                         None => {
-                            if std::fs::metadata(&path).is_ok_and(|m| m.len() >= 2_000_000) {
+                            if host.remote_link().is_none()
+                                && std::fs::metadata(&path).is_ok_and(|m| m.len() >= 2_000_000)
+                            {
                                 return None;
                             }
-                            std::fs::read_to_string(&path).ok()?
+                            crate::backend::read_text(&host, &path).ok()?
                         }
                     };
                     Some(preview_lines(&text, line))
@@ -345,7 +347,7 @@ impl QuickOpen {
                 let filter = recent.then(|| query.to_lowercase());
                 let (name, pos) = (name.to_owned(), line.map(|l| Pos::new(l, 0)));
                 let call = backend.call(cx, move |host, w| async move {
-                    let root = host.project(&w)?.root.clone();
+                    let root = host.project_root(&w)?;
                     let found = if name.is_empty() {
                         let recent = ops::nav::recent_files(&host, &w)?;
                         recent.into_iter().take(LIMIT as usize).map(|p| (p.to_path_buf(), String::new())).collect()

@@ -139,6 +139,8 @@ struct CargoRerun {
     doctests: Option<RunConfig>,
 }
 
+type OutputSlot = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn(OutputChunk) + Send + Sync>>>>;
+
 struct RunTab {
     automatic: Option<Rc<automation::Schedule>>,
     xcode_session: Option<ide_core::DebugSessionId>,
@@ -158,6 +160,8 @@ struct RunTab {
     /// Removed with the process's end.
     rundir: Option<runtypes::RunDir>,
     doctest_output: Option<Sink>,
+    /// Takes the process's output; bound again to the process after a reconnect.
+    output: OutputSlot,
     first_failure: Option<i32>,
     sanitizers: (sanitizers::Feed, Entity<SanitizerPanel>, Subscription),
     /// The Sanitizers view is shown instead of the console.
@@ -1941,6 +1945,7 @@ impl Run {
             cargo_rerun: job.cargo_rerun,
             rundir: job.rundir,
             doctest_output,
+            output: Default::default(),
             first_failure: None,
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
@@ -1991,6 +1996,39 @@ impl Run {
         self.start_process(index, config, sink, san, job.watch, cx);
     }
 
+    /// The connection to the project's machine is back: its running processes write to their tabs again.
+    pub fn reconnected(&mut self, cx: &mut Context<Self>) {
+        for tab in self.tabs.iter().filter(|t| t.exit.is_none()) {
+            let (Some(run), Some(output)) = (tab.id.get(), tab.output.lock().unwrap().clone()) else { continue };
+            // Test results and reports were built from the output so far, which must not count twice.
+            let replay = tab.tests.is_none();
+            let (live, view) = (output.clone(), tab.view.clone());
+            let task = self.backend.call(cx, move |host, w| async move {
+                ops::run::run_attach(&host, &w, run, Channel::new(move |chunk| live(chunk))).await
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| {
+                    let running = match result {
+                        Ok(attached) => {
+                            if replay {
+                                view.update(cx, |v, cx| v.reset(cx));
+                                attached.buffered.into_iter().for_each(|chunk| output(chunk));
+                            }
+                            attached.info.running
+                        }
+                        Err(_) => false,
+                    };
+                    if !running && this.tabs.iter().any(|t| t.id.get() == Some(run) && t.exit.is_none()) {
+                        this.exited(run, None, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
     fn start_process(
         &self,
         index: usize,
@@ -2005,6 +2043,7 @@ impl Run {
         let feed = tab.tests.as_ref().map(|t| t.0.clone());
         let pty = config.extras.emulate_terminal;
         let output = sink.clone();
+        let slot = tab.output.clone();
         let flutter = tab.flutter.clone();
         let mut watch = watch;
         let xcode_start = match &mut watch {
@@ -2034,7 +2073,7 @@ impl Run {
                 })?;
                 (config, file.map(|f| std::sync::Mutex::new(Some(f))))
             };
-            let channel = Channel::new(move |mut chunk: OutputChunk| {
+            let take = std::sync::Arc::new(move |mut chunk: OutputChunk| {
                 // The host sends its final system line after both streams drain and before RunExited.
                 #[cfg(windows)]
                 if let (Some(stream), Some(feed)) = (&stream, &feed) {
@@ -2132,6 +2171,8 @@ impl Run {
                 };
                 output.send(render_chunk(chunk, pty))
             });
+            *slot.lock().unwrap() = Some(take.clone());
+            let channel = Channel::new(move |chunk| take(chunk));
             let config = crate::python::with_project_interpreter(&host, &w, config).await;
             ops::run::run_start(&host, &w, config, channel, None).await
         });
@@ -2598,7 +2639,7 @@ pub(crate) fn open_link(
     let base = cwd.map(|c| if c.is_absolute() { c } else { root.clone().unwrap_or_default().join(c) }).or(root);
     let pos = target.line.map(|l| Pos::new(l.saturating_sub(1), target.col.unwrap_or(1).saturating_sub(1)));
     let direct = links::join_path(&base.unwrap_or_default(), &target.path);
-    if !target.by_name && direct.exists() {
+    if !target.by_name && backend.exists(&direct) {
         return show(workspace.clone(), window, direct, pos, cx);
     }
     let Some(name) = Path::new(&target.path).file_name().map(|n| n.to_string_lossy().into_owned()) else { return };

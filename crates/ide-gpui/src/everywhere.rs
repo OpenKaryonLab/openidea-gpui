@@ -457,7 +457,7 @@ impl Everywhere {
             _ => None,
         };
         let key = entry
-            .filter(|e| e.action.is_none() && e.path.is_file())
+            .filter(|e| e.action.is_none() && (self.backend.is_remote() || e.path.is_file()))
             .map(|e| (e.path.clone(), e.pos.map_or(0, |p| p.line)));
         if key == self.preview_key {
             return;
@@ -469,9 +469,9 @@ impl Everywhere {
         };
         let first = line.saturating_sub(PREVIEW_BEFORE);
         let read = cx.background_spawn({
-            let path = path.clone();
+            let (path, host) = (path.clone(), self.backend.host.clone());
             async move {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
+                let text = crate::backend::read_text(&host, &path).unwrap_or_default();
                 text.lines()
                     .skip(first as usize)
                     .take((line - first + PREVIEW_AFTER) as usize)
@@ -741,7 +741,7 @@ impl Everywhere {
                 let want = limit + 1;
                 let call = move |cx: &App| {
                     backend.call_trusted(cx, move |host, w| async move {
-                        let root = host.project(&w)?.root.clone();
+                        let root = host.project_root(&w)?;
                         let found = ops::routes::routes_search(&host, &w, query, want).await?;
                         Ok(found
                             .into_iter()
@@ -832,7 +832,7 @@ impl Everywhere {
             }
             Sec::Recent | Sec::Files | Sec::Classes | Sec::Symbols => {
                 let call = backend.call(cx, move |host, w| async move {
-                    let root = host.project(&w)?.root.clone();
+                    let root = host.project_root(&w)?;
                     let want = limit as usize + 1;
                     let want_files = if sec == Sec::Files { want * 2 } else { want };
                     Ok(match sec {

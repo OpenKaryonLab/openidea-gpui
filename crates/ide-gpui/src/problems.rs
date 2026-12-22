@@ -370,8 +370,9 @@ impl ProblemsPanel {
         }
         if self.options.preview {
             let first = pos.line.saturating_sub(4);
+            let host = self.backend.host.clone();
             let read = cx.background_spawn(async move {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
+                let text = crate::backend::read_text(&host, &path).unwrap_or_default();
                 text.lines()
                     .skip(first as usize)
                     .take((pos.line - first + 8) as usize)
@@ -451,7 +452,7 @@ fn mark(severity: Severity) -> &'static str {
 
 impl Render for ProblemsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let root = self.backend.host.project(&self.backend.window).ok().map(|p| p.root.clone());
+        let root = self.backend.host.project_root(&self.backend.window).ok();
         let (danger, warning, muted, list_hover) = {
             let t = cx.theme();
             (t.danger, t.warning, t.muted_foreground, t.list_hover)

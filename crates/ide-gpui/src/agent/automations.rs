@@ -812,7 +812,7 @@ impl AgentPanel {
         let call = self.backend.call_trusted(cx, move |host, w| async move {
             let mut input = input;
             if workspace_kind != WorkspaceKind::ChatOnly {
-                let root = host.project(&w)?.root.clone();
+                let root = host.project_root(&w)?;
                 let isolation =
                     if workspace_kind == WorkspaceKind::Worktree { Isolation::Worktree } else { Isolation::Local };
                 input.workspace =

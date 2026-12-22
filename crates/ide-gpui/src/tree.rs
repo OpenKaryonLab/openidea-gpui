@@ -876,6 +876,12 @@ impl Tree {
         self.load_all(vec![dir], window, cx);
     }
 
+    /// Reads every folder shown again: the changes made while the connection was down were not reported.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_all(self.children.keys().cloned().collect(), window, cx);
+        self.load_extras(cx);
+    }
+
     /// Reads the folders together and rebuilds the rows once.
     fn load_all(&mut self, dirs: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let tasks: Vec<_> = dirs
@@ -946,10 +952,12 @@ impl Tree {
             let attached = ops::project::project_workspace_members(&host, &w)
                 .map(|members| members.into_iter().map(|m| m.root.into_path_buf()).collect())
                 .unwrap_or_default();
-            let modules =
-                tokio::task::spawn_blocking(move || crate::modules::module_dirs(&root, build.as_ref(), attached))
-                    .await
-                    .unwrap_or_default();
+            let modules = {
+                let host = host.clone();
+                tokio::task::spawn_blocking(move || crate::modules::module_dirs(&host, &root, build.as_ref(), attached))
+            }
+            .await
+            .unwrap_or_default();
             let scratches = ops::fs::fs_scratches_dir(&host).ok().map(|d| d.into_path_buf());
             Ok((modules, scratches))
         });
@@ -1681,7 +1689,7 @@ impl Tree {
         let task = self.backend.call(cx, {
             let (path, dir) = (path.clone(), dir.clone());
             move |host, w| async move {
-                if path.exists() {
+                if ops::fs::fs_entry_kind(&host, path.clone()).await.is_ok() {
                     return Err(ide_core::IdeError::new(
                         ide_core::error::ErrorKind::AlreadyExists,
                         format!("{} already exists", path.display()),
@@ -1691,7 +1699,7 @@ impl Tree {
                     ops::fs::fs_create_file(&host, &w, path.clone())?;
                     return Ok(vec![path]);
                 }
-                ops::fs::fs_create_dir(path.clone())?;
+                ops::fs::fs_create_dir(&host, path.clone())?;
                 let mut made = Vec::new();
                 if package == Some(PackageKind::Python) {
                     for level in path.ancestors().take_while(|p| *p != dir) {
@@ -1761,7 +1769,13 @@ impl Tree {
         let task = self.backend.call(cx, {
             let target_dir = target_dir.clone();
             move |host, w| async move {
-                if let Some((taken, _)) = files.iter().find(|(f, _)| target_dir.join(f).exists()) {
+                let mut taken = None;
+                for (f, _) in &files {
+                    if taken.is_none() && ops::fs::fs_entry_kind(&host, target_dir.join(f)).await.is_ok() {
+                        taken = Some(f);
+                    }
+                }
+                if let Some(taken) = taken {
                     return Err(ide_core::IdeError::new(
                         ide_core::error::ErrorKind::AlreadyExists,
                         format!("{} already exists", target_dir.join(taken).display()),
@@ -1861,7 +1875,7 @@ impl Tree {
             .selection()
             .into_iter()
             .filter(|p| !self.is_fixed(p))
-            .map(|path| crate::bookmarks::PathBookmark { dir: path.is_dir(), path })
+            .map(|path| crate::bookmarks::PathBookmark { dir: self.backend.is_dir(&path), path })
             .collect();
         store.update(cx, |s, cx| s.toggle_paths(&targets, cx));
     }
@@ -1978,7 +1992,7 @@ impl Tree {
             let open = |cx: &mut Context<Self>| editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
             // A tab typed in since the check stays as it is; a clean one comes back under the new name.
             editors.update(cx, |a, cx| a.forget_under(&from, window, cx));
-            let reopen = was_open && !open(cx) && to.is_file();
+            let reopen = was_open && !open(cx) && this.backend.is_file(&to);
             if reopen {
                 editors.update(cx, |a, cx| a.open(to.clone(), None, window, cx));
             }
@@ -2009,7 +2023,7 @@ impl Tree {
                     Ok(outcome) => {
                         let open = editors.read(cx).tabs().iter().any(|v| v.read(cx).path == to);
                         editors.update(cx, |a, cx| a.forget_under(&to, window, cx));
-                        if open && from.is_file() {
+                        if open && this.backend.is_file(&from) {
                             editors.update(cx, |a, cx| a.open(from.clone(), None, window, cx));
                         }
                         if !outcome.conflicts.is_empty() {
@@ -2040,7 +2054,7 @@ impl Tree {
         }
         let row = self.rows.iter().find(|r| r.path.as_path() == path)?;
         if row.dir {
-            return path.join("__init__.py").is_file().then_some(false);
+            return self.backend.is_file(&path.join("__init__.py")).then_some(false);
         }
         let stem = path.file_name()?.to_str()?.strip_suffix(".py")?;
         let name = !stem.is_empty() && !stem.starts_with(|c: char| c.is_ascii_digit());
@@ -2122,7 +2136,7 @@ impl Tree {
         self.after_with(task, reload.clone(), window, cx, move |this, id, window, cx| {
             let open = |cx: &mut Context<Self>| editors.read(cx).tabs().iter().any(|v| v.read(cx).path == from);
             editors.update(cx, |a, cx| a.forget_under(&from, window, cx));
-            let reopen = was_open && !open(cx) && to.is_file();
+            let reopen = was_open && !open(cx) && this.backend.is_file(&to);
             if reopen {
                 editors.update(cx, |a, cx| a.open(to.clone(), None, window, cx));
             }
@@ -2284,8 +2298,8 @@ impl Tree {
             MenuRow::Sub {
                 label: "Open In".into(),
                 rows: vec![
-                    MenuRow::item(FINDER, "Finder").when(single),
-                    MenuRow::item(ASSOCIATED_APP, "Associated Application").when(file),
+                    MenuRow::item(FINDER, "Finder").when(single && !self.backend.is_remote()),
+                    MenuRow::item(ASSOCIATED_APP, "Associated Application").when(file && !self.backend.is_remote()),
                     MenuRow::item(TERMINAL, "Terminal").when(single),
                 ],
             },
@@ -2415,9 +2429,9 @@ impl Tree {
     /// A folder with a `go.mod` inside the project's `go.work` folder that the workspace does not use yet.
     fn go_work_candidate(&self, dir: Option<&PathBuf>) -> bool {
         let (Some(root), Some(dir)) = (self.root.as_ref(), dir) else { return false };
-        let Ok(work) = std::fs::read_to_string(root.join("go.work")) else { return false };
+        let Ok(work) = crate::backend::read_text(&self.backend.host, &root.join("go.work")) else { return false };
         dir.starts_with(root)
-            && dir.join("go.mod").is_file()
+            && self.backend.is_file(&dir.join("go.mod"))
             && !crate::modules::go_work_uses(&work).iter().any(|u| crate::modules::join_clean(root, u) == *dir)
     }
 
@@ -2426,8 +2440,13 @@ impl Tree {
         self.runnable = match (&menu, self.selection().as_slice(), &self.root) {
             (Pop::Item(_), [path], Some(root)) if self.rows.iter().any(|r| &r.path == path && !r.dir) => {
                 let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
-                let big = std::fs::metadata(path).map_or(true, |m| m.len() as usize > crate::targets::MAX_SCAN);
-                let text = if big { String::new() } else { std::fs::read_to_string(path).unwrap_or_default() };
+                let big = !self.backend.is_remote()
+                    && std::fs::metadata(path).map_or(true, |m| m.len() as usize > crate::targets::MAX_SCAN);
+                let text = if big {
+                    String::new()
+                } else {
+                    crate::backend::read_text(&self.backend.host, path).unwrap_or_default()
+                };
                 let found = crate::targets::find_at(path, &rel, &text);
                 let whole = crate::targets::loose_whole(&found, path, crate::targets::is_loose(path));
                 let pick = found
@@ -2906,7 +2925,7 @@ impl Tree {
         for from in paths {
             let Some(name) = from.file_name().map(|n| n.to_owned()) else { continue };
             let to = dir.join(name);
-            if to.exists() || to.starts_with(&from) {
+            if self.backend.exists(&to) || to.starts_with(&from) {
                 let message = format!("{} already exists", to.display());
                 self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
                 continue;

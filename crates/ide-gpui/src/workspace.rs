@@ -30,6 +30,7 @@ use crate::welcome::{Welcome, WelcomeEvent};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -143,11 +144,13 @@ pub enum ToolId {
     Logcat,
     LspConsole,
     FlutterProperties,
+    /// The ports open on a remote project's machine.
+    Ports,
 }
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 33] = [
+    pub const ALL: [ToolId; 34] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -181,6 +184,7 @@ impl ToolId {
         ToolId::Plots,
         ToolId::Actions,
         ToolId::PullRequests,
+        ToolId::Ports,
     ];
 
     pub fn label(self) -> &'static str {
@@ -218,6 +222,7 @@ impl ToolId {
             ToolId::Logcat => "Logcat",
             ToolId::LspConsole => "LSP Console",
             ToolId::FlutterProperties => "Flutter Property Editor",
+            ToolId::Ports => "Ports",
         }
     }
 
@@ -282,6 +287,7 @@ impl ToolId {
             ToolId::Logcat => "toolwindow-logcat",
             ToolId::LspConsole => "toolwindow-logcat",
             ToolId::FlutterProperties => "file-dart",
+            ToolId::Ports => "toolwindow-remote-host",
         }
     }
 
@@ -323,7 +329,8 @@ impl ToolId {
             | ToolId::Coverage
             | ToolId::FlutterProperties
             | ToolId::Logcat
-            | ToolId::LspConsole => None,
+            | ToolId::LspConsole
+            | ToolId::Ports => None,
         }
     }
 }
@@ -355,6 +362,9 @@ pub struct Workspace {
     project: Option<ProjectState>,
     /// The folder being opened or open (canonical), so a second request for it finds this window.
     claim: Option<PathBuf>,
+    /// The connection to the machine the project is on, and the password or passphrase it asks for.
+    remote: Option<Entity<crate::remote::RemoteSession>>,
+    remote_secret: Entity<InputState>,
     loading: bool,
     /// Files asked for while the project was still loading.
     pending: Vec<PathBuf>,
@@ -479,9 +489,13 @@ impl Workspace {
     }
 
     pub fn new(start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let backend = Backend::for_window(cx);
+        Self::with_backend(backend, start, window, cx)
+    }
+
+    fn with_backend(backend: Backend, start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::theme::attach(window, cx);
         crate::gfx::set_drawables(window);
-        let backend = Backend::for_window(cx);
         let intel = cx.new(|cx| Intel::new(&backend, cx));
         let breakpoints = cx.new(|_| Breakpoints::new(backend.clone()));
         let debugger = cx.new(|cx| Debugger::new(backend.clone(), breakpoints.clone(), intel.clone(), cx));
@@ -668,6 +682,7 @@ impl Workspace {
             (ToolId::Search, search_panel.clone().into()),
             (ToolId::Database, database.clone().into()),
             (ToolId::RemoteHost, remote_host.clone().into()),
+            (ToolId::Ports, cx.new(crate::remote::PortsPanel::new).into()),
             (ToolId::JupyterVariables, cx.new(|cx| crate::notebook::VariablesPanel::new(backend.clone(), cx)).into()),
             (ToolId::Agent, agent.clone().into()),
             (ToolId::Services, cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx)).into()),
@@ -900,7 +915,10 @@ impl Workspace {
                         if back.iter().any(|b| b == &**gone) {
                             continue;
                         }
-                        for tab in open.iter().filter(|t| t.starts_with(&**gone) && !back.contains(t) && !t.exists()) {
+                        for tab in open
+                            .iter()
+                            .filter(|t| t.starts_with(&**gone) && !back.contains(t) && !this.backend.exists(t))
+                        {
                             this.editors.update(cx, |a, cx| a.forget_under(tab, window, cx));
                         }
                     }
@@ -977,7 +995,7 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
-                IntelEvent::Open(path, _) if path.is_dir() => this.open_folder(path.clone(), window, cx),
+                IntelEvent::Open(path, _) if this.backend.is_dir(path) => this.open_folder(path.clone(), window, cx),
                 IntelEvent::Open(path, pos) => this.open_file(path.clone(), *pos, window, cx),
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
@@ -1088,6 +1106,8 @@ impl Workspace {
             recovery,
             project: None,
             claim: None,
+            remote: None,
+            remote_secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
             loading: false,
             pending: Vec::new(),
             welcome,
@@ -1690,6 +1710,9 @@ impl Workspace {
 
     /// File › New Project: the generator dialog; the created project opens in this window.
     pub fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.elsewhere(cx) {
+            return;
+        }
         let backend = self.backend.clone();
         let dialog = cx.new(|cx| crate::newproject::NewProjectDialog::new(backend, window, cx));
         cx.subscribe_in(&dialog, window, |this, _, event: &crate::newproject::NewProjectEvent, window, cx| {
@@ -2874,7 +2897,7 @@ impl Workspace {
         if root.as_ref().is_some_and(|r| dir.starts_with(r)) {
             self.show_tool(ToolId::Project, cx);
             self.tree.update(cx, |t, cx| t.open_folder(&dir, window, cx));
-        } else if dir.join("go.mod").is_file() {
+        } else if self.backend.is_file(&dir.join("go.mod")) {
             self.open_file(dir.join("go.mod"), None, window, cx);
         } else {
             self.notify(Level::Info, format!("{} is outside the project", dir.display()), cx);
@@ -3238,7 +3261,7 @@ impl Workspace {
 
     fn restore_session(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         // A Cargo project shows the Cargo tool window's button, unless a saved layout lists the buttons shown.
-        if root.join("Cargo.toml").is_file() {
+        if self.backend.is_file(&root.join("Cargo.toml")) {
             self.pinned.insert(ToolId::Cargo);
         }
         let Some(session) = crate::session::load(&self.backend.dirs.data, root) else { return };
@@ -3802,8 +3825,8 @@ impl Workspace {
     /// chain and nothing is lost; a second quit while a prompt is up does nothing.
     pub fn quit(cx: &mut App) {
         let windows = Workspace::live(cx);
-        let asking = crate::remote::asking(cx)
-            || windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
+        let asking =
+            windows.iter().any(|(_, ws)| ws.read_with(cx, |w, cx| w.overlay.read(cx).is_open()).unwrap_or(false));
         let state = cx.default_global::<Windows>();
         if state.closing || (state.quitting && asking) {
             return;
@@ -3828,8 +3851,7 @@ impl Workspace {
                 .ok();
             return;
         }
-        // Remote windows keep their drafts outside the editor areas.
-        crate::remote::confirm_quit(Workspace::finish_quit, cx);
+        Workspace::finish_quit(cx);
     }
 
     fn finish_quit(cx: &mut App) {
@@ -3899,6 +3921,147 @@ impl Workspace {
         Workspace::live(cx).into_iter().find(|(_, ws)| {
             Some(ws.entity_id()) != except && ws.read_with(cx, |w, _| w.claim.as_ref() == Some(&root)).unwrap_or(false)
         })
+    }
+
+    /// Brings the window that has the remote project `location` open to the front.
+    pub fn show_remote(location: &str, cx: &mut App) -> bool {
+        let claim = Path::new(location);
+        let found = Workspace::live(cx)
+            .into_iter()
+            .find(|(_, ws)| ws.read_with(cx, |w, _| w.claim.as_deref() == Some(claim)).unwrap_or(false));
+        let Some((handle, ws)) = found else { return false };
+        Workspace::show(handle, &ws, None, cx);
+        true
+    }
+
+    /// Opens a window for a remote project the connect dialog has connected to.
+    pub fn open_remote(opened: crate::remote::Opened, cx: &mut App) -> Option<WeakEntity<Workspace>> {
+        let windows = cx.default_global::<Windows>();
+        let step = px(28. * (windows.opened % 8) as f32);
+        windows.opened += 1;
+        let root = PathBuf::from(&opened.connected.root);
+        let bounds = match crate::session::window_of(&opened.backend.dirs.data, &root) {
+            Some([x, y, w, h]) => Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+            None => Bounds::new(point(px(60.) + step, px(60.) + step), size(px(1200.), px(800.))),
+        };
+        gpui_kit::open_window(crate::titlebar::window_options(bounds), cx, |window, cx| {
+            cx.new(|cx| {
+                let mut this = Workspace::with_backend(opened.backend.clone(), None, window, cx);
+                let session = cx.new(|cx| crate::remote::RemoteSession::new(opened, cx));
+                this.attach_remote(session, window, cx);
+                let workspace = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    workspace.update(cx, |w, cx| w.load_project(root, None, window, cx));
+                });
+                this
+            })
+        })
+        .ok()?;
+        Workspace::last_opened(cx)
+    }
+
+    /// The connection of a remote window.
+    pub fn remote(&self) -> Option<&Entity<crate::remote::RemoteSession>> {
+        self.remote.as_ref()
+    }
+
+    fn attach_remote(
+        &mut self,
+        session: Entity<crate::remote::RemoteSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.claim = Some(PathBuf::from(&session.read(cx).location));
+        self._subscriptions.push(cx.observe_in(&session, window, |this, session, _, cx| {
+            if !session.read(cx).is_connected() {
+                this.editors.update(cx, |a, cx| a.set_offline(cx));
+            }
+            this.status_bar.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }));
+        self._subscriptions.push(cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
+            crate::remote::SessionEvent::Reconnected => this.reconnected(window, cx),
+        }));
+        if let Ok(ports) = self.panel(ToolId::Ports).downcast::<crate::remote::PortsPanel>() {
+            ports.update(cx, |p, cx| p.set_session(session.clone(), cx));
+        }
+        self.status_bar.update(cx, |b, cx| b.set_remote(session.clone(), cx));
+        self.pinned.insert(ToolId::Ports);
+        self.remote = Some(session);
+    }
+
+    /// The remote project's machine is back: everything the window shows of it is brought up to date.
+    fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors.update(cx, |a, cx| a.reconnected(window, cx));
+        self.term.update(cx, |t, cx| t.reconnected(cx));
+        self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.reconnected(cx));
+        self.tree.update(cx, |t, cx| t.reload(window, cx));
+        self.git_bar.read(cx).git().clone().update(cx, |g, cx| g.refresh(cx));
+        self.backend.call(cx, |host, w| async move { ops::lsp::lsp_resend_diagnostics(&host, &w) }).detach();
+    }
+
+    /// New projects are made on this machine: a remote window says so instead of making them on the other one.
+    pub(crate) fn elsewhere(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.remote.is_some() {
+            let text = crate::locale::text("Create new projects from a window with a folder of this computer.");
+            self.notify(Level::Info, text.to_string(), cx);
+        }
+        self.remote.is_some()
+    }
+
+    /// The bar of a remote window without a connection: why, and Reconnect.
+    fn remote_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::remote::State;
+        let session = self.remote.clone()?;
+        let (notice, state) = (session.read(cx).notice()?, session.read(cx).state().clone());
+        let p = *theme::palette(cx);
+        let secret = self.remote_secret.clone();
+        let asks = matches!(state, State::Credential(_));
+        Some(
+            div()
+                .debug_selector(|| "remote-lost".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .mx(metrics::island_gap())
+                .mb(metrics::island_gap())
+                .px_3()
+                .py_1()
+                .rounded(metrics::island_radius())
+                .border_1()
+                .border_color(p.feedback_warning_border)
+                .bg(p.feedback_warning)
+                .child(div().flex_1().min_w_0().child(notice))
+                .when(asks, |d| d.child(div().w(px(180.)).child(Input::new(&self.remote_secret).small())))
+                .when(state != State::Connecting, |d| {
+                    let label = if state == State::HostKey { "Trust Host Key and Reconnect" } else { "Reconnect" };
+                    d.child(
+                        Button::new("remote-reconnect")
+                            .primary()
+                            .small()
+                            .label(crate::locale::text(label))
+                            .debug_selector(|| "remote-reconnect".into())
+                            .on_click(move |_, window, cx| {
+                                let typed = asks.then(|| secret.read(cx).value().to_string());
+                                secret.update(cx, |s, cx| s.set_value("", window, cx));
+                                session.update(cx, |s, cx| match state {
+                                    State::HostKey => s.trust_host_key(cx),
+                                    _ => s.reconnect(typed, cx),
+                                });
+                            }),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// What windows and recovered text are told apart by: the folder, or a remote project's location.
+    fn claim_of(&self, root: &Path, cx: &App) -> PathBuf {
+        match &self.remote {
+            Some(session) => PathBuf::from(&session.read(cx).location),
+            None => canonical(root),
+        }
     }
 
     /// The OS window `workspace` is shown in.
@@ -4073,6 +4236,9 @@ impl Workspace {
 
     /// Opens New Python Project; the project it creates opens in this window, as Open Folder does.
     pub fn new_python_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.elsewhere(cx) {
+            return;
+        }
         use crate::newpyproject::{NewPythonProjectDialog, NewPythonProjectEvent};
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::component::dialog::DialogFooter;
@@ -4245,7 +4411,13 @@ impl Workspace {
 
     /// Opens a folder as the project (after dealing with unsaved work) and then an optional file.
     /// A folder another window has open is brought to the front instead.
+    /// A remote window keeps its project: a folder of this machine gets a window of its own.
     pub fn open_project(&mut self, root: PathBuf, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            return window.defer(cx, move |_, cx| {
+                Workspace::open_target(file.unwrap_or(root), cx);
+            });
+        }
         if let Some((handle, other)) = Workspace::find_window(&root, Some(cx.entity_id()), cx) {
             return window.defer(cx, move |_, cx| Workspace::show(handle, &other, file, cx));
         }
@@ -4304,7 +4476,7 @@ impl Workspace {
         self.session_root = None;
         self.contexts = contexts::Tracker::default();
         self.close_detached_terminal(cx);
-        self.claim = Some(canonical(&root));
+        self.claim = Some(self.claim_of(&root, cx));
         self.loading = true;
         let task = self.backend.call(cx, {
             let root = root.clone();
@@ -4320,13 +4492,21 @@ impl Workspace {
                     Ok(info) => {
                         let root = info.root.to_path_buf();
                         let root_for_trust = root.clone();
-                        this.claim = Some(canonical(&root));
+                        this.claim = Some(this.claim_of(&root, cx));
                         this.recovery.set_root(this.claim.clone());
                         this.editors.update(cx, |a, cx| a.close_all(window, cx));
-                        if let Err(e) = this.backend.recent.touch(&root, None) {
+                        // The recent projects are folders of this machine.
+                        if this.remote.is_none()
+                            && let Err(e) = this.backend.recent.touch(&root, None)
+                        {
                             tracing::warn!("recent projects: {e}");
                         }
-                        window.set_window_title(&format!("{} \u{2014} OpenIDEA GPUI", info.name));
+                        let on = this.remote.as_ref().map(|s| format!(" [{}]", s.read(cx).label()));
+                        window.set_window_title(&format!(
+                            "{}{} \u{2014} OpenIDEA GPUI",
+                            info.name,
+                            on.unwrap_or_default()
+                        ));
                         crate::filecolor::invalidate(&this.backend.window, cx);
                         this.project = Some(ProjectState {
                             root: root.clone(),
@@ -4350,7 +4530,7 @@ impl Workspace {
                         this.gitlab.update(cx, |g, cx| g.reload(cx));
                         this.restore_session(&root, window, cx);
                         // As in IDEA, a Gradle project shows the Gradle stripe button.
-                        if crate::backend::is_gradle(&root) {
+                        if this.remote.is_none() && crate::backend::is_gradle(&root) {
                             this.pinned.insert(ToolId::Gradle);
                         }
                         this.gradle.update(cx, |g, cx| g.project_opened(root.clone(), cx));
@@ -4379,7 +4559,7 @@ impl Workspace {
                         cx.notify();
                     }
                     Err(e) => {
-                        this.claim = this.project.as_ref().map(|p| canonical(&p.root));
+                        this.claim = this.project.as_ref().map(|p| this.claim_of(&p.root, cx));
                         this.session_root = this.project.as_ref().map(|p| p.root.clone());
                         this.pending.clear();
                         let text = format!("Cannot open {}: {}", root.display(), e.message);
@@ -4398,6 +4578,9 @@ impl Workspace {
     /// A trusted project's npm packages that are missing or older than package.json: offer to install them.
     /// `changed` limits the check to the packages of the changed manifests and lockfiles.
     fn check_npm_install(&mut self, changed: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            return;
+        }
         let Some(root) = self.project.as_ref().filter(|p| p.trusted).map(|p| p.root.clone()) else { return };
         let task = cx.background_spawn({
             let root = root.clone();
@@ -5182,8 +5365,15 @@ impl Workspace {
     }
 
     pub fn create_scratch(&mut self, lang: crate::scratch::Language, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.backend.call(cx, move |host, _| async move {
+        let task = self.backend.call(cx, move |host, w| async move {
             let dir = ops::fs::fs_scratches_dir(&host)?.into_path_buf();
+            if host.remote_link().is_some() {
+                let entries = ops::fs::fs_read_dir(&host, &w, dir.clone()).await?;
+                let path = dir.join(crate::scratch::file_name(entries.iter().map(|e| e.name.as_str()), &lang.ext));
+                let (text, caret) = crate::scratch::content(lang.template.as_deref());
+                ops::fs::fs_create_file_bytes(&host, &w, path.clone(), text.into_bytes().into()).await?;
+                return Ok((path, caret));
+            }
             tokio::task::spawn_blocking(move || crate::scratch::create(&dir, &lang))
                 .await
                 .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
@@ -5762,6 +5952,7 @@ impl Render for Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.stay_restricted(cx))),
                     )
             });
+        let lost = self.remote_banner(cx);
         let setting = cx.global::<theme::Setting>().clone();
         let layout = toolbar::layout(setting.main_toolbar.as_ref());
         let zone = |ids: &[String], cx: &mut Context<Self>| -> Vec<AnyElement> {
@@ -5800,7 +5991,8 @@ impl Render for Workspace {
         let shown = |t: &ToolId| {
             self.pinned.contains(t) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(*t))
         };
-        let more_tools: Vec<ToolId> = ToolId::ALL.into_iter().filter(|t| !shown(t)).collect();
+        let more_tools: Vec<ToolId> =
+            ToolId::ALL.into_iter().filter(|t| !shown(t) && (*t != ToolId::Ports || self.remote.is_some())).collect();
         let mut top: Vec<_> =
             ToolId::ALL.into_iter().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
         if !more_tools.is_empty() {
@@ -6201,6 +6393,7 @@ impl Render for Workspace {
         }
         root.child(title)
             .children(banner)
+            .children(lost)
             .child(
                 div()
                     .flex_1()
@@ -6299,7 +6492,7 @@ const STILL_RESTRICTED: &str = "An attached project is not trusted yet, so this 
 
 /// Whether the host lets the project of window `w` run code: its root and every attached project trusted.
 fn window_trusted(host: &ide_host::Host, w: &str) -> bool {
-    host.project(w).is_ok_and(|p| p.is_trusted())
+    host.require_trust(w).is_ok()
 }
 
 #[cfg(test)]

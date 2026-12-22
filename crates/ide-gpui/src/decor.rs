@@ -763,7 +763,7 @@ fn overrides_later(view: &mut DocView, cx: &mut Context<DocView>) {
                 for (row, name) in methods {
                     let places: Vec<(PathBuf, Pos)> = supers
                         .iter()
-                        .filter_map(|s| crate::hints::method_in(s, &name))
+                        .filter_map(|s| crate::hints::method_in(&host, s, &name))
                         .map(|(_, p, pos)| (p, pos))
                         .collect();
                     if !places.is_empty() {

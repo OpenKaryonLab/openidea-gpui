@@ -130,7 +130,7 @@ pub struct Host {
     pub local_data_dir: PathBuf,
     home_dir: Option<PathBuf>,
     pub languages: Arc<LanguageRegistry>,
-    syntax: Arc<OnceLock<Arc<Syntax>>>,
+    pub syntax: Arc<OnceLock<Arc<Syntax>>>,
     pub global_settings: SettingsStore,
     pub dependency_versions: Arc<ide_workspace::dependencies::VersionCache>,
     pub pypi_names: Arc<ide_workspace::dependencies::pypi::NameCache>,
@@ -254,6 +254,14 @@ impl Host {
     pub fn with_remote_link(mut self, link: Arc<remote_link::RemoteLink>) -> Self {
         self.remote_link = Some(link);
         self
+    }
+
+    /// The folder of `window`'s project, on the machine it is on.
+    pub fn project_root(&self, window: &str) -> IdeResult<PathBuf> {
+        match self.remote_link() {
+            Some(link) => link.root().ok_or_else(|| IdeError::unavailable("The remote project is not open.")),
+            None => Ok(self.project(window)?.root.clone()),
+        }
     }
 
     pub fn remote_link(&self) -> Option<&Arc<remote_link::RemoteLink>> {

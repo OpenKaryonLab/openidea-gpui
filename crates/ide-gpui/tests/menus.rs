@@ -32,10 +32,11 @@ fn every_area_has_a_menu() {
         ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"].iter().all(|n| items("Edit").contains(&n.to_string()))
     );
     let view = items("View");
-    assert_eq!(view.len(), 49);
+    assert_eq!(view.len(), 50);
     for name in [
         "Project",
         "Problems",
+        "Ports",
         "Agent",
         "IRB Console",
         "Rust Console",

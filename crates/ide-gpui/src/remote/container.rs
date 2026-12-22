@@ -1,7 +1,7 @@
 //! Reopen a trusted local folder using the Dev Containers CLI. Project lifecycle commands are
 //! local code execution, so both the desktop project and this remote location require consent.
 
-use super::client::{self, RemoteBackend};
+use super::client;
 use super::ssh;
 use super::transport::{Connected, Port, Transport, Tunnel};
 use ide_core::{IdeError, IdeResult};
@@ -137,7 +137,14 @@ fn server_before_build(
     Ok(())
 }
 
-pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathBuf) -> IdeResult<Connected> {
+pub async fn connect(
+    host: &Host,
+    folder: PathBuf,
+    location: String,
+    data: PathBuf,
+    remote: &Arc<Host>,
+    window: &str,
+) -> IdeResult<Connected> {
     client::check_trust(&host.trust, &location)?;
     let local = folder.clone();
     let trust = host.trust.clone();
@@ -175,16 +182,12 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
     let attached = host.dev_containers_attached.hold(&up.container);
     let bin = ensure_server(&docker, &up, &data).await?;
     let args = server_args(&up, &bin);
-    let (server, events) = RemoteBackend::open(
-        |handler| {
-            Peer::spawn(&docker.to_string_lossy(), &args, &std::env::temp_dir(), &[], handler, Box::new(|_| {}))
-                .map_err(|e| IdeError::unavailable(format!("Cannot start the container server: {e}")))
-        },
-        host.trust.clone(),
-        location,
-        up.folder.clone(),
-    )
+    client::open(remote, window, &up.folder, |handler| {
+        Peer::spawn(&docker.to_string_lossy(), &args, &std::env::temp_dir(), &[], handler, Box::new(|_| {}))
+            .map_err(|e| IdeError::unavailable(format!("Cannot start the container server: {e}")))
+    })
     .await?;
+    let root = up.folder.clone();
     let exec = Arc::new(Exec::new(docker.clone(), up, bin));
     let session = Transport::Container(Arc::new(Container { docker, folder, exec, _attached: attached }));
     let mut tunnels = BTreeMap::new();
@@ -201,7 +204,7 @@ pub async fn connect(host: &Host, folder: PathBuf, location: String, data: PathB
             Err(e) => tracing::warn!("Container port forwarding failed: {}", e.message),
         }
     }
-    Ok(Connected { server, events, session, tunnels })
+    Ok(Connected { root, transport: session, tunnels })
 }
 
 // For the tests that run a server host in this process: Unix only.
