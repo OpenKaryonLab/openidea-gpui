@@ -93,6 +93,10 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .into_any_element()
                     }),
                     Opt::toggle("appearance.showStatusBar", "Show status bar"),
+                    Opt::toggle("appearance.projectColorsInToolbar", "Use project colors in main toolbar"),
+                    Opt::int("appearance.projectColorStrength", "Project color strength (%)", 10, 70),
+                    Opt::toggle("appearance.projectColorFullWidth", "Use full-width project color")
+                        .hint("Keep the color even across the toolbar instead of fading it out from the left."),
                 ],
             ))
             .section(Section::new(

@@ -1263,6 +1263,8 @@ pub struct AppearanceSettings {
     pub project_colors_in_toolbar: bool,
     /// Strength of the project colour tint in the window header, in percent (10–70).
     pub project_color_strength: u8,
+    /// Spread the project colour across the toolbar instead of fading it out from the left.
+    pub project_color_full_width: bool,
     pub dnd_with_alt_only: bool,
     pub menu_icons: bool,
     /// `hamburger` | `merged` | `toolbar` (a separate row): main menu presentation in the frameless title bar.
@@ -1405,6 +1407,7 @@ impl Default for AppearanceSettings {
             full_path_in_title: false,
             project_colors_in_toolbar: true,
             project_color_strength: 22,
+            project_color_full_width: false,
             dnd_with_alt_only: false,
             menu_icons: true,
             main_menu_style: "hamburger".into(),

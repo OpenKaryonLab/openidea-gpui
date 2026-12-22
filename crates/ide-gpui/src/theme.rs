@@ -879,6 +879,8 @@ pub struct Setting {
     /// into the title bar.
     pub project_colors: bool,
     pub project_color_strength: u8,
+    /// `appearance.projectColorFullWidth`: the colour keeps its strength over the whole title bar.
+    pub project_color_full_width: bool,
     /// `appearance.uiFontFamily` and `uiFontSize` while `useCustomFont` is on, else the theme's.
     pub ui_font: (String, f32),
     /// `editor.fontFamily` and `editor.fontSize`.
@@ -917,6 +919,7 @@ impl From<&AppearanceSettings> for Setting {
             background: a.background_image.clone(),
             project_colors: a.project_colors_in_toolbar,
             project_color_strength: a.project_color_strength.clamp(10, 70),
+            project_color_full_width: a.project_color_full_width,
             ui_font: if a.use_custom_font {
                 let family = a.ui_font_family.trim();
                 (
