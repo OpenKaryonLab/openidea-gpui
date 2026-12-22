@@ -605,6 +605,33 @@ impl Git {
         self.exec("Reverting\u{2026}", task, cx, |_, (), _| {});
     }
 
+    /// Get from Revision: writes and removes the files of `takes`, then says what went wrong, if anything did.
+    pub fn get_from_revision(
+        &mut self,
+        takes: Vec<crate::branchcompare::Take>,
+        then: impl FnOnce(Option<String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.after_saving(
+            |this, cx| {
+                let task = this.backend.call_trusted(cx, move |host, w| async move {
+                    for t in takes {
+                        vcs::vcs_get_from_revision(&host, &w, t.revision, t.restored, t.removed).await?;
+                    }
+                    Ok(())
+                });
+                let task = cx.spawn(async move |_, cx| {
+                    let result = task.await;
+                    let error = result.as_ref().err().map(|e| e.message.clone());
+                    cx.update(|cx| then(error, cx));
+                    result
+                });
+                this.exec("Getting files from the revision\u{2026}", task, cx, |_, (), _| {});
+            },
+            cx,
+        );
+    }
+
     pub fn commit(&mut self, message: String, amend: bool, cx: &mut Context<Self>) {
         self.commit_with(CommitRequest { message, amend, ..Default::default() }, cx);
     }
@@ -1301,7 +1328,15 @@ impl Git {
         self.backend.call(cx, move |host, w| async move {
             let old_path = old.unwrap_or_else(|| path.clone());
             let before = vcs::vcs_file_at(&host, &w, old_path, Some(from)).await.ok().flatten();
-            let after = vcs::vcs_file_at(&host, &w, path, Some(to)).await?;
+            let after = if to == crate::difftab::WORKING_TREE {
+                ops::blocking(move || match path.try_exists() {
+                    Ok(false) => Ok(None),
+                    _ => ide_vfs::load_text(&path).map(|f| Some(f.text)),
+                })
+                .await?
+            } else {
+                vcs::vcs_file_at(&host, &w, path, Some(to)).await?
+            };
             Ok((before.unwrap_or_default(), after.unwrap_or_default()))
         })
     }
@@ -1320,7 +1355,7 @@ impl Git {
         self.backend.call(cx, move |host, w| async move {
             let decode = |url: Option<String>| url.as_deref().and_then(crate::difftab::decode_data_url);
             let (from, to) = match (revs, staging) {
-                (Some((from, to)), _) => (from, Some(to)),
+                (Some((from, to)), _) => (from, Some(to).filter(|to| to != crate::difftab::WORKING_TREE)),
                 (None, Staging::Staged) => ("HEAD".into(), Some(":0".into())),
                 (None, Staging::Unstaged) => (":0".into(), None),
                 (None, Staging::All) => ("HEAD".into(), None),

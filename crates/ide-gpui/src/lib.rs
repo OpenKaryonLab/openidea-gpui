@@ -7,6 +7,7 @@ pub mod backend;
 pub mod blame;
 pub mod bookmarks;
 pub mod bpdialog;
+pub mod branchcompare;
 pub mod breakpoints;
 pub mod build;
 pub mod bundler;

@@ -95,6 +95,7 @@ actions!(
         GitCommit,
         GitShowHistory,
         GitShowHistoryForSelection,
+        GitCompareWithRevision,
         GitCommitAndPush,
         GitGenerateCommitMessage,
         GitBranches,
@@ -600,6 +601,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             this.show_selection_history(path, lines, cx);
         }
     });
+    on!(in_repo, GitCompareWithRevision, |this, window, cx| {
+        if let Some(path) = this.active_editor(cx).map(|v| v.read(cx).path.clone()) {
+            this.compare_with_revision(vec![path], window, cx);
+        }
+    });
     on!(true, LocalHistoryShow, |this, _, cx| {
         if let Some(path) = this.active_editor(cx).map(|v| v.read(cx).path.clone()) {
             this.open_local_history(path, cx);
@@ -1055,6 +1061,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Commit and Push", GitCommitAndPush),
                 MenuItem::action("Show History", GitShowHistory),
                 MenuItem::action("Show History for Selection", GitShowHistoryForSelection),
+                MenuItem::action("Compare with Branch or Revision\u{2026}", GitCompareWithRevision),
                 MenuItem::action("Show Inline Blame", crate::viewopts::ToggleInlineBlame)
                     .checked(crate::viewopts::checks()[2]),
                 MenuItem::action("Show Local History", LocalHistoryShow),

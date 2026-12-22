@@ -96,6 +96,7 @@ pub mod cmd {
     pub const SAFE_DELETE: usize = 35;
     pub const ASSOCIATED_APP: usize = 36;
     pub const GIT_HISTORY: usize = 37;
+    pub const GIT_COMPARE: usize = 64;
     pub const BOOKMARK: usize = 40;
     pub const COMPACT: usize = 41;
     pub const PREVIEW_TAB: usize = 42;
@@ -297,6 +298,8 @@ pub enum GitCommand {
     Unstage,
     Rollback,
     History,
+    /// Compare with Branch or Revision.
+    Compare,
     LocalHistory,
     PutLabel,
 }
@@ -2298,6 +2301,7 @@ impl Tree {
                     MenuRow::item(GIT_UNSTAGE, "Unstage"),
                     MenuRow::item(GIT_ROLLBACK, "Rollback\u{2026}"),
                     MenuRow::item(GIT_HISTORY, "Show History").when(single),
+                    MenuRow::item(GIT_COMPARE, "Compare with Branch or Revision\u{2026}"),
                 ],
             }
             .when(inside),
@@ -2605,11 +2609,12 @@ impl Tree {
                 let kind = if command == PUT_LABEL { GitCommand::PutLabel } else { GitCommand::LocalHistory };
                 cx.emit(TreeEvent::Git(kind, paths));
             }
-            GIT_ADD | GIT_UNSTAGE | GIT_ROLLBACK | GIT_HISTORY => {
+            GIT_ADD | GIT_UNSTAGE | GIT_ROLLBACK | GIT_HISTORY | GIT_COMPARE => {
                 let kind = match command {
                     GIT_ADD => GitCommand::Add,
                     GIT_UNSTAGE => GitCommand::Unstage,
                     GIT_HISTORY => GitCommand::History,
+                    GIT_COMPARE => GitCommand::Compare,
                     _ => GitCommand::Rollback,
                 };
                 cx.emit(TreeEvent::Git(kind, paths));

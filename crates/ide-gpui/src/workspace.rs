@@ -740,6 +740,12 @@ impl Workspace {
                         this.open_local_history(path.clone(), cx);
                     }
                 }
+                TreeEvent::Git(crate::tree::GitCommand::Compare, paths) => {
+                    let (ws, paths) = (cx.weak_entity(), paths.clone());
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.compare_with_revision(paths, window, cx)).ok();
+                    });
+                }
                 TreeEvent::Git(crate::tree::GitCommand::PutLabel, _) => this.put_label(window, cx),
                 TreeEvent::Git(command, paths) => {
                     let (git, paths) = (this.git(cx), paths.clone());
@@ -750,6 +756,7 @@ impl Workspace {
                             crate::tree::GitCommand::Unstage => g.unstage(paths, cx),
                             crate::tree::GitCommand::Rollback => g.confirm_rollback(paths, window, cx),
                             crate::tree::GitCommand::History
+                            | crate::tree::GitCommand::Compare
                             | crate::tree::GitCommand::LocalHistory
                             | crate::tree::GitCommand::PutLabel => {}
                         })
@@ -2458,6 +2465,17 @@ impl Workspace {
     ) -> Entity<crate::dircompare::DirCompareDialog> {
         let (backend, git) = (self.backend.clone(), self.git(cx));
         crate::dircompare::open_dir_compare(backend, git, cx.weak_entity(), left, right, window, cx)
+    }
+
+    /// Compare with Branch or Revision of the files and folders `paths`.
+    pub fn compare_with_revision(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::branchcompare::BranchCompareDialog> {
+        let (backend, git) = (self.backend.clone(), self.git(cx));
+        crate::branchcompare::open_branch_compare(backend, git, cx.weak_entity(), paths, window, cx)
     }
 
     /// Opens `path` as a tab without showing it, so the diff viewer can edit its document.

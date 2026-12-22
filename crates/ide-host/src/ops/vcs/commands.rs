@@ -3015,6 +3015,35 @@ pub async fn vcs_compare_paths(
     result
 }
 
+/// Get from Revision: the working files `restored` take their content in `revision`, and `removed`, which the
+/// revision lacks, go to the Trash. Local History keeps what they held.
+#[command(trust = trusted)]
+pub async fn vcs_get_from_revision(
+    host: &Host,
+    window: &str,
+    revision: String,
+    restored: Vec<PathBuf>,
+    removed: Vec<PathBuf>,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        for path in restored.iter().filter(|p| p.is_file()) {
+            if let Err(e) = project.history.record_file(path, "Before Get from Revision", true) {
+                tracing::debug!("local history: {e}");
+            }
+        }
+        if !restored.is_empty() {
+            per_repo(&project, &restored, Some("Get from Revision"), |r, paths| r.restore_from(&revision, paths))?;
+        }
+        for path in removed.iter().filter(|p| p.symlink_metadata().is_ok()) {
+            crate::ops::fs::delete_recorded(Some(&project), path, false)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Compare with Local: tracked files that differ between `rev` and the working tree.
 #[command(trust = always)]
 pub async fn vcs_diff_with_worktree(
@@ -3828,6 +3857,7 @@ ide_command::domain!(
     vcs_commit_selection_changes,
     vcs_compare_paths,
     vcs_compare_scope,
+    vcs_get_from_revision,
     vcs_config_get,
     vcs_config_get_bool,
     vcs_signing_config,

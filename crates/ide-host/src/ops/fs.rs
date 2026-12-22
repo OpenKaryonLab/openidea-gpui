@@ -388,7 +388,7 @@ async fn delete_with_history(host: &Host, window: &str, path: PathBuf, undoable:
     host.blocking(move || delete_recorded(project.as_deref(), &path, undoable)).await
 }
 
-fn delete_recorded(project: Option<&Project>, path: &Path, undoable: bool) -> IdeResult<DeletionUndo> {
+pub(crate) fn delete_recorded(project: Option<&Project>, path: &Path, undoable: bool) -> IdeResult<DeletionUndo> {
     let paths = ide_workspace::file_ops::deletion_paths(path)?;
     let mut undo = DeletionUndo::default();
     if let Some(p) = project {
