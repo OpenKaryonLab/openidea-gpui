@@ -184,7 +184,16 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 Opt::toggle("editor.inlay.parameters", "Parameter names"),
                 Opt::toggle("editor.inlay.other", "Other hints"),
                 Opt::toggle("editor.inlay.closingLabels", "Closing labels"),
-            ])),
+            ]))
+            .section(Section::new(
+                "Code Vision",
+                vec![
+                    Opt::toggle("editor.inlay.codeVision", "Show code vision above declarations"),
+                    Opt::toggle("editor.inlay.codeVisionUsages", "Usages"),
+                    Opt::toggle("editor.inlay.codeVisionInheritors", "Inheritors"),
+                    Opt::toggle("editor.inlay.codeVisionAuthor", "Code author"),
+                ],
+            )),
         PageSpec::new("editor.spelling", groups::EDITOR, "Spelling")
             .order(60)
             .keywords(&["natural languages", "typo", "dictionary", "proofreading"])

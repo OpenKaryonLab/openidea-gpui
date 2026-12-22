@@ -80,6 +80,15 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// How many implementations each line's declaration has.
+    pub(crate) fn implemented_rows(&self) -> std::collections::HashMap<u32, usize> {
+        let count = |m: &Mark| match &m.kind {
+            MarkKind::Implemented(places) => Some((m.row, places.len())),
+            _ => None,
+        };
+        self.implemented.borrow().iter().filter_map(count).collect()
+    }
+
     /// Whether no Cargo package owns the Rust file, as the last scan read it.
     pub fn is_loose(&self) -> bool {
         self.loose.get()
@@ -659,6 +668,7 @@ fn implemented_later(view: &mut DocView, cx: &mut Context<DocView>) {
             marks.sort_by_key(|m| m.row);
             v.decor.marks.most.take();
             *v.decor.marks.implemented.borrow_mut() = marks;
+            crate::lens::inherited(v, cx);
             v.state.update(cx, |_, cx| cx.notify());
         },
     );

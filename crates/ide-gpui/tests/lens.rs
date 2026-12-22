@@ -5,6 +5,7 @@ mod common;
 use common::{Rig, rig_fake, rig_fake_with};
 use gpui_kit::{Entity, Modifiers, TestAppContext};
 use ide_gpui::editor::DocView;
+use ide_gpui::lens::Part;
 use ide_gpui::workspace::ToolId;
 use std::path::Path;
 use std::process::Command;
@@ -402,4 +403,35 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
     wait(&mut rig, "the lenses again", 100, |cx| {
         server_lenses(cx, &v).iter().any(|(l, t)| *l == 0 && t == "2 implementations")
     });
+}
+
+#[gpui_kit::test]
+fn a_class_shows_how_many_extend_it_until_the_part_is_turned_off(cx: &mut TestAppContext) {
+    let (mut rig, log) = rig_fake(cx, &[("a.fk", b"class Shape\nclass Square < Shape\nclass Disc < Shape\n")]);
+    let view = open(&mut rig);
+    let hint = |cx: &mut gpui_kit::VisualTestContext| {
+        view.read_with(cx, |v, _| v.lens.rows.borrow().iter().find_map(|r| r.inheritors.clone()))
+    };
+    wait(&mut rig, "the hint", 100, |cx| hint(cx).as_deref() == Some("2 inheritors"));
+    let picked = |cx: &gpui_kit::VisualTestContext, part| {
+        view.read_with(cx, |v, _| v.lens.hits.borrow().iter().find(|h| h.part == part).map(|h| h.bounds.center()))
+    };
+    wait(&mut rig, "the painted hint", 100, |cx| picked(cx, Part::Inheritors).is_some());
+    let at = picked(&rig.cx, Part::Inheritors).unwrap();
+    let asked = rig.asked("textDocument/implementation");
+    rig.cx.simulate_click(at, Modifiers::default());
+    wait(&mut rig, "the implementations", 100, |_| {
+        common::asked_in(&log, "textDocument/implementation") > asked
+    });
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    ide_host::ops::project::settings_set(
+        &backend.host,
+        &backend.window,
+        ide_workspace::SettingsScope::Global,
+        "editor.inlay.codeVisionInheritors".into(),
+        "false".into(),
+    )
+    .unwrap();
+    wait(&mut rig, "no hint", 100, |cx| hint(cx).is_none());
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
 }

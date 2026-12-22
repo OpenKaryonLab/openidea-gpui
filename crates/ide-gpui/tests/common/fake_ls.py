@@ -127,6 +127,7 @@ def handle(req):
             "definitionProvider": True,
             "referencesProvider": True,
             "documentSymbolProvider": True,
+            "implementationProvider": True,
             "typeHierarchyProvider": True,
             "callHierarchyProvider": True,
             "documentHighlightProvider": True,
@@ -368,6 +369,16 @@ def handle(req):
         reply(req, out)
     elif method == "callHierarchy/outgoingCalls":
         reply(req, [])
+    elif method == "textDocument/implementation":
+        # Only of `Shape`, so that the other tests keep their gutters.
+        uri = params["textDocument"]["uri"]
+        ls = lines_of(uri)
+        out = []
+        if re.match(r"class Shape\b", ls[params["position"]["line"]]):
+            for i, l in enumerate(ls):
+                if re.match(r"class \w+ < Shape\b", l):
+                    out.append({"uri": uri, "range": {"start": {"line": i, "character": 6}, "end": {"line": i, "character": 7}}})
+        reply(req, out)
     elif method == "typeHierarchy/subtypes":
         uri = params["item"]["uri"]
         name = params["item"]["name"]
