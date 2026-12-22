@@ -1722,7 +1722,7 @@ pub async fn java_library_constants(host: &Host, window: &str, class_name: Strin
     let (root, cache, settings) = (project.root.clone(), project.build_cache_dir(), project.settings.effective());
     host.blocking(move || {
         let model = load(&root, &cache, &settings);
-        let deps: Vec<ide_sdk::libraries::BuildDependency> = ide_build::dependency_coordinates(&root, &model)
+        let deps: Vec<ide_sdk::libraries::BuildDependency> = ide_build::dependency_coordinates(&root, &model, &cache)
             .into_iter()
             .map(|c| ide_sdk::libraries::BuildDependency {
                 gradle: c.gradle,
