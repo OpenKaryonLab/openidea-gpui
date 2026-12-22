@@ -765,6 +765,10 @@ pub enum AgentEntry {
     },
     Error {
         message: String,
+        /// A notice the agent reported (a config warning) rather than a failure.
+        #[serde(default)]
+        #[specta(optional)]
+        warning: bool,
     },
 }
 

@@ -1919,7 +1919,14 @@ impl AgentPanel {
             AgentEntry::Question { title, questions, chosen, .. } => {
                 base.child(self.question_card(index, title, questions, chosen.as_deref(), cx)).into_any_element()
             }
-            AgentEntry::Error { message } => base.text_color(p.danger).child(message.clone()).into_any_element(),
+            AgentEntry::Error { message, warning: true } => base
+                .flex()
+                .items_start()
+                .gap_1p5()
+                .child(icon("warning", 14., p.warning))
+                .child(small(message.clone(), p.fg_muted).flex_1().min_w_0())
+                .into_any_element(),
+            AgentEntry::Error { message, .. } => base.text_color(p.danger).child(message.clone()).into_any_element(),
         }
     }
 

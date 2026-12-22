@@ -141,7 +141,7 @@ pub fn searchable(entry: &AgentEntry) -> Vec<&str> {
             [Some(title.as_str()), command.as_deref()].into_iter().flatten().collect()
         }
         AgentEntry::Question { title, .. } => vec![title],
-        AgentEntry::Error { message } => vec![message],
+        AgentEntry::Error { message, .. } => vec![message],
     }
 }
 
@@ -200,7 +200,7 @@ mod tests {
     fn finds_entries_ignoring_case() {
         let entries = vec![
             AgentEntry::Agent { text: "Hello World".into() },
-            AgentEntry::Error { message: "nothing".into() },
+            AgentEntry::Error { message: "nothing".into(), warning: false },
             AgentEntry::Agent { text: "world peace".into() },
         ];
         assert_eq!(find_matches(&entries, "WORLD"), [0, 2]);
