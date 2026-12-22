@@ -3211,13 +3211,13 @@ fn the_conversation_text_has_its_own_size(cx: &mut TestAppContext) {
 fn a_turn_is_picked_from_the_outline(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], true);
     a.new_task("echo first question");
-    assert!(!rig::shown(a.cx(), "agent-turns"), "one turn needs no outline");
     for n in 0..12 {
         a.turn(&format!("echo question {n}"));
     }
     rig::refresh(a.cx());
     assert!(a.cx().debug_bounds("agent-entry-0").is_none(), "the start is scrolled away");
-    click(a.cx(), "agent-turns");
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-6");
     let ws = a.rig.ws.clone();
     let chooser = ws.read_with(a.cx(), |w, _| w.chooser().clone());
     assert!(chooser.read_with(a.cx(), |c, _| c.is_open()));
