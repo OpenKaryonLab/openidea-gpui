@@ -79,3 +79,21 @@ fn credential_prompts_are_answered_in_the_window(cx: &mut gpui_kit::TestAppConte
     assert_eq!(second.join().unwrap(), None);
     assert!(!shown(&mut rig.cx, "askpass"));
 }
+
+/// The dialog is shown in the active window only: `git` or `ssh` may ask while the user is in another application.
+#[gpui_kit::test]
+fn a_prompt_that_came_while_the_window_was_inactive_has_the_focus_once_it_is_active(cx: &mut gpui_kit::TestAppContext) {
+    let mut rig = common::rig(cx);
+    assert!(!rig.cx.update(|window, _| window.is_window_active()));
+    let env = rig.ws.read_with(&rig.cx, |w, _| w.backend().askpass_env());
+    let asked = ask(&env, "git@example.com's password: ");
+    let askpass = rig.ws.read_with(&rig.cx, |w, _| w.askpass().clone());
+    rig.until("the prompt queued", |cx| askpass.read_with(cx, |a, _| a.queue().len() == 1));
+    assert!(!shown(&mut rig.cx, "askpass"), "nothing is asked in an inactive window");
+
+    rig.cx.update(|window, _| window.activate_window());
+    rig.until("the password prompt", |cx| shown(cx, "askpass"));
+    rig.cx.simulate_input("s3cret");
+    click(&mut rig.cx, "askpass-ok");
+    assert_eq!(asked.join().unwrap().as_deref(), Some("s3cret"));
+}

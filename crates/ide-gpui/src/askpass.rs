@@ -62,6 +62,13 @@ pub struct Askpass {
 impl Askpass {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Self::field(false, window, cx);
+        // The dialog is drawn in the active window only, and a field that is not drawn loses the focus.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.focus_head(window, cx);
+            }
+        })
+        .detach();
         Self {
             backend,
             queue: Vec::new(),
@@ -124,11 +131,7 @@ impl Askpass {
                 self.input_for = Some(id);
                 self.remember = true;
                 self.input = Self::field(kind == AskpassKind::Secret, window, cx);
-                if kind == AskpassKind::Confirm {
-                    window.focus(&self.focus, cx);
-                } else {
-                    self.input.update(cx, |i, cx| i.focus(window, cx));
-                }
+                self.focus_head(window, cx);
             }
             Some(_) => {}
             None => {
@@ -139,6 +142,15 @@ impl Askpass {
             }
         }
         cx.notify();
+    }
+
+    /// The focus goes to the shown prompt: its field, or the dialog of a yes/no question.
+    fn focus_head(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.current().map(|p| p.kind) {
+            Some(AskpassKind::Confirm) => window.focus(&self.focus, cx),
+            Some(_) => self.input.update(cx, |i, cx| i.focus(window, cx)),
+            None => {}
+        }
     }
 
     /// Sends `answer` for the shown prompt (`None`: cancelled); every window drops it.
