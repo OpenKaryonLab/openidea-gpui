@@ -168,32 +168,39 @@ pub fn soft_wrap(settings: &Settings, path: &Path) -> bool {
     settings.editor.soft_wrap && matches_patterns(if files.is_empty() { "*" } else { files }, &name)
 }
 
-/// Whether a settings file (TOML, nested or dotted keys) sets the boolean at the dotted `key` itself.
-fn sets_bool(text: &str, key: &str) -> bool {
-    let Ok(table) = text.parse::<toml::Table>() else { return false };
+/// What a settings file (TOML, nested or dotted keys) sets the dotted `key` to itself.
+fn value_at(text: &str, key: &str) -> Option<toml::Value> {
+    let table = text.parse::<toml::Table>().ok()?;
     let (path, last) = key.rsplit_once('.').unwrap_or(("", key));
     let mut at = &table;
     for k in path.split('.').filter(|k| !k.is_empty()) {
-        match at.get(k).and_then(toml::Value::as_table) {
-            Some(t) => at = t,
-            None => return false,
-        }
+        at = at.get(k)?.as_table()?;
     }
-    at.get(last).is_some_and(toml::Value::is_bool)
+    at.get(last).cloned()
+}
+
+/// Whether a settings file sets the boolean at the dotted `key` itself.
+fn sets_bool(text: &str, key: &str) -> bool {
+    value_at(text, key).is_some_and(|v| v.is_bool())
+}
+
+/// The layer that sets the effective setting `key`, as `sets` tells of a file: the project's, else the user's.
+fn layer(backend: &crate::backend::Backend, sets: impl Fn(&str) -> bool) -> ide_workspace::SettingsScope {
+    use ide_workspace::SettingsScope::{Global, Project};
+    let project = backend.host.project(&backend.window).ok();
+    let text = project.and_then(|p| std::fs::read_to_string(p.settings.file(Project)?).ok());
+    if text.is_some_and(|t| sets(&t)) { Project } else { Global }
+}
+
+/// The layer a view's own option writes the setting `key` to: the project's when that sets it, else the user's.
+pub fn layer_of(backend: &crate::backend::Backend, key: &str) -> ide_workspace::SettingsScope {
+    layer(backend, |text| value_at(text, key).is_some())
 }
 
 impl Workspace {
     /// The layer that sets the effective boolean setting `key`: the project's, else the user's.
     fn scope_of(&self, key: &str) -> ide_workspace::SettingsScope {
-        use ide_workspace::SettingsScope::{Global, Project};
-        let in_project = self
-            .backend()
-            .host
-            .project(&self.backend().window)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p.settings.file(Project)?).ok())
-            .is_some_and(|t| sets_bool(&t, key));
-        if in_project { Project } else { Global }
+        layer(self.backend(), |text| sets_bool(text, key))
     }
 }
 
