@@ -583,6 +583,9 @@ pub enum DebugEvent {
     Terminated,
     Exited {
         code: i32,
+        /// The signal the IDE stopped the program with, when its adapter did not report
+        /// `exited` itself (java-debug on a launch Stop).
+        signal: Option<i32>,
     },
     /// java-debug's `hotcodereplace` event: `change_type` is `BUILD_COMPLETE` (classes
     /// changed and can be reloaded), `STARTING`, `END`, `WARNING` or `ERROR`.
@@ -727,6 +730,13 @@ mod tests {
         };
         assert_eq!((line, column), (Some(1), Some(1)));
         assert_eq!((end_line, end_column, focus, preview), (None, None, None, None));
+    }
+
+    #[test]
+    fn exited_event_signal_is_optional() {
+        let exited = |code, signal| serde_json::to_value(DebugEvent::Exited { code, signal }).unwrap();
+        assert_eq!(exited(0, None), json!({"kind": "exited", "code": 0, "signal": null}));
+        assert_eq!(exited(143, Some(15)), json!({"kind": "exited", "code": 143, "signal": 15}));
     }
 
     #[test]

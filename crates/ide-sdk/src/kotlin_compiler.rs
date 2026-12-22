@@ -87,23 +87,21 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// Where the script for `text` lives: one file per content, outside any project.
-fn script_path(text: &str) -> PathBuf {
-    std::env::temp_dir().join("openidea-gradle").join(format!("kotlin-compiler-{:016x}.gradle", fnv(text)))
+/// Where the script for `text` lives: one file per content, in a folder of this user that no other user can write.
+fn script_path(text: &str) -> std::io::Result<PathBuf> {
+    Ok(ide_core::private_temp::dir("gradle")?.join(format!("kotlin-compiler-{:016x}.gradle", fnv(text))))
 }
 
 /// Writes the init script of `k` (once per content) and returns its path.
 pub fn write_init_script(k: &KotlinSettings) -> Option<PathBuf> {
     let text = init_script(k)?;
-    let path = script_path(&text);
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-        let written = std::fs::create_dir_all(path.parent()?).and_then(|()| std::fs::write(&path, &text));
-        if let Err(e) = written {
-            tracing::warn!("cannot write the Kotlin compiler init script {}: {e}", path.display());
-            return None;
+    let written = script_path(&text).and_then(|path| {
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            std::fs::write(&path, &text)?;
         }
-    }
-    Some(path)
+        Ok(path)
+    });
+    written.inspect_err(|e| tracing::warn!("cannot write the Kotlin compiler init script: {e}")).ok()
 }
 
 /// The arguments every Gradle run gets from the settings, as groups that are added or left out

@@ -52,6 +52,24 @@ pub fn fetch(
     cancel: &CancellationToken,
     emit: &dyn Fn(InstallEvent),
 ) -> IdeResult<PathBuf> {
+    let http = || {
+        let http = Http::new(&ide_core::tool_path::search_path())?;
+        Ok(if source.base.starts_with("https://") { http.https_only() } else { http.allow_insecure() })
+    };
+    fetch_with(&http, app_data, version, os, arch, source, cancel, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_with(
+    http: &dyn Fn() -> IdeResult<Http>,
+    app_data: &Path,
+    version: &str,
+    os: &str,
+    arch: &str,
+    source: &ReleaseSource,
+    cancel: &CancellationToken,
+    emit: &dyn Fn(InstallEvent),
+) -> IdeResult<PathBuf> {
     let dest = cached_path(app_data, version, os, arch);
     if dest.is_file() {
         return Ok(dest);
@@ -65,10 +83,7 @@ pub fn fetch(
     std::fs::create_dir_all(dir)?;
     let staging = tempfile_dir(dir)?;
     let result = (|| {
-        let mut http = Http::new(&ide_core::tool_path::search_path())?;
-        if !source.base.starts_with("https://") {
-            http = http.allow_insecure();
-        }
+        let http = http()?;
         if let Some(pubkey) = source.updater_pubkey.as_deref()
             && let Some(archive) =
                 fetch_signed(&http, &[source.base.as_str()], version, &name, pubkey, &staging, cancel, emit)?
@@ -260,8 +275,11 @@ mod tests {
                 ..Default::default()
             };
             let data = tmp.path().join("data");
+            // `https_only` refuses the folder the script wrote to.
+            let http = || Ok(Http::new(&ide_core::tool_path::search_path())?.allow_insecure());
             let installed =
-                fetch(&data, "1.2.3", "linux", "x86_64", &source, &CancellationToken::new(), &|_| {}).unwrap();
+                fetch_with(&http, &data, "1.2.3", "linux", "x86_64", &source, &CancellationToken::new(), &|_| {})
+                    .unwrap();
             assert_eq!(std::fs::read(installed).unwrap(), std::fs::read(&binary).unwrap());
         }
     }

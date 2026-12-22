@@ -1074,7 +1074,7 @@ pub async fn lsp_can_download_sources(host: &Host, window: &str, uri: String) ->
         let repository = ide_sdk::apply::maven_local_repository(&project.root, &settings)
             .or_else(ide_build::maven::default_local_repo);
         Ok(repository.is_some_and(|repo| ide_build::maven::sources::artifact(&jar, &repo).is_some())
-            && ide_build::maven::has_projects(&project.root, &settings.languages.java.maven))
+            && super::build::has_maven_projects(&project.root, &settings))
     })
     .await
 }
@@ -1143,6 +1143,17 @@ pub async fn lsp_library_sources(
 pub async fn lsp_resolve_class_file(host: &Host, window: &str, path: std::path::PathBuf) -> IdeResult<String> {
     let archive = ide_vfs::split_archive_path(&path);
     host.project(window)?.lsp.java_class_file(&path, archive, read_internal_class_name(&path)).await
+}
+
+/// The archive entry behind a library file in java-analyzer's cache, for selecting it under
+/// External Libraries. `None` for other files and servers without the request.
+#[command(trust = trusted)]
+pub async fn lsp_library_source_origin(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+) -> IdeResult<Option<LibrarySourceOrigin>> {
+    host.project(window)?.lsp.java_source_origin(&path).await
 }
 
 async fn read_internal_class_name(path: &Path) -> IdeResult<String> {
@@ -2627,8 +2638,8 @@ pub async fn lsp_semantic_tokens_range(
 }
 
 #[command(trust = trusted)]
-pub async fn lsp_code_lens(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<CodeLens>> {
-    let server = host.project(window)?.lsp.code_lens(doc).await;
+pub async fn lsp_code_lens(host: &Host, window: &str, doc: DocId, implementations: bool) -> IdeResult<Vec<CodeLens>> {
+    let server = host.project(window)?.lsp.code_lens(doc, implementations).await;
     let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::CodeLenses) else {
         return server;
     };
@@ -2714,11 +2725,15 @@ pub async fn lsp_call_hierarchy(
 pub async fn lsp_type_hierarchy(
     host: &Host,
     window: &str,
+    request: RequestId,
     doc: DocId,
     pos: Pos,
     direction: HierarchyDirection,
 ) -> IdeResult<Vec<HierarchyItem>> {
-    let served = host.project(window)?.lsp.type_hierarchy(doc, pos, direction).await;
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let served = lsp.type_hierarchy(doc, pos, direction, cancel).await;
+    host.end_request(request);
     if matches!(&served, Ok(items) if !items.is_empty()) || !super::ts_types::applies(&doc_path(host, window, doc)?) {
         return served;
     }
@@ -4118,6 +4133,7 @@ ide_command::domain!(
     lsp_java_move,
     lsp_java_move_destinations,
     lsp_java_source_types,
+    lsp_library_source_origin,
     lsp_library_sources,
     lsp_message_request_answer,
     lsp_prepare_rename,

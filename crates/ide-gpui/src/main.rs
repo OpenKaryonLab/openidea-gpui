@@ -14,6 +14,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 fn main() {
+    // Started by the app itself to send Ctrl+C to the console of a run it stops.
+    #[cfg(windows)]
+    if let Some(code) = ide_run::run_interrupt_helper() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     let attached = console::attach();
     // Started by `ssh` or `git` as their askpass program: hand the prompt to the running app and print its answer.

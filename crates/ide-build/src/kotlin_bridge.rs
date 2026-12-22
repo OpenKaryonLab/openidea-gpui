@@ -63,7 +63,7 @@ pub fn reactor_poms<'a>(root: &'a Path, model: &'a BuildModel) -> impl Iterator<
             .iter()
             .filter(|project| !project.aggregated)
             .filter(move |project| {
-                crate::compile::reactor_projects(maven, project)
+                crate::maven::reactor_projects(maven, project)
                     .iter()
                     .any(|module| has_kotlin_sources(&root.join(&module.dir)))
             })

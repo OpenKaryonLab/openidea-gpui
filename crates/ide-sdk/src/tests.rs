@@ -516,6 +516,83 @@ fn jdtls_m2e_gets_effective_settings_with_local_repository() {
 }
 
 #[test]
+fn maven_config_settings_name_the_local_repository_and_jdtls_user_settings() {
+    fn user_settings(cfg: &LanguageServerConfig) -> Option<std::path::PathBuf> {
+        let opts = serde_json::to_value(cfg.initialization_options.clone()?).ok()?;
+        opts.pointer("/settings/java/configuration/maven/userSettings")?.as_str().map(std::path::PathBuf::from)
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let module = root.join("app");
+    std::fs::create_dir_all(root.join(".mvn")).unwrap();
+    std::fs::create_dir_all(&module).unwrap();
+    let shared = root.join(".mvn/settings.xml");
+    let repo = root.join("shared-repo");
+    std::fs::write(
+        &shared,
+        format!(
+            "<settings><localRepository>{}</localRepository><mirrors><mirror><id>corp</id></mirror></mirrors></settings>",
+            repo.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let with_config = |text: &str| std::fs::write(root.join(".mvn/maven.config"), text).unwrap();
+    let s = Settings::default();
+
+    // Nothing in Settings › Maven: the build's `-s` settings decide, as for `mvn`.
+    with_config("-B\n--settings=.mvn/settings.xml\n");
+    assert_eq!(crate::apply::maven_local_repository(root, &s), Some(repo.clone()));
+    // A module folder opened on its own reads the `.mvn` of its build.
+    assert_eq!(crate::apply::maven_local_repository(&module, &s), Some(repo.clone()));
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, root, root, &s);
+    assert_eq!(user_settings(&cfg), Some(shared.clone()));
+    assert_eq!(cfg.args, [format!("--jvm-arg=-Dmaven.repo.local={}", repo.to_string_lossy())]);
+    let mut cfg = server("java-analyzer");
+    configure_server(&mut cfg, root, root, &s);
+    server_protocol_overrides(&mut cfg, &s);
+    let options = serde_json::to_value(cfg.initialization_options).unwrap();
+    assert_eq!(options["maven"]["localRepository"], repo.to_string_lossy().as_ref());
+
+    // A configured local repository wins; m2e's derived copy keeps the build's mirrors.
+    let mut own_repo = Settings::default();
+    let other = root.join("other-repo");
+    own_repo.languages.java.maven.local_repository = other.to_string_lossy().into_owned();
+    assert_eq!(crate::apply::maven_local_repository(root, &own_repo), Some(other.clone()));
+    let file = crate::apply::maven_user_settings_for_m2e_in(root, &own_repo, &root.join("home")).unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("<mirror><id>corp</id></mirror>"), "{text}");
+    assert!(text.contains(&format!("<localRepository>{}</localRepository>", other.to_string_lossy())), "{text}");
+
+    // Configured user settings win over the build's. Without their own `<localRepository>`, Maven
+    // reads no other user settings: `~/.m2/repository`, not `~/.m2/settings.xml`'s.
+    let default_repo = crate::home_dir().unwrap().join(".m2").join("repository");
+    let mine = root.join("mine.xml");
+    std::fs::write(&mine, "<settings/>").unwrap();
+    let mut own_settings = Settings::default();
+    own_settings.languages.java.maven.user_settings = mine.to_string_lossy().into_owned();
+    assert_eq!(crate::apply::maven_local_repository(root, &own_settings), Some(default_repo.clone()));
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, root, root, &own_settings);
+    assert_eq!(user_settings(&cfg), Some(mine));
+
+    // The same for the build's `-s` settings.
+    std::fs::write(root.join(".mvn/mirrors.xml"), "<settings><mirrors/></settings>").unwrap();
+    with_config("-s .mvn/mirrors.xml\n");
+    assert_eq!(crate::apply::maven_local_repository(root, &s), Some(default_repo));
+
+    // A missing file and global settings leave Maven's default.
+    for config in ["-s missing.xml\n", "-gs .mvn/settings.xml\n--global-settings=.mvn/settings.xml\n"] {
+        with_config(config);
+        assert_eq!(crate::apply::maven_local_repository(root, &s), None, "{config}");
+        let mut cfg = server("jdtls");
+        configure_server(&mut cfg, root, root, &s);
+        assert_eq!(user_settings(&cfg), None, "{config}");
+        assert!(cfg.args.is_empty(), "{config}");
+    }
+}
+
+#[test]
 fn local_repository_goes_into_every_shape_of_settings_xml() {
     use crate::apply::with_local_repository;
     let element = "<localRepository>/r&amp;d</localRepository>";
@@ -696,6 +773,31 @@ fn run_configs_use_selected_interpreter_and_package_manager() {
     assert_eq!(configs[8].args, ["-m", "unittest", "tests"]);
     assert_eq!(configs[9].command, python);
     assert_eq!(configs[9].args, ["-m", "celery", "-A", "proj", "worker"]);
+}
+
+#[test]
+fn package_manager_override_updates_detected_npm_config_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.languages.node.package_manager = "npm".into();
+
+    let mut install = run("npm", "bun", &["install"]);
+    install.name = "bun install".into();
+    let mut dev = run("npm", "bun", &["run", "dev"]);
+    dev.name = "bun run dev".into();
+    let mut workspace = run("npm", "bun", &["run", "build"]);
+    workspace.name = "packages/web: bun run build".into();
+    let mut user = run("npm", "bun", &["run", "custom"]);
+    user.name = "bun run custom".into();
+    user.detected = false;
+
+    let mut configs = vec![install, dev, workspace, user];
+    apply_to_run_configs(&mut configs, tmp.path(), &s);
+
+    assert_eq!((configs[0].command.as_str(), configs[0].name.as_str()), ("npm", "npm install"));
+    assert_eq!((configs[1].command.as_str(), configs[1].name.as_str()), ("npm", "npm run dev"));
+    assert_eq!((configs[2].command.as_str(), configs[2].name.as_str()), ("npm", "packages/web: npm run build"));
+    assert_eq!((configs[3].command.as_str(), configs[3].name.as_str()), ("bun", "bun run custom"));
 }
 
 #[test]
@@ -2177,6 +2279,46 @@ fn relative_requirements_resolve_against_the_project() {
 }
 
 #[test]
+fn uv_packages_use_the_selected_venv_even_when_uv_is_off_path() {
+    use crate::python::{installer_with, pip_command};
+    let tmp = tempfile::tempdir().unwrap();
+    let python = fake_venv(tmp.path(), "my env");
+    std::fs::write(tmp.path().join("my env/pyvenv.cfg"), "uv = 0.9.0\r\nversion_info = 3.13\r\n").unwrap();
+    let bin = tmp.path().join("uv tools");
+    std::fs::create_dir(&bin).unwrap();
+    let uv = bin.join(exe("uv"));
+    std::fs::write(&uv, "").unwrap();
+    #[cfg(unix)]
+    working_python(&uv);
+
+    let installer = installer_with(&python, None, [bin]).unwrap();
+    for sub in ["list", "install", "uninstall"] {
+        let (program, args) = pip_command(&python, &installer, &[sub]);
+        assert_eq!(program, uv);
+        assert_eq!(args, ["pip", sub, "--python", python.to_str().unwrap()]);
+    }
+    assert!(installer_with(&python, None, []).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn uv_created_venvs_use_uv_and_others_keep_pip() {
+    use crate::python::{Installer, installer_with};
+    let tmp = tempfile::tempdir().unwrap();
+    let python = fake_venv(tmp.path(), ".venv");
+    working_python(&python);
+    std::fs::write(&python, "#!/bin/sh\necho pip\n").unwrap();
+    let uv = tmp.path().join("uv");
+    // uv on PATH does not replace the pip of a venv uv did not create.
+    assert!(matches!(installer_with(&python, Some(uv.clone()), []), Ok(Installer::Pip)));
+    assert!(matches!(installer_with(&python, None, []), Ok(Installer::Pip)));
+    std::fs::write(tmp.path().join(".venv/pyvenv.cfg"), "uv = 0.9.0\n").unwrap();
+    working_python(&uv);
+    assert!(matches!(installer_with(&python, None, [tmp.path().to_owned()]), Ok(Installer::Uv(_))));
+    assert!(matches!(installer_with(&python, Some(uv.clone()), []), Ok(Installer::Uv(_))));
+}
+
+#[test]
 fn editable_installs_put_e_right_before_the_path() {
     use crate::python::{Installer, install_args, pip_command};
     let python = Path::new("/env/bin/python");
@@ -2361,6 +2503,59 @@ fn typescript_7_runs_its_own_language_server() {
     let mut cfg = server("vtsls");
     configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
     assert_eq!(cfg.command, "vtsls");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn typescript_7_runs_its_own_language_server_from_a_linked_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let workspace_modules = workspace.join("node_modules");
+    let store_modules = tmp.path().join("store/node_modules");
+    let package = store_modules.join("typescript");
+    std::fs::create_dir_all(&workspace_modules).unwrap();
+    std::fs::create_dir_all(package.join("lib")).unwrap();
+    std::fs::write(package.join("package.json"), r#"{"name":"typescript","version":"7.0.2"}"#).unwrap();
+    let link = workspace_modules.join("typescript");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&package, &link).unwrap();
+    #[cfg(windows)]
+    {
+        // pnpm uses a junction on Windows, which does not require symlink privileges.
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:OPENIDEA_TEST_JUNCTION -Target $env:OPENIDEA_TEST_TARGET -ErrorAction Stop | Out-Null",
+            ])
+            .env("OPENIDEA_TEST_JUNCTION", &link)
+            .env("OPENIDEA_TEST_TARGET", &package)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        os => os,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        arch => arch,
+    };
+    let native = store_modules.join(format!("@typescript/typescript-{os}-{arch}/lib")).join(exe("tsc"));
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, "").unwrap();
+
+    let mut s = Settings::default();
+    s.languages.typescript.version = "workspace".into();
+    let mut cfg = server("vtsls");
+    configure_server(&mut cfg, &workspace, &workspace, &s);
+    assert_eq!(Path::new(&cfg.command), dunce::canonicalize(&native).unwrap());
+    assert_eq!(cfg.args, ["--lsp", "--stdio"]);
 }
 
 #[test]
@@ -4708,4 +4903,41 @@ fn gleam_lsp_runs_on_the_pinned_gleam_of_a_trusted_project() {
         crate::apply::WorkspaceTrust::Untrusted,
     );
     assert_ne!(first_on_path(&untrusted), Some(gleam));
+}
+
+#[test]
+fn phpantom_is_trusted_and_gets_the_file_filters_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.project_structure.excluded = vec!["storage/".into()];
+    s.files.file_types.insert(
+        "php".into(),
+        ide_core::settings::FileTypeAssociation {
+            // Only the patterns that name an extension: `inc`, `module`.
+            patterns: vec![
+                "*.inc".into(),
+                " *.module ".into(),
+                "*.blade.php".into(),
+                "Jenkinsfile".into(),
+                "*.".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+    assert_eq!(options["workspaceTrusted"], json!(true));
+    let indexing = &options["indexing"];
+    assert_eq!(indexing["extensions"], json!(["inc", "module"]));
+    assert_eq!(indexing["exclude"], json!(s.exclude_globs()));
+    assert!(s.exclude_globs().contains(&"/storage".to_owned()));
+    // What `workspace/didChangeConfiguration` carries: PHPantom reads the `phpantom` section.
+    assert_eq!(cfg.settings, Some(json!({"phpantom": {"indexing": indexing}})));
+
+    // An empty list is sent too: it clears what an earlier notification set.
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!(cfg.settings.unwrap()["phpantom"]["indexing"]["extensions"], json!([]));
 }

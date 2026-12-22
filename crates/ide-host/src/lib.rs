@@ -151,6 +151,7 @@ pub struct Host {
     pub(crate) rebase_editors: Arc<ops::vcs::RebaseEditors>,
     /// The IDE's Java build: resident javac processes shared by every window's launches.
     pub(crate) java_build: Arc<ide_build::jbuild::JavaBuildService>,
+    pub(crate) java_build_coordinator: Arc<ide_lsp::JavaBuildCoordinator>,
     pub(crate) metrics_sampler: Mutex<ops::host_metrics::HostMetricsSampler>,
     /// SSH connections of Settings › SSH Configurations.
     pub ssh: Arc<ide_ssh::SshManager>,
@@ -353,6 +354,7 @@ impl Host {
             heap_requests: Default::default(),
             rebase_editors: Default::default(),
             java_build: Default::default(),
+            java_build_coordinator: Arc::default(),
             metrics_sampler: Default::default(),
             languages,
             syntax,
@@ -375,8 +377,11 @@ impl Host {
         host.apply_added_jdks();
         host.apply_git_executable();
         // Before any project starts jdtls; the deleting itself can take a while.
-        let unused =
-            ide_sdk::jdtls_workspaces::take_unused(&host.local_data_dir, ide_sdk::jdtls_workspaces::UNUSED_FOR);
+        let unused = ide_sdk::jdtls_workspaces::take_unused(
+            &host.local_data_dir,
+            ide_sdk::jdtls_workspaces::UNUSED_FOR,
+            ide_sdk::jdtls_workspaces::MAX_KEPT,
+        );
         if !unused.is_empty() {
             std::thread::spawn(move || ide_sdk::jdtls_workspaces::remove(unused));
         }
@@ -803,6 +808,7 @@ impl Host {
         self.stop_debug_sessions_on_exit();
         self.processes.kill_all();
         self.terminals.kill_all();
+        self.java_build.servers.shutdown();
         for project in self.projects() {
             project.flutter.kill();
             project.devtools.kill();
@@ -844,6 +850,7 @@ impl Host {
         ops::heap::shutdown(self).await;
         self.environment.shutdown();
         self.terminals.kill_all();
+        self.java_build.servers.shutdown();
         let projects: Vec<_> = self.projects.write().drain().map(|(_, p)| p).collect();
         for project in &projects {
             project.closed.cancel();

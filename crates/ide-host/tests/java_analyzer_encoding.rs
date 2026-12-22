@@ -117,26 +117,33 @@ async fn only_a_changed_project_encoding_starts_java_analyzer_again() {
     host.close_project("main");
 }
 
-/// Members of a workspace window: a member's java-analyzer takes that member's encoding.
+/// Members of a workspace window: a java-analyzer of one member takes that member's encoding; the
+/// one the Maven members share has a single `encoding`, the window's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_members_java_analyzer_takes_the_members_encoding() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = dunce::canonicalize(temp.path()).unwrap();
-    let (window, a, b) = (base.join("window"), base.join("a"), base.join("b"));
-    std::fs::create_dir_all(&window).unwrap();
-    let file = java_project(&a);
-    java_project(&b);
-    for (dir, encoding) in [(&window, "big5"), (&a, "gbk"), (&b, "shift_jis")] {
-        std::fs::create_dir_all(dir.join(".openidea")).unwrap();
-        let settings = format!("[editor.encodings]\nproject = \"{encoding}\"\n");
-        std::fs::write(dir.join(".openidea/settings.toml"), settings).unwrap();
+async fn a_shared_java_analyzer_takes_the_windows_encoding() {
+    for shared in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let (window, a, b) = (base.join("window"), base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&window).unwrap();
+        let file = java_project(&a);
+        java_project(&b);
+        if !shared {
+            std::fs::remove_file(b.join("pom.xml")).unwrap();
+        }
+        for (dir, encoding) in [(&window, "big5"), (&a, "gbk"), (&b, "shift_jis")] {
+            std::fs::create_dir_all(dir.join(".openidea")).unwrap();
+            let settings = format!("[editor.encodings]\nproject = \"{encoding}\"\n");
+            std::fs::write(dir.join(".openidea/settings.toml"), settings).unwrap();
+        }
+        ide_workspace::workspace::Workspace::save(&window, "window", vec![a.clone(), b.clone()], true).unwrap();
+        let (host, analyzer) = open(&base, &window, &[&window, &a, &b]).await;
+        open_file(&host, &file).await;
+        let expected = if shared { (window, json!("big5")) } else { (a, json!("gbk")) };
+        eventually("the start", || !analyzer.starts.lock().is_empty()).await;
+        assert_eq!(*analyzer.starts.lock(), [expected]);
+        host.close_project("main");
     }
-    ide_workspace::workspace::Workspace::save(&window, "window", vec![a.clone(), b.clone()], true).unwrap();
-    let (host, analyzer) = open(&base, &window, &[&window, &a, &b]).await;
-    open_file(&host, &file).await;
-    eventually("the start", || !analyzer.starts.lock().is_empty()).await;
-    assert_eq!(*analyzer.starts.lock(), [(a, json!("gbk"))]);
-    host.close_project("main");
 }
 
 /// The real server: `JAVA_ANALYZER` names its executable (0.3.19 or later).

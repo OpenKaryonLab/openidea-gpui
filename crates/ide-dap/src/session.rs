@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
@@ -68,8 +68,14 @@ pub(crate) struct Session {
     pub startup_cancel: ide_core::CancellationToken,
     pub output_drained: watch::Sender<bool>,
     pub terminated: AtomicBool,
+    /// Set when the adapter reported the program's exit, so a Stop does not report it twice.
+    pub exited: AtomicBool,
     /// Set by a second Stop: the one waiting for the program kills it instead.
     pub stop_force: AtomicBool,
+    /// Exit code and signal a Stop of this session's own program ended it with, for adapters
+    /// (java-debug) that send `terminated` without `exited` when their program is signalled.
+    pub stop_exit_code: AtomicI32,
+    pub stop_signal: AtomicI32,
     /// `systemProcessId` from the adapter's `process` event: the program being debugged.
     pub debuggee_pid: AtomicI64,
     /// The JVM an app-launched (Kotlin) session started, or the local JVM an attach session
@@ -83,6 +89,8 @@ pub(crate) struct Session {
     /// A Python Debug Server session whose program's debugpy version is checked on its first stop.
     pub(crate) debugpy_version_unchecked: AtomicBool,
     pub suspended: Suspension,
+    pub frame_sources: crate::frame_source::Sources,
+    pub java_evaluate_frames: Mutex<crate::java_evaluate::Frames>,
     /// Pids signalled for the current stop: the reported pid and everything it started (an
     /// adapter may report the launcher shell, whose child is the program).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -184,6 +192,10 @@ impl Stops {
         self.threads.last().map(|&(_, ticket)| ticket).max(self.all)
     }
 
+    fn thread_ticket(&self, thread: i64) -> Option<u64> {
+        self.threads.iter().find(|&&(id, _)| id == thread).map(|&(_, ticket)| ticket).max(self.all)
+    }
+
     /// Ends the stops taken by ticket `upto` of `thread`, or of every thread.
     /// Returns whether any stop was removed.
     fn release(&mut self, thread: Option<i64>, every: bool, upto: u64) -> bool {
@@ -272,11 +284,16 @@ impl Suspension {
         self.0.lock().ticket
     }
 
+    /// The suspension that owns this thread's stack and variable references.
+    pub fn thread_ticket(&self, thread: i64) -> Option<u64> {
+        let stops = self.0.lock();
+        stops.thread_ticket(thread)
+    }
+
     /// The ticket of a stop of `thread` (its own or every thread's) taken after ticket `after`.
     pub fn stopped_since(&self, thread: i64, after: u64) -> Option<u64> {
         let stops = self.0.lock();
-        let own = stops.threads.iter().find(|&&(id, _)| id == thread).map(|&(_, ticket)| ticket);
-        own.max(stops.all).filter(|&ticket| ticket > after)
+        stops.thread_ticket(thread).filter(|&ticket| ticket > after)
     }
 
     /// After a successful resume-like request for `thread`; `all`: every thread ran.
@@ -348,13 +365,18 @@ impl Session {
             startup_cancel: ide_core::CancellationToken::new(),
             output_drained: watch::channel(true).0,
             terminated: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             stop_force: AtomicBool::new(false),
+            stop_exit_code: AtomicI32::new(0),
+            stop_signal: AtomicI32::new(0),
             debuggee_pid: AtomicI64::new(0),
             jvm_pid: AtomicI64::new(0),
             jdwp_port: std::sync::OnceLock::new(),
             listen_relay: AtomicBool::new(false),
             debugpy_version_unchecked: AtomicBool::new(false),
             suspended: Suspension::default(),
+            frame_sources: Default::default(),
+            java_evaluate_frames: Mutex::default(),
             stop_pids: parking_lot::Mutex::new(Vec::new()),
             #[cfg(windows)]
             stop_tree: Mutex::new(None),
@@ -691,6 +713,10 @@ pub(crate) async fn signal_debuggee(s: &Arc<Session>, force: bool) {
         }
         let known = s.stop_pids.lock();
         let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+        if pid > 0 {
+            s.stop_signal.store(signal, Ordering::Release);
+            s.stop_exit_code.store(128 + signal, Ordering::Release);
+        }
         if force {
             // A forced stop kills the launch: every root the session spawned leads its own
             // process group (`own_group` at spawn), so one signal reaches the program and
@@ -720,6 +746,7 @@ pub(crate) async fn signal_debuggee(s: &Arc<Session>, force: bool) {
         // first. The job ends the program and everything it started, members included
         // that the captured tree never saw.
         if force {
+            s.stop_exit_code.store(1, Ordering::Release);
             if let Some(job) = s.job.lock().as_ref() {
                 job.terminate();
             }
@@ -731,6 +758,17 @@ pub(crate) async fn signal_debuggee(s: &Arc<Session>, force: bool) {
     }
     #[cfg(not(any(unix, windows)))]
     let _ = (pid, force);
+}
+
+/// Reports how the IDE's Stop ended a launched program when its adapter sends `terminated`
+/// without `exited` (java-debug after a signal). An adapter-reported exit is never duplicated.
+pub(crate) fn report_stop_exit(s: &Arc<Session>) {
+    let code = s.stop_exit_code.load(Ordering::Acquire);
+    if code <= 0 || s.exited.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let signal = s.stop_signal.load(Ordering::Acquire);
+    s.emit(DebugEvent::Exited { code, signal: (signal > 0).then_some(signal) });
 }
 
 /// The process groups the session spawned roots for: the adapter's (the program it
@@ -932,6 +970,11 @@ async fn on_event(mgr: &Arc<DebugManager>, s: &Arc<Session>, event: &str, mut bo
                 return;
             }
             s.suspended.stopped(int("threadId"), all);
+            s.frame_sources.stopped(s, &body);
+            if s.adapter == crate::adapter::JAVA_ANALYZER {
+                let stop = s.suspended.ticket();
+                s.java_evaluate_frames.lock().stopped(int("threadId"), stop);
+            }
             let mut reason = str_("reason").unwrap_or_else(|| "pause".into());
             if let Some(quirks) = s.kotlin_lsp_quirks() {
                 quirks.saw_threads(s.suspended.ticket(), int("threadId"));
@@ -1000,7 +1043,8 @@ async fn on_event(mgr: &Arc<DebugManager>, s: &Arc<Session>, event: &str, mut bo
         }
         // Godot repeats `exited` / `terminated` when the client disconnects afterwards.
         "exited" if !s.terminated.load(Ordering::Acquire) => {
-            s.emit(DebugEvent::Exited { code: int("exitCode").unwrap_or(0) as i32 })
+            s.exited.store(true, Ordering::Release);
+            s.emit(DebugEvent::Exited { code: int("exitCode").unwrap_or(0) as i32, signal: None })
         }
         "exited" => {}
         "terminated" => {
@@ -1012,6 +1056,8 @@ async fn on_event(mgr: &Arc<DebugManager>, s: &Arc<Session>, event: &str, mut bo
             tokio::spawn(async move {
                 if first {
                     wait_for_debuggee(&s, true).await;
+                    report_program_exit(&s).await;
+                    report_stop_exit(&s);
                     s.emit(DebugEvent::Terminated);
                 }
                 mgr.shutdown(&s, false).await;
@@ -1131,8 +1177,8 @@ pub(crate) struct ProgramTerminal {
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
     #[cfg_attr(not(unix), allow(dead_code))]
     pid: Option<u32>,
-    /// Set once the program has exited and been reaped.
-    exited: Arc<AtomicBool>,
+    /// The exit code and signal, set once the program has exited and been reaped.
+    exit: ProgramExit,
     _master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
@@ -1144,12 +1190,12 @@ impl ProgramTerminal {
     /// The program's process id while it runs.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn process_id(&self) -> Option<u32> {
-        if self.exited.load(Ordering::Acquire) { None } else { self.pid }
+        if self.exit.get().is_some() { None } else { self.pid }
     }
 
     pub(crate) fn kill(&mut self) {
         // After the reap the pid may belong to another process.
-        if !self.exited.load(Ordering::Acquire) {
+        if self.exit.get().is_none() {
             let _ = self.killer.kill();
         }
     }
@@ -1158,11 +1204,60 @@ impl ProgramTerminal {
 /// Reaps the program as soon as it exits. Until then it stays a zombie that `kill(pid, 0)` still
 /// finds: js-debug polls the `processId` it was given and keeps the session (and its terminal)
 /// open while that process looks alive, and Stop would wait for it as for a running program.
-fn reap_on_exit(mut child: Box<dyn portable_pty::Child + Send + Sync>, exited: Arc<AtomicBool>) {
+fn reap_on_exit(mut child: Box<dyn portable_pty::Child + Send + Sync>, exit: ProgramExit) {
     let _ = std::thread::Builder::new().name("openidea-debug-reap".into()).spawn(move || {
-        let _ = child.wait();
-        exited.store(true, Ordering::Release);
+        let status = child.wait();
+        let _ = exit.set(status.map_or((1, None), |status| exit_of(&status)));
     });
+}
+
+/// Exit code and signal of a `runInTerminal` program, once it has been reaped.
+type ProgramExit = Arc<std::sync::OnceLock<(i32, Option<i32>)>>;
+
+/// Exit code and signal as the Run console reports them: a signalled program exits with 128 + signal.
+fn exit_of(status: &portable_pty::ExitStatus) -> (i32, Option<i32>) {
+    #[cfg(unix)]
+    if let Some(sig) = status.signal().and_then(signal_number) {
+        return (128 + sig, Some(sig));
+    }
+    (status.exit_code() as i32, None)
+}
+
+/// The number of a signal from the `strsignal` description portable-pty reports.
+#[cfg(unix)]
+fn signal_number(description: &str) -> Option<i32> {
+    (1..32).find(|&sig| {
+        // SAFETY: `strsignal` returns a NUL-terminated C string valid until the next call on this
+        // thread; it is copied before that.
+        let name = unsafe { libc::strsignal(sig) };
+        !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy() == description
+    })
+}
+
+/// How long the end of a session waits for the `runInTerminal` program to exit by itself: the
+/// adapter may report `terminated` as soon as its debug connection to the program closes.
+const PROGRAM_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits briefly for the `runInTerminal` program to exit, unless the adapter reported its exit;
+/// returns its exit code and signal once it has.
+pub(crate) async fn wait_for_program(s: &Arc<Session>) -> Option<(i32, Option<i32>)> {
+    let exit = s.program.lock().as_ref().map(|p| p.exit.clone())?;
+    let deadline = tokio::time::Instant::now() + PROGRAM_EXIT_WAIT;
+    while exit.get().is_none() && !s.exited.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    exit.get().copied()
+}
+
+/// Reports how the `runInTerminal` program exited when its adapter sends `terminated` without
+/// `exited` (java-analyzer runs the JVM this way and never reports its exit). The IDE started that
+/// program, so its real exit status is known. An adapter-reported exit is never duplicated.
+pub(crate) async fn report_program_exit(s: &Arc<Session>) {
+    if let Some((code, signal)) = wait_for_program(s).await
+        && !s.exited.swap(true, Ordering::AcqRel)
+    {
+        s.emit(DebugEvent::Exited { code, signal });
+    }
 }
 
 /// `runInTerminal`: starts the debuggee on a pseudo-terminal, as an IDE terminal would (CodeLLDB
@@ -1257,9 +1352,9 @@ pub(crate) fn run_in_terminal(s: &Arc<Session>, args: &Value) -> Result<Value, S
         wait_readable,
     );
     let killer = child.clone_killer();
-    let exited = Arc::new(AtomicBool::new(false));
-    reap_on_exit(child, exited.clone());
-    let program = ProgramTerminal { writer, killer, pid, exited, _master: pair.master };
+    let exit = ProgramExit::default();
+    reap_on_exit(child, exit.clone());
+    let program = ProgramTerminal { writer, killer, pid, exit, _master: pair.master };
     if let Some(mut previous) = s.program.lock().replace(program) {
         previous.kill();
     }
@@ -1427,7 +1522,7 @@ fn json_args_len(args: &Value, key: &str) -> usize {
 pub(crate) fn shorten_java_analyzer_classpath(s: &Arc<Session>, args: &mut Value) -> ide_core::IdeResult<()> {
     let cwd = args.get("cwd").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| s.spec.cwd.clone());
     if let Some(jar) =
-        shorten_java_analyzer_classpath_with(args, &cwd, cfg!(windows), &ide_run::java_cmdline::default_temp_dir())?
+        shorten_java_analyzer_classpath_with(args, &cwd, cfg!(windows), &ide_run::java_cmdline::default_temp_dir()?)?
     {
         s.temp_files.lock().push(TempFile(jar));
     }
@@ -1513,7 +1608,7 @@ pub(crate) async fn start_kotlin_debuggee(s: &Arc<Session>, args: &mut Value) ->
         &java_args,
         &s.spec.cwd,
         cfg!(windows),
-        &ide_run::java_cmdline::default_temp_dir(),
+        &ide_run::java_cmdline::default_temp_dir()?,
     )? {
         java_args = shortened.args;
         s.temp_files.lock().push(TempFile(shortened.file));
@@ -1826,19 +1921,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_terminal_program_is_reaped_when_it_exits() {
-        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use ide_core::pty::native_pty_system;
+        use portable_pty::{CommandBuilder, PtySize};
         let pair =
             native_pty_system().openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", "exit 0"]);
         let child = pair.slave.spawn_command(cmd).unwrap();
         let pid = child.process_id().unwrap() as libc::pid_t;
-        let exited = Arc::new(AtomicBool::new(false));
-        super::reap_on_exit(child, exited.clone());
+        let exit = super::ProgramExit::default();
+        super::reap_on_exit(child, exit.clone());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !exited.load(Ordering::Acquire) {
+        while exit.get().is_none() {
             assert!(std::time::Instant::now() < deadline, "program was not reaped");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

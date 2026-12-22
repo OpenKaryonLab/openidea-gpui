@@ -235,7 +235,8 @@ pub async fn run_env_files(
 pub async fn run_gradle_jvm_args_script(jvm_args: Vec<String>) -> IdeResult<String> {
     // The forked JVMs: `bootRun`, `run`, tests; the path is for `--init-script`.
     tokio::task::spawn_blocking(move || {
-        ide_run::gradle_jvm::write_init_script(&ide_run::gradle_jvm::default_dir(), &jvm_args)
+        ide_run::gradle_jvm::default_dir()
+            .and_then(|dir| ide_run::gradle_jvm::write_init_script(&dir, &jvm_args))
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|e| IdeError::internal(format!("cannot write the Gradle init script: {e}")))
     })
@@ -251,7 +252,8 @@ pub async fn run_gradle_init_script(name: String, text: String) -> IdeResult<Str
         return Err(IdeError::invalid(format!("invalid init script name {name:?}")));
     }
     tokio::task::spawn_blocking(move || {
-        ide_run::gradle_jvm::write_script(&ide_run::gradle_jvm::default_dir(), &name, &text)
+        ide_run::gradle_jvm::default_dir()
+            .and_then(|dir| ide_run::gradle_jvm::write_script(&dir, &name, &text))
             .map(|p| p.to_string_lossy().into_owned())
             .map_err(|e| IdeError::internal(format!("cannot write the Gradle init script: {e}")))
     })
@@ -581,11 +583,23 @@ pub async fn run_tomcat_sync(
         let module = dunce::canonicalize(project.root.join(module))?;
         let class_paths: Vec<_> =
             class_paths.iter().filter_map(|p| dunce::canonicalize(project.root.join(p)).ok()).collect();
+        let cached_output = if let Ok(cache) = dunce::canonicalize(project.build_cache_dir())
+            && class_paths.iter().any(|p| p.starts_with(&cache))
+        {
+            let scope = crate::ops::build::workspace::scope_for(&project, &module)?;
+            let model = crate::ops::build::load_synced(&scope.root, &scope.cache, &scope.settings);
+            ide_build::jbuild::recorded_main_output(&scope.root, &scope.cache, &model, &module)
+                .and_then(|dir| dunce::canonicalize(dir).ok())
+                .filter(|dir| class_paths.contains(dir))
+        } else {
+            None
+        };
         let base = ide_run::tomcat::effective_base_dir(&project.root, &project.cache_dir, &config)?;
         ide_run::tomcat::sync_outputs(
             &ide_run::tomcat::state_dir(&base, &config),
             &module,
             &class_paths,
+            cached_output.as_deref(),
             resources_only,
         )
     })

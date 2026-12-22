@@ -801,6 +801,7 @@ impl Debugger {
             column: 0,
             presentation_hint: None,
             instruction_pointer_reference: None,
+            adapter_source: false,
         }];
         self.activate(Some(id));
         cx.notify();
@@ -959,10 +960,10 @@ impl Debugger {
                 let path = path.to_path_buf();
                 self.breakpoints.update(cx, |b, cx| b.refresh_states(path, cx));
             }
-            E::Exited { code } => {
+            E::Exited { code, signal } => {
                 let s = self.session_mut(id);
                 s.exit = Some(*code);
-                s.say(Kind::Info, &format!("Process finished with exit code {code}\n"));
+                s.say(Kind::Info, &exit_line(*code, *signal));
             }
             E::Terminated => self.end(id, cx),
             _ => return,
@@ -1069,7 +1070,11 @@ impl Debugger {
         self.selected_var = None;
         self.refresh_low_level(cx);
         if let Some(path) = &frame.path {
-            self.intel.update(cx, |i, cx| i.open(path.to_path_buf(), Some(Pos::new(frame.line, 0)), cx));
+            let (path, at) = (path.to_path_buf(), Some(Pos::new(frame.line, 0)));
+            self.intel.update(cx, |i, cx| match frame.adapter_source {
+                true => i.open_read_only(path, at, cx),
+                false => i.open(path, at, cx),
+            });
         }
         let scopes = self
             .backend
@@ -2417,7 +2422,7 @@ impl Debugger {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let launch = if launch.adapter == crate::javadebug::JAVA_ADAPTER {
                 let root = root.unwrap_or_default();
-                if ops::java::java_debug_adapter(&host, &w, PathBuf::new())? == crate::javadebug::JAVA_ANALYZER {
+                if ops::java::java_debug_adapter(&host, &w, PathBuf::new()).await? == crate::javadebug::JAVA_ANALYZER {
                     crate::attachdlg::with_analyzer(launch, &root)
                 } else {
                     let server = ops::java::java_debug_server(&host, &w, PathBuf::new()).await?;
@@ -2886,7 +2891,7 @@ impl Debugger {
                 true => Some(
                     ops::run::run_gradle_init_script(
                         crate::jvmagent::GRADLE_SCRIPT_NAME.into(),
-                        crate::jvmagent::GRADLE_SCRIPT.into(),
+                        crate::jvmagent::gradle_script(),
                     )
                     .await?,
                 ),
@@ -4925,6 +4930,27 @@ fn first_frame(frames: &[StackFrame], crashed: bool) -> usize {
         .unwrap_or(0)
 }
 
+/// The console's last line: the exit code, and the signal that ended the program.
+fn exit_line(code: i32, signal: Option<i32>) -> String {
+    let Some(signal) = signal else { return format!("Process finished with exit code {code}\n") };
+    let name = match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => "signal",
+    };
+    format!("Process finished with exit code {code} (interrupted by signal {signal}:{name})\n")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4967,6 +4993,13 @@ mod tests {
     }
 
     #[test]
+    fn the_exit_line_names_the_signal_that_ended_the_program() {
+        assert_eq!(super::exit_line(3, None), "Process finished with exit code 3\n");
+        let killed = "Process finished with exit code 143 (interrupted by signal 15:SIGTERM)\n";
+        assert_eq!(super::exit_line(143, Some(15)), killed);
+    }
+
+    #[test]
     fn go_skips_the_runtime_frames_only_when_it_crashed() {
         let frame = |name: &str| super::StackFrame {
             id: 0,
@@ -4976,6 +5009,7 @@ mod tests {
             column: 1,
             presentation_hint: None,
             instruction_pointer_reference: None,
+            adapter_source: false,
         };
         let frames = [frame("internal/poll.(*FD).Read"), frame("os.(*File).Read"), frame("main.main")];
         assert_eq!(super::first_frame(&frames, false), 0, "a step into the standard library shows where it is");

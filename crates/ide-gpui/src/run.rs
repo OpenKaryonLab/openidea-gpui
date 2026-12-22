@@ -1086,7 +1086,7 @@ impl Run {
         .detach();
     }
 
-    /// CLion loads a CMake project by itself: each configure whose build directory CMake never described runs once
+    /// CLion loads a CMake project by itself: each root configure whose build directory CMake never described runs once
     /// in the background (web: `reloadCMakeProjects`), and its targets show up when it is done. A failed configure
     /// is not repeated until its command changes.
     fn configure_cmake_projects(&mut self, cx: &mut Context<Self>) {
@@ -1094,7 +1094,7 @@ impl Run {
         let pending: Vec<RunConfig> = self
             .configs
             .iter()
-            .filter(|c| c.extras.params.get(cmake::NEEDS_CONFIGURE).is_some_and(|v| v == "true"))
+            .filter(|c| cmake::configures_itself(c))
             .filter(|c| !self.tabs.iter().any(|t| t.config.id == c.id && t.exit.is_none()))
             .filter(|c| self.configured.insert(cmake::configure_key(&root, c)))
             .cloned()

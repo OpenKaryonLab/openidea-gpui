@@ -802,6 +802,16 @@ enum Change {
     Vcs,
 }
 
+impl crate::PathChanges {
+    fn push_change(&mut self, change: Change, path: PathBuf) {
+        match change {
+            Change::Created => self.created.push(path),
+            Change::Removed => self.removed.push(path),
+            _ => self.modified.push(path),
+        }
+    }
+}
+
 fn merge(prev: Option<Change>, next: Change) -> Change {
     use Change::*;
     match (prev, next) {
@@ -1058,13 +1068,24 @@ impl EventFilter {
                     if change != Change::Modified {
                         excluded_dirs.extend(path.parent().map(Path::to_path_buf));
                     }
+                    let generated = !is_dir && crate::is_generated_source(rel);
+                    if generated {
+                        batch.generated.push_change(change, path.clone());
+                    }
                     if ignored {
+                        // Generated files already have a transition. Deleted entries lack metadata.
+                        if !is_dir && !generated {
+                            batch.ignored_changes.push_change(change, path.clone());
+                        }
                         batch.ignored.push(path);
                     }
                     continue;
                 }
                 if ignored {
                     // Also report the directory itself for subtree arrivals/removals.
+                    if change == Change::Removed {
+                        batch.ignored_changes.push_change(change, path.clone());
+                    }
                     batch.ignored.push(path.clone());
                 }
             }
@@ -1548,6 +1569,53 @@ mod tests {
         std::fs::remove_dir_all(root.join("target")).unwrap();
         let batch = filter.batch(&[ev(EventKind::Remove(RemoveKind::Folder), vec![root.join("target")])]);
         assert_eq!(batch.removed, vec![root.join("target")]);
+    }
+
+    /// Generated sources below excluded or ignored build output are reported for language
+    /// servers only; other build output, and the generated folders themselves, are not.
+    #[test]
+    fn generated_sources_in_build_output_are_reported_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        let api = root.join("target/generated-sources/openapi/src/main/java/api");
+        let test = root.join("target/generated-test-sources/test-annotations/t");
+        let gradle = root.join("build/generated/sources/annotationProcessor/java/main/g");
+        for dir in [&api, &test, &gradle, &root.join("target/classes/api"), &root.join("build/classes")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let files = [
+            api.join("OwnersApi.java"),
+            test.join("T.java"),
+            gradle.join("G.java"),
+            root.join("target/classes/api/OwnersApi.class"),
+            root.join("build/classes/G.class"),
+        ];
+        for f in &files {
+            std::fs::write(f, "x").unwrap();
+        }
+        let filter = EventFilter::new(root.clone(), &["**/target".into()]);
+        let create_file = EventKind::Create(CreateKind::File);
+        let mut events: Vec<_> = files.iter().map(|f| ev(create_file, vec![f.clone()])).collect();
+        events.push(ev(EventKind::Create(CreateKind::Folder), vec![api.clone()]));
+        let batch = filter.batch(&events);
+        assert!(batch.created.is_empty() && batch.modified.is_empty() && batch.removed.is_empty(), "{batch:?}");
+        let mut expected = vec![api.join("OwnersApi.java"), test.join("T.java"), gradle.join("G.java")];
+        expected.sort();
+        assert_eq!(batch.generated.created, expected);
+        assert_eq!(batch.ignored_changes.created, vec![root.join("build/classes/G.class")]);
+        // The index still hears of ignored files.
+        assert!(batch.ignored.contains(&gradle.join("G.java")));
+
+        let modify = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        let batch = filter.batch(&[ev(modify, vec![api.join("OwnersApi.java")])]);
+        assert_eq!(batch.generated.modified, vec![api.join("OwnersApi.java")]);
+        assert!(!batch.is_empty());
+
+        std::fs::remove_file(api.join("OwnersApi.java")).unwrap();
+        let batch = filter.batch(&[ev(EventKind::Remove(RemoveKind::File), vec![api.join("OwnersApi.java")])]);
+        assert_eq!(batch.generated.removed, vec![api.join("OwnersApi.java")]);
     }
 
     #[test]

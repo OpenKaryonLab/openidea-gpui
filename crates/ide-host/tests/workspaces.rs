@@ -45,7 +45,7 @@ case " $* " in *" process-test-classes "*) mkdir -p app/target/test-classes;; es
 scope=runtime
 for arg in "$@"; do
   case "$arg" in
-    -Dmdep.includeScope=*) scope="${arg#*=}";;
+    -DincludeScope=*) scope="${arg#*=}";;
   esac
 done
 for arg in "$@"; do
@@ -94,6 +94,7 @@ done
             false,
             BuildPolicy::Make,
             RequestId::next(),
+            false,
             channel,
         )
         .await
