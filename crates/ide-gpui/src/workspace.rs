@@ -567,6 +567,7 @@ impl Workspace {
         let find_popup = cx.new(|cx| FindPopup::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), cx));
+        let services = cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
@@ -674,7 +675,7 @@ impl Workspace {
             (ToolId::RemoteHost, remote_host.clone().into()),
             (ToolId::JupyterVariables, cx.new(|cx| crate::notebook::VariablesPanel::new(backend.clone(), cx)).into()),
             (ToolId::Agent, agent.clone().into()),
-            (ToolId::Services, cx.new(|cx| crate::services::ServicesPanel::new(backend.clone(), cx)).into()),
+            (ToolId::Services, services.clone().into()),
             (ToolId::Terminal, term.clone().into()),
             (ToolId::Build, build.clone().into()),
             (ToolId::Gradle, gradle.clone().into()),
@@ -687,6 +688,7 @@ impl Workspace {
         let rubies = status_bar.read(cx).rubies().clone();
         let subscriptions = vec![
             cx.subscribe_in(&agent, window, |this, _, event, window, cx| this.agent_event(event, window, cx)),
+            cx.subscribe_in(&services, window, |this, _, event, window, cx| this.services_event(event, window, cx)),
             cx.subscribe_in(&remote_host, window, |this, _, event: &crate::deploy::RemoteHostEvent, window, cx| {
                 use crate::deploy::RemoteHostEvent as E;
                 match event {
@@ -1756,6 +1758,38 @@ impl Workspace {
 
     pub fn agent_panel(&self) -> Entity<crate::agent::AgentPanel> {
         self.panel(ToolId::Agent).downcast().expect("the agent panel")
+    }
+
+    fn services_event(&mut self, event: &crate::services::ServicesEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::services::ServicesEvent as E;
+        match event.clone() {
+            E::Terminal { title, program, args } => {
+                self.show_tool(ToolId::Terminal, cx);
+                self.in_terminal_window(window, cx, move |t, window, cx| {
+                    t.command_tab(title, program, args, window, cx)
+                })
+            }
+            E::Push(image) => {
+                let (panel, source) = (self.services_panel(), image.clone());
+                let prompt = Prompt {
+                    title: "Push Image".into(),
+                    body: "Push as, e.g. registry.example.com/team/app:1.0".into(),
+                    input: Some(image),
+                    choices: vec![
+                        Choice::new("Push", move |name, _, cx| {
+                            let Some(name) = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) else {
+                                return;
+                            };
+                            panel.update(cx, |p, cx| p.push(source, name, cx))
+                        })
+                        .primary(),
+                        Choice::cancel(),
+                    ],
+                };
+                self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx))
+            }
+            E::Notify(level, text) => self.notify(level, text, cx),
+        }
     }
 
     pub fn services_panel(&self) -> Entity<crate::services::ServicesPanel> {
