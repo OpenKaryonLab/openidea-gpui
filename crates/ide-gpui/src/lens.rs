@@ -30,6 +30,13 @@ const MARGIN: usize = 10;
 const MAX_PER_PASS: usize = 40;
 const CONCURRENCY: usize = 4;
 const GAP: Pixels = px(12.);
+/// The lens above a component's first line: the usages of the file in other files, searched on a click.
+const COMPONENT_USAGES: &str = "openidea.componentUsages";
+
+/// A single-file component, which other files use by its file.
+fn component(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e == "vue" || e == "svelte")
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -447,6 +454,22 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
                     }
                 }
             }
+            if usages && component(&v.path) {
+                let lens = ServerLens {
+                    at: Pos::new(0, 0),
+                    title: crate::locale::text("Show component usages").to_string(),
+                    command: COMPONENT_USAGES.into(),
+                    arguments: Vec::new(),
+                };
+                rows.push(Row {
+                    anchor: 0,
+                    at: lens.at,
+                    name: String::new(),
+                    usages: None,
+                    author: None,
+                    server: vec![lens],
+                });
+            }
             rows.sort_by_key(|r| (r.anchor, r.at.line));
             if *v.lens.rows.borrow() != rows {
                 *v.lens.rows.borrow_mut() = rows;
@@ -576,6 +599,7 @@ pub fn run_server_lens(view: &mut DocView, lens: ServerLens, window: &mut Window
             view.show_implementations(lens.at, window, cx)
         }
         "rust-analyzer.showReferences" => view.show_usages(lens.at, window, cx),
+        COMPONENT_USAGES => cx.emit(crate::editor::DocEvent::FileUsages),
         _ => {
             let command =
                 ide_lsp::types::Command { title: lens.title, command: lens.command, arguments: lens.arguments };

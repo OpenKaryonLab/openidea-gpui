@@ -1064,6 +1064,10 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::FileUsages(path) => {
+                        let path = path.clone();
+                        this.tree.update(cx, |t, cx| t.find_usages(path, window, cx));
+                    }
                     AreaEvent::Created(path) => this.git_created(vec![path.clone()], true, window, cx),
                     AreaEvent::Changed => this.schedule_session_save(cx),
                     AreaEvent::UndoFileMove(_) => {}

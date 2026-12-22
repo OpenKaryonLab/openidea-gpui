@@ -320,6 +320,9 @@ def handle(req):
         else:
             decl = {"uri": uri, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}}}
             reply(req, [loc, loc] + ([decl] if params.get("context", {}).get("includeDeclaration") else []))
+    elif method == "$/getComponentReferences":
+        place = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+        reply(req, [{"uri": params[0].replace("Button.svelte", "App.svelte"), "range": place}])
     elif method == "textDocument/signatureHelp":
         reply(req, {"signatures": [{"label": "run(a, b)", "parameters": [{"label": "a"}, {"label": "b"}]}], "activeSignature": 0, "activeParameter": 0})
     elif method == "textDocument/prepareTypeHierarchy":

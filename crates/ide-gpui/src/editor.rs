@@ -71,6 +71,8 @@ pub enum DocEvent {
     Profile(Box<ide_run::RunConfig>),
     /// The play icon of the request on this line of an `.http` file.
     HttpRequest(u32),
+    /// Find Usages of the file itself: Show component usages.
+    FileUsages,
     Saved,
     SaveFailed(String),
     /// An automatic save left the file alone: it changed on disk after this text was edited.
@@ -4379,6 +4381,8 @@ pub enum AreaEvent {
     Changed,
     Diff(PathBuf),
     StageHunk(PathBuf, u32, u32),
+    /// Find Usages of this file.
+    FileUsages(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
     Coverage(Box<ide_run::RunConfig>),
@@ -5652,6 +5656,7 @@ impl EditorArea {
             }
             DocEvent::StageHunk(path, start, lines) => cx.emit(AreaEvent::StageHunk(path.clone(), *start, *lines)),
             DocEvent::Run(config) => cx.emit(AreaEvent::Run(config.clone())),
+            DocEvent::FileUsages => cx.emit(AreaEvent::FileUsages(view.read(cx).path.clone())),
             DocEvent::HttpRequest(row) => {
                 let text = view.read(cx).text(cx);
                 let index = ide_http::parse::requests(&text).iter().position(|r| r.line == *row);
