@@ -1366,8 +1366,16 @@ fn a_run_that_only_passes_says_that_passed_tests_are_hidden_until_show_passed(cx
     rig.until("the passing test", |cx| p.read_with(cx, |p, _| p.counts().passed == 1));
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("tests-empty").is_some(), "the empty tree says why");
+    let before = rig.cx.debug_bounds("tests-show-passed");
     click(&mut rig, "tests-show-passed");
-    assert!(rig.cx.debug_bounds("tests-empty").is_none());
+    let after = rig.cx.debug_bounds("tests-show-passed");
+    let said = rig
+        .ws
+        .read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
+    assert!(
+        rig.cx.debug_bounds("tests-empty").is_none(),
+        "the button was at {before:?}, is at {after:?}; the IDE said {said:?}"
+    );
     assert!(rig.cx.debug_bounds("test-row-adds").is_some());
 }
 

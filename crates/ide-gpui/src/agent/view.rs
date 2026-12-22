@@ -153,8 +153,11 @@ fn model_and_effort(task: &AgentTask) -> (Option<&str>, Option<&str>) {
 }
 
 impl AgentPanel {
-    /// Takes the display settings as they are now.
+    /// Takes the display settings as they are now, or once the changes still being saved are in them.
     pub fn load_display(&mut self, cx: &mut Context<Self>) {
+        if !self.display_saves.is_empty() {
+            return;
+        }
         let display = self.backend.effective().agents;
         if display.show_claude_status_line != self.display.show_claude_status_line {
             self.display = display;
@@ -166,19 +169,34 @@ impl AgentPanel {
         cx.notify();
     }
 
+    /// Saves the display setting `key`, after the ones still being saved: two saves at once could end in either order.
     pub(super) fn set_display(&mut self, key: &'static str, value: serde_json::Value, cx: &mut Context<Self>) {
+        self.display_saves.push_back((key, value));
+        if self.display_saves.len() == 1 {
+            self.save_display(cx);
+        }
+    }
+
+    fn save_display(&mut self, cx: &mut Context<Self>) {
+        let Some((key, value)) = self.display_saves.front().cloned() else { return };
         let call = self.backend.call(cx, move |host, w| async move {
             use ide_workspace::SettingsScope::Global;
             ops::project::settings_set(&host, &w, Global, format!("agents.{key}"), value.to_string()).map(drop)
         });
-        self.after(
-            call,
-            |this, _, cx| {
-                this.backend.emit(ide_core::IdeEvent::SettingsChanged { key: "agents".into() });
-                this.load_display(cx)
-            },
-            cx,
-        );
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            this.update(cx, |this, cx| {
+                this.display_saves.pop_front();
+                match result {
+                    Ok(()) => this.backend.emit(ide_core::IdeEvent::SettingsChanged { key: "agents".into() }),
+                    Err(e) => this.error = Some(e.message),
+                }
+                this.load_display(cx);
+                this.save_display(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Runs `item` of the View Options menu.

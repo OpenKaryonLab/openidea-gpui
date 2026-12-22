@@ -76,8 +76,9 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
     let t = list_at(&mut rig, &view, 5, 8, "alt-enter", "Derive `Debug`");
     assert!(!t.iter().any(|t| t == "Derive `Clone`"), "Alt+Enter offers only Debug: {t:?}");
 
-    let t = list_at(&mut rig, &view, 5, 8, "generate", "Derive `Clone`");
-    for want in ["Derive `Debug`", "Derive `PartialEq`", "Derive `Ord`", "Generate impl for `Square`"] {
+    // The derives are the IDE's own: they are listed while rust-analyzer has no entries yet.
+    let t = list_at(&mut rig, &view, 5, 8, "generate", "Generate impl for `Square`");
+    for want in ["Derive `Debug`", "Derive `Clone`", "Derive `PartialEq`", "Derive `Ord`"] {
         assert!(t.iter().any(|t| t == want), "{want} in {t:?}");
     }
     pick(&mut rig, &view, "Derive `Clone`");

@@ -52,7 +52,7 @@ fn publishing_from_the_tree_uses_the_profile_or_the_fields(cx: &mut TestAppConte
     rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     rig.cx.run_until_parked();
     let publish = dotnetcmds::COMMANDS.iter().position(|c| *c == Command::Publish).unwrap();
-    click(&mut rig, format!("tree-menu-{}", 70 + publish).leak());
+    click(&mut rig, format!("tree-menu-{}", ide_gpui::tree::cmd::DOTNET + publish).leak());
 
     let shown = dialog(&mut rig);
     let job = |rig: &Rig, d: &Entity<DotnetDialog>| d.read_with(&rig.cx, |d, cx| d.job(cx));

@@ -1,0 +1,42 @@
+name: Maven Central mirror
+description: Points Maven and Gradle at Google's mirror of Maven Central
+# Maven Central answers some runners' addresses with HTTP 429 to every request, however few or slow.
+# Google's mirror of it serves the tests' plugins and artifacts instead.
+# The id stays central, so the repository cached on main counts as downloaded from it.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        mkdir -p ~/.m2
+        cat > ~/.m2/settings.xml <<'XML'
+        <settings>
+          <mirrors>
+            <mirror>
+              <id>central</id>
+              <mirrorOf>central</mirrorOf>
+              <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+            </mirror>
+          </mirrors>
+        </settings>
+        XML
+        mkdir -p ~/.gradle/init.d
+        cat > ~/.gradle/init.d/central-mirror.gradle <<'GRADLE'
+        def mirror = { repositories ->
+            repositories.withType(MavenArtifactRepository).configureEach {
+                if (it.url.toString().startsWith('https://repo.maven.apache.org/maven2')) {
+                    it.url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+                }
+            }
+        }
+        beforeSettings {
+            mirror(it.pluginManagement.repositories)
+            mirror(it.dependencyResolutionManagement.repositories)
+        }
+        // Isolated Projects does not allow `allprojects`; `lifecycle` came with Gradle 8.8.
+        if (gradle.hasProperty('lifecycle')) {
+            gradle.lifecycle.beforeProject { mirror(it.repositories) }
+        } else {
+            allprojects { mirror(it.repositories) }
+        }
+        GRADLE

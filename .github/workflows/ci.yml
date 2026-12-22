@@ -39,23 +39,7 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --locked -p ide-gpui
-      # Maven Central answers some runners' addresses with HTTP 429 to every request, however few or slow.
-      # Google's mirror of it serves the tests' plugins and artifacts instead.
-      # The id stays central, so the repository cached on main counts as downloaded from it.
-      - name: Use the Maven Central mirror
-        run: |
-          mkdir -p ~/.m2
-          cat > ~/.m2/settings.xml <<'XML'
-          <settings>
-            <mirrors>
-              <mirror>
-                <id>central</id>
-                <mirrorOf>central</mirrorOf>
-                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
-              </mirror>
-            </mirrors>
-          </settings>
-          XML
+      - uses: ./.github/actions/maven-mirror
       # Main keeps the repository for the next runs.
       - name: Restore the Maven repository
         id: maven-cache
@@ -69,6 +53,8 @@ jobs:
         run: cargo test --locked --no-fail-fast --workspace --exclude ide-gpui --exclude ide-host --exclude ide-lsp
       # One test binary at a time: all of them at once do not fit on the runner's disk.
       - name: Test ide-host and ide-lsp
+        # Also after a failure above, so one run shows every failure.
+        if: ${{ !cancelled() }}
         run: .github/scripts/cargo-test-each.sh ide-host ide-lsp
       # Only from a run whose tests passed: a key is saved once, and later runs hit it and save nothing, so a
       # repository saved part-filled by a failed run would stay so. Without the markers of failed downloads, which
@@ -86,9 +72,13 @@ jobs:
           key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   linux-gpui:
-    name: Linux (ide-gpui tests)
+    name: Linux (ide-gpui tests ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space
@@ -98,7 +88,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci-linux-gpui
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          save-cache: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      - uses: ./.github/actions/maven-mirror
       - name: rust-analyzer
         run: rustup component add rust-analyzer rust-src
       # The debug tests attach lldb-dap to the programs they start; Ubuntu's default (1) lets only a parent attach.
@@ -112,7 +103,7 @@ jobs:
       - name: Test ide-gpui
         run: |
           unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
-          xvfb-run --auto-servernum .github/scripts/cargo-test-each.sh --skips .github/linux-test-skips.txt ide-gpui
+          xvfb-run --auto-servernum .github/scripts/cargo-test-each.sh --shard ${{ matrix.shard }}/2 --skips .github/linux-test-skips.txt ide-gpui
 
   macos:
     name: macOS arm64 (build and Linux exclusions)
