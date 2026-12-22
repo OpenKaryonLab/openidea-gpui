@@ -3697,6 +3697,7 @@ pub(super) struct PrepaintState {
     gutter_decorations: Vec<PaintQuad>,
     hover_definition_hitbox: Option<Hitbox>,
     indent_guides_path: Vec<(Path, Option<Hsla>)>,
+    indent_fills: Vec<PaintQuad>,
     /// The whole input, for deciding whether a long press started in it.
     hitbox: Hitbox,
     bounds: Bounds<Pixels>,
@@ -4528,7 +4529,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         };
 
         let hover_definition_hitbox = M::hover_definition_hitbox(state, window, cx);
-        let indent_guides_path =
+        let (indent_guides_path, indent_fills) =
             self.layout_indent_guides(state, &bounds, &last_layout, &text_style, window);
         state
             .editor_scrollbar_snapshot
@@ -4685,6 +4686,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             range_decoration_frames,
             gutter_decorations,
             indent_guides_path,
+            indent_fills,
             fold_icon_layout,
             folded_lines,
             line_decoration_layout,
@@ -4864,6 +4866,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 );
             }
 
+            for quad in std::mem::take(&mut prepaint.indent_fills) {
+                window.paint_quad(quad);
+            }
             // Paint indent guides
             for (path, color) in std::mem::take(&mut prepaint.indent_guides_path) {
                 window.paint_path(path, color.unwrap_or(editor_style.border.opacity(0.85)));

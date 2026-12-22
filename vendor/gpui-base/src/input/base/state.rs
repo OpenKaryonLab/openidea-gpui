@@ -602,6 +602,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) fold_background: Option<Hsla>,
     /// OpenIDEA: colours of the indent guides by nesting level (rainbow guides); empty draws them in the border colour.
     pub(super) indent_guide_colors: Vec<Hsla>,
+    /// OpenIDEA: the colours the indent levels are filled with; empty: no fill.
+    pub(super) indent_level_fills: Vec<Hsla>,
     pub(super) accessibility: Option<InputAccessibility>,
     /// What paints in place of Base's editor scrollbar, when a consumer
     /// supplies its own.
@@ -1140,6 +1142,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             fold_placeholder_renderer: None,
             fold_background: None,
             indent_guide_colors: Vec::new(),
+            indent_level_fills: Vec::new(),
             accessibility: None,
             scrollbar_renderer: None,
             overview_lane_width: None,
@@ -1294,6 +1297,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.indent_guide_colors = colors;
             cx.notify();
         }
+    }
+
+    /// OpenIDEA: the whitespace of indent level `k` is filled with colour `k % n`; empty fills nothing.
+    pub fn set_indent_level_fills(&mut self, colors: Vec<Hsla>, cx: &mut Context<Self>) {
+        if self.indent_level_fills != colors {
+            self.indent_level_fills = colors;
+            cx.notify();
+        }
+    }
+
+    /// OpenIDEA: the colours set by `set_indent_level_fills`.
+    pub fn indent_level_fills(&self) -> &[Hsla] {
+        &self.indent_level_fills
     }
 
     /// OpenIDEA: the colours set by `set_indent_guide_colors`.

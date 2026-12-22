@@ -92,6 +92,9 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 "Appearance",
                 vec![
                     Opt::toggle("editor.showWhitespace", "Show whitespaces"),
+                    Opt::toggle("editor.appearance.rainbowIndentGuides", "Rainbow indent guides"),
+                    Opt::toggle("editor.appearance.rainbowIndentGuidesFill", "Fill indent levels")
+                        .hint("Tints the whitespace of each level while the rainbow guides are on."),
                     Opt::toggle("editor.appearance.colorPreviewBackground", "Show CSS color preview as background"),
                     Opt::toggle("editor.folding.showBottomArrows", "Show a folding arrow at the last line of a block"),
                 ],
