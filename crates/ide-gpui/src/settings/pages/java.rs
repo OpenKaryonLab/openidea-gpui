@@ -41,6 +41,24 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::toggle("languages.java.jdtlsShared", "Share one language server across builds"),
                 ],
             )),
+        PageSpec::new("build.maven", groups::BUILD, "Build Tools › Maven")
+            .order(19)
+            .keywords(&["mvn", "mvnw", "settings.xml", "local repository", "pom", "threads"])
+            .project_scope()
+            .section(Section::new(
+                "Maven",
+                vec![
+                    Opt::text("languages.java.maven.home", "Maven home path")
+                        .hint("Empty: the project's Maven wrapper, else mvn on PATH."),
+                    Opt::text("languages.java.maven.userSettings", "User settings file")
+                        .hint("Empty: ~/.m2/settings.xml."),
+                    Opt::text("languages.java.maven.localRepository", "Local repository")
+                        .hint("Empty: the one of settings.xml."),
+                    Opt::text("languages.java.maven.threads", "Thread count")
+                        .hint("Passed as -T: a number (4) or a multiple of the cores (2C)."),
+                    sdk_picker("JRE", SdkKind::Jdk, "languages.java.maven.runnerJre", "Project JDK"),
+                ],
+            )),
         PageSpec::new("build.gradle", groups::BUILD, "Build Tools › Gradle")
             .order(20)
             .keywords(&["gradle jvm", "wrapper", "gradle home", "kotlin"])

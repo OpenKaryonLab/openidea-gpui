@@ -77,6 +77,7 @@ pub struct Services {
     pub debugger: Entity<Debugger>,
     pub recovery: Recovery,
     pub requirements: Entity<crate::requirements::Requirements>,
+    pub load_changes: Entity<crate::loadchanges::LoadChanges>,
 }
 
 type QuitHook = Rc<dyn Fn(&mut App)>;
@@ -124,6 +125,7 @@ pub enum ToolId {
     Hierarchy,
     Todo,
     Gradle,
+    Maven,
     Inspection,
     Coverage,
     Database,
@@ -147,7 +149,7 @@ pub enum ToolId {
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 33] = [
+    pub const ALL: [ToolId; 34] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -171,6 +173,7 @@ impl ToolId {
         ToolId::FlutterProperties,
         ToolId::Hierarchy,
         ToolId::Gradle,
+        ToolId::Maven,
         ToolId::Coverage,
         ToolId::Database,
         ToolId::RemoteHost,
@@ -206,6 +209,7 @@ impl ToolId {
             ToolId::Debug => "Debug",
             ToolId::Build => "Build",
             ToolId::Gradle => "Gradle",
+            ToolId::Maven => "Maven",
             ToolId::Inspection => "Inspection Results",
             ToolId::Coverage => "Coverage",
             ToolId::Database => "Database",
@@ -235,6 +239,7 @@ impl ToolId {
             self,
             ToolId::Hierarchy
                 | ToolId::Gradle
+                | ToolId::Maven
                 | ToolId::Coverage
                 | ToolId::Database
                 | ToolId::RemoteHost
@@ -270,6 +275,7 @@ impl ToolId {
             ToolId::Debug => "toolwindow-debug",
             ToolId::Build => "toolwindow-build",
             ToolId::Gradle => "toolwindow-gradle",
+            ToolId::Maven => "toolwindow-maven",
             ToolId::Inspection => "toolwindow-inspection",
             ToolId::Coverage => "toolwindow-coverage",
             ToolId::Database => "toolwindow-database",
@@ -319,6 +325,7 @@ impl ToolId {
             | ToolId::JupyterVariables
             | ToolId::Agent
             | ToolId::Gradle
+            | ToolId::Maven
             | ToolId::Inspection
             | ToolId::Coverage
             | ToolId::FlutterProperties
@@ -363,6 +370,8 @@ pub struct Workspace {
     editors: Entity<EditorArea>,
     build: Entity<crate::build::BuildPanel>,
     gradle: Entity<crate::gradle::GradlePanel>,
+    maven: Entity<crate::maven::MavenPanel>,
+    load_changes: Entity<crate::loadchanges::LoadChanges>,
     term: Entity<TermPanel>,
     detached_terminal: Option<AnyWindowHandle>,
     overlay: Entity<Overlay>,
@@ -487,6 +496,7 @@ impl Workspace {
         let debugger = cx.new(|cx| Debugger::new(backend.clone(), breakpoints.clone(), intel.clone(), cx));
         let bookmarks = cx.new(|_| crate::bookmarks::Bookmarks::new(backend.dirs.data.clone()));
         crate::settingsync::startup(&backend, cx);
+        let load_changes = cx.new(|_| crate::loadchanges::LoadChanges::default());
         let services = Services {
             backend: backend.clone(),
             intel: intel.clone(),
@@ -495,6 +505,7 @@ impl Workspace {
             debugger: debugger.clone(),
             recovery: Recovery::new(backend.store.clone()),
             requirements: cx.new(|cx| crate::requirements::Requirements::new(backend.clone(), intel.clone(), cx)),
+            load_changes: load_changes.clone(),
         };
         let recovery = services.recovery.clone();
         let weak = cx.entity().downgrade();
@@ -677,6 +688,7 @@ impl Workspace {
             (ToolId::Terminal, term.clone().into()),
             (ToolId::Build, build.clone().into()),
             (ToolId::Gradle, gradle.clone().into()),
+            (ToolId::Maven, maven.clone().into()),
             (ToolId::Run, run.clone().into()),
             (
                 ToolId::Debug,
@@ -1112,6 +1124,8 @@ impl Workspace {
             run_bar,
             build,
             gradle,
+            maven,
+            load_changes,
             term,
             detached_terminal: None,
             side_split: cx.new(|_| ResizableState::default()),
@@ -1290,6 +1304,14 @@ impl Workspace {
 
     pub fn build(&self) -> &Entity<crate::build::BuildPanel> {
         &self.build
+    }
+
+    pub fn maven(&self) -> &Entity<crate::maven::MavenPanel> {
+        &self.maven
+    }
+
+    pub fn load_changes(&self) -> &Entity<crate::loadchanges::LoadChanges> {
+        &self.load_changes
     }
 
     pub fn gradle(&self) -> &Entity<crate::gradle::GradlePanel> {
@@ -4368,7 +4390,12 @@ impl Workspace {
                         if crate::backend::is_gradle(&root) {
                             this.pinned.insert(ToolId::Gradle);
                         }
+                        if root.join("pom.xml").is_file() {
+                            this.pinned.insert(ToolId::Maven);
+                        }
                         this.gradle.update(cx, |g, cx| g.project_opened(root.clone(), cx));
+                        this.maven.update(cx, |m, cx| m.project_opened(root.clone(), cx));
+                        this.hierarchy().update(cx, |h, cx| h.project_opened(&root, cx));
                         if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
                             cargo.update(cx, |c, cx| c.project_changed(cx));
                         }
@@ -4511,6 +4538,7 @@ impl Workspace {
                     }
                     // The build model is read for a trusted project only.
                     this.gradle.update(cx, |g, cx| g.trusted(cx));
+                    this.maven.update(cx, |m, cx| m.trusted(cx));
                     this.gitlab.update(cx, |g, cx| g.reload(cx));
                     this.check_npm_install(None, cx);
                     cx.notify();

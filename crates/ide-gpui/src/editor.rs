@@ -180,6 +180,8 @@ pub struct DocView {
     pub library: Option<Library>,
     /// A Python manifest: what its requirements check found (`requirements.rs`).
     pub requirements: Option<Entity<crate::requirements::Requirements>>,
+    /// A Maven or Gradle build file: whether it changed since the last reload.
+    load_changes: Option<Entity<crate::loadchanges::LoadChanges>>,
     /// A Gemfile: its bundle's check and the locked versions (`bundler.rs`).
     pub bundle: Option<Entity<crate::bundler::Bundle>>,
     /// Counts edit events, so an answer to a question asked before an edit can tell the text moved.
@@ -359,7 +361,8 @@ impl DocView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let Services { backend, intel, breakpoints, bookmarks, debugger, recovery, requirements } = services;
+        let Services { backend, intel, breakpoints, bookmarks, debugger, recovery, requirements, load_changes } =
+            services;
         let plain = info.too_large || info.large;
         let language = info.language.0.clone();
         let language_id = language.clone();
@@ -512,6 +515,8 @@ impl DocView {
             }),
             cx.observe_global::<gpui_kit::component::Theme>(|this, cx| Self::fold_chip(&this.state, cx)),
         ];
+        let load_changes = crate::loadchanges::applies(&info.path).then_some(load_changes);
+        subscriptions.extend(load_changes.as_ref().map(|l| cx.observe(l, |_, _, cx| cx.notify())));
         if let Some(r) = &requirements {
             subscriptions.push(
                 cx.subscribe(r, |this, _, _: &crate::requirements::RequirementsEvent, cx| this.check_requirements(cx)),
@@ -540,6 +545,7 @@ impl DocView {
             read_only: info.read_only || info.too_large,
             library: None,
             requirements,
+            load_changes,
             bundle,
             edits: 0,
             edits_at_save: 0,
@@ -3985,6 +3991,7 @@ impl Render for DocView {
                 .then(|| crate::flutter::banner(cx)),
             )
             .children(self.requirements.clone().and_then(|r| crate::requirements::banner(&r, &self.path, cx)))
+            .children(self.load_changes.clone().and_then(|c| crate::loadchanges::banner(&c, &self.path, cx)))
             .children(gone)
             .children(self.bundle.clone().and_then(|b| crate::bundler::banner(&b, cx)))
             .children(bar)

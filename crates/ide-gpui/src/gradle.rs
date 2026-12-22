@@ -138,6 +138,22 @@ pub fn task_groups<'a>(model: &'a GradleModel, project: &'a GradleProject) -> Ve
     out
 }
 
+/// Whether a change of `path` can leave the synced builds behind.
+fn is_build_file(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let parent = |dir: &str| path.parent().is_some_and(|p| p.ends_with(dir));
+    name.ends_with(".gradle")
+        || name.ends_with(".gradle.kts")
+        || name == "gradle.properties"
+        || (parent("gradle") && name.ends_with(".versions.toml"))
+}
+
+/// The build and settings scripts of a build, relative to the project's root.
+fn build_scripts(model: &GradleModel) -> impl Iterator<Item = PathBuf> {
+    let settings = ["settings.gradle", "settings.gradle.kts"].map(|name| Path::new(&model.dir).join(name));
+    settings.into_iter().chain(model.projects.iter().filter_map(|p| p.build_file.as_ref()).map(PathBuf::from))
+}
+
 fn root_project(model: &GradleModel) -> Option<usize> {
     model.projects.iter().position(|p| p.path == ":").or((!model.projects.is_empty()).then_some(0))
 }
@@ -492,6 +508,8 @@ pub struct GradlePanel {
     options: Options,
     sync: Sync,
     error: Option<String>,
+    output: Entity<crate::syncoutput::SyncOutput>,
+    load_changes: Entity<crate::loadchanges::LoadChanges>,
     menu: Option<(String, Point<Pixels>)>,
     focus: FocusHandle,
     _events: Subscription,
@@ -505,13 +523,26 @@ const MENU_UNLINK: usize = 4;
 const MENU_ANALYZE: usize = 5;
 
 impl GradlePanel {
-    pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        workspace: WeakEntity<Workspace>,
+        backend: Backend,
+        load_changes: Entity<crate::loadchanges::LoadChanges>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let events =
             cx.subscribe(&backend.events.clone(), |this, _, event: &crate::backend::BackendEvent, cx| match event {
                 crate::backend::BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => this.load(cx),
+                crate::backend::BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. })
+                    if created.iter().chain(modified).chain(removed).any(|p| is_build_file(p)) =>
+                {
+                    this.load(cx)
+                }
                 crate::backend::BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => cx.notify(),
                 _ => {}
             });
+        let output = cx.new(|_| crate::syncoutput::SyncOutput::new());
+        // Its close button changes the toolbar.
+        cx.observe(&output, |_, _, cx| cx.notify()).detach();
         Self {
             workspace,
             backend,
@@ -524,6 +555,8 @@ impl GradlePanel {
             options: Options::default(),
             sync: Sync::Idle,
             error: None,
+            output,
+            load_changes,
             menu: None,
             focus: cx.focus_handle(),
             _events: events,
@@ -553,6 +586,11 @@ impl GradlePanel {
 
     pub fn models(&self) -> &[GradleModel] {
         &self.models
+    }
+
+    /// What the build tool printed during the last reload.
+    pub fn output(&self) -> &Entity<crate::syncoutput::SyncOutput> {
+        &self.output
     }
 
     pub fn is_syncing(&self) -> bool {
@@ -601,7 +639,7 @@ impl GradlePanel {
             let found = task.await;
             this.update(cx, |this, cx| {
                 match found {
-                    Ok(model) => this.set_model(model),
+                    Ok(model) => this.set_model(model, cx),
                     Err(e) if this.models.is_empty() => this.error = Some(e.message),
                     Err(_) => {}
                 }
@@ -613,7 +651,16 @@ impl GradlePanel {
         .detach();
     }
 
-    fn set_model(&mut self, model: BuildModel) {
+    /// Tells the editors which build scripts offer Load Gradle Changes.
+    fn publish_stale(&self, cx: &mut Context<Self>) {
+        let Some(root) = &self.root else { return };
+        let idle = !self.is_syncing();
+        let stale = self.models.iter().filter(|m| idle && m.stale && m.synced_at.is_some());
+        let files = stale.flat_map(|m| build_scripts(m).map(|f| (root.join(f), Some(m.dir.clone())))).collect();
+        self.load_changes.update(cx, |c, cx| c.set(BuildTool::Gradle, files, cx));
+    }
+
+    fn set_model(&mut self, model: BuildModel, cx: &mut Context<Self>) {
         let first = self.models.is_empty();
         self.models = model.gradle;
         self.error = self.models.iter().find_map(|m| m.sync_error.clone());
@@ -632,6 +679,7 @@ impl GradlePanel {
                 }
             }
         }
+        self.publish_stale(cx);
     }
 
     /// Reload Gradle Project: Gradle reads the builds again (`gradle.reload`); `build_dir` limits it to one build.
@@ -642,6 +690,8 @@ impl GradlePanel {
         let request = RequestId::next();
         let offline = self.options().offline;
         self.sync = Sync::Running { request, message: "Reloading Gradle project\u{2026}".into() };
+        self.output.update(cx, |o, cx| o.clear(cx));
+        self.publish_stale(cx);
         cx.notify();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<SyncProgress>();
         cx.spawn(async move |this, cx| {
@@ -649,7 +699,9 @@ impl GradlePanel {
             while let Some(p) = rx.next().await {
                 let alive = this
                     .update(cx, |this, cx| {
-                        if let Sync::Running { message, .. } = &mut this.sync {
+                        if let Some(line) = p.line {
+                            this.output.update(cx, |o, cx| o.push(line, cx));
+                        } else if let Sync::Running { message, .. } = &mut this.sync {
                             *message = p.message;
                             cx.notify();
                         }
@@ -674,7 +726,7 @@ impl GradlePanel {
                 this.sync = Sync::Idle;
                 match result {
                     Ok(model) => {
-                        this.set_model(model);
+                        this.set_model(model, cx);
                         if let Some(run) = this.workspace.upgrade().map(|w| w.read(cx).run_bar().read(cx).run().clone())
                         {
                             let models = this.models.clone();
@@ -684,6 +736,7 @@ impl GradlePanel {
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                     Err(e) => this.error = Some(e.message),
                 }
+                this.publish_stale(cx);
                 cx.notify();
             })
             .ok();
@@ -927,7 +980,7 @@ impl GradlePanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(model) => this.set_model(model),
+                    Ok(model) => this.set_model(model, cx),
                     Err(e) => this.error = Some(e.message),
                 }
                 cx.notify();
@@ -1140,6 +1193,7 @@ impl Render for GradlePanel {
                 .tooltip(theme::tooltip(tip.to_owned()))
         };
         let sep = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(cx.theme().border);
+        let output_open = self.output.read(cx).is_open();
         let toolbar = div()
             .flex_none()
             .h(px(28.))
@@ -1189,7 +1243,13 @@ impl Render for GradlePanel {
             .child(
                 button("gradle-collapse", "collapse-all", "Collapse All", false, true)
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
-            );
+            )
+            .child(button("gradle-output", "toolwindow-build", "Sync Output", output_open, true).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.output.update(cx, |o, cx| o.toggle(cx));
+                    cx.notify();
+                }),
+            ));
         let banner = match &self.sync {
             Sync::Running { message, .. } => Some((message.clone(), false)),
             Sync::Idle => self.error.clone().map(|e| (e, true)),
@@ -1272,6 +1332,7 @@ impl Render for GradlePanel {
             .child(toolbar)
             .children(banner)
             .child(body)
+            .child(self.output.clone())
             .children(menu)
     }
 }

@@ -21,6 +21,23 @@ pub struct SyncProgress {
     pub message: String,
     /// 0..1, or `None` when indeterminate.
     pub fraction: Option<f32>,
+    /// One line of the build tool's output; `message` and `fraction` then carry nothing.
+    pub line: Option<String>,
+}
+
+impl SyncProgress {
+    pub fn step(message: impl Into<String>, fraction: Option<f32>) -> Self {
+        Self { message: message.into(), fraction, line: None }
+    }
+
+    pub fn line(line: impl Into<String>) -> Self {
+        Self { message: String::new(), fraction: None, line: Some(line.into()) }
+    }
+}
+
+/// `program arg arg`, the first line of a sync's output.
+fn command_line(program: &str, args: &[String]) -> String {
+    std::iter::once(program).chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -311,6 +328,18 @@ fn run(
     process::run(program, args, cwd, env, cancel, |_, line| on_line(line))
 }
 
+/// Gradle's per-task and per-project lifecycle lines: shown in the sync log, but not parsed or
+/// summarized (`error_summary` takes `> ` lines for the causes of a failure).
+fn without_gradle_progress(text: &str) -> String {
+    let progress =
+        |l: &str| ["> Task ", "> Configure project", "> Transform ", "> Resolve "].iter().any(|p| l.starts_with(p));
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n').filter(|l| !progress(l)) {
+        out.push_str(line);
+    }
+    out
+}
+
 /// What a sync records when a *successful* child run's output was truncated: parsing a
 /// truncated listing would silently produce an incomplete model, so it is surfaced, not hidden.
 pub(crate) fn truncation_note(out: &Output) -> Option<String> {
@@ -422,19 +451,18 @@ pub fn sync_maven(
             args.push(format!("-P{}", options.profiles.join(",")));
         }
         args.extend(maven_sync_goals(&effective, options.offline, repo.as_deref()));
-        progress(SyncProgress { message: format!("Reading {}", top.display_name), fraction: None });
+        progress(SyncProgress::step(format!("Reading {}", top.display_name), None));
         let command = options.maven_command.as_deref().unwrap_or(&top.command);
+        progress(SyncProgress::line(command_line(command, &args)));
         let out = run(command, &args, &root.join(&top.dir), &options.env, cancel, |line| {
+            progress(SyncProgress::line(line));
             if let Some((name, i, total)) = maven_building(line) {
                 let fraction = (i.saturating_sub(1) as f32 / total.max(1) as f32).min(1.0);
-                progress(SyncProgress { message: format!("Building model of {name}"), fraction: Some(fraction) });
+                progress(SyncProgress::step(format!("Building model of {name}"), Some(fraction)));
             } else if let Some(url) =
                 line.strip_prefix("Downloading from ").and_then(|l| l.split_once(": ")).map(|(_, u)| u)
             {
-                progress(SyncProgress {
-                    message: format!("Downloading {}", url.rsplit('/').next().unwrap_or(url)),
-                    fraction: None,
-                });
+                progress(SyncProgress::step(format!("Downloading {}", url.rsplit('/').next().unwrap_or(url)), None));
             }
         })?;
         let effective_projects = std::fs::read_to_string(&effective)
@@ -493,7 +521,7 @@ pub fn sync_gradle_model(
     std::fs::write(&init_script, MODEL_INIT_SCRIPT)?;
     let mut args: Vec<String> = vec![
         "--console=plain".into(),
-        "-q".into(),
+        // Not `-q`: the lifecycle lines (configured projects, downloads) are what the output shows.
         // The init script reports the evaluated projects, even when a build enables the configuration cache.
         "-Dorg.gradle.configuration-cache=false".into(),
         "--init-script".into(),
@@ -504,18 +532,22 @@ pub fn sync_gradle_model(
     if options.offline {
         args.push("--offline".into());
     }
-    progress(SyncProgress { message: "Loading Gradle tasks".into(), fraction: None });
-    let out = match run(
-        options.gradle_command.as_deref().unwrap_or(&model.command),
-        &args,
-        &root.join(&model.dir),
-        &options.env,
-        cancel,
-        |_| {},
-    ) {
-        Ok(out) => out,
+    let command = options.gradle_command.as_deref().unwrap_or(&model.command);
+    progress(SyncProgress::step("Loading Gradle tasks", None));
+    progress(SyncProgress::line(command_line(command, &args)));
+    let out = match run(command, &args, &root.join(&model.dir), &options.env, cancel, |line| {
+        // The model the init script reports is data for the parser, not something to read.
+        if !line.starts_with(gradle::MODEL_LINE) {
+            progress(SyncProgress::line(line));
+        }
+    }) {
+        Ok(mut out) => {
+            out.text = without_gradle_progress(&out.text);
+            out
+        }
         Err(_) if cancel.is_cancelled() => return Err(IdeError::cancelled()),
         Err(error) if error.kind == ide_core::error::ErrorKind::Unavailable => {
+            progress(SyncProgress::line(&error.message));
             Output { success: false, text: error.message, truncated: false }
         }
         Err(error) => return Err(error),
@@ -541,6 +573,35 @@ pub fn sync_gradle_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gradle_lifecycle_lines_stay_out_of_what_is_parsed() {
+        let text = "Running Stonecutter 0.10.1\n> Task :buildSrc:compileJava UP-TO-DATE\n\n> Configure project :app\nFabric Loom: 1.19.7\n\
+FAILURE: Build failed with an exception.\n* What went wrong:\n> Could not resolve com.example:lib:1.0.\n";
+        let kept = without_gradle_progress(text);
+        assert!(!kept.contains("> Task") && !kept.contains("> Configure project"), "{kept}");
+        assert_eq!(
+            error_summary(&Output { success: false, text: kept, truncated: false }),
+            "FAILURE: Build failed with an exception.\n* What went wrong:\n> Could not resolve com.example:lib:1.0."
+        );
+    }
+
+    #[test]
+    fn gradle_lifecycle_output_keeps_the_model_and_tasks() {
+        let quiet = "@openidea-model\t{\"path\":\":app\",\"dir\":\"/p/app\"}\nBuild tasks\n-----------\napp:assemble - Assembles app\n\n";
+        let output = format!("> Configure project :app\n> Task :tasks\n{quiet}BUILD SUCCESSFUL in 1s\n");
+        let kept = without_gradle_progress(&output);
+        assert_eq!(parse_reported_projects(&kept)[0].path, ":app");
+        assert_eq!(gradle::parse_tasks(&kept)[0].1.name, "assemble");
+        assert_eq!(gradle::parse_tasks(&kept), gradle::parse_tasks(quiet));
+    }
+
+    #[test]
+    fn output_lines_are_progress_events_of_their_own() {
+        let line = SyncProgress::line("[INFO] Scanning");
+        assert_eq!((line.line.as_deref(), line.message.as_str(), line.fraction), (Some("[INFO] Scanning"), "", None));
+        assert_eq!(SyncProgress::step("Loading", Some(0.5)).line, None);
+    }
 
     #[cfg(unix)]
     #[test]
