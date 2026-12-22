@@ -258,6 +258,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-alt-shift-t", ReopenClosedTab, ws),
         // analyze.inspectFile and Run Inspection by Name, as in IntelliJ
         KeyBinding::new("alt-shift-i", crate::inspect::InspectCurrentFile, ws),
+        KeyBinding::new("cmd-alt-shift-h", crate::inspect::ConfigureCurrentFile, ws),
         KeyBinding::new("cmd-alt-shift-i", crate::inspect::RunInspectionByName, ws),
         KeyBinding::new("alt-enter", crate::inspect::InspectionQuickFixes, Some("InspectionResults")),
         KeyBinding::new("cmd-q", Quit, ws),
@@ -567,6 +568,11 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<CompareWithClipboard>("Edit", "compare.withClipboard", "Compare with Clipboard"),
         a::<ReformatWithPrettier>("Code", "code.reformatWithPrettier", "Reformat with Prettier"),
         a::<OptimizeImports>("Code", "code.optimizeImports", "Optimize Imports"),
+        a::<crate::inspect::ConfigureCurrentFile>(
+            "Code",
+            "editor.highlightingLevel",
+            "Configure Current File Analysis\u{2026}",
+        ),
         a::<RearrangeCode>("Code", "code.rearrange", "Rearrange Code"),
         a::<crate::notebook::RunCellAndSelectBelow>(
             "Code",

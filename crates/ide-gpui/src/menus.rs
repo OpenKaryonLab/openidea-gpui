@@ -660,6 +660,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::wintabs::MergeAllWindows, |_this, window, _cx| window.merge_all_windows());
     on!(true, crate::wintabs::MoveTabToNewWindow, |_this, window, _cx| window.move_tab_to_new_window());
     on!(true, crate::wintabs::ShowAllTabs, |_this, window, _cx| window.toggle_window_tab_overview());
+    on!(ws.active_editor(cx).is_some(), crate::inspect::ConfigureCurrentFile, |this, window, cx| {
+        crate::inspect::configure_current_file(this, window, cx)
+    });
     on!(true, crate::vim::ToggleVim, |this, _, cx| this.toggle_vim(cx));
     on!(true, crate::vim::ReloadRc, |this, _, cx| this.reload_vimrc(cx));
     on!(true, crate::tbdialog::CustomizeMainToolbar, |this, window, cx| this.customize_main_toolbar(window, cx));
@@ -1040,6 +1043,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Data Flow to Here\u{2026}", crate::structural::DataFlowTo),
                 MenuItem::action("Data Flow from Here\u{2026}", crate::structural::DataFlowFrom),
                 MenuItem::action("Inspect Current File", crate::inspect::InspectCurrentFile),
+                MenuItem::action("Configure Current File Analysis\u{2026}", crate::inspect::ConfigureCurrentFile),
                 MenuItem::action("Run Inspection by Name\u{2026}", crate::inspect::RunInspectionByName),
                 MenuItem::action("Rust External Linter\u{2026}", RustExternalLinter),
                 MenuItem::action("Sync Requirements from Imports\u{2026}", crate::reqsync::SyncRequirements),

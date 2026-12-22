@@ -161,6 +161,29 @@ pub const TYPESCRIPT_SERVERS: [&str; 2] = ["vtsls", "typescript-language-server"
 /// The notice of a read-only file (its permissions, an external library, outside the project).
 const READ_ONLY: &str = "The file is read-only.";
 
+/// How much of the analysis an editor shows (Configure Current File Analysis…).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Highlighting {
+    /// Plain text.
+    None,
+    /// Syntax and semantic colours without problems.
+    Syntax,
+    #[default]
+    All,
+}
+
+impl Highlighting {
+    pub const ALL: [Highlighting; 3] = [Self::None, Self::Syntax, Self::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Syntax => "Syntax",
+            Self::All => "All Problems",
+        }
+    }
+}
+
 pub struct DocView {
     delimited: delimited::State,
     pub blame: Entity<crate::blame::Blame>,
@@ -223,6 +246,9 @@ pub struct DocView {
     pub(crate) diags: Vec<Diag>,
     /// The widget's counts of `diags`, set when they are replaced.
     pub(crate) inspections: [usize; 4],
+    highlighting: Highlighting,
+    /// The file was opened without a highlighter (a large one): it stays without.
+    plain: bool,
     /// Edited rows since each producer's last report. A newline change affects all rows below it.
     touched: HashMap<String, Vec<(usize, usize)>>,
     pub(crate) grown: Vec<Vec<crate::actions::Sel>>,
@@ -576,6 +602,8 @@ impl DocView {
             manifest,
             diags: Vec::new(),
             inspections: [0; 4],
+            highlighting: Highlighting::All,
+            plain: false,
             touched: HashMap::new(),
             grown: Vec::new(),
             chord: Default::default(),
@@ -799,8 +827,38 @@ impl DocView {
         cx.notify();
     }
 
+    /// The highlighting level of this editor; it is not saved.
+    pub fn highlighting(&self) -> Highlighting {
+        self.highlighting
+    }
+
+    pub fn set_highlighting(&mut self, level: Highlighting, window: &mut Window, cx: &mut Context<Self>) {
+        let was = std::mem::replace(&mut self.highlighting, level);
+        if was == level {
+            return;
+        }
+        if (was == Highlighting::None) != (level == Highlighting::None) {
+            if level == Highlighting::None {
+                self.plain = self.state.read(cx).language_name().is_empty();
+            }
+            if !self.plain {
+                let grammar = match level {
+                    Highlighting::None => "text".into(),
+                    _ => crate::syntax::grammar_of(&self.backend.host, &self.language),
+                };
+                self.state.update(cx, |s, cx| s.set_highlighter(grammar, cx));
+            }
+            self.state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
+        }
+        self.refresh_diags(cx);
+        cx.notify();
+    }
+
     fn refresh_diags(&mut self, cx: &mut Context<Self>) {
-        let items = self.intel.read(cx).diagnostics_for(&self.path);
+        let mut items = self.intel.read(cx).diagnostics_for(&self.path);
+        if self.highlighting != Highlighting::All {
+            items.clear();
+        }
         // The host analysed the text it held; with edits still on their way the columns can be a few off until it reports again.
         self.diags = lsp::diags_in(self.state.read(cx).text(), &items);
         self.diags.extend(crate::depupdates::diags(&self.updates));
@@ -3106,7 +3164,7 @@ impl DocView {
     fn change_language(&mut self, language: String, cx: &mut Context<Self>) {
         let settings = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window);
         // A large file opened without highlighting stays without it.
-        if !self.state.read(cx).language_name().is_empty() {
+        if !self.state.read(cx).language_name().is_empty() && self.highlighting != Highlighting::None {
             let grammar = crate::syntax::grammar_of(&self.backend.host, &language);
             self.state.update(cx, |s, cx| s.set_highlighter(grammar, cx));
         }

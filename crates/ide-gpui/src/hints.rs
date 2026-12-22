@@ -179,6 +179,13 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(SEMANTIC_DELAY).await;
             let len = text.len();
+            let off = cx.update(|cx| {
+                let level = provider.view().upgrade().map(|v| v.read(cx).highlighting());
+                level == Some(crate::editor::Highlighting::None)
+            });
+            if off {
+                return Ok(lsp_types::SemanticTokens::default());
+            }
             let ask = cx.update(|cx| {
                 provider.ask(&slot, len, cx, |host, w, _, doc| async move {
                     ide_host::ops::lsp::lsp_semantic_tokens(&host, &w, doc).await
