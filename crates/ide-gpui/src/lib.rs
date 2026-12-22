@@ -43,6 +43,8 @@ pub mod dircompare;
 pub mod doccomment;
 pub mod docsync;
 pub mod editor;
+pub mod dotnetcmds;
+pub mod dotnettests;
 pub mod editpreview;
 pub mod envdialog;
 pub mod evcxr;

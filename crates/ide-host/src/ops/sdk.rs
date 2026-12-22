@@ -88,6 +88,29 @@ pub async fn sdk_dotnet_user_secrets(host: &Host, window: &str, id: String) -> I
     blocking(move || ide_sdk::dotnet::user_secrets(&id).map(Into::into).map_err(IdeError::invalid)).await
 }
 
+/// The `UserSecretsId` of a project file, `None` without one; `init` adds one to the file first.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_user_secrets_id(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    init: bool,
+) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::user_secrets_id(&file, init).map_err(IdeError::invalid)).await
+}
+
+/// Why `dotnet ef` cannot run for a project file: the tool is not installed, or not restored.
+#[command(trust = trusted)]
+pub async fn sdk_dotnet_ef_problem(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+) -> IdeResult<Option<ide_sdk::dotnet::EfProblem>> {
+    host.require_trust(window)?;
+    blocking(move || ide_sdk::dotnet::ef_problem(file.parent().unwrap_or(&file)).map_err(IdeError::invalid)).await
+}
+
 /// The Python interpreters of the recently opened projects, each with its project.
 #[command(trust = outside_restricted)]
 pub async fn sdk_python_project_interpreters(host: &Host, window: &str) -> IdeResult<Vec<ProjectInterpreter>> {
@@ -694,7 +717,9 @@ ide_command::domain!(
     sdk_detect,
     sdk_dotnet_pin,
     sdk_dotnet_status,
+    sdk_dotnet_ef_problem,
     sdk_dotnet_user_secrets,
+    sdk_dotnet_user_secrets_id,
     sdk_flutter_at,
     sdk_jdk_at,
     sdk_locate_tools,

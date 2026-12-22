@@ -107,9 +107,9 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 
 ## EF Core 迁移
 
-在项目视图中右键项目文件选择 **Entity Framework Core**，或从“查找操作”运行 **添加 EF Core 迁移…**、**移除最后一个 EF Core 迁移…**、**列出 EF Core 迁移**、**更新数据库（EF Core）…**。请在存放迁移的项目上运行。它们使用 `dotnet ef`（全局工具或本地工具均可）；缺少时通知会提供 `dotnet tool install --global dotnet-ef`（项目的工具清单已列出时提供 `dotnet tool restore`）。
+在项目视图中右键项目文件，或打开主菜单的 **.NET**，选择 **Add Migration…**、**Remove Last Migration…**、**List Migrations…** 或 **Update Database…**。请在存放迁移的项目上运行。它们使用 `dotnet ef`（全局工具或本地工具均可）；缺少时通知会提供 `dotnet tool install --global dotnet-ef`（项目的工具清单已列出时提供 `dotnet tool restore`）。
 
-启动项目、DbContext 和目标框架只在有多个时才询问。运行前会先生成启动项目，因此编译错误会带着位置显示在 **构建** 窗口中。新添加的迁移会在编辑器中打开。**更新数据库** 可选择最新迁移、某个较早的迁移，或用 `0` 撤销全部。
+启动项目和目标框架只在有多个时才询问；项目有多个 DbContext 时请输入名称。运行前会先生成启动项目，因此编译错误会带着位置显示在 **构建** 窗口中。新添加的迁移会在编辑器中打开。**Update Database** 更新到最新迁移或你输入的迁移，`0` 撤销全部。
 
 ## 用户机密
 
@@ -141,7 +141,9 @@ xUnit、NUnit 和 MSTest 模板默认已引用 `coverlet.collector`。如果配�
 
 ## 调试
 
-以 **调试** 方式运行 .NET 项目配置或项目视图中的项目文件时，IDE 会先构建项目，再向 MSBuild 查询输出程序集（Debug 配置下的 `TargetPath`），然后在 netcoredbg 下启动。缺少 netcoredbg 时会弹出通知提供安装。
+以 **调试** 方式运行 .NET 项目配置或项目视图中的项目文件时，IDE 会先构建项目，再向 MSBuild 查询输出程序集（Debug 配置下的 `TargetPath`），然后在 netcoredbg 下启动。
+
+`dotnet test` 配置、C# 测试行号栏图标以及测试树中的测试项也支持 **调试**：VSTest 通过 `VSTEST_HOST_DEBUG=1` 暂停测试宿主进程并由 netcoredbg 附加（支持多目标框架运行），单项目的 Microsoft.Testing.Platform 测试会先构建测试程序集再以 `--debug` 启动并附加调试器；测试树与输出控制台仍保留在 **运行** 窗口中。缺少 netcoredbg 时会弹出通知提供安装。
 
 详见[调试](/zh/guide/debugging)。
 
@@ -149,7 +151,7 @@ xUnit、NUnit 和 MSTest 模板默认已引用 `coverlet.collector`。如果配�
 
 - Visual Basic 没有语言支持：VB 项目有运行、调试和测试配置，但在 `.vb` 文件里打行断点需要开启 **Allow placing breakpoints in any file**。单个测试的行号栏图标只支持 C#。
 - 构建始终使用 `Debug` 配置，项目视图中无法选择构建 `Release`。
-- 测试配置不带调试器运行，.NET 测试没有调试入口。
+- 调试 Microsoft.Testing.Platform 测试需要指向单个项目文件（`.csproj`、`.fsproj` 或 `.vbproj`），不支持直接调试解决方案。
 - 没有 Visual Basic 语言服务器。
 - netcoredbg 没有 Windows on Arm 的预编译包。
 - 没有 WinForms、WPF 或 XAML 设计器。

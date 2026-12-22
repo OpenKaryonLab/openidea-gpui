@@ -173,7 +173,7 @@ impl ToolPrompts {
     }
 
     /// `text` with an Install action for the registry tool `name`, or alone when it cannot be installed here.
-    fn offer_tool(&mut self, name: &'static str, level: Level, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn offer_tool(&mut self, name: &'static str, level: Level, text: String, cx: &mut Context<Self>) {
         let list = self.backend.call(cx, |host, w| async move { ops::tools::tools_list(&host, &w).await });
         cx.spawn(async move |this, cx| {
             let tools = list.await.unwrap_or_default();

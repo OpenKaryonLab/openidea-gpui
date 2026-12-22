@@ -463,6 +463,22 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), SwiftUpdatePackages, |this, _, cx| {
         this.swift_package(crate::swift::PackageOperation::Update, None, cx)
     });
+    macro_rules! dotnet_action {
+        ($action:ident, $command:ident) => {
+            on!(project == Some(true), crate::dotnetcmds::$action, |this, window, cx| {
+                crate::dotnetcmds::run(this, crate::dotnetcmds::Command::$command, None, window, cx)
+            });
+        };
+    }
+    dotnet_action!(DotnetFormat, Format);
+    dotnet_action!(DotnetFormatVerify, Verify);
+    dotnet_action!(DotnetPublish, Publish);
+    dotnet_action!(RunT4Template, T4);
+    dotnet_action!(AddMigration, AddMigration);
+    dotnet_action!(RemoveMigration, RemoveMigration);
+    dotnet_action!(ListMigrations, ListMigrations);
+    dotnet_action!(UpdateDatabase, UpdateDatabase);
+    dotnet_action!(ManageUserSecrets, Secrets);
     let cmake = project == Some(true) && ws.run_bar().read(cx).run().read(cx).has_cmake();
     on!(cmake, InstallCMake, |this, window, cx| {
         this.show_tool(ToolId::Run, cx);
@@ -838,6 +854,25 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action(crate::swift::PackageOperation::Resolve.title(), SwiftResolvePackages),
                 MenuItem::action(crate::swift::PackageOperation::Update.title(), SwiftUpdatePackages),
             ],
+            disabled: false,
+        }),
+        MenuItem::Submenu(Menu {
+            name: ".NET".into(),
+            items: {
+                use crate::dotnetcmds::{self as dotnet, Command};
+                vec![
+                    MenuItem::action(Command::Format.title(), dotnet::DotnetFormat),
+                    MenuItem::action(Command::Verify.title(), dotnet::DotnetFormatVerify),
+                    MenuItem::action(Command::Publish.title(), dotnet::DotnetPublish),
+                    MenuItem::action(Command::T4.title(), dotnet::RunT4Template),
+                    MenuItem::action(Command::Secrets.title(), dotnet::ManageUserSecrets),
+                    MenuItem::separator(),
+                    MenuItem::action(Command::AddMigration.title(), dotnet::AddMigration),
+                    MenuItem::action(Command::RemoveMigration.title(), dotnet::RemoveMigration),
+                    MenuItem::action(Command::ListMigrations.title(), dotnet::ListMigrations),
+                    MenuItem::action(Command::UpdateDatabase.title(), dotnet::UpdateDatabase),
+                ]
+            },
             disabled: false,
         }),
         MenuItem::Submenu(Menu {

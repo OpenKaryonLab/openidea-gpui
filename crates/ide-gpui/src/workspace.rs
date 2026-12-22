@@ -784,6 +784,9 @@ impl Workspace {
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                 TreeEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
+                TreeEvent::Dotnet(command, path) => {
+                    crate::dotnetcmds::run(this, *command, Some(path.clone()), window, cx)
+                }
                 TreeEvent::XcodeContainer { path, delete_derived_data } => {
                     use crate::run::xcode::Operation;
                     let action = if *delete_derived_data { Operation::Delete } else { Operation::Clean };

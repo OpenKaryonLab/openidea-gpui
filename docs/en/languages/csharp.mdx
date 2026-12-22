@@ -128,9 +128,9 @@ See [Run configurations](/en/guide/run) for editing and creating configurations.
 
 ## EF Core migrations
 
-Right-click a project file and choose **Entity Framework Core**, or run **Add EF Core Migration…**, **Remove Last EF Core Migration…**, **List EF Core Migrations** or **Update Database (EF Core)…** from Find Action. Run them on the project that holds the migrations. They use `dotnet ef`, installed as a global or a local tool; when it is missing, a notification offers `dotnet tool install --global dotnet-ef` (or `dotnet tool restore` when the project's tool manifest already lists it).
+Right-click a project file, or open **.NET** in the main menu, and choose **Add Migration…**, **Remove Last Migration…**, **List Migrations…** or **Update Database…**. Run them on the project that holds the migrations. They use `dotnet ef`, installed as a global or a local tool; when it is missing, a notification offers `dotnet tool install --global dotnet-ef` (or `dotnet tool restore` when the project's tool manifest already lists it).
 
-The startup project, DbContext and target framework are asked for only when there are several. The startup project is built first, so compile errors show with their locations in the **Build** window. A new migration opens in the editor. **Update Database** offers the latest migration, an earlier one, or `0` to revert all.
+The startup project and target framework are asked for only when there are several; type the DbContext when the project has more than one. The startup project is built first, so compile errors show with their locations in the **Build** window. A new migration opens in the editor. **Update Database** goes to the latest migration, or to the one you type; `0` reverts all.
 
 ## User secrets
 
@@ -162,7 +162,9 @@ Each run writes its results to its own temporary directory, so older reports in 
 
 ## Debugging
 
-Running a .NET Project configuration, or a project file from the Project view, with **Debug** builds the project, asks MSBuild for its output assembly (`TargetPath`, in the Debug configuration) and launches it under netcoredbg. If netcoredbg is missing, a notification offers to install it.
+Running a .NET Project configuration, or a project file from the Project view, with **Debug** builds the project, asks MSBuild for its output assembly (`TargetPath`, in the Debug configuration) and launches it under netcoredbg.
+
+**Debug** also works for `dotnet test` configurations, C# test gutter icons and items in the test tree: VSTest runs pause the test host with `VSTEST_HOST_DEBUG=1` (attaching netcoredbg to each test host process, including multi-target runs), while single-project Microsoft.Testing.Platform runs build the test assembly and start it with `--debug` before attaching. The test tree and console stay in the **Run** window. If netcoredbg is missing, a notification offers to install it.
 
 See [Debugging](/en/guide/debugging).
 
@@ -170,7 +172,7 @@ See [Debugging](/en/guide/debugging).
 
 - Visual Basic has no language support: its projects get run, debug and test configurations, but line breakpoints in `.vb` files need **Allow placing breakpoints in any file**. Gutter icons on individual tests are for C# only.
 - Builds always use the `Debug` configuration; there is no setting to build `Release` from the Project view.
-- Test configurations run without a debugger; there is no Debug action for .NET tests.
+- Debugging Microsoft.Testing.Platform tests requires targeting a single project file (`.csproj`, `.fsproj` or `.vbproj`), not a solution.
 - There is no Visual Basic language server.
 - netcoredbg has no prebuilt download for Windows on Arm.
 - There is no designer for WinForms, WPF or XAML.

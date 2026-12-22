@@ -116,6 +116,8 @@ pub mod cmd {
     pub const CONVERT_PY_PACKAGE: usize = 60;
     pub const CONVERT_PY_MODULE: usize = 61;
     pub const SYNC_REQUIREMENTS: usize = 63;
+    /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
+    pub const DOTNET: usize = 70;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -265,6 +267,8 @@ pub enum TreeEvent {
     GoModule(crate::golang::ModOp, PathBuf),
     /// Resolve or Update Swift Packages on this `Package.swift`.
     SwiftPackage(crate::swift::PackageOperation, PathBuf),
+    /// A .NET command on this solution, project or T4 template.
+    Dotnet(crate::dotnetcmds::Command, PathBuf),
     /// Sync Requirements from Imports on this requirements file.
     SyncRequirements(PathBuf),
     XcodeContainer {
@@ -2360,6 +2364,14 @@ impl Tree {
                 ],
             );
         }
+        let mut dotnet =
+            sel.first().filter(|_| file).map_or_else(Vec::new, |p| crate::dotnetcmds::menu_rows(p, DOTNET));
+        if !dotnet.is_empty() {
+            let at =
+                rows.iter().position(|r| matches!(r, MenuRow::Item { id, .. } if *id == BESIDE)).unwrap_or(rows.len());
+            dotnet.push(MenuRow::Sep);
+            rows.splice(at..at, dotnet);
+        }
         let name = sel.first().and_then(|p| p.file_name()?.to_str());
         if file && name.is_some_and(ide_workspace::dependencies::python::is_requirements_file) {
             let at =
@@ -2687,6 +2699,11 @@ impl Tree {
                         crate::swift::PackageOperation::Update
                     };
                     cx.emit(TreeEvent::SwiftPackage(operation, path.clone()));
+                }
+            }
+            id if (DOTNET..DOTNET + crate::dotnetcmds::COMMANDS.len()).contains(&id) => {
+                if let Some(path) = paths.first() {
+                    cx.emit(TreeEvent::Dotnet(crate::dotnetcmds::COMMANDS[id - DOTNET], path.clone()));
                 }
             }
             SYNC_REQUIREMENTS => {

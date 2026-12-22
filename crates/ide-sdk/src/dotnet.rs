@@ -199,9 +199,93 @@ pub fn user_secrets(id: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Runs `dotnet` in `dir`; the error is what it printed.
+fn dotnet(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let path = ide_core::tool_path::search_path_in(dir);
+    let program = ide_core::process::find_executable("dotnet", &path).ok_or("dotnet was not found on PATH.")?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).current_dir(dir).env("PATH", path);
+    command.env("DOTNET_CLI_UI_LANGUAGE", "en").env("DOTNET_NOLOGO", "1").stdin(std::process::Stdio::null());
+    let out = ide_core::process::prepare(&mut command).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        return Ok(text);
+    }
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    Err([error.trim(), text.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"))
+}
+
+/// The `UserSecretsId` of a project file as MSBuild evaluates it, so one set in `Directory.Build.props` counts;
+/// `None` without one. `init` adds one to the project file first (`dotnet user-secrets init`).
+pub fn user_secrets_id(project: &Path, init: bool) -> Result<Option<String>, String> {
+    let dir = project.parent().ok_or("not a project file")?;
+    let file = project.to_string_lossy();
+    if init {
+        dotnet(dir, &["user-secrets", "init", "--project", &file])?;
+    }
+    // Two properties: MSBuild then answers with JSON.
+    let out = dotnet(dir, &["msbuild", &file, "-nologo", "-getProperty:UserSecretsId,MSBuildProjectName"])?;
+    let json: serde_json::Value =
+        serde_json::from_str(out.find('{').map_or("", |at| &out[at..])).map_err(|e| e.to_string())?;
+    let id = json["Properties"]["UserSecretsId"].as_str().unwrap_or_default().trim();
+    Ok((!id.is_empty()).then(|| id.to_owned()))
+}
+
+/// Why `dotnet ef` cannot run in a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum EfProblem {
+    /// The tool manifest names it, but it was never restored (`dotnet tool restore`).
+    NotRestored,
+    NotInstalled,
+}
+
+fn ef_problem_of(error: &str) -> Option<EfProblem> {
+    if error.contains("dotnet tool restore") {
+        return Some(EfProblem::NotRestored);
+    }
+    error.contains("dotnet-ef does not exist").then_some(EfProblem::NotInstalled)
+}
+
+/// Whether `dotnet ef` runs in `dir`: it is a separate tool.
+pub fn ef_problem(dir: &Path) -> Result<Option<EfProblem>, String> {
+    dotnet(dir, &["ef", "--version"]).map(|_| None).or_else(|error| ef_problem_of(&error).map(Some).ok_or(error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dotnet_ef_failures_say_what_to_do() {
+        let restore = "Run \"dotnet tool restore\" to make the \"dotnet-ef\" command available.";
+        assert_eq!(ef_problem_of(restore), Some(EfProblem::NotRestored));
+        let missing = "Possible reasons for this include:\n  * You intended to execute a .NET program, but dotnet-ef does not exist.";
+        assert_eq!(ef_problem_of(missing), Some(EfProblem::NotInstalled));
+        assert_eq!(ef_problem_of("The SDK 'x' specified could not be found."), None);
+    }
+
+    /// Adds an id to a project without one, and reads one a parent folder's props file sets.
+    #[test]
+    fn real_dotnet_reads_and_initializes_the_user_secrets_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        if !status(&root).found {
+            return;
+        }
+        let xml = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
+        let project = root.join("App/App.csproj");
+        std::fs::create_dir(root.join("App")).unwrap();
+        std::fs::write(&project, xml).unwrap();
+        assert_eq!(user_secrets_id(&project, false), Ok(None));
+        let id = user_secrets_id(&project, true).unwrap().expect("an id");
+        assert!(std::fs::read_to_string(&project).unwrap().contains(&id));
+
+        std::fs::write(&project, xml).unwrap();
+        let props = "<Project><PropertyGroup><UserSecretsId>shared</UserSecretsId></PropertyGroup></Project>";
+        std::fs::write(root.join("Directory.Build.props"), props).unwrap();
+        assert_eq!(user_secrets_id(&project, false), Ok(Some("shared".into())));
+    }
 
     #[test]
     fn user_secrets_live_under_appdata_on_windows_and_the_home_folder_elsewhere() {

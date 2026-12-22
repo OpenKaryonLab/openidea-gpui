@@ -22,6 +22,44 @@ pub async fn run_dotnet_resolve(host: &Host, window: &str, config: RunConfig, de
     Ok(config)
 }
 
+/// What the Publish and EF Core dialogs offer for a .NET project file.
+#[command(trust = always)]
+pub async fn run_dotnet_project_options(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+) -> IdeResult<ide_run::dotnet::ProjectOptions> {
+    let project = host.project(window)?;
+    host.blocking(move || ide_run::dotnet::project_options(&project.root, &file)).await
+}
+
+/// The solutions in the project folder and the .NET project files below it.
+#[command(trust = always)]
+pub async fn run_dotnet_projects(host: &Host, window: &str) -> IdeResult<Vec<ide_core::IpcPath>> {
+    let project = host.project(window)?;
+    host.blocking(move || {
+        let solution = |p: &std::path::PathBuf| {
+            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sln") || e.eq_ignore_ascii_case("slnx"))
+        };
+        let entries = std::fs::read_dir(&project.root).into_iter().flatten().flatten().map(|e| e.path());
+        let mut found: Vec<_> = entries.filter(solution).collect();
+        found.sort();
+        found.extend(ide_run::dotnet::project_files(&project.root));
+        Ok(found.into_iter().map(Into::into).collect())
+    })
+    .await
+}
+
+/// The file `dotnet ef migrations add <name>` wrote for a project file.
+#[command(trust = always)]
+pub async fn run_dotnet_migration(
+    host: &Host,
+    file: std::path::PathBuf,
+    name: String,
+) -> IdeResult<Option<ide_core::IpcPath>> {
+    host.blocking(move || Ok(ide_run::dotnet::newest_migration(&file, &name).map(Into::into))).await
+}
+
 /// The tests of an `xcodebuild test` result bundle, as `xcresulttool` reports them (JSON).
 #[command(trust = trusted)]
 pub async fn run_xcode_test_results(host: &Host, window: &str, bundle: std::path::PathBuf) -> IdeResult<String> {
@@ -592,6 +630,9 @@ ide_command::domain!(
     run_commands:
     run_application_build,
     run_application_publish,
+    run_dotnet_migration,
+    run_dotnet_project_options,
+    run_dotnet_projects,
     run_dotnet_resolve,
     run_xcode_test_results,
     run_env_files,
