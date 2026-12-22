@@ -116,6 +116,15 @@ fn sample_price_units() -> Value {
 }
 
 #[test]
+fn a_turnless_event_is_autonomous() {
+    assert_eq!(super::autonomous_state("assistant.turn_start", false), Some("running"));
+    assert_eq!(super::autonomous_state("assistant.idle", false), Some("idle"));
+    assert_eq!(super::autonomous_state("session.idle", false), Some("idle"));
+    assert_eq!(super::autonomous_state("assistant.turn_start", true), None);
+    assert_eq!(super::autonomous_state("assistant.message_delta", false), None);
+}
+
+#[test]
 fn resolves_copilot_home_from_agent_env_or_user_home() {
     let home = std::path::Path::new("/home/test");
     assert_eq!(
