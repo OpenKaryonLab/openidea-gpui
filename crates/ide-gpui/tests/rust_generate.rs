@@ -106,7 +106,17 @@ fn generate_implements_missing_members_and_adds_derives_and_accessors(cx: &mut T
     let t = list_at(&mut rig, &view, 7, 6, "generate", "Generate a getter method");
     assert!(t.iter().any(|t| t == "Generate a setter method"), "{t:?}");
     pick(&mut rig, &view, "Generate a getter method");
-    rig.until_clocked("the getter", |cx| text(cx).contains("fn side(&self) -> f64 {"));
+    // What the editor holds if the getter does not come: another action's edit, a new line, or nothing.
+    let asked = Instant::now();
+    rig.until_clocked("the getter", |cx| {
+        let t = text(cx);
+        assert!(
+            asked.elapsed() < Duration::from_secs(110),
+            "no getter; the list is {:?}, the text\n{t}",
+            titles(&view, cx)
+        );
+        t.contains("fn side(&self) -> f64 {")
+    });
 }
 
 const IMPORTS: &str = concat!(
