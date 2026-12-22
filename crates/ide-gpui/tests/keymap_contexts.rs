@@ -40,6 +40,46 @@ fn ctrl_shortcuts_keep_terminal_control_keys_and_bookmarks(cx: &mut TestAppConte
     }
 }
 
+/// The Windows / Linux column of docs/en/reference/shortcuts.mdx.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn the_documented_ctrl_shortcuts_work_without_the_super_key(cx: &mut TestAppContext) {
+    for (key, action) in [
+        ("ctrl-n", "OpenClass"),
+        ("ctrl-shift-n", "OpenFile"),
+        ("ctrl-b", "GoToDefinition"),
+        ("ctrl-alt-left", "NavBack"),
+        ("ctrl-alt-l", "FormatDocument"),
+        ("ctrl-shift-e", "RecentLocations"),
+        ("ctrl-k", "GitCommit"),
+        ("ctrl-shift-k", "GitPush"),
+        ("ctrl-f8", "ToggleBreakpoint"),
+        ("ctrl-f9", "BuildProject"),
+        ("shift-f10", "RunSelected"),
+        ("alt-1", "ViewProject"),
+    ] {
+        for contexts in [&["Workspace"][..], &["Workspace", "Input mode=editor"]] {
+            assert!(bound(cx, key, contexts).is_some_and(|n| n.ends_with(action)), "{key} in {contexts:?}");
+        }
+    }
+    for (key, action) in [
+        ("ctrl-p", "ParameterInfo"),
+        ("alt-insert", "GenerateCode"),
+        ("ctrl-alt-v", "RefactorVariable"),
+        ("ctrl-shift-u", "ToggleCase"),
+        ("ctrl-f6", "RefactorSignature"),
+    ] {
+        assert!(bound(cx, key, &["Workspace", "Input mode=editor"]).is_some_and(|n| n.ends_with(action)), "{key}");
+    }
+    // The keys that already had an action keep it.
+    for (key, action) in [("ctrl-g", "AddNextOccurrence"), ("ctrl-t", "RefactorThis"), ("ctrl-o", "OverrideMethods")] {
+        assert!(bound(cx, key, &["Workspace", "Input mode=editor"]).is_some_and(|n| n.ends_with(action)), "{key}");
+    }
+    for key in ["ctrl-n", "ctrl-b", "ctrl-u", "ctrl-k", "ctrl-\\", "f11", "alt-1", "alt-0"] {
+        assert_eq!(bound(cx, key, &["Workspace", "Terminal"]), None, "{key} in a terminal");
+    }
+}
+
 #[gpui_kit::test]
 fn rerun_debug_is_bound_in_the_debug_panel_only(cx: &mut TestAppContext) {
     assert!(bound(cx, "cmd-r", &["Workspace", "DebugPanel"]).is_some_and(|n| n.ends_with("RerunDebug")));

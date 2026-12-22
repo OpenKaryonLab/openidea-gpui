@@ -35,6 +35,84 @@ use gpui_kit::*;
 pub const EDITOR: &str = "Input && mode == editor";
 const WS: &str = "Workspace";
 
+/// The Windows and Linux shortcuts for actions whose macOS shortcut uses Command (Super there), as
+/// listed in docs/en/reference/shortcuts.mdx. Keys another action already has are left out.
+#[cfg(not(target_os = "macos"))]
+fn ctrl_shortcuts() -> Vec<KeyBinding> {
+    let (ws, ed) = (Some(WS), Some(EDITOR));
+    vec![
+        KeyBinding::new("ctrl-alt-left", NavBack, ws),
+        KeyBinding::new("ctrl-alt-right", NavForward, ws),
+        KeyBinding::new("ctrl-n", OpenClass, ws),
+        KeyBinding::new("ctrl-shift-n", OpenFile, ws),
+        KeyBinding::new("ctrl-alt-shift-n", OpenSymbol, ws),
+        KeyBinding::new("ctrl-shift-e", crate::lsp::RecentLocations, ws),
+        KeyBinding::new("ctrl-b", GoToDefinition, ws),
+        KeyBinding::new("ctrl-alt-b", GotoImplementation, ws),
+        KeyBinding::new("ctrl-u", GotoSuperMethod, ws),
+        KeyBinding::new("ctrl-shift-t", crate::gototest::GotoTest, ws),
+        KeyBinding::new("ctrl-alt-f7", ShowUsages, ws),
+        KeyBinding::new("ctrl-f12", FileStructure, ws),
+        KeyBinding::new("f11", crate::bookmarks::ToggleBookmark, ws),
+        KeyBinding::new("shift-f11", crate::bookmarks::ShowBookmarks, ws),
+        KeyBinding::new("ctrl-\\", SplitRight, ws),
+        KeyBinding::new("ctrl-alt-l", FormatDocument, ws),
+        KeyBinding::new("ctrl-alt-shift-p", ReformatWithPrettier, ws),
+        KeyBinding::new("ctrl-alt-shift-i", crate::agent::NewTask, ws),
+        KeyBinding::new("shift-f10", RunSelected, ws),
+        KeyBinding::new("shift-f9", StartDebug, ws),
+        KeyBinding::new("ctrl-f9", BuildProject, ws),
+        KeyBinding::new("ctrl-f8", ToggleBreakpoint, ws),
+        KeyBinding::new("ctrl-shift-f8", ViewBreakpoints, ws),
+        KeyBinding::new("ctrl-alt-f5", AttachToProcess, ws),
+        KeyBinding::new("ctrl-k", GitCommit, ws),
+        KeyBinding::new("ctrl-shift-k", GitPush, ws),
+        KeyBinding::new("ctrl-alt-k", GitCommitAndPush, ws),
+        KeyBinding::new("alt-1", ViewProject, ws),
+        KeyBinding::new("alt-2", ViewBookmarks, ws),
+        KeyBinding::new("alt-3", ViewFind, ws),
+        KeyBinding::new("alt-4", ViewRun, ws),
+        KeyBinding::new("alt-5", ViewDebug, ws),
+        KeyBinding::new("alt-6", ViewProblems, ws),
+        KeyBinding::new("alt-7", ViewStructure, ws),
+        KeyBinding::new("alt-8", crate::services::ViewServices, ws),
+        KeyBinding::new("alt-9", ViewGit, ws),
+        KeyBinding::new("alt-0", ViewCommit, ws),
+        KeyBinding::new("shift-f3", FindPrevious, ed),
+        KeyBinding::new("ctrl-p", ParameterInfo, ed),
+        KeyBinding::new("alt-insert", GenerateCode, ed),
+        KeyBinding::new("ctrl-alt-t", crate::templates::SurroundWith, ed),
+        KeyBinding::new("ctrl-alt-j", crate::templates::SurroundWithLiveTemplate, ed),
+        KeyBinding::new("ctrl-shift-up", MoveStatementUp, ed),
+        KeyBinding::new("ctrl-shift-down", MoveStatementDown, ed),
+        KeyBinding::new("ctrl-shift-u", ToggleCase, ed),
+        KeyBinding::new("ctrl-shift-v", PasteFromHistory, ed),
+        KeyBinding::new("ctrl-alt-shift-c", CopyReference, ed),
+        KeyBinding::new("ctrl-alt-shift-j", SelectAllOccurrences, ed),
+        KeyBinding::new("ctrl-alt-shift-t", RefactorThis, ed),
+        KeyBinding::new("ctrl-alt-v", RefactorVariable, ed),
+        KeyBinding::new("ctrl-alt-m", RefactorMethod, ed),
+        KeyBinding::new("ctrl-alt-c", RefactorConstant, ed),
+        KeyBinding::new("ctrl-alt-f", RefactorField, ed),
+        KeyBinding::new("ctrl-alt-p", RefactorParameter, ed),
+        KeyBinding::new("ctrl-alt-n", RefactorInline, ed),
+        KeyBinding::new("ctrl-f6", RefactorSignature, ed),
+        KeyBinding::new("alt-delete", RefactorSafeDelete, ed),
+        KeyBinding::new("ctrl-alt-shift-k", ConvertJavaToKotlin, ed),
+        KeyBinding::new("ctrl-shift-f10", RunContext, ed),
+        KeyBinding::new("ctrl-enter", crate::db::ExecuteQuery, Some("DbConsole")),
+        KeyBinding::new("ctrl-enter", crate::agent::SendPrompt, Some("AgentComposer")),
+        KeyBinding::new("ctrl-l", crate::agent::FocusComposer, Some("AgentPanel")),
+        KeyBinding::new("ctrl-f", crate::agent::FindInConversation, Some("AgentTimeline")),
+        KeyBinding::new("ctrl-f5", RerunDebug, Some("DebugPanel")),
+        KeyBinding::new("ctrl-shift-t", crate::term::NewTab, Some("Terminal")),
+        KeyBinding::new("ctrl--", tree::CollapseAll, Some("Tree")),
+        KeyBinding::new("ctrl-=", tree::ExpandSelected, Some("Tree")),
+        KeyBinding::new("ctrl--", crate::testtree::CollapseAll, Some("TestTree")),
+        KeyBinding::new("ctrl-=", crate::testtree::ExpandAll, Some("TestTree")),
+    ]
+}
+
 pub fn bind(cx: &mut App) {
     crate::exprfield::bind_keys(cx);
     crate::pyconsole::bind_keys(cx);
@@ -445,6 +523,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", ResultOpen, Some("SearchResults")),
         KeyBinding::new("f4", ResultOpen, Some("SearchResults")),
     ];
+    // First, so that menus show them and every other binding of the same key wins.
+    #[cfg(not(target_os = "macos"))]
+    let defaults: Vec<_> = ctrl_shortcuts().into_iter().chain(defaults).collect();
     crate::settings::keymap::set_defaults(&defaults, cx);
     cx.bind_keys(defaults);
     // the shell and its programs own these
@@ -455,6 +536,38 @@ pub fn bind(cx: &mut App) {
         "ctrl-w",
         #[cfg(not(target_os = "macos"))]
         "ctrl-e",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-n",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-b",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-u",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-k",
+        #[cfg(not(target_os = "macos"))]
+        "ctrl-\\",
+        #[cfg(not(target_os = "macos"))]
+        "f11",
+        #[cfg(not(target_os = "macos"))]
+        "alt-0",
+        #[cfg(not(target_os = "macos"))]
+        "alt-1",
+        #[cfg(not(target_os = "macos"))]
+        "alt-2",
+        #[cfg(not(target_os = "macos"))]
+        "alt-3",
+        #[cfg(not(target_os = "macos"))]
+        "alt-4",
+        #[cfg(not(target_os = "macos"))]
+        "alt-5",
+        #[cfg(not(target_os = "macos"))]
+        "alt-6",
+        #[cfg(not(target_os = "macos"))]
+        "alt-7",
+        #[cfg(not(target_os = "macos"))]
+        "alt-8",
+        #[cfg(not(target_os = "macos"))]
+        "alt-9",
         "ctrl-h",
         "ctrl-alt-h",
         "ctrl-left",

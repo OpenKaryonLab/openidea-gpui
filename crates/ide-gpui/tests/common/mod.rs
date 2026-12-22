@@ -193,6 +193,7 @@ fn stand_in_for_adb() {
         }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/adb/fake-adb");
         let hash = fnv(&std::fs::read(&source).unwrap());
+        // Cargo makes the folder when it builds the tests; a CI job that runs downloaded test binaries has none.
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
         // Cargo makes it when it builds; the binary may run on another machine (e2e.yml).
         std::fs::create_dir_all(root).unwrap();
@@ -393,6 +394,7 @@ fn launcher() -> &'static Path {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/launcher.rs");
         let hash = fnv(&std::fs::read(&source).unwrap());
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(dir).unwrap();
         let exe = dir.join(format!("launcher-{hash:016x}{}", std::env::consts::EXE_SUFFIX));
         if !exe.is_file() {
             let build = tempfile::Builder::new().prefix("launcher-").tempdir_in(dir).unwrap();

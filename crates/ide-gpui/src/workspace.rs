@@ -4492,14 +4492,31 @@ impl Workspace {
             multiple: false,
             prompt: Some("Open".into()),
         });
-        cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await
-                && let Some(path) = paths.into_iter().next()
-            {
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(answer) = chosen.await else { return };
+            let path = this.update(cx, |this, cx| this.chosen_folder(answer, cx)).ok().flatten();
+            if let Some(path) = path {
                 cx.update(|window, cx| then(path, window, cx)).ok();
             }
         })
         .detach();
+    }
+
+    /// The folder of the system dialog's answer. On Linux the dialog comes from the desktop portal, which may
+    /// be missing.
+    pub fn chosen_folder(
+        &mut self,
+        answer: Result<Option<Vec<PathBuf>>, impl std::fmt::Display>,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        match answer {
+            Ok(paths) => paths.into_iter().flatten().next(),
+            Err(e) => {
+                let text = crate::locale::message("Cannot open the folder dialog: {error}", "error", &e.to_string());
+                self.notify(Level::Error, text, cx);
+                None
+            }
+        }
     }
 
     pub fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {

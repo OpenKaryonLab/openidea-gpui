@@ -1525,3 +1525,16 @@ fn the_menu_opens_the_selected_files_in_their_application(cx: &mut TestAppContex
     rig.until("the opener", |_| std::fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')));
     assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), dir.join("a.txt").display().to_string());
 }
+
+#[gpui_kit::test]
+fn a_missing_folder_dialog_is_reported_and_a_chosen_folder_is_returned(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let folder = rig.project();
+    let mut answer = |a: Result<Option<Vec<PathBuf>>, &str>| {
+        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.chosen_folder(a, cx)))
+    };
+    assert_eq!(answer(Ok(Some(vec![folder.clone()]))), Some(folder));
+    assert_eq!(answer(Ok(None)), None);
+    assert_eq!(answer(Err("no desktop portal")), None);
+    assert_eq!(notice(&rig).as_deref(), Some("Cannot open the folder dialog: no desktop portal"));
+}

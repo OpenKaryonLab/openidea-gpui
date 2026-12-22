@@ -1085,6 +1085,26 @@ mod js_debug {
         d.stop().await;
     }
 
+    /// Debug 'index.ts' runs the source itself, its types stripped by Node; no `npm install` is needed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs js-debug-adapter and Node 22.6+"]
+    async fn the_fixtures_index_ts_debugged_directly_stops_in_cart_ts() {
+        let root = fixture("ts-app");
+        let file = root.join("src/index.ts");
+        let dir = targets::script_dir(&file, "src/index.ts").unwrap().to_path_buf();
+        targets::warm_node_version(&dir);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while targets::node_version_of(&dir).is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "node --version did not answer");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let config = script(&root, "src/index.ts");
+        assert_eq!(config.command, "node", "{config:?}");
+        let mut d = Debug::start(&root, config, &[("src/cart.ts", 52)]).await;
+        assert_eq!(d.hit(&root.join("src/cart.ts"), 52, "subtotal", true).await, "14997");
+        d.ends_with_the_program("Total:").await;
+    }
+
     /// A process watcher starts a replacement with the same inspector address. Only the first attach is manual.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs js-debug-adapter and Node"]

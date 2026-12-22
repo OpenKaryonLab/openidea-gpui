@@ -298,6 +298,8 @@ pub struct DocView {
     focus_pending: bool,
     /// First row to scroll to once the editor has been laid out (a restored session).
     pending_top: Option<usize>,
+    /// A jump scrolled by the last layout, which a tool window opened since may have made too tall.
+    reveal_pending: bool,
     pub(crate) overlay: Entity<Overlay>,
     pub(crate) intel: Entity<Intel>,
     breakpoints: Entity<Breakpoints>,
@@ -678,6 +680,7 @@ impl DocView {
             surround: None,
             focus_pending: true,
             pending_top: None,
+            reveal_pending: false,
             overlay,
             intel,
             breakpoints: breakpoints.clone(),
@@ -2189,6 +2192,7 @@ impl DocView {
         });
         self.focus_pending = true;
         self.jumped = true;
+        self.reveal_pending = true;
     }
 
     /// `goto` for a list that shows its rows in the editor: the keyboard stays where it is.
@@ -3891,6 +3895,13 @@ impl Render for DocView {
             self.state.update(cx, |s, cx| {
                 let row = s.display_map().buffer_line_to_display_row(top);
                 s.set_scroll_y_f64(-(row as f64) * f64::from(crate::viewopts::code_line_height()), cx)
+            });
+        }
+        if std::mem::take(&mut self.reveal_pending) {
+            // After this frame is laid out.
+            let state = self.state.downgrade();
+            cx.defer(move |cx| {
+                state.update(cx, reveal_caret).ok();
             });
         }
         crate::rename::tick(self, window, cx);
