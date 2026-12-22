@@ -27,6 +27,23 @@ pub fn new_id(lists: &[QuickList]) -> String {
     (1..).map(|n| format!("list-{n}")).find(|id| lists.iter().all(|l| l.id != *id)).unwrap_or_default()
 }
 
+/// `rows` with separators only between actions; a list without any says so.
+fn tidy(rows: Vec<Row>) -> Vec<Row> {
+    let mut out: Vec<Row> = Vec::new();
+    for row in rows {
+        if !matches!(row, Row::Sep) || out.last().is_some_and(|r| !matches!(r, Row::Sep)) {
+            out.push(row);
+        }
+    }
+    if matches!(out.last(), Some(Row::Sep)) {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push(Row::item(0, "No actions in this list").when(false));
+    }
+    out
+}
+
 /// The popup on screen.
 pub struct Popup {
     rows: Vec<Row>,
@@ -60,6 +77,7 @@ impl Workspace {
                 });
                 popup.actions.push(entry.action.boxed_clone());
             }
+            popup.rows = tidy(std::mem::take(&mut popup.rows));
             ws.update(cx, |w, cx| {
                 w.quick_list = Some(popup);
                 cx.notify();
@@ -84,12 +102,41 @@ impl Workspace {
             }
         };
         let pick = |id: usize| -> crate::ctxpop::Pick {
-            let (action, close) = (popup.actions[id].boxed_clone(), close.clone());
+            let (action, close) = (popup.actions.get(id).map(|a| a.boxed_clone()), close.clone());
             Box::new(move |_, window, cx| {
                 close(window, cx);
-                window.dispatch_action(action.boxed_clone(), cx);
+                if let Some(action) = &action {
+                    window.dispatch_action(action.boxed_clone(), cx);
+                }
             })
         };
         Some(crate::ctxpop::menu("quick-list-popup", at, &popup.rows, pick, close.clone(), cx).into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn separators_stand_only_between_actions() {
+        let shape = |rows| {
+            let mark = |r: &Row| match r {
+                Row::Sep => '-',
+                Row::Item { enabled: true, .. } => 'a',
+                _ => '0',
+            };
+            tidy(rows).iter().map(mark).collect::<String>()
+        };
+        let item = |id| Row::item(id, "x");
+        assert_eq!(shape(vec![Row::Sep, item(0), Row::Sep, Row::Sep, item(1), Row::Sep]), "a-a");
+        assert_eq!(shape(vec![Row::Sep]), "0", "an empty list says so");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_new_list_gets_an_id_of_its_own() {
+        let list = |id: &str| QuickList { id: id.into(), ..Default::default() };
+        assert_eq!(new_id(&[]), "list-1");
+        assert_eq!(new_id(&[list("list-1"), list("list-3")]), "list-2");
     }
 }
