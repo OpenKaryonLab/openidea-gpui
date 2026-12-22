@@ -102,9 +102,7 @@ impl Launcher for ProcessLauncher {
         let binary = match &config.pinned {
             // A plugin's server: the approved program, unchanged since.
             Some(pin) => Some(pin.verify().map_err(LaunchError::Failed)?.to_path_buf()),
-            None => ide_core::tool_path::find_command(&config.command, &search, root)
-                .and_then(|b| resolve_rustup_proxy(&config.command, b, root))
-                .and_then(|b| reject_dead_shim(b, &search, root)),
+            None => find_live_command(&config.command, &search, root, cancel),
         };
         let mut env: Vec<(String, String)> = vec![("PATH".into(), search.to_string_lossy().into_owned())];
         env.extend(config.env.iter().filter(|(k, _)| *k != "PATH").map(|(k, v)| (k.clone(), v.clone())));
@@ -154,6 +152,32 @@ pub(crate) fn server_search_path(config: &LanguageServerConfig, root: &Path) -> 
 /// What a version manager's shim says when the active version has no such tool.
 const DEAD_SHIM_MESSAGES: &[&str] =
     &["no version is set for", "no preset version", "command not found", "exists in these", "is not installed"];
+
+/// The program `command` names on `search`. A dead version-manager shim must not hide a real
+/// binary (such as an IDE-managed install) in a later folder.
+fn find_live_command(command: &str, search: &OsStr, root: &Path, cancel: &CancellationToken) -> Option<PathBuf> {
+    let explicit = Path::new(command).parent().is_some_and(|p| !p.as_os_str().is_empty());
+    let mut remaining = search.to_os_string();
+    while !cancel.is_cancelled() {
+        let binary = ide_core::tool_path::find_command(command, &remaining, root)
+            .and_then(|b| resolve_rustup_proxy(command, b, root))?;
+        let dead_dir = binary.parent().map(Path::to_path_buf);
+        if let Some(live) = reject_dead_shim(binary, search, root) {
+            return Some(live);
+        }
+        if explicit {
+            return None;
+        }
+        let dead_dir = dead_dir?;
+        let dirs: Vec<PathBuf> = std::env::split_paths(&remaining).filter(|d| !d.as_os_str().is_empty()).collect();
+        let next: Vec<&PathBuf> = dirs.iter().filter(|d| root.join(d) != dead_dir).collect();
+        if next.is_empty() || next.len() == dirs.len() {
+            return None;
+        }
+        remaining = std::env::join_paths(next).ok()?;
+    }
+    None
+}
 
 /// `~/.local/share/mise/shims/ruby-lsp` exists for every version of the runtime that ever
 /// had the tool, but exits with an error when the version active in `root` lacks it. A
@@ -417,6 +441,38 @@ mod tests {
         // The process's own `PATH` starts the search, then per-user and system dirs.
         let first_env = std::env::split_paths(&std::env::var_os("PATH").unwrap()).find(|d| d.is_absolute()).unwrap();
         assert_eq!(dirs.first(), Some(&first_env), "{dirs:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dead_shim_falls_through_to_later_path_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shims = tmp.path().join("shims");
+        let managed = tmp.path().join("managed");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&managed).unwrap();
+
+        let dead = shims.join("vue-language-server");
+        std::fs::write(&dead, "#!/bin/sh\necho 'No version is set for command vue-language-server' >&2\nexit 1\n")
+            .unwrap();
+        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real = managed.join("vue-language-server");
+        std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config: LanguageServerConfig =
+            toml::from_str("name = \"vue-language-server\"\ncommand = \"vue-language-server\"").unwrap();
+        let path = std::env::join_paths([&shims, &managed]).unwrap();
+        config.env.insert("PATH".into(), path.to_string_lossy().into_owned());
+
+        let handler: Arc<dyn Handler> = Arc::new(ide_jsonrpc::NoopHandler);
+        let cancel = CancellationToken::new();
+        let launched = ProcessLauncher.launch_resolved(&config, tmp.path(), handler, Box::new(|_| {}), &cancel);
+        let (_peer, resolved) = launched.expect("should fall through past dead shim to managed binary");
+        assert_eq!(resolved, Some(real));
     }
 }
 
