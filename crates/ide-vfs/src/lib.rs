@@ -39,7 +39,7 @@ pub use encoding::{
     write_atomic_private, write_atomic_strict, write_atomic_unsynced,
 };
 pub use private::create_private_dir;
-pub use rules::ExcludeMatcher;
+pub use rules::{ExcludeMatcher, GitignoreStack};
 #[cfg(windows)]
 pub use watch::RecursiveWatchSet;
 pub use watch::{WatchMode, WatchScope, Watcher};

@@ -86,6 +86,7 @@ uuid.workspace = true
 tempfile.workspace = true
 zip.workspace = true
 quick-xml = "0.42"
+rayon.workspace = true
 
 [dev-dependencies]
 ide-core = { workspace = true, features = ["testing"] }
