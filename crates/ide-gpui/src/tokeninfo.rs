@@ -32,6 +32,21 @@ pub struct Last {
     /// The states of the file's servers when an `Ok(None)` came in; filled by `publish`.
     pub servers: Vec<ServerStatus>,
     pub file: FileKind,
+    /// Of a server that answers by range: the first and last lines asked for so far.
+    pub asked: Vec<(u32, u32)>,
+}
+
+impl Default for Last {
+    fn default() -> Self {
+        Self { text: Rope::new(), answer: Ok(None), servers: Vec::new(), file: FileKind::default(), asked: Vec::new() }
+    }
+}
+
+impl Last {
+    /// The server can't send the whole file's tokens: the lines on screen are asked for as they come into view.
+    pub fn by_range(&self) -> bool {
+        matches!(&self.answer, Ok(Some(tokens)) if tokens.by_range)
+    }
 }
 
 /// Shared by the highlighting, which fills it, and the inspector, which reads it.
@@ -429,9 +444,10 @@ mod tests {
                 token_modifiers: strings(modifiers),
                 server: Some("fake".into()),
                 plugin_tokens: Vec::new(),
+                by_range: false,
             })),
             servers: Vec::new(),
-            file: FileKind::default(),
+            ..Default::default()
         }
     }
 
@@ -578,7 +594,7 @@ mod tests {
             text: Rope::from_str(text),
             answer: Ok(None),
             servers: vec![ServerStatus::Ready],
-            file: FileKind::default(),
+            ..Default::default()
         };
         let ask = |servers: &[ServerStatus]| inspect(Some(&none), &Rope::from_str(text), 0, servers, red);
         assert_eq!(ask(&[]), Outcome::NoServer);
@@ -589,7 +605,7 @@ mod tests {
             text: Rope::from_str(text),
             answer: Ok(None),
             servers: vec![ServerStatus::Starting],
-            file: FileKind::default(),
+            ..Default::default()
         };
         let now = inspect(Some(&early), &Rope::from_str(text), 0, &[ServerStatus::Busy], red);
         assert_eq!(now, Outcome::Waiting);
@@ -601,7 +617,7 @@ mod tests {
             text: Rope::from_str("x\n"),
             answer: Err(IdeError::unavailable("Restricted mode: trust the project to run language servers")),
             servers: Vec::new(),
-            file: FileKind::default(),
+            ..Default::default()
         };
         let outcome = inspect(Some(&failed), &Rope::from_str("x\n"), 0, &[], red);
         assert_eq!(outcome, Outcome::Failed("Restricted mode: trust the project to run language servers".into()));

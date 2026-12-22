@@ -121,7 +121,7 @@ def handle(req):
             "inlayHintProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
-            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
+            "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True, "range": True},
             "hoverProvider": True,
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "definitionProvider": True,
@@ -169,11 +169,14 @@ def handle(req):
         publish(uri)
     elif method == "textDocument/inlayHint":
         reply(req, inlay(params["textDocument"]["uri"]))
-    elif method == "textDocument/semanticTokens/full":
+    elif method == "textDocument/semanticTokens/full" and "// too large" in "\n".join(lines_of(params["textDocument"]["uri"])[:1]):
+        send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": 0, "message": "range too large"}})
+    elif method in ("textDocument/semanticTokens/full", "textDocument/semanticTokens/range"):
+        lines = params["range"] if "range" in params else None
         data, prev = [], 0
         for n, line in enumerate(lines_of(params["textDocument"]["uri"])):
             m = re.search(r"\blet\b", line)
-            if m:
+            if m and (not lines or lines["start"]["line"] <= n <= lines["end"]["line"]):
                 data += [n - prev, m.start(), 3, 0, 0]
                 prev = n
         reply(req, {"data": data})

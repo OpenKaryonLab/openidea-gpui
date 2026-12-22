@@ -3658,6 +3658,7 @@ impl Render for DocView {
         if let Some(provider) = self.provider.clone() {
             let state = self.state.clone();
             self.hints.tick(&provider, &state, cx);
+            self.hints.scrolled(&state, window, cx);
             if let Some(check) = self.manifest.as_mut() {
                 check.tick(&self.path, &provider, &state, cx);
             }

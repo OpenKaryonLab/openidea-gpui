@@ -294,50 +294,77 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
     ) -> Task<Result<lsp_types::SemanticTokens>> {
         let (provider, slot, text) = (self.provider.clone(), self.slot.clone(), text.clone());
         let answer = self.answer.clone();
-        let (host, language, c_family) =
-            (provider.backend().host.clone(), provider.language(cx), provider.is_c_family(cx));
+        let (host, language) = (provider.backend().host.clone(), provider.language(cx));
+        let c_family = provider.is_c_family(cx);
         cx.spawn(async move |cx| {
-            cx.background_executor().timer(SEMANTIC_DELAY).await;
             let len = text.len();
-            let ask = cx.update(|cx| {
-                provider.ask(&slot, len, cx, |host, w, _, doc| async move {
-                    ide_host::ops::lsp::lsp_semantic_tokens(&host, &w, doc).await
-                })
+            let known = answer.borrow().as_ref().filter(|l| l.by_range() && l.text == text).and_then(|l| {
+                let tokens = l.answer.as_ref().ok()?.clone();
+                Some((tokens, l.asked.clone(), l.file.clone()))
             });
-            let tokens = match ask.await {
-                Ok(tokens) => tokens,
-                Err(e) => {
-                    let failure = match e.downcast_ref::<ide_core::IdeError>() {
-                        Some(f) => f.clone(),
-                        None => ide_core::IdeError::internal(e.to_string()),
-                    };
-                    cx.update(|cx| {
-                        let view = provider.view().upgrade();
-                        // A request cancelled for the same text was not superseded by an edit: nothing newer will answer.
-                        let current = view.as_ref().is_some_and(|v| *v.read(cx).state.read(cx).text() == text);
-                        if failure.kind != ide_core::error::ErrorKind::Cancelled || current {
-                            let last = crate::tokeninfo::Last {
-                                text,
-                                answer: Err(failure),
-                                servers: Vec::new(),
-                                file: FileKind::default(),
-                            };
-                            crate::tokeninfo::publish(&answer, view, last, cx);
-                        }
+            let (mut tokens, mut asked, file) = match known {
+                Some((tokens, asked, file)) => (tokens, asked, Some(file)),
+                None => {
+                    cx.background_executor().timer(SEMANTIC_DELAY).await;
+                    let ask = cx.update(|cx| {
+                        provider.ask(&slot, len, cx, |host, w, _, doc| async move {
+                            ide_host::ops::lsp::lsp_semantic_tokens(&host, &w, doc).await
+                        })
                     });
-                    return Err(e);
+                    match ask.await {
+                        Ok(tokens) => (tokens, Vec::new(), None),
+                        Err(e) => {
+                            let failure = failure(e.as_ref());
+                            cx.update(|cx| {
+                                let view = provider.view().upgrade();
+                                // A request cancelled for the same text was not superseded by an edit: nothing newer will answer.
+                                let current = view.as_ref().is_some_and(|v| *v.read(cx).state.read(cx).text() == text);
+                                if failure.kind != ide_core::error::ErrorKind::Cancelled || current {
+                                    let last =
+                                        crate::tokeninfo::Last { text, answer: Err(failure), ..Default::default() };
+                                    crate::tokeninfo::publish(&answer, view, last, cx);
+                                }
+                            });
+                            return Err(e);
+                        }
+                    }
                 }
             };
+            if let Some(tokens) = tokens.as_mut().filter(|t| t.by_range)
+                && let Some((first, last)) = cx.update(|cx| {
+                    let state = provider.view().upgrade().map(|v| v.read(cx).state.clone());
+                    missing_lines(&asked, lines_around(state.map(|s| s.read(cx)), text.lines_len()))
+                })
+            {
+                let end = pos_at(&text, text.line_end_offset(last as usize));
+                let range = ide_core::Range::new(Pos::new(first, 0), end);
+                let ask = cx.update(|cx| {
+                    provider.ask(&slot, len, cx, move |host, w, id, doc| async move {
+                        ide_host::ops::lsp::lsp_semantic_tokens_range(&host, &w, id, doc, range).await
+                    })
+                });
+                match ask.await {
+                    Ok(found) => {
+                        asked.push((first, last));
+                        if let Some(found) = found {
+                            merge_range(tokens, &found, first, last);
+                        }
+                    }
+                    // The lines stay unanswered; other ones are asked for when they come into view.
+                    Err(e) if failure(e.as_ref()).kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
+                    Err(e) => tracing::debug!("semantic tokens of lines {first}-{last}: {e}"),
+                }
+            }
             let (data, tokens, text, file) = cx
                 .background_spawn(async move {
-                    let file = match (&tokens, &language) {
+                    let file = file.unwrap_or_else(|| match (&tokens, &language) {
                         (Some(_), Some(language)) => FileKind {
                             grammar: crate::syntax::grammar_of(&host, language.as_str()),
                             c_family,
                             roles: std::sync::Arc::new(host.syntax().variable_roles(language, &text.to_string())),
                         },
                         _ => FileKind { c_family, ..FileKind::default() },
-                    };
+                    });
                     let line = |l: u32| {
                         let row = (l as usize).min(text.lines_len().saturating_sub(1));
                         text.slice(text.line_start_offset(row)..text.line_end_offset(row)).to_string()
@@ -348,11 +375,63 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                     (data, tokens, text, file)
                 })
                 .await;
-            let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new(), file };
+            let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new(), file, asked };
             cx.update(|cx| crate::tokeninfo::publish(&answer, provider.view().upgrade(), last, cx));
             Ok(lsp_types::SemanticTokens { result_id: None, data })
         })
     }
+}
+
+/// The host's error behind the one the editor's providers return.
+fn failure(e: &(dyn std::error::Error + Send + Sync + 'static)) -> ide_core::IdeError {
+    e.downcast_ref::<ide_core::IdeError>().cloned().unwrap_or_else(|| ide_core::IdeError::internal(e.to_string()))
+}
+
+/// Lines asked for above and below the visible ones of a server that answers by range.
+const RANGE_MARGIN: usize = 100;
+
+/// The first and last line around what the editor shows, of a text of `lines` lines.
+fn lines_around(state: Option<&EditorState>, lines: usize) -> (u32, u32) {
+    let shown = state.and_then(EditorState::visible_row_range).unwrap_or(0..1);
+    let last = (shown.end + RANGE_MARGIN).min(lines.saturating_sub(1));
+    (shown.start.saturating_sub(RANGE_MARGIN).min(last) as u32, last as u32)
+}
+
+/// The first and last of the lines `from..=to` that `asked` does not cover.
+fn missing_lines(asked: &[(u32, u32)], (from, to): (u32, u32)) -> Option<(u32, u32)> {
+    let open = |line: &u32| !asked.iter().any(|(a, b)| (a..=b).contains(&line));
+    Some(((from..=to).find(open)?, (from..=to).rev().find(open)?))
+}
+
+/// Replaces the tokens of `into` on the lines `first..=last` by those `answer` has there, in the legend of `into`.
+fn merge_range(
+    into: &mut ide_lsp::types::SemanticTokens,
+    answer: &ide_lsp::types::SemanticTokens,
+    first: u32,
+    last: u32,
+) {
+    let index = |names: &mut Vec<String>, name: &String| {
+        names.iter().position(|n| n == name).unwrap_or_else(|| {
+            names.push(name.clone());
+            names.len() - 1
+        }) as u32
+    };
+    let types: Vec<u32> = answer.token_types.iter().map(|t| index(&mut into.token_types, t)).collect();
+    let bits: Vec<u32> = answer.token_modifiers.iter().map(|m| index(&mut into.token_modifiers, m)).collect();
+    let inside = |t: &[u32; 5]| (first..=last).contains(&t[0]);
+    let plugin = |of: &ide_lsp::types::SemanticTokens, i: usize| of.plugin_tokens.binary_search(&(i as u32)).is_ok();
+    let kept = into.data.as_chunks::<5>().0.iter().enumerate().filter(|(_, t)| !inside(t));
+    let mut all: Vec<([u32; 5], bool)> = kept.map(|(i, t)| (*t, plugin(into, i))).collect();
+    let found = answer.data.as_chunks::<5>().0.iter().enumerate().filter(|(_, t)| inside(t));
+    all.extend(found.filter_map(|(i, t)| {
+        let modifiers = (0..bits.len().min(32)).filter(|b| t[4] >> b & 1 == 1 && bits[*b] < 32);
+        let modifiers = modifiers.fold(0, |mask, b| mask | 1 << bits[b]);
+        Some(([t[0], t[1], t[2], *types.get(t[3] as usize)?, modifiers], plugin(answer, i)))
+    }));
+    all.sort_by_key(|(t, _)| (t[0], t[1]));
+    into.plugin_tokens = all.iter().enumerate().filter(|(_, (_, p))| *p).map(|(i, _)| i as u32).collect();
+    into.data = all.into_iter().flat_map(|(t, _)| t).collect();
+    into.server = into.server.take().or_else(|| answer.server.clone());
 }
 
 /// What the Generate and Refactor items of the text menu keep of the server's actions (`generate.ts`, `catalog.ts`).
@@ -677,6 +756,8 @@ pub struct Hints {
     inlay_slot: Slot,
     inlay_task: Option<Task<()>>,
     answer: crate::tokeninfo::Answer,
+    /// The lines last asked for because they came into view.
+    wanted: Option<(u32, u32)>,
     /// The last answer of the language server and the values of a stopped debug session; both share the kit's one slot.
     lsp: Vec<InlayHint>,
     values: Vec<InlayHint>,
@@ -731,6 +812,7 @@ impl Hints {
             inlay_slot: Slot::default(),
             inlay_task: None,
             answer: Rc::default(),
+            wanted: None,
             lsp: Vec::new(),
             values: Vec::new(),
             shown: None,
@@ -738,6 +820,24 @@ impl Hints {
     }
 
     /// The server's last semantic tokens, as the inspector reads them.
+    /// Called from the render of the tab: asks a server that answers by range for the lines that came into view.
+    pub fn scrolled(&mut self, state: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+        let missing = {
+            let answer = self.answer.borrow();
+            let shown = state.read(cx);
+            answer
+                .as_ref()
+                .filter(|l| l.by_range() && l.text.len() == shown.text().len())
+                .and_then(|l| missing_lines(&l.asked, lines_around(Some(shown), l.text.lines_len())))
+        };
+        if missing != self.wanted {
+            self.wanted = missing;
+            if missing.is_some() {
+                state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
+            }
+        }
+    }
+
     pub fn answer(&self) -> crate::tokeninfo::Answer {
         self.answer.clone()
     }
@@ -1218,6 +1318,35 @@ mod tests {
             TOKEN_TYPES[delta_tokens(&[0, 0, 1, 0, 0], &types, &[], &file, lines("x"))[0].token_type as usize]
         };
         assert_eq!((kind(true), kind(false)), ("comment.inactive", "comment"));
+    }
+
+    #[test]
+    fn only_lines_not_asked_yet_are_missing() {
+        assert_eq!(missing_lines(&[], (0, 10)), Some((0, 10)));
+        assert_eq!(missing_lines(&[(0, 4)], (0, 10)), Some((5, 10)));
+        assert_eq!(missing_lines(&[(6, 20)], (0, 10)), Some((0, 5)));
+        assert_eq!(missing_lines(&[(0, 3), (8, 10)], (0, 10)), Some((4, 7)));
+        assert_eq!(missing_lines(&[(0, 10)], (2, 8)), None);
+    }
+
+    #[test]
+    fn a_range_replaces_the_tokens_of_its_lines_in_the_kept_legend() {
+        let tokens =
+            |data: &[u32], types: &[&str], modifiers: &[&str], plugin: &[u32]| ide_lsp::types::SemanticTokens {
+                data: data.to_vec(),
+                token_types: types.iter().map(|t| (*t).to_owned()).collect(),
+                token_modifiers: modifiers.iter().map(|t| (*t).to_owned()).collect(),
+                server: None,
+                plugin_tokens: plugin.to_vec(),
+                by_range: false,
+            };
+        let mut into = tokens(&[0, 0, 1, 0, 0, 5, 0, 1, 0, 1, 7, 0, 1, 0, 0], &["a"], &["m"], &[2]);
+        // Line 9 is outside the lines asked for.
+        let answer = tokens(&[5, 2, 3, 1, 2, 9, 0, 1, 0, 0], &["a", "b"], &["m", "n"], &[]);
+        merge_range(&mut into, &answer, 4, 6);
+        assert_eq!((into.token_types.join(" "), into.token_modifiers.join(" ")), ("a b".into(), "m n".into()));
+        assert_eq!(into.data, [0, 0, 1, 0, 0, 5, 2, 3, 1, 2, 7, 0, 1, 0, 0]);
+        assert_eq!(into.plugin_tokens, [2]);
     }
 
     /// The highlight of a token of `kind` with `modifiers` over all of `word`, in a file of `grammar`.

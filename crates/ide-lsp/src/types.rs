@@ -348,6 +348,10 @@ pub struct SemanticTokens {
     /// Indices (in `data`, counted in tokens) of the tokens a plugin added; they do not come from `server`.
     #[serde(default)]
     pub plugin_tokens: Vec<u32>,
+    /// The server can't send the whole file's tokens (gopls refuses files over 100 KB): `data`
+    /// is empty, and the editor asks `lsp_semantic_tokens_range` for the lines it shows.
+    #[serde(default)]
+    pub by_range: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
