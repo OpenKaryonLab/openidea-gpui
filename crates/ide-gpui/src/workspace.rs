@@ -765,6 +765,7 @@ impl Workspace {
                         ws.update(cx, |w, cx| w.compare_directories(left, right, window, cx)).ok();
                     });
                 }
+                TreeEvent::OpenProject(dir) => this.open_project(dir.clone(), None, window, cx),
                 TreeEvent::Terminal(dir) => {
                     this.show_tool(ToolId::Terminal, cx);
                     let dir = dir.clone();

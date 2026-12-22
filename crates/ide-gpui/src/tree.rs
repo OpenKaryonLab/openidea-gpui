@@ -120,6 +120,7 @@ pub mod cmd {
     pub const MARK: usize = 64;
     pub const UNMARK: usize = 69;
     pub const STICKY: usize = 70;
+    pub const OPEN_PROJECT: usize = 71;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -272,6 +273,8 @@ pub enum TreeEvent {
     CompareDirectories(PathBuf, PathBuf),
     CompareFiles(Vec<PathBuf>),
     Terminal(PathBuf),
+    /// Open In › OpenIDEA: the folder opens as a project of its own.
+    OpenProject(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
     /// A `go mod` / `go work` command on this `go.mod` or `go.work`.
@@ -307,6 +310,22 @@ fn rearrangeable(path: &Path) -> bool {
 fn sticky_setting(cx: &App) -> Option<usize> {
     let appearance = Backend::appearance(cx)?;
     appearance.tree_sticky_scroll.then(|| usize::from(appearance.tree_sticky_scroll_max_rows.clamp(1, 20)))
+}
+
+/// Whether the folder `name` is a native project of the Flutter, React Native or Capacitor app whose root holds the
+/// files `siblings`.
+fn is_native_folder(name: &str, siblings: &[&str]) -> bool {
+    let has = |file: &str| siblings.contains(&file);
+    let config = |stem: &str, exts: &[&str]| {
+        siblings.iter().any(|s| s.strip_prefix(stem).is_some_and(|ext| exts.contains(&ext)))
+    };
+    let mobile = matches!(name, "android" | "ios");
+    // `.metadata` tells a Flutter app from a plain Dart package.
+    ((mobile || matches!(name, "macos" | "linux" | "windows" | "web")) && has("pubspec.yaml") && has(".metadata"))
+        || (mobile
+            && has("package.json")
+            && (config("metro.config.", &["js", "cjs", "mjs"])
+                || config("capacitor.config.", &["ts", "json", "js", "cjs", "mjs"])))
 }
 
 /// The folders pinned over the top of the list, as row index and top edge: those holding the row under each slot.
@@ -2415,6 +2434,13 @@ impl Tree {
 }
 
 impl Tree {
+    fn is_native_project(&self, dir: &Path) -> bool {
+        let Some(entries) = dir.parent().and_then(|parent| self.children.get(parent)) else { return false };
+        let is_file = |e: &&FileEntry| e.target_kind.unwrap_or(e.kind) == EntryKind::File;
+        let files: Vec<&str> = entries.iter().filter(is_file).map(|e| e.name.as_str()).collect();
+        dir.file_name().is_some_and(|n| is_native_folder(&n.to_string_lossy(), &files))
+    }
+
     /// "Mark Directory as" for folders of the project, "Mark File as" for files, which can only be
     /// excluded; `None` for a mixed selection, the project folder and files of an excluded folder.
     fn mark_menu(&self, sel: &[PathBuf]) -> Option<MenuRow> {
@@ -2505,6 +2531,7 @@ impl Tree {
         let file = single && self.rows.iter().any(|r| Some(&r.path) == sel.first() && !r.dir);
         let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
         let inside = self.root.is_some();
+        let native = single && dirs == 1 && self.is_native_project(&sel[0]);
         let convert = match sel.as_slice() {
             [one] => self.python_conversion(one),
             _ => None,
@@ -2588,7 +2615,10 @@ impl Tree {
                     MenuRow::item(FINDER, "Finder").when(single),
                     MenuRow::item(ASSOCIATED_APP, "Associated Application").when(file),
                     MenuRow::item(TERMINAL, "Terminal").when(single),
-                ],
+                ]
+                .into_iter()
+                .chain(native.then(|| MenuRow::data(OPEN_PROJECT, "OpenIDEA")))
+                .collect(),
             },
             MenuRow::Sub {
                 label: "Git".into(),
@@ -3000,6 +3030,11 @@ impl Tree {
                 }
             }
             BOOKMARK => self.toggle_bookmark(cx),
+            OPEN_PROJECT => {
+                if let Some(dir) = paths.into_iter().next() {
+                    cx.emit(TreeEvent::OpenProject(dir));
+                }
+            }
             STICKY => self.toggle_sticky(cx),
             UNMARK => self.mark_as(None, &paths, cx),
             id if (MARK..MARK + ROLES.len()).contains(&id) => self.mark_as(Some(ROLES[id - MARK].0), &paths, cx),
@@ -3658,6 +3693,18 @@ mod folder_tests {
         assert_eq!(at(45.), [(0, -5.)]);
         assert_eq!(at(55.), [(5, 0.)]);
         assert_eq!(sticky_rows(&rows, 10., 10., 1), [(0, 0.)], "no more than the limit");
+    }
+
+    #[test]
+    fn native_folders_need_the_markers_of_their_app() {
+        let flutter = ["pubspec.yaml", ".metadata"];
+        assert!(is_native_folder("macos", &flutter) && is_native_folder("android", &flutter));
+        assert!(!is_native_folder("lib", &flutter));
+        assert!(!is_native_folder("android", &["pubspec.yaml"]), "a plain Dart package");
+        assert!(is_native_folder("ios", &["package.json", "metro.config.cjs"]));
+        assert!(is_native_folder("ios", &["package.json", "capacitor.config.ts"]));
+        assert!(!is_native_folder("web", &["package.json", "metro.config.js"]));
+        assert!(!is_native_folder("ios", &["package.json"]));
     }
 
     fn root(path: &str, kind: RootKind, from: Option<&str>) -> SourceFolder {
