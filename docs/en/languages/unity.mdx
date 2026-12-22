@@ -102,5 +102,6 @@ Breakpoints in your C# scripts work as in any other debug session. Stopping the 
 
 - OpenIDEA does not generate Unity's C# project files; Unity has to.
 - The debugger attaches to a running Unity Editor only (see above). Attaching to a player build is not supported.
-- There are no Unity-specific inspections, run configurations or ShaderLab support.
+- There are no Unity-specific inspections beyond those analyzers, and no Unity-specific run configurations.
+- ShaderLab (`.shader`) and HLSL (`.hlsl`, `.cginc`, `.compute`) files get syntax highlighting, comments and indentation only: there is no language server for them, so no completion, navigation or error checking.
 - Opening files from Unity works for local projects only, not projects in WSL.
