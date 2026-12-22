@@ -466,11 +466,6 @@ mod tests {
         assert!(!created.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn bounded_walk_preserves_shallow_modules_and_exclusions() {
