@@ -1845,12 +1845,9 @@ impl DocView {
         }
         if event.button == MouseButton::Left {
             let handled = match column {
-                Some(GutterColumn::Decorations) => decor::hunk_at_row(self, row, cx)
-                    .inspect(|i| {
-                        self.decor.popup = Some(*i);
-                        cx.notify();
-                    })
-                    .is_some(),
+                Some(GutterColumn::Decorations) => {
+                    decor::hunk_at_row(self, row, cx).inspect(|i| decor::show_popup(self, Some(*i), cx)).is_some()
+                }
                 Some(GutterColumn::Icons) => {
                     let slot = self.state.read(cx).gutter_icon_slot_at(event.position).unwrap_or(0);
                     slot < self.decor.marks.most_per_row().max(1) && decor::icon_click(self, row, slot, cx)

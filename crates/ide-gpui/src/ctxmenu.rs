@@ -98,6 +98,7 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
         "Local History",
         vec![
             item("Show History", Box::new(LocalHistoryShow)),
+            item("Show History for Selection", Box::new(LocalHistoryShowForSelection)),
             item("Put Label\u{2026}", Box::new(LocalHistoryPutLabel)),
         ],
     ));

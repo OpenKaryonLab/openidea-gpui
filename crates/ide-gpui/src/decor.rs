@@ -169,6 +169,8 @@ pub struct Decor {
     pub lane: crate::lane::Lane,
     pub hunks: Vec<LineHunk>,
     pub popup: Option<usize>,
+    /// The words of the shown change that replaced others, marked while its popup is open.
+    popup_words: RangeDecorationCollection,
     /// The outline node whose siblings the crumb chooser lists.
     pub crumb_popup: Option<usize>,
     /// The Run / Debug menu of a play icon: its row and target.
@@ -227,6 +229,7 @@ impl Decor {
             stripe: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             hunks: Vec::new(),
             popup: None,
+            popup_words: state.create_range_decorations_collection(Vec::new(), cx),
             crumb_popup: None,
             run_menu: None,
             occurrences: state.create_range_decorations_collection(Vec::new(), cx),
@@ -258,6 +261,10 @@ impl Decor {
 
     pub fn bracket_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.brackets.get_ranges(cx)
+    }
+
+    pub fn popup_word_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.popup_words.get_ranges(cx)
     }
 
     pub fn occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -404,7 +411,7 @@ pub fn shifted(view: &mut DocView, edit: RowEdit) {
 /// The edits of one event are applied; recomputations start their debounce again.
 pub fn edited(view: &mut DocView, cx: &mut Context<DocView>) {
     view.decor.rev += 1;
-    view.decor.popup = None;
+    show_popup(view, None, cx);
     view.decor.run_menu = None;
     changes(view, CHANGES_AFTER_EDIT, cx);
     outline_later(view, OUTLINE_AFTER_EDIT, cx);
@@ -943,8 +950,7 @@ fn apply_hunks(view: &mut DocView, hunks: Vec<LineHunk>, cx: &mut Context<DocVie
         cx,
     );
     view.decor.hunks = hunks;
-    view.decor.popup = view.decor.popup.filter(|i| *i < view.decor.hunks.len());
-    cx.notify();
+    show_popup(view, view.decor.popup.filter(|i| *i < view.decor.hunks.len()), cx);
 }
 
 /// The marks of the diagnostics on the error stripe; typos have none (as the web) but a green wave under the text.
@@ -1043,6 +1049,47 @@ pub fn brace_at(text: &gpui_kit::component::input::Rope, caret: usize, inert: &d
         };
         Some(found.map_or(Brace::Lone(at), |m| Brace::Pair(at.min(m), at.max(m))))
     })
+}
+
+/// The brace pair at the caret of an editor that is no document: a side of a diff or of a merge.
+pub(crate) struct BraceMarks {
+    marks: RangeDecorationCollection,
+    seen: Option<(Range<usize>, usize, u32)>,
+}
+
+impl BraceMarks {
+    pub fn new(state: &mut EditorState, cx: &mut Context<EditorState>) -> Self {
+        Self { marks: state.create_range_decorations_collection(Vec::new(), cx), seen: None }
+    }
+
+    /// The text changed: the pair is looked for again even when the caret stays.
+    pub fn reset(&mut self) {
+        self.seen = None;
+    }
+
+    pub fn follow(&mut self, state: &Entity<EditorState>, cx: &mut App) {
+        let s = state.read(cx);
+        let now = (s.selected_range(), s.text().len(), theme::generation());
+        if self.seen.as_ref() == Some(&now) {
+            return;
+        }
+        let brace =
+            now.0.is_empty().then(|| brace_at(s.text(), s.cursor(), &|at| s.in_string_or_comment(at))).flatten();
+        self.seen = Some(now);
+        let p = *theme::palette(cx);
+        let marks: Vec<_> = match brace {
+            Some(Brace::Pair(a, b)) => vec![(a, p.matched_brace), (b, p.matched_brace)],
+            Some(Brace::Lone(a)) => vec![(a, p.danger.opacity(0.14))],
+            None => Vec::new(),
+        };
+        let mark =
+            |(at, color)| RangeDecoration::new(at..at + 1).with_style(RangeDecorationStyle::Fill).with_color(color);
+        self.marks.set(marks.into_iter().map(mark).collect(), cx);
+    }
+
+    pub fn ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.marks.get_ranges(cx)
+    }
 }
 
 fn brackets(view: &mut DocView, cx: &mut Context<DocView>) {
@@ -1202,12 +1249,29 @@ pub fn hunk_at_row(view: &DocView, row: usize, cx: &App) -> Option<usize> {
     })
 }
 
+/// Opens the popup of change `index`, or closes it; the words the change put in place of others are marked meanwhile.
+pub fn show_popup(view: &mut DocView, index: Option<usize>, cx: &mut Context<DocView>) {
+    view.decor.popup = index;
+    let hunk = index.and_then(|i| Some((view.decor.hunks.get(i)?, view.decor.gutter_ranges(cx).get(i)?.clone())));
+    let words = match hunk {
+        Some((h, range)) if h.kind == HunkKind::Modified => {
+            let new = view.state.read(cx).text().slice(range.clone()).to_string();
+            let words = crate::difftab::changed_words(&h.old_text, &new).1;
+            words.into_iter().map(|r| range.start + r.start..range.start + r.end).collect()
+        }
+        _ => Vec::new(),
+    };
+    let color = theme::palette(cx).gutter_modified.opacity(0.35);
+    let mark = |r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color);
+    view.decor.popup_words.set(words.into_iter().map(mark).collect(), cx);
+    cx.notify();
+}
+
 pub fn goto_hunk(view: &mut DocView, index: usize, window: &mut Window, cx: &mut Context<DocView>) {
     let Some(range) = view.decor.gutter_ranges(cx).get(index).cloned() else { return };
     let at = view.state.read(cx).text().offset_to_position(range.start);
     view.state.update(cx, |s, cx| s.set_cursor_position(at, window, cx));
-    view.decor.popup = Some(index);
-    cx.notify();
+    show_popup(view, Some(index), cx);
 }
 
 pub fn rollback(view: &mut DocView, index: usize, window: &mut Window, cx: &mut Context<DocView>) {
@@ -1217,7 +1281,7 @@ pub fn rollback(view: &mut DocView, index: usize, window: &mut Window, cx: &mut 
         return;
     }
     let old = hunk.old_text.clone();
-    view.decor.popup = None;
+    show_popup(view, None, cx);
     view.state.update(cx, |s, cx| {
         s.set_selected_range(range, cx);
         s.replace(old, window, cx);

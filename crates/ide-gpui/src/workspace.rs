@@ -2485,6 +2485,17 @@ impl Workspace {
         self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
     }
 
+    /// Opens the Local History of the lines selected in the active editor, or of the caret line.
+    pub fn open_local_selection_history(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_editor(cx) else { return };
+        let (path, (from, to)) = view.read(cx).selected_lines(cx);
+        let text = view.read(cx).text(cx);
+        let (git, weak) = (self.git(cx), cx.weak_entity());
+        let lines = (from as usize, to as usize);
+        let tab = cx.new(|cx| crate::difftab::DiffTab::local_selection_history(git, weak, path, text, lines, cx));
+        self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
+    }
+
     /// Revert asks first, then writes the snapshot back and reads the history again.
     pub fn confirm_revert(
         &mut self,

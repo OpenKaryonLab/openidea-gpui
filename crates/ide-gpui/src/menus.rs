@@ -109,6 +109,7 @@ actions!(
         GitApplyPatch,
         GitApplyPatchClipboard,
         LocalHistoryShow,
+        LocalHistoryShowForSelection,
         LocalHistoryPutLabel,
         RecentChanges,
         ToggleCompactMode,
@@ -604,6 +605,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             this.open_local_history(path, cx);
         }
     });
+    on!(true, LocalHistoryShowForSelection, |this, _, cx| this.open_local_selection_history(cx));
     on!(project == Some(true), crate::golang::GoGenerateFile, |this, _, cx| {
         this.go_generate(crate::golang::Scope::File, cx)
     });
@@ -1056,6 +1058,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Show Inline Blame", crate::viewopts::ToggleInlineBlame)
                     .checked(crate::viewopts::checks()[2]),
                 MenuItem::action("Show Local History", LocalHistoryShow),
+                MenuItem::action("Local History: Show History for Selection", LocalHistoryShowForSelection),
                 MenuItem::action("Recent Changes", RecentChanges),
                 MenuItem::action("Local History: Put Label\u{2026}", LocalHistoryPutLabel),
                 MenuItem::action("Branches\u{2026}", GitBranches),

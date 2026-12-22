@@ -1214,6 +1214,21 @@ impl Git {
         self.backend.call(cx, move |host, w| async move { ops::history::history_list_dir(&host, &w, path).await })
     }
 
+    /// The Local History revisions of `path` in which `lines` of `text`, its text in the editor, were different.
+    pub fn read_selection_history(
+        &self,
+        path: PathBuf,
+        text: String,
+        lines: (usize, usize),
+        cx: &App,
+    ) -> Task<IdeResult<Vec<(ide_workspace::HistoryEntry, String)>>> {
+        self.backend.call(cx, move |host, w| async move {
+            let entries = ops::history::history_list_dir(&host, &w, path).await?.entries;
+            let read = |id: String| ops::doc::history_content(&host, &w, id);
+            crate::difftab::block_revisions(&text, lines, entries, read).await
+        })
+    }
+
     /// A snapshot of `path` against the text on disk (nothing when the file is gone), or against the snapshot `newer`.
     pub fn read_history_sides(
         &self,
