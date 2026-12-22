@@ -15,6 +15,7 @@ mod merge;
 mod mutate;
 mod panel;
 mod patch;
+mod people;
 mod rebaseplan;
 mod remotes;
 mod revtree;
@@ -1558,6 +1559,10 @@ impl Git {
         let mut query = self.filter.query(skip);
         query.limit = limit;
         query.branch = query.branch.map(|name| branch_ref(&self.branches, name));
+        if let Some(author) = &query.author {
+            query.authors = people::others(author, self.identities().iter().map(String::as_str));
+            query.authors_exact = true;
+        }
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log(&host, &w, None, query).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1637,6 +1642,19 @@ impl Git {
         }
         self.load_log(true, cx);
         cx.notify();
+    }
+
+    /// The author identities known so far, those of the loaded commits first (newest first).
+    fn identities(&self) -> Vec<String> {
+        let mut commits: Vec<&Commit> = self.log.iter().collect();
+        commits.sort_by(|a, b| b.time_ms.total_cmp(&a.time_ms));
+        let loaded = commits.into_iter().map(|c| format!("{} <{}>", c.author, c.email));
+        loaded.chain(self.users.iter().cloned()).collect()
+    }
+
+    /// The people the User filter offers.
+    pub fn people(&self) -> Vec<String> {
+        people::labels(self.identities().iter().map(String::as_str))
     }
 
     /// The authors of the repository, for the User filter.

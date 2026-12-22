@@ -382,7 +382,7 @@ impl LogPanel {
         let git = self.git.read(cx);
         match kind {
             FilterKind::Branch => git.branches.iter().map(|b| b.name.clone()).collect(),
-            FilterKind::User => git.users.clone(),
+            FilterKind::User => git.people(),
             FilterKind::Date => DATE_PRESETS.iter().map(|(l, _)| (*l).to_owned()).collect(),
         }
     }

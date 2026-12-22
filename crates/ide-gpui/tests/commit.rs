@@ -1413,3 +1413,26 @@ fn the_log_filter_takes_the_branch_and_not_the_tag_of_the_same_name(cx: &mut Tes
         g.log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>() == ["first"]
     });
 }
+
+#[gpui_kit::test]
+fn the_user_filter_lists_a_person_once_and_finds_all_their_commits(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    for (author, message) in [
+        ("Ann Lee <ann@old.example>", "old address"),
+        ("ann.lee <ann@new.example>", "new address"),
+        ("Bob Ray <bob@example.com>", "other"),
+    ] {
+        git_cli(&dir, &["commit", "--allow-empty", "--author", author, "-m", message]);
+    }
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.load_users(cx)));
+    wait(&mut rig, &git, "the users", |g| g.people().iter().any(|p| p.starts_with("Bob")));
+    let people = git.read_with(&rig.cx, |g, _| g.people());
+    let ann: Vec<&String> = people.iter().filter(|p| p.to_lowercase().contains("ann")).collect();
+    assert_eq!(ann.len(), 1, "{people:?}");
+    let filter = ide_gpui::git::LogFilter { author: Some(ann[0].clone()), ..Default::default() };
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.set_filter(filter, cx)));
+    wait(&mut rig, &git, "both of Ann's commits", |g| {
+        g.log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>() == ["new address", "old address"]
+    });
+}
