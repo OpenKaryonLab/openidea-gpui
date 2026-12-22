@@ -4593,6 +4593,8 @@ pub struct EditorArea {
     layout: Node,
     focus: usize,
     next_group: usize,
+    /// The group with the keyboard as [`Self::changed`] saw it last, and the one before it.
+    visited: (usize, Option<usize>),
     maximized: bool,
     /// Whether the Project tool window is hidden: only then the empty editor offers it.
     pub project_hidden: bool,
@@ -4651,6 +4653,7 @@ impl EditorArea {
             layout: Node::Leaf(0),
             focus: 0,
             next_group: 1,
+            visited: (0, None),
             maximized: false,
             project_hidden: false,
             hint_keys: Vec::new(),
@@ -4978,6 +4981,9 @@ impl EditorArea {
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.visited.0 != self.focus {
+            self.visited = (self.focus, Some(self.visited.0));
+        }
         // What is shown or open changed: a model's file may be one of them.
         for view in self.shown() {
             cx.defer(move |cx| view.update(cx, |v, cx| crate::pydantic::schedule(v, false, cx)));
@@ -5274,6 +5280,59 @@ impl EditorArea {
         let leaves = self.layout.leaves();
         let at = leaves.iter().position(|l| *l == self.focus).unwrap_or(0) as isize;
         self.focus_group(leaves[(at + step).rem_euclid(leaves.len() as isize) as usize], cx);
+    }
+
+    /// Vim's `<C-w>` commands that move between the groups or rearrange them; `false` for a key it does not know.
+    pub fn window_command(&mut self, key: char, count: usize, cx: &mut Context<Self>) -> bool {
+        let (id, leaves) = (self.focus, self.layout.leaves());
+        let count = count.clamp(1, 1000);
+        let side = |key: char| match key.to_ascii_lowercase() {
+            'h' => (Dir::Row, false),
+            'l' => (Dir::Row, true),
+            'k' => (Dir::Column, false),
+            _ => (Dir::Column, true),
+        };
+        let moved = match key {
+            'h' | 'j' | 'k' | 'l' => {
+                let (dir, forward) = side(key);
+                let mut to = id;
+                for _ in 0..count.min(leaves.len()) {
+                    to = self.layout.adjacent(to, dir, forward).unwrap_or(to);
+                }
+                self.focus_group(to, cx);
+                return true;
+            }
+            'w' => {
+                self.next_group_by(count as isize, cx);
+                return true;
+            }
+            'W' => {
+                self.next_group_by(-(count as isize), cx);
+                return true;
+            }
+            'p' | 't' | 'b' => {
+                let to = match key {
+                    'p' => self.visited.1,
+                    't' => leaves.first().copied(),
+                    _ => leaves.last().copied(),
+                };
+                if let Some(to) = to {
+                    self.focus_group(to, cx);
+                }
+                return true;
+            }
+            'x' => self.layout.swap(id),
+            'r' | 'R' => self.layout.rotate(id, key == 'r'),
+            'H' | 'J' | 'K' | 'L' => {
+                let (dir, forward) = side(key);
+                self.layout.move_to_edge(id, dir, !forward)
+            }
+            _ => return false,
+        };
+        if moved {
+            self.changed(cx);
+        }
+        true
     }
 
     /// The group that shows `view`: the active one when it does, else the first that does, else `fallback`.
