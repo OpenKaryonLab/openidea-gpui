@@ -31,7 +31,7 @@ pub fn message(warning: &SettingsWarning) -> String {
 impl Workspace {
     /// The host hands out each file's warning once, whichever window asks first.
     pub(crate) fn warn_invalid_settings(&mut self, cx: &mut Context<Self>) {
-        let task = self.backend.call(cx, |host, w| async move { settings_take_warnings(&host, &w) });
+        let task = self.backend().call(cx, |host, w| async move { settings_take_warnings(&host, &w) });
         cx.spawn(async move |this, cx| {
             let Ok(warnings) = task.await else { return };
             this.update(cx, |this, cx| {
