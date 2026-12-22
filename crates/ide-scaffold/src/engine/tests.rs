@@ -233,7 +233,7 @@ fn hono_and_elysia_run_without_prompting() {
 #[test]
 fn gleam_creates_either_target_with_gleam_alone() {
     let def = def("gleam").unwrap();
-    let mut values = with_defaults(&def, "web-demo", &Values::new());
+    let mut values = with_defaults(def, "web-demo", &Values::new());
     values.insert("target".into(), "javascript".into());
     values.insert("package".into(), "web_app".into());
     assert_eq!(argv(&def.steps[0], &values), ["gleam", "new", ".", "--name", "web_app", "--template", "javascript"]);
