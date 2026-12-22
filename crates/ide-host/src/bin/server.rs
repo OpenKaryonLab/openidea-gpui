@@ -145,6 +145,10 @@ fn parse_web_args(args: &[String]) -> Result<ParsedWebArgs, String> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = ide_run::run_interrupt_helper() {
+        std::process::exit(code);
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     if let Some(project) = ide_mcp::stdio_request(&raw_args) {
         let base = server_home();
