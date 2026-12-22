@@ -1736,6 +1736,8 @@ impl events::Host for StoreData {
         for path in &paths {
             let real = match self.granted_file(path) {
                 Ok(real) => real,
+                // A path that cannot be watched is `invalid`, as in the SDK's `MockHost`.
+                Err(wit::Error::NotFound(m)) => return Ok(Err(wit::Error::Invalid(m))),
                 Err(e) => return Ok(Err(e)),
             };
             if real.starts_with(&real_project) {
@@ -2525,6 +2527,7 @@ impl From<sandbox::Refusal> for wit::Error {
         match refusal {
             sandbox::Refusal::Denied(cap) => Self::Denied(cap),
             sandbox::Refusal::Invalid(message) => Self::Invalid(message),
+            sandbox::Refusal::NotFound(message) => Self::NotFound(message),
         }
     }
 }
