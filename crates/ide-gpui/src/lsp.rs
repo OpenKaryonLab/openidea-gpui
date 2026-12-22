@@ -630,8 +630,29 @@ fn filter_label<'a>(label: &'a str, filter: Option<&'a str>) -> &'a str {
     }
 }
 
+/// The rank a server gives an item: its `sortText` up to the item's own name. basedpyright writes
+/// `12.9999.print`, clangd a score and the name; both leave equal ranks to the name. A `sortText` without the name
+/// (rust-analyzer, JDT LS) is the server's whole ranking.
+fn server_rank(i: &CompletionItem) -> &str {
+    let Some(sort) = i.sort_text.as_deref() else { return "" };
+    let bare = i.label.trim_end_matches(['=', '(', ':']);
+    let at = [i.label.as_str(), bare].into_iter().filter(|n| !n.is_empty()).filter_map(|n| sort.find(n));
+    &sort[..at.filter(|at| *at > 0).min().unwrap_or(sort.len())]
+}
+
+/// Values first, then callables, then types: a plain name is what a call is usually written from.
+fn kind_rank(kind: Option<ide_lsp::types::CompletionKind>) -> u8 {
+    use ide_lsp::types::CompletionKind::*;
+    match kind {
+        Some(Variable | Field | Property | Constant | Text) => 0,
+        Some(Class | Interface | Struct | TypeParameter | Enum) => 2,
+        Some(Keyword | Snippet) => 3,
+        _ => 1,
+    }
+}
+
 /// The items each matches its own typed text, best first: match score plus boost (preselect 99, deprecated -20, a
-/// template's own), then sort text.
+/// template's own), then the server's own rank, the nearest declaration, and values before callables.
 fn rank(items: Vec<(i32, String, CompletionItem)>) -> Vec<CompletionItem> {
     let mut hits: Vec<(i32, CompletionItem)> = items
         .into_iter()
@@ -648,7 +669,10 @@ fn rank(items: Vec<(i32, String, CompletionItem)>) -> Vec<CompletionItem> {
         })
         .collect();
     let key = |i: &CompletionItem| i.sort_text.clone().unwrap_or_else(|| i.label.clone()).to_lowercase();
-    hits.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| key(x).cmp(&key(y))));
+    hits.sort_by_cached_key(|(score, i)| {
+        let distance = i.distance.unwrap_or(u32::MAX);
+        (std::cmp::Reverse(*score), server_rank(i).to_lowercase(), distance, kind_rank(i.kind), key(i))
+    });
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
@@ -675,6 +699,7 @@ fn template_item(row: &crate::templates::Row, text: &Rope, offset: usize) -> Com
         data: None,
         command: None,
         server: ide_core::ServerId(0),
+        distance: None,
     }
 }
 
@@ -711,6 +736,7 @@ fn named_item(name: &str, description: &str, text: &Rope, offset: usize) -> Comp
         data: None,
         command: None,
         server: ide_core::ServerId(0),
+        distance: None,
     }
 }
 
@@ -987,6 +1013,7 @@ fn coordinate_items(text: &str, found: ide_build::maven::completion::PomCompleti
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         })
         .collect();
     ide_lsp::types::CompletionList { is_incomplete: true, items }
@@ -1907,6 +1934,7 @@ mod tests {
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         };
         let text = Rope::from("x.le");
         assert_eq!(super::insertion(&item, &text, 4, true).1.text, "len()");
@@ -1952,7 +1980,36 @@ mod tests {
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         }
+    }
+
+    #[test]
+    fn equal_matches_go_by_the_servers_rank_then_the_nearest_declaration() {
+        use ide_lsp::types::CompletionKind::{Function, Variable};
+        let item = |label: &str, sort: Option<&str>, distance, kind| ide_lsp::types::CompletionItem {
+            sort_text: sort.map(Into::into),
+            distance,
+            kind: Some(kind),
+            ..bare(label)
+        };
+        let ranked = |items: Vec<ide_lsp::types::CompletionItem>| {
+            let items = items.into_iter().map(|i| (0, "va".to_owned(), i)).collect();
+            super::rank(items).into_iter().map(|i| i.label).collect::<Vec<_>>()
+        };
+        // basedpyright: one bucket for all names, a later one for the library's.
+        let python = vec![
+            item("value_far", Some("12.9999.value_far"), Some(90), Variable),
+            item("vars", Some("15.9999.vars"), Some(0), Function),
+            item("value_unknown", Some("12.9999.value_unknown"), None, Variable),
+            item("value_near", Some("12.9999.value_near"), Some(2), Variable),
+        ];
+        assert_eq!(ranked(python), ["value_near", "value_far", "value_unknown", "vars"]);
+        // rust-analyzer's own ranking stays; without one, values go before callables.
+        let rust =
+            vec![item("vac", Some("7fffffff"), Some(1), Variable), item("vab", Some("7ffffff2"), None, Function)];
+        assert_eq!(ranked(rust), ["vab", "vac"]);
+        assert_eq!(ranked(vec![item("vaa", None, None, Function), item("vab", None, None, Variable)]), ["vab", "vaa"]);
     }
 
     #[test]
@@ -2044,6 +2101,7 @@ mod tests {
             command: None,
             data: None,
             server: ide_core::ServerId(0),
+            distance: None,
         };
         let got = super::lsp_item(&item, &Rope::from("x.le"), 4, 0, true);
         assert_eq!(got.kind, Some(lsp_types::CompletionItemKind::METHOD));

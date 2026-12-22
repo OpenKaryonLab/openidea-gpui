@@ -420,9 +420,7 @@ fn a_class_shows_how_many_extend_it_until_the_part_is_turned_off(cx: &mut TestAp
     let at = picked(&rig.cx, Part::Inheritors).unwrap();
     let asked = rig.asked("textDocument/implementation");
     rig.cx.simulate_click(at, Modifiers::default());
-    wait(&mut rig, "the implementations", 100, |_| {
-        common::asked_in(&log, "textDocument/implementation") > asked
-    });
+    wait(&mut rig, "the implementations", 100, |_| common::asked_in(&log, "textDocument/implementation") > asked);
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     ide_host::ops::project::settings_set(
         &backend.host,
