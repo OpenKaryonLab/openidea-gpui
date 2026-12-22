@@ -114,6 +114,58 @@ fn counts(errors: usize, warnings: usize) -> String {
     [word(errors, "error"), word(warnings, "warning")].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
+/// What the Build window runs, and runs again with Rebuild Last.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    /// Builds the project; `cmake` names a CMake build configuration (a target's), else everything builds.
+    Project {
+        kind: BuildKind,
+        cmake: Option<String>,
+    },
+    /// `dotnet format` of a solution or project; `verify` only reports what it would change.
+    DotnetFormat {
+        file: PathBuf,
+        verify: bool,
+    },
+    /// `dotnet build` of the project a run configuration starts.
+    DotnetBuild {
+        file: PathBuf,
+        options: Vec<String>,
+    },
+    DotnetPublish {
+        file: PathBuf,
+        options: Vec<String>,
+    },
+    DotnetEf {
+        file: PathBuf,
+        startup: PathBuf,
+        framework: String,
+        configuration: String,
+        build: bool,
+        args: Vec<String>,
+    },
+    T4 {
+        file: PathBuf,
+    },
+}
+
+impl Job {
+    /// The job leaves compiled classes behind: HotSwap and run configurations look at them.
+    fn compiles(&self) -> bool {
+        matches!(self, Job::Project { .. } | Job::DotnetBuild { .. })
+    }
+
+    fn running(&self) -> &'static str {
+        match self {
+            Job::Project { .. } | Job::DotnetBuild { .. } => "Building\u{2026}",
+            Job::DotnetFormat { .. } => "Formatting\u{2026}",
+            Job::DotnetPublish { .. } => "Publishing\u{2026}",
+            Job::DotnetEf { .. } => "Running dotnet ef\u{2026}",
+            Job::T4 { .. } => "Running T4 template\u{2026}",
+        }
+    }
+}
+
 type BuildCallback = Box<dyn FnOnce(bool, &mut Context<BuildPanel>)>;
 
 pub struct BuildPanel {
@@ -132,9 +184,7 @@ pub struct BuildPanel {
     duration_ms: Option<f64>,
     request: Option<RequestId>,
     cancelling: bool,
-    last: BuildKind,
-    /// The CMake build configuration the last build ran (a target), for Rebuild Last.
-    last_cmake: Option<String>,
+    last: Job,
     /// The files of the last build's messages: the next build clears their problems first.
     files: Vec<PathBuf>,
     then: Option<BuildCallback>,
@@ -160,8 +210,7 @@ impl BuildPanel {
             duration_ms: None,
             request: None,
             cancelling: false,
-            last: BuildKind::Build,
-            last_cmake: None,
+            last: Job::Project { kind: BuildKind::Build, cmake: None },
             files: Vec::new(),
             then: None,
             window: None,
@@ -225,16 +274,26 @@ impl BuildPanel {
     /// Build / Rebuild Project: `cmake` names the CMake build configuration to run (the selected target's, see
     /// [`Workspace::selected_cmake_build`]), else the whole project builds.
     pub fn start(&mut self, kind: BuildKind, cmake: Option<String>, cx: &mut Context<Self>) {
-        self.begin(kind, cmake, None, cx);
+        self.begin(Job::Project { kind, cmake }, None, cx);
     }
 
     /// Starts a build and tells `then` whether it succeeded (false when one is running already). `cmake` names the
     /// CMake build configuration to run (a target's), else the whole project builds.
     pub fn start_then(&mut self, kind: BuildKind, cmake: Option<String>, then: BuildCallback, cx: &mut Context<Self>) {
-        self.begin(kind, cmake, Some(then), cx);
+        self.begin(Job::Project { kind, cmake }, Some(then), cx);
     }
 
-    fn begin(&mut self, kind: BuildKind, cmake: Option<String>, then: Option<BuildCallback>, cx: &mut Context<Self>) {
+    /// Runs `job` and tells `then` whether it succeeded.
+    pub fn run_job(&mut self, job: Job, then: BuildCallback, cx: &mut Context<Self>) {
+        self.begin(job, Some(then), cx);
+    }
+
+    /// What runs now or ran last.
+    pub fn last_job(&self) -> &Job {
+        &self.last
+    }
+
+    fn begin(&mut self, job: Job, then: Option<BuildCallback>, cx: &mut Context<Self>) {
         if self.running {
             if let Some(then) = then {
                 then(false, cx);
@@ -244,20 +303,51 @@ impl BuildPanel {
         self.then = then;
         self.running = true;
         self.cancelling = false;
-        self.last = kind;
-        self.last_cmake = cmake.clone();
+        self.last = job.clone();
+        let compiles = job.compiles();
         let clear = std::mem::take(&mut self.files);
         self.outcome = Some(Outcome::Running);
         self.duration_ms = None;
         let request = RequestId::next();
         self.request = Some(request);
-        self.status = Some("Building\u{2026}".into());
+        self.status = Some(crate::locale::text(job.running()).to_string());
         let (tx, mut rx): (_, UnboundedReceiver<BuildEvent>) = unbounded();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let channel = Channel::new(move |e: BuildEvent| {
                 tx.unbounded_send(e).ok();
             });
-            ops::build::build_run(&host, &w, kind, None, cmake, request, clear, channel).await
+            use ops::build as b;
+            match job {
+                Job::Project { kind, cmake } => {
+                    b::build_run(&host, &w, kind, None, cmake, request, clear, channel).await
+                }
+                Job::DotnetFormat { file, verify } => {
+                    b::build_dotnet_format(&host, &w, file, verify, request, clear, channel).await
+                }
+                Job::DotnetBuild { file, options } => {
+                    b::build_dotnet_project(&host, &w, file, options, request, clear, channel).await
+                }
+                Job::DotnetPublish { file, options } => {
+                    b::build_dotnet_publish(&host, &w, file, options, request, clear, channel).await
+                }
+                Job::DotnetEf { file, startup, framework, configuration, build, args } => {
+                    b::build_dotnet_ef(
+                        &host,
+                        &w,
+                        file,
+                        startup,
+                        framework,
+                        configuration,
+                        build,
+                        args,
+                        request,
+                        clear,
+                        channel,
+                    )
+                    .await
+                }
+                Job::T4 { file } => b::build_dotnet_t4(&host, &w, file, request, clear, channel).await,
+            }
         });
         self._events = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
@@ -302,12 +392,15 @@ impl BuildPanel {
                 if let Some(then) = this.then.take() {
                     then(ok, cx);
                 }
-                if ok && let Some(ws) = this.workspace.upgrade() {
+                if ok
+                    && compiles
+                    && let Some(ws) = this.workspace.upgrade()
+                {
                     let debugger = ws.read(cx).debugger().clone();
                     debugger.update(cx, |d, cx| d.after_compile(cx));
                 }
                 // A build can configure a project (CMake) or generate sources: what it can run may have changed.
-                if let Some(ws) = this.workspace.upgrade() {
+                if compiles && let Some(ws) = this.workspace.upgrade() {
                     let run = ws.read(cx).run_bar().read(cx).run().clone();
                     run.update(cx, |r, cx| r.schedule_reload(cx));
                 }
@@ -364,7 +457,7 @@ impl Render for BuildPanel {
         self.window = Some(window.window_handle());
         self.regroup();
         let p = *theme::palette(cx);
-        let (running, last, last_cmake) = (self.running, self.last, self.last_cmake.clone());
+        let (running, last) = (self.running, self.last.clone());
         let button = |id: &'static str, icon: &'static str, tip: &'static str, enabled: bool, cx: &App| {
             div()
                 .id(id)
@@ -379,31 +472,32 @@ impl Render for BuildPanel {
                 .tooltip(theme::tooltip(tip.to_owned()))
                 .child(icons::icon(icon, metrics::ICON, cx))
         };
-        let header = div()
-            .flex_none()
-            .h(px(28.))
-            .px_2()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
-                d.on_click(cx.listener(move |this, _, _, cx| this.begin(last, last_cmake.clone(), None, cx)))
-            }))
-            .child(
-                button("build-stop", "stop", "Stop Build", running, cx)
-                    .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_color(p.fg_muted)
-                    .child(self.status.clone().unwrap_or_default()),
-            );
+        let header =
+            div()
+                .flex_none()
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| this.begin(last.clone(), None, cx)))
+                }))
+                .child(
+                    button("build-stop", "stop", "Stop Build", running, cx)
+                        .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_color(p.fg_muted)
+                        .child(self.status.clone().unwrap_or_default()),
+                );
         let list = uniform_list(
             "build-rows",
             self.rows.len(),

@@ -12,6 +12,7 @@ mod xcode_test;
 mod zig;
 
 use crate::RunConfig;
+pub use dotnet::project_files as dotnet_project_files;
 use ide_core::project_roots::expand_members;
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap, HashSet};

@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod coroutines;
+mod dotnettests;
 mod edit;
 mod gotarget;
 mod jvm;
@@ -268,6 +269,8 @@ struct Session {
     /// The run configuration this session was started from, as it was when it started: Rerun starts that again.
     config: Option<ide_run::RunConfig>,
     stop_run: Option<crate::run::StopAndroidRun>,
+    /// Stop ends the test run too; a test host that is done leaves it running, to write its results.
+    stop_tests: Option<dotnettests::StopTests>,
     /// The folder a Rust Single File session compiled into: removed with the session.
     rundir: Option<crate::runtypes::RunDir>,
     /// The Java module whose jdtls built the program: HotSwap compiles it again.
@@ -302,6 +305,7 @@ impl Session {
             exit: None,
             config: None,
             stop_run: None,
+            stop_tests: None,
             rundir: None,
             flutter_ready: false,
             flutter_service: None,
@@ -1584,6 +1588,10 @@ impl Debugger {
     }
 
     fn stop_session(&mut self, id: DebugSessionId, cx: &mut Context<Self>) {
+        let tests = self.sessions.iter_mut().find(|s| s.id == id).and_then(|s| s.stop_tests.take());
+        if let Some(stop) = tests.and_then(|t| t.take()) {
+            stop(cx);
+        }
         // An adapter may never report `terminated` (kotlin-lsp's): a session the host no longer lists is over.
         let gone = self.backend.call(cx, move |host, w| async move {
             let stopped = ops::debug::debug_stop(&host, id).await;
@@ -2413,6 +2421,9 @@ impl Debugger {
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
         }
+        if crate::dotnettests::is_test_run(&config) && config.debug_adapter.as_deref() == Some("netcoredbg") {
+            return self.start_dotnet_tests(config, root, run, cx);
+        }
         if crate::godebugtarget::target_of(&config).is_some() {
             return self.start_go_target(config, root, run, cx);
         }
@@ -2440,6 +2451,9 @@ impl Debugger {
                 let mut env = ops::run::run_env_files(&host, &w, config.clone()).await?;
                 env.extend(std::mem::take(&mut config.env));
                 config.env = env;
+            }
+            if crate::run::is_local_dotnet(&config) && config.debug_adapter.as_deref() == Some("netcoredbg") {
+                config = ops::run::run_dotnet_resolve(&host, &w, config, true).await?;
             }
             let root = root.to_string_lossy();
             let jvm = crate::javarun::needs_resolve(&config)

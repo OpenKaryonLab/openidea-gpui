@@ -645,19 +645,38 @@ pub fn dotnet_publish_plan(file: &Path, options: &[String]) -> IdeResult<BuildPl
     dotnet_project_plan(file, "publish", options)
 }
 
+/// `dotnet build` of one project file: what its run configuration starts.
+pub fn dotnet_build_plan(file: &Path, options: &[String]) -> IdeResult<BuildPlan> {
+    dotnet_project_plan(file, "build", options)
+}
+
 /// `dotnet ef <args>` on the migrations in `project`, run by `startup`. The startup project is built
-/// first: `dotnet ef` only says "Build failed", while `dotnet build` reports where.
-pub fn dotnet_ef_plan(project: &Path, startup: &Path, framework: &str, args: &[String]) -> IdeResult<BuildPlan> {
-    let framework: Vec<String> =
-        if framework.is_empty() { Vec::new() } else { vec!["--framework".into(), framework.into()] };
-    let mut plan = dotnet_project_plan(startup, "build", &framework)?;
+/// first (unless `build` is off): `dotnet ef` only says "Build failed", while `dotnet build` reports where.
+/// `framework` and `configuration` apply to both; empty ones are left to the project.
+pub fn dotnet_ef_plan(
+    project: &Path,
+    startup: &Path,
+    framework: &str,
+    configuration: &str,
+    build: bool,
+    args: &[String],
+) -> IdeResult<BuildPlan> {
+    let options: Vec<String> = [("--framework", framework), ("--configuration", configuration)]
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .flat_map(|(flag, value)| [(*flag).to_owned(), (*value).to_owned()])
+        .collect();
+    let mut plan = dotnet_project_plan(startup, "build", &options)?;
+    if !build {
+        plan.steps.clear();
+    }
     // Validates the migrations project too.
     let dir = dotnet_project_plan(project, "ef", &[])?.steps.remove(0).cwd;
     let mut step = BuildStep::new("dotnet", &["ef"], &dir, Format::Msbuild);
     step.args.extend_from_slice(args);
     step.args.extend(["--project".into(), project.to_string_lossy().into_owned()]);
     step.args.extend(["--startup-project".into(), startup.to_string_lossy().into_owned()]);
-    step.args.extend(framework);
+    step.args.extend(options);
     step.args.push("--no-build".into());
     let command = args.iter().take(2).map(String::as_str).collect::<Vec<_>>().join(" ");
     let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2494,7 +2513,7 @@ mod tests {
             std::fs::write(file, "<Project />").unwrap();
         }
         let args = ["migrations".to_owned(), "add".to_owned(), "Init".to_owned()];
-        let plan = super::dotnet_ef_plan(&data, &app, "net10.0", &args).unwrap();
+        let plan = super::dotnet_ef_plan(&data, &app, "net10.0", "", true, &args).unwrap();
         assert_eq!(plan.title, "dotnet ef migrations add Data.csproj");
         let [build, ef] = &plan.steps[..] else { panic!("two steps") };
         assert_eq!(build.args, ["build", "App.csproj", "-nologo", "-clp:NoSummary", "--framework", "net10.0"]);
@@ -2505,9 +2524,18 @@ mod tests {
         let expected = ["ef", "migrations", "add", "Init", "--project", &data_arg, "--startup-project", &app_arg];
         assert_eq!(ef.args[..8], expected);
         assert_eq!(ef.args[8..], ["--framework", "net10.0", "--no-build"]);
-        assert!(!super::dotnet_ef_plan(&data, &app, "", &args).unwrap().steps[1].args.contains(&"--framework".into()));
-        assert!(super::dotnet_ef_plan(&dir.path().join("Gone.csproj"), &app, "", &args).is_err());
-        assert!(super::dotnet_ef_plan(&data, &dir.path().join("App.sln"), "", &args).is_err());
+        assert!(
+            !super::dotnet_ef_plan(&data, &app, "", "", true, &args).unwrap().steps[1]
+                .args
+                .contains(&"--framework".into())
+        );
+        // Both steps use the configuration: `--no-build` looks for that configuration's output.
+        let release = super::dotnet_ef_plan(&data, &app, "", "Release", true, &args).unwrap();
+        assert!(release.steps.iter().all(|s| s.args.windows(2).any(|w| w == ["--configuration", "Release"])));
+        let unbuilt = super::dotnet_ef_plan(&data, &app, "", "", false, &args).unwrap();
+        assert_eq!(unbuilt.steps.iter().map(|s| s.args[0].as_str()).collect::<Vec<_>>(), ["ef"]);
+        assert!(super::dotnet_ef_plan(&dir.path().join("Gone.csproj"), &app, "", "", true, &args).is_err());
+        assert!(super::dotnet_ef_plan(&data, &dir.path().join("App.sln"), "", "", true, &args).is_err());
     }
 
     #[test]

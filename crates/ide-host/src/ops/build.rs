@@ -1638,6 +1638,22 @@ pub async fn build_dotnet_format(
     run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
 }
 
+/// Build a .NET project before it runs: `dotnet build <file> <options>`, streaming like a build;
+/// cancellable with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn build_dotnet_project(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    options: Vec<String>,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    let plan = move |file: &Path| compile::dotnet_build_plan(file, &options);
+    run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
+}
+
 /// Publish a .NET project: `dotnet publish <file> <options>`, streaming like a build;
 /// cancellable with `cancel_request(request)`.
 #[command(trust = trusted)]
@@ -1654,7 +1670,7 @@ pub async fn build_dotnet_publish(
     run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
 }
 
-/// EF Core migrations: builds `startup`, then `dotnet ef <args>` on `file`, streaming like a build;
+/// EF Core migrations: builds `startup` (with `build`), then `dotnet ef <args>` on `file`, streaming like a build;
 /// cancellable with `cancel_request(request)`.
 #[allow(clippy::too_many_arguments)]
 #[command(trust = trusted)]
@@ -1664,13 +1680,15 @@ pub async fn build_dotnet_ef(
     file: std::path::PathBuf,
     startup: std::path::PathBuf,
     framework: String,
+    configuration: String,
+    build: bool,
     args: Vec<String>,
     request: RequestId,
     clear: Vec<std::path::PathBuf>,
     on_event: Channel<BuildEvent>,
 ) -> IdeResult<BuildResult> {
     let startup = ide_core::project_roots::resolve(&host.project(window)?.root, &startup);
-    let plan = move |file: &Path| compile::dotnet_ef_plan(file, &startup, &framework, &args);
+    let plan = move |file: &Path| compile::dotnet_ef_plan(file, &startup, &framework, &configuration, build, &args);
     run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
 }
 
@@ -2127,6 +2145,7 @@ ide_command::domain!(
     build_compile_file,
     build_dotnet_ef,
     build_dotnet_format,
+    build_dotnet_project,
     build_dotnet_publish,
     build_dotnet_t4,
     build_model,

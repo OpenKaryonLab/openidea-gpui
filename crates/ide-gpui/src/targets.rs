@@ -2430,7 +2430,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                 // PHPUnit reads its options up to the first path.
                 let mut args = vec!["vendor/bin/phpunit".to_owned()];
                 if target.kind == Kind::Test {
-                    args.extend(["--filter".into(), format!("::{}$", target.path[1])]);
+                    args.extend(["--filter".into(), crate::phptests::method_filter(&target.path[0], &target.path[1])]);
                 }
                 args.push(rel.to_owned());
                 ("phpunit", "php", args, true, None)
@@ -2526,6 +2526,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
         debug_adapter: match kind {
             "go" => Some("delve".to_owned()),
             "cargo" => Some("codelldb".to_owned()),
+            "dotnet" => Some("netcoredbg".to_owned()),
             "ruby" | "rake" | "rspec" => Some("rdbg".to_owned()),
             _ => None,
         },
