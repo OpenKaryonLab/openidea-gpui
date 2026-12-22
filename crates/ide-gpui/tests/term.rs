@@ -1064,3 +1064,32 @@ fn a_url_wrapped_onto_the_next_rows_is_one_link(cx: &mut TestAppContext) {
     }
     assert_eq!(*opened.borrow(), [url.as_str(), &url, "https://a.b/"]);
 }
+
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn ctrl_shift_c_copies_and_asks_a_program_with_its_own_selection(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    s.feed("hello world\r\n");
+    s.cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("old".into())));
+    s.cx.simulate_keystrokes("ctrl-shift-c");
+    assert!(s.sent.borrow().is_empty(), "nothing is selected: the shell is not interrupted");
+    let at = gpui_kit::point(gpui_kit::px(12.), gpui_kit::px(4.));
+    for click_count in [1, 2] {
+        s.cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: at,
+            button: gpui_kit::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count,
+            first_mouse: false,
+        });
+    }
+    s.cx.simulate_keystrokes("ctrl-shift-c");
+    let copied = s.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied.as_deref(), Some("hello"));
+    s.cx.simulate_keystrokes("ctrl-shift-v");
+    assert_eq!(*s.sent.borrow(), ["hello"]);
+    s.sent.borrow_mut().clear();
+    s.feed("\x1b[2J\x1b[?1000h\x1b[?1006h");
+    s.cx.simulate_keystrokes("ctrl-shift-c");
+    assert_eq!(s.sent.borrow().last().map(String::as_str), Some("\x03"));
+}

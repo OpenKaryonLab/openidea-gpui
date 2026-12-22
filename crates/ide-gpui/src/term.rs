@@ -62,6 +62,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", input::Copy, ctx),
         KeyBinding::new("cmd-v", input::Paste, ctx),
     ]);
+    // Ctrl+C is the shell's own key there.
+    if !cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-c", input::Copy, ctx),
+            KeyBinding::new("ctrl-shift-v", input::Paste, ctx),
+        ]);
+    }
 }
 
 struct Bound;
@@ -567,6 +574,9 @@ impl TermView {
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.term.selection_to_string().filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else if !cfg!(target_os = "macos") && self.term.mode().intersects(TermMode::MOUSE_MODE) {
+            // A program that tracks the mouse keeps its own selection and copies it on ^C.
+            self.write("\x03".into(), cx);
         }
     }
 
