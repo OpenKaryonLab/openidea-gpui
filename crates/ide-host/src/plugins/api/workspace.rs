@@ -87,7 +87,9 @@ impl PluginWorkspace for HostWorkspace {
                 .and_then(|l| l.debugger)
                 .map(|d| d.adapter);
         }
-        if config.debug_adapter.is_none() && !config.extras.params.contains_key(crate::plugins::run_detectors::DEBUG_ATTACH) {
+        if config.debug_adapter.is_none()
+            && !config.extras.params.contains_key(crate::plugins::run_detectors::DEBUG_ATTACH)
+        {
             let cwd = config.cwd.as_ref().map(|p| p.as_ref()).unwrap_or(&project.root);
             config.debug_adapter =
                 config.args.iter().map(|arg| cwd.join(arg)).filter(|path| path.is_file()).find_map(|path| {

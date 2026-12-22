@@ -43,7 +43,7 @@ async fn run_output_and_console_links_enforce_grants_and_deliver_events() {
         .unwrap(),
     );
     denied.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(&host)))));
-    denied.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true }).unwrap();
+    denied.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true, package: None }).unwrap();
     let (p, i) = (denied.clone(), inv());
     let err = tokio::task::spawn_blocking(move || p.run_command(ID, "subscribe", None, i)).await.unwrap().unwrap_err();
     assert_eq!(err.kind, ErrorKind::PermissionDenied);

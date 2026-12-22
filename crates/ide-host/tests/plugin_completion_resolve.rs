@@ -53,7 +53,7 @@ async fn completion_resolve_preserves_data_and_resolves_with_capabilities() {
         .unwrap(),
     );
     denied.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(&host)))));
-    denied.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true }).unwrap();
+    denied.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true, package: None }).unwrap();
     set_editor_providers(Some(&denied));
     let _clear = Clear;
 

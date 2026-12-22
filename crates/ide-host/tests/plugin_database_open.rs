@@ -53,7 +53,7 @@ async fn open_console_and_table_data_enforce_grants_and_emit_events() {
         .unwrap(),
     );
     denied.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(&host)))));
-    denied.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true }).unwrap();
+    denied.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true, package: None }).unwrap();
 
     let (p, i) = (denied.clone(), inv());
     let err_console =

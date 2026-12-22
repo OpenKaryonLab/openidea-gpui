@@ -49,7 +49,9 @@ async fn cross_file_rename_respects_capabilities_invocation_and_roots() {
         .unwrap(),
     );
     denied_plugins.set_workspace(Some(Arc::new(HostWorkspace(Arc::downgrade(&host)))));
-    denied_plugins.install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true }).unwrap();
+    denied_plugins
+        .install_from_dir(&fixture(), &Consent { optional: vec![], signer_change: true, package: None })
+        .unwrap();
     set_editor_providers(Some(&denied_plugins));
     let _clear = Clear;
 
