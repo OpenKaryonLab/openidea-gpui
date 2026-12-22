@@ -343,8 +343,9 @@ async fn a_server_edit_may_version_files_the_editor_never_opened() {
     };
 
     run("gopls.add_test", json!({})).await.unwrap();
+    // A new file has the system's line endings.
     assert_eq!(
-        std::fs::read_to_string(root.join("add_test.go")).unwrap(),
+        std::fs::read_to_string(root.join("add_test.go")).unwrap().replace("\r\n", "\n"),
         "package x_test\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n"
     );
 
@@ -371,6 +372,9 @@ async fn a_server_edit_may_version_files_the_editor_never_opened() {
         ops::doc::doc_snapshot(&host, "main", info.id).await.unwrap().text,
         "package x\n\n// Add returns the sum.\nfunc Add(a, b int) int { return a + b }\n\n// more\n"
     );
-    assert_eq!(std::fs::read_to_string(root.join("two.go")).unwrap(), "package x\n\nfunc Two() int { return 2 }\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("two.go")).unwrap().replace("\r\n", "\n"),
+        "package x\n\nfunc Two() int { return 2 }\n"
+    );
     accept.abort();
 }

@@ -3188,7 +3188,8 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
 #[test]
 fn angular_language_server_is_found_behind_version_manager_shims() {
     let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().canonicalize().unwrap().join("app");
+    // As the app opens it: `cmd` runs nothing in a `\\?\` folder.
+    let project = dunce::canonicalize(tmp.path()).unwrap().join("app");
     std::fs::create_dir_all(&project).unwrap();
     let install = |node_modules: &Path| {
         let package = node_modules.join("@angular/language-server");

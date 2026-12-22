@@ -1420,7 +1420,8 @@ mod tests {
         settings.languages.java.maven.local_repository = tmp.path().join("m2").to_string_lossy().into_owned();
 
         let classpath = groovy_classpath(&root, &tmp.path().join("cache"), &settings);
-        assert_eq!(classpath, vec![jar.to_string_lossy().into_owned()]);
+        // Compared as paths: Windows mixes the separators.
+        assert_eq!(classpath.iter().map(PathBuf::from).collect::<Vec<_>>(), [jar]);
     }
 
     /// A class file `name` declaring `public static final` `fields`, each a String or an int constant.
