@@ -4736,6 +4736,8 @@ impl Workspace {
         }
         self.refresh_plugin_events(cx);
         self.status_bar.update(cx, |bar, cx| bar.refresh_plugin_items(cx));
+        let run = self.run_bar.read(cx).run().clone();
+        run.update(cx, |r, cx| r.load_device_providers(cx));
         if let Some(page) = self.plugins_page(cx) {
             page.update(cx, |p, cx| p.refresh(cx));
         }

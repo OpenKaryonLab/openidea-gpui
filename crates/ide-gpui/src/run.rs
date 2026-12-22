@@ -5,6 +5,7 @@
 //! into the same view, stderr in red. Starting needs a trusted project.
 
 mod automation;
+pub(crate) mod devices;
 mod flutter;
 mod imports;
 pub(crate) mod xcode;
@@ -210,6 +211,8 @@ struct Job {
     console: Option<Rc<RefCell<Pending>>>,
     /// The folder a Rust Single File launch compiles into: it goes with the launch to its tab or debug session.
     rundir: Option<runtypes::RunDir>,
+    /// The plugin's device this launch runs on, once it is ready.
+    device: Option<devices::Chosen>,
 }
 
 impl Job {
@@ -253,6 +256,9 @@ fn single_device(found: Result<Vec<ide_android::AndroidDevice>, String>) -> Resu
 
 pub struct Run {
     flutter: flutter::Devices,
+    devices: devices::PluginDevices,
+    /// The configurations whose device is being prepared.
+    devices_preparing: std::collections::HashSet<String>,
     ios: xcode::Destinations,
     workspace: WeakEntity<Workspace>,
     backend: Backend,
@@ -406,6 +412,8 @@ impl Run {
             kotlin: Vec::new(),
             kotlin_serial: 0,
             flutter: Default::default(),
+            devices: Default::default(),
+            devices_preparing: Default::default(),
             ios: Default::default(),
             selected: None,
             message: None,
@@ -916,6 +924,7 @@ impl Run {
         let project_changed = self.key.as_ref().map(|k| &k.0) != key.as_ref().map(|k| &k.0);
         self.key = key;
         self.reset_devices();
+        self.load_device_providers(cx);
         self.reset_ios(cx);
         if project_changed {
             self.clangd_db = cmake::Database::default();
@@ -1820,6 +1829,10 @@ impl Run {
     /// Every start, rerun and restart ends here: an Android run gets its device now, or the one connected device.
     fn launch(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
         let config = crate::python::with_test_runner(config, &crate::python::test_runner(&self.backend));
+        let own = !job.step && !job.quiet && !matches!(job.watch, Some(OutputWatch::Delve(_)));
+        if let Some(chosen) = self.chosen_device(&config).filter(|_| own && job.device.is_none()) {
+            return self.launch_on_device(config, job, chosen, cx);
+        }
         let config = self.for_device(config, cx);
         if config.kind != "android" || config.env.contains_key("ANDROID_SERIAL") {
             return self.launch_on(config, job, cx);
@@ -1985,6 +1998,9 @@ impl Run {
         }
         crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
+        if let Some(device) = &job.device {
+            devices::on_device(&mut config, device, false);
+        }
         if job.update_snapshots {
             config.args.push("-u".into());
         }
@@ -3002,6 +3018,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
         "compound" => "gutter-run-all",
         "program" | "jar-application" => "file-binary",
         "spring-boot" => "spring-boot",
+    PluginDevices,
         "tomcat" => "tomcat",
         "npm" => "file-npm",
         "bun" => "file-bun",
@@ -3061,7 +3078,10 @@ impl RunBar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscriptions = vec![cx.observe(&run, |_, _, cx| cx.notify())];
+        let subscriptions = vec![cx.observe(&run, |_, run, cx| {
+            run.update(cx, |r, cx| r.list_devices_once(cx));
+            cx.notify()
+        })];
         Self { run, workspace, debugger, form: None, menu: None, profiles: None, _subscriptions: subscriptions }
     }
 
@@ -3089,6 +3109,8 @@ impl RunBar {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.profiles = Some(
+        } else if self.menu == Some(Menu::PluginDevices) {
+            self.run.update(cx, |r, cx| r.list_devices(cx));
                     result
                         .map(|list| list.profiles.into_iter().filter(|p| p.enabled).map(|p| p.name).collect())
                         .map_err(|e| e.message),
@@ -3489,6 +3511,25 @@ impl Render for RunBar {
             .cursor_pointer()
             .when(self.menu == Some(Menu::Chooser), |d| d.bg(p.toolbar_hover))
             .hover(|d| d.bg(p.toolbar_hover))
+        let plugin_device = self.plugin_device(cx).map(|name| {
+            div()
+                .id("run-devices")
+                .debug_selector(|| "run-devices".into())
+                .h(metrics::toolbar_widget())
+                .max_w(px(180.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(metrics::toolbar_button_radius())
+                .cursor_pointer()
+                .when(self.menu == Some(Menu::PluginDevices), |d| d.bg(p.toolbar_hover))
+                .hover(|d| d.bg(p.toolbar_hover))
+                .child(div().truncate().child(name))
+                .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
+                .tooltip(theme::tooltip("Run Device"))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::PluginDevices, cx)))
+        });
             .children(selected.as_ref().map(|c| {
                 div().relative().flex_none().child(icons::icon(config_icon(&c.kind, c.is_test), px(16.), cx)).children(
                     running.then(|| {
@@ -3622,6 +3663,7 @@ impl Render for RunBar {
                             }))
                     }))
                     .when(configs.is_empty(), |d| {
+                Menu::PluginDevices => self.plugin_device_popup(frame, cx),
                         d.child(div().px(px(8.)).py(px(4.)).text_color(p.fg_muted).child("No configurations"))
                     })
                     .child(
@@ -3748,7 +3790,7 @@ impl Render for RunBar {
             deferred(frame)
         });
         // Each menu opens under its own button.
-        let (mut profile_popup, mut chooser_popup, mut device_popup) = (None, None, None);
+        let (mut profile_popup, mut chooser_popup, mut device_popup, mut plugin_popup) = (None, None, None, None);
         match self.menu {
             Some(Menu::Profiles) => profile_popup = popup.take(),
             Some(Menu::Chooser) => chooser_popup = popup.take(),
@@ -3767,6 +3809,7 @@ impl Render for RunBar {
             .child(div().relative().child(chooser).children(chooser_popup))
             .children(resume_button)
             .child(run_button)
+            Some(Menu::PluginDevices) => plugin_popup = popup.take(),
             .child(debug_button)
             .children(stop_button)
             .child(more)
@@ -3779,6 +3822,7 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     let memcheck = tab.is_some_and(|t| {
         t.sanitizers.1.read(cx).reports().iter().any(|r| r.sanitizer == sanitizers::Sanitizer::Valgrind)
     });
+            .children(plugin_device.map(|d| div().relative().child(d).children(plugin_popup)))
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 

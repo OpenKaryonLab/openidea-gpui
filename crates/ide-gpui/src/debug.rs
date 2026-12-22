@@ -410,6 +410,8 @@ pub struct Debugger {
     steps_running: bool,
     /// The folder of the Rust Single File start under way, which its session takes.
     pending_rundir: Option<crate::runtypes::RunDir>,
+    /// The plugin's device the session about to start runs on, once it is ready.
+    device: Option<crate::run::devices::Chosen>,
     /// A tab of the Debug window somebody asked for; the panel takes it on its next frame.
     tab_request: Option<DebugTab>,
     /// The result tree of the Evaluate dialog.
@@ -595,6 +597,7 @@ impl Debugger {
             go_target: Default::default(),
             steps_running: false,
             pending_rundir: None,
+            device: None,
             report: None,
             tab_request: None,
             eval: None,
@@ -2410,6 +2413,14 @@ impl Debugger {
             });
             return run.update(cx, |r, cx| r.debug_after_steps(rerun, done, cx));
         }
+        let asks_first = check
+            && config.kind != "xcode"
+            && matches!(config.debug_adapter.as_deref(), Some("codelldb" | "lldb-dap" | "gdb"));
+        if let Some(device) = self.device.take() {
+            crate::run::devices::on_device(&mut config, &device, true);
+        } else if let Some(chosen) = run.read(cx).chosen_device(&config).filter(|_| !asks_first) {
+            return self.start_on_device(rerun, chosen, run, cx);
+        }
         if config.kind == "xcode" {
             return self.start_xcode(config, root, run, cx);
         }
@@ -2419,7 +2430,7 @@ impl Debugger {
         if config.debug_adapter.is_none() && crate::jvmagent::debuggable(&config) {
             return self.start_agent(config, root, run, cx);
         }
-        if check && matches!(config.debug_adapter.as_deref(), Some("codelldb" | "lldb-dap" | "gdb")) {
+        if asks_first {
             return self.check_running(config, &root, cx);
         }
         let files = self.breakpoints.read(cx).for_host();
@@ -2511,6 +2522,35 @@ impl Debugger {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| this.started(result, Some(launched), cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Gets the device ready and then starts the session of `config`, whose steps have run.
+    fn start_on_device(
+        &mut self,
+        config: ide_run::RunConfig,
+        chosen: crate::run::devices::Chosen,
+        run: Entity<crate::run::Run>,
+        cx: &mut Context<Self>,
+    ) {
+        self.starting = true;
+        let task = run.update(cx, |r, cx| r.prepare_device(chosen, cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.starting = false;
+                match result {
+                    Ok(device) => {
+                        this.device = Some(device);
+                        this.start_checked(Some(config), false, true, cx);
+                        this.device = None;
+                    }
+                    Err(e) => this.fail(crate::run::devices::prepare_failed(&config.name, &e), cx),
+                }
+            })
+            .ok();
         })
         .detach();
         cx.notify();
