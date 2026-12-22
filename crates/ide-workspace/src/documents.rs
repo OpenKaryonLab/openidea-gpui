@@ -109,7 +109,8 @@ pub struct Documents {
     detect_language: Box<DetectLanguage>,
     detect_ui_mode: Box<DetectUiMode>,
     editorconfig: EditorConfig,
-    defaults: RwLock<FileDefaults>,
+    /// Shared so readers get a cheap snapshot; writers copy it only when a reader still holds it.
+    defaults: RwLock<Arc<FileDefaults>>,
     /// The project's external libraries: their files open read-only. Kept with the number of the scan
     /// that found them, so an older scan finishing late changes nothing.
     libraries: RwLock<(u64, LibraryRoots)>,
@@ -386,7 +387,7 @@ impl Documents {
 
     /// Settings-derived defaults for new files, fallback decoding and EditorConfig support.
     pub fn set_file_defaults(&self, defaults: FileDefaults) {
-        *self.defaults.write() = defaults;
+        *self.defaults.write() = Arc::new(defaults);
     }
 
     /// Re-decode only clean properties buffers after the conversion setting changes.
@@ -522,7 +523,9 @@ impl Documents {
         Ok((loaded.with_code_insight_limit(defaults.max_code_insight_bytes), false))
     }
 
-    pub fn file_defaults(&self) -> FileDefaults {
+    /// The current defaults, as a cheap shared snapshot: later settings changes do not
+    /// alter it, and readers must not hold it to keep settings fresh.
+    pub fn file_defaults(&self) -> Arc<FileDefaults> {
         self.defaults.read().clone()
     }
 

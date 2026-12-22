@@ -594,7 +594,7 @@ fn a_versioned_edit_of_a_file_the_same_edit_creates_applies() {
     let created = tmp.path().join("main_test.go");
     let docs = documents();
     // Not the system line separator, which a new file gets.
-    let mut defaults = docs.file_defaults();
+    let mut defaults = (*docs.file_defaults()).clone();
     defaults.line_ending = ide_text::LineEnding::Lf;
     docs.set_file_defaults(defaults);
     let insert = FileEdit::Edit {
@@ -678,7 +678,7 @@ fn an_unmodified_native_to_ascii_buffer_matches_its_escaped_file() {
     let path = tmp.path().join("messages_fr.properties");
     std::fs::write(&path, "greeting=Caf\\u00e9\nfarewell=Au revoir\n").unwrap();
     let docs = documents();
-    let mut defaults = docs.file_defaults();
+    let mut defaults = (*docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     docs.set_file_defaults(defaults);
     let info = docs.open(&path).unwrap();
@@ -920,7 +920,7 @@ fn an_overwritten_open_file_keeps_the_editorconfig_charset() {
     let path = tmp.path().join("A.java");
     std::fs::write(&path, "class A {}\n").unwrap();
     let docs = documents();
-    let mut defaults = docs.file_defaults();
+    let mut defaults = (*docs.file_defaults()).clone();
     defaults.project_fallback = "iso-8859-15".into();
     docs.set_file_defaults(defaults);
     let doc = docs.open(&path).unwrap();
