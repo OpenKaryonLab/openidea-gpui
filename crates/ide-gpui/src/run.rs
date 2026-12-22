@@ -2459,6 +2459,12 @@ impl Run {
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
+                None if cfg!(windows)
+                    && first
+                    && let Some(dir) = crate::profiler::recording_dir(&t.config) =>
+                {
+                    self.stop_recorded(id, dir, cx)
+                }
                 None => {
                     self.send_stop(id, cx);
                     if kills {
@@ -2470,6 +2476,16 @@ impl Run {
         }
         Self::tell_dropped(&self.workspace, dropped, cx);
         cx.notify();
+    }
+
+    /// Stop on Windows ends the process tree before a JVM writes its flight recording: it writes it into `dir` first.
+    fn stop_recorded(&mut self, id: RunId, dir: PathBuf, cx: &mut Context<Self>) {
+        let dumped = cx.background_spawn(async move { crate::profiler::dump_recordings(&dir) });
+        cx.spawn(async move |this, cx| {
+            dumped.await;
+            this.update(cx, |this, cx| this.send_stop(id, cx)).ok();
+        })
+        .detach();
     }
 
     fn stop_flutter(&mut self, id: RunId, request: String, cx: &mut Context<Self>) {

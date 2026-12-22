@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 /// Groovy string literal (single-quoted, `\` and `'` escaped).
-fn groovy_string(s: &str) -> String {
+pub fn groovy_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
@@ -21,20 +21,32 @@ fn groovy_string(s: &str) -> String {
     out
 }
 
+/// The start of an init script: `each` configures the tasks of a collection.
+fn header(comment: &str) -> String {
+    format!(
+        "// Written by OpenIDEA: {comment}\n\
+         import org.gradle.util.GradleVersion\n\
+         // `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.\n\
+         def each = {{ tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? \
+         tasks.configureEach(action) : tasks.all(action) }}\n"
+    )
+}
+
 /// The init script adding `jvm_args` (one argument each) to the forked JVMs.
 pub fn init_script(jvm_args: &[String]) -> String {
     let list = jvm_args.iter().map(|a| groovy_string(a)).collect::<Vec<_>>().join(", ");
     format!(
-        "// Written by OpenIDEA: VM options of the run configuration.\n\
-         import org.gradle.util.GradleVersion\n\
-         // `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.\n\
-         def each = {{ tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? \
-         tasks.configureEach(action) : tasks.all(action) }}\n\
-         allprojects {{\n    \
+        "{}allprojects {{\n    \
              each(tasks.withType(JavaExec)) {{ t -> t.jvmArgs([{list}]) }}\n    \
              each(tasks.withType(Test)) {{ t -> t.jvmArgs([{list}]) }}\n\
-         }}\n"
+         }}\n",
+        header("VM options of the run configuration.")
     )
+}
+
+/// An init script running `action` (Groovy, with the task as `t`) on every `JavaExec` task of the build.
+pub fn java_exec_script(comment: &str, action: &str) -> String {
+    format!("{}allprojects {{\n    each(tasks.withType(JavaExec)) {{ t -> {action} }}\n}}\n", header(comment))
 }
 
 /// Where the scripts are written.
