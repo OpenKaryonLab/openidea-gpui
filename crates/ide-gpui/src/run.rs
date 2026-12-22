@@ -387,8 +387,7 @@ impl Run {
             }
             _ => {}
         });
-        let wrap =
-            backend.call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).console.soft_wrap) });
+        let wrap = backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().console.soft_wrap) });
         cx.spawn(async move |this, cx| {
             if let Ok(on) = wrap.await {
                 this.update(cx, |this, cx| {
@@ -1754,9 +1753,8 @@ impl Run {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
         if !job.step && !parallel && self.is_running(&config.id) {
-            let confirm = self
-                .backend
-                .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
+            let confirm =
+                self.backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().run.confirm_rerun) });
             cx.spawn(async move |this, cx| {
                 let confirm = confirm.await.unwrap_or(true);
                 this.update(

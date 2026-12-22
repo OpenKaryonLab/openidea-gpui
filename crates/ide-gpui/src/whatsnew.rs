@@ -40,7 +40,7 @@ pub fn show_on_start(last_run: &str, current: &str, enabled: bool) -> bool {
 
 /// Records this start's version and tells whether the page opens (see [`show_on_start`]).
 pub fn check_after_update(host: &ide_host::Host) -> bool {
-    let general = ops::project::settings_get_global(host).general;
+    let general = host.global_settings.effective().general;
     if general.last_run_version == VERSION {
         return false;
     }
@@ -86,7 +86,7 @@ pub struct WhatsNewPage {
 
 impl WhatsNewPage {
     pub fn new(backend: Backend, version: String) -> Self {
-        let show = ops::project::settings_get_global(&backend.host).general.show_whats_new_after_update;
+        let show = backend.host.global_settings.effective().general.show_whats_new_after_update;
         Self { backend, version, show_after_update: show }
     }
 

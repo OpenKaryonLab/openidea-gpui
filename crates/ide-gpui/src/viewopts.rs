@@ -251,7 +251,7 @@ impl Workspace {
     /// else the user's); editors follow the settings event.
     pub fn toggle_code_vision(&mut self, cx: &mut Context<Self>) {
         let (host, window) = (&self.backend().host, &self.backend().window);
-        let on = !ide_host::ops::project::settings_get(host, window).editor.inlay.code_vision;
+        let on = !crate::backend::effective_settings(host, window).editor.inlay.code_vision;
         let scope = self.scope_of("editor.inlay.codeVision");
         self.backend()
             .call(cx, move |host, w| async move {
@@ -264,7 +264,7 @@ impl Workspace {
     /// Flips the effective `vcs.git.inlineBlame` in the layer that sets it (the project's, else the user's); editors follow the settings event.
     pub fn toggle_inline_blame(&mut self, cx: &mut Context<Self>) {
         let (host, window) = (&self.backend().host, &self.backend().window);
-        let on = !ide_host::ops::project::settings_get(host, window).vcs.git.inline_blame;
+        let on = !crate::backend::effective_settings(host, window).vcs.git.inline_blame;
         let scope = self.scope_of("vcs.git.inlineBlame");
         self.backend()
             .call(cx, move |host, w| async move {

@@ -230,7 +230,7 @@ impl Interpreters {
 
     /// Interpreters removed in Settings › Python › All Interpreters.
     pub fn hidden(&self) -> Vec<String> {
-        ops::project::settings_get(&self.backend.host, &self.backend.window).languages.python.hidden_interpreters
+        self.backend.effective().languages.python.hidden_interpreters
     }
 
     /// Follows the window's project; called with every render of the status bar.
@@ -270,7 +270,7 @@ impl Interpreters {
         let Some((root, _)) = self.key.clone() else { return };
         let detected = self.detected.clone();
         let call = move |host: std::sync::Arc<ide_host::Host>, w: std::sync::Arc<str>| async move {
-            let configured = ops::project::settings_get(&host, &w).languages.python.interpreter;
+            let configured = crate::backend::effective_settings(&host, &w).languages.python.interpreter;
             let visible = has_python_files(&host, &w, &root).await;
             if !visible && configured.trim().is_empty() {
                 return Ok(Status { root, configured, visible, ..Default::default() });
@@ -609,7 +609,7 @@ pub fn with_test_runner(mut config: RunConfig, runner: &str) -> RunConfig {
 
 /// Settings › Python › Testing › Default test runner of the project.
 pub fn test_runner(backend: &Backend) -> String {
-    ops::project::settings_get(&backend.host, &backend.window).languages.python.test_runner
+    backend.effective().languages.python.test_runner
 }
 
 /// A saved member configuration is listed as detected, with its own interpreter already in `command`: another
@@ -629,7 +629,7 @@ pub async fn with_project_interpreter(
     if !ide_run::is_python_kind(&config.kind) || names_an_interpreter(&config) {
         return config;
     }
-    let runner = ops::project::settings_get(host, window).languages.python.test_runner;
+    let runner = crate::backend::effective_settings(host, window).languages.python.test_runner;
     let config = with_test_runner(config, &runner);
     match ops::run::run_apply_settings(host, window, vec![config.clone()]).await {
         Ok(mut applied) if applied.len() == 1 => applied.pop().unwrap_or(config),
@@ -935,7 +935,7 @@ pub async fn interpreter_options(
     window: &str,
     chosen: &str,
 ) -> Vec<(String, String)> {
-    let python = ops::project::settings_get(host, window).languages.python;
+    let python = crate::backend::effective_settings(host, window).languages.python;
     if python.interpreter.trim().starts_with("target:") {
         return Vec::new();
     }

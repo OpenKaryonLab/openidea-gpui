@@ -363,7 +363,7 @@ impl DocView {
         let plain = info.too_large || info.large;
         let language = info.language.0.clone();
         let language_id = language.clone();
-        let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+        let settings = backend.effective();
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .line_number(true)
@@ -3067,7 +3067,7 @@ impl DocView {
             cx.notify();
         }
         if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
-            let settings = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window);
+            let settings = self.backend.effective();
             self.features = theme::code_features(settings.editor.ligatures);
             let (known, editorconfig, detected) = &self.format_inputs;
             self.format_indent =
@@ -3104,7 +3104,7 @@ impl DocView {
     /// The host detected another language for the document (File Types, Override File Type): the open
     /// view takes its highlighting, indentation and margin, and keeps its text, caret and selection.
     fn change_language(&mut self, language: String, cx: &mut Context<Self>) {
-        let settings = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window);
+        let settings = self.backend.effective();
         // A large file opened without highlighting stays without it.
         if !self.state.read(cx).language_name().is_empty() {
             let grammar = crate::syntax::grammar_of(&self.backend.host, &language);
@@ -3477,7 +3477,7 @@ impl DocView {
             let (host, window) = (&self.backend.host, &self.backend.window);
             let script = is_script_language(&self.language);
             let steps = self.save_steps.get_or_insert_with(|| {
-                let settings = ide_host::ops::project::settings_get(host, window);
+                let settings = crate::backend::effective_settings(host, window);
                 let imports = settings.actions_on_save.optimize_imports;
                 let cleanup = settings.actions_on_save.cleanup;
                 let rearrange = settings.actions_on_save.rearrange;
@@ -6271,8 +6271,7 @@ impl EditorArea {
         }
         rows.push(Row::Sep);
         if let Some(rel) = relative.as_deref().filter(|r| crate::filecolor::pattern(r).is_some()) {
-            let settings =
-                ide_host::ops::project::settings_get(&self.services.backend.host, &self.services.backend.window);
+            let settings = self.services.backend.effective();
             let current = crate::filecolor::own(&settings, rel);
             let mut colours: Vec<Row> = crate::filecolor::NAMES
                 .iter()
@@ -6468,7 +6467,7 @@ impl EditorArea {
             return;
         };
         let backend = self.services.backend.clone();
-        let settings = ide_host::ops::project::settings_get(&backend.host, &backend.window);
+        let settings = backend.effective();
         let Some((scopes, colors)) = crate::filecolor::with_own(&settings, &rel, color) else { return };
         let (scopes, colors) = (serde_json::to_string(&scopes), serde_json::to_string(&colors));
         let (Ok(scopes), Ok(colors)) = (scopes, colors) else { return };

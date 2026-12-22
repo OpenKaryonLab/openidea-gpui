@@ -1588,8 +1588,9 @@ impl Workspace {
                     return;
                 }
                 self.open_tool(ToolId::Run, window, cx);
-                let terminal =
-                    self.backend.call(cx, |host, w| async move { Ok(ops::project::settings_get(&host, &w).terminal) });
+                let terminal = self
+                    .backend
+                    .call(cx, |host, w| async move { Ok(crate::backend::effective_settings(&host, &w).terminal) });
                 cx.spawn(async move |_, cx| {
                     let terminal = terminal.await.unwrap_or_default();
                     let config = crate::mcp::agent_config(&name, &command, cwd, &env, &target, &terminal);
@@ -1819,7 +1820,7 @@ impl Workspace {
 
     /// The deployment settings in force for this window (the project's over the global ones).
     pub fn deployment_settings(&self) -> ide_core::remote_settings::DeploymentSettings {
-        ops::project::settings_get(&self.backend.host, &self.backend.window).deployment
+        self.backend.effective().deployment
     }
 
     /// The credential prompts of `ssh`, `git` and `svn` waiting for an answer.
@@ -1874,7 +1875,10 @@ impl Workspace {
 
     /// How the SSH configuration (or FTP server) `key` signs in, and the `user@host` it names.
     fn ssh_login(&self, key: &str) -> (ide_core::remote_settings::SshAuth, String) {
-        ops::project::settings_get_global(&self.backend.host)
+        self.backend
+            .host
+            .global_settings
+            .effective()
             .ssh
             .configs
             .into_iter()
@@ -2221,7 +2225,7 @@ impl Workspace {
 
     /// Adds the SSH configuration and the SFTP server of the form; the first server becomes the default.
     fn add_deployment_server(&mut self, form: &crate::deploy::ServerForm) -> ide_core::IdeResult<()> {
-        let mut configs = ops::project::settings_get_global(&self.backend.host).ssh.configs;
+        let mut configs = self.backend.host.global_settings.effective().ssh.configs;
         let ssh_ids: Vec<String> = configs.iter().map(|c| c.id.clone()).collect();
         let server_ids: Vec<String> = self.deployment_settings().servers.iter().map(|s| s.id.clone()).collect();
         let (ssh, server) = crate::deploy::server_from(form, &ssh_ids, &server_ids);
@@ -3418,7 +3422,7 @@ impl Workspace {
     /// Asks whether rust-analyzer's diagnostics come from `cargo check` or `cargo clippy`, with which extra
     /// arguments, and whether the check runs on save.
     pub fn choose_rust_linter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rust = ops::project::settings_get(&self.backend.host, &self.backend.window).languages.rust;
+        let rust = self.backend.effective().languages.rust;
         let clippy = rust.check_command == "clippy";
         let set = |values: Vec<(&'static str, serde_json::Value)>, backend: Backend| {
             move |args: Option<String>, _: &mut Window, cx: &mut App| {

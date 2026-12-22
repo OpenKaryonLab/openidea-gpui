@@ -486,13 +486,13 @@ impl Backend {
     /// The global appearance settings, or `None` before [`Backend::init`].
     pub fn appearance(cx: &App) -> Option<ide_core::settings::AppearanceSettings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(ide_host::ops::project::settings_get_global(&shared.core.host).appearance)
+        Some(shared.core.host.global_settings.effective().appearance)
     }
 
     /// The user settings in effect (defaults, then the app's `settings.toml`).
     pub fn settings(cx: &App) -> Option<ide_core::settings::Settings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(ide_host::ops::project::settings_get_global(&shared.core.host))
+        Some(shared.core.host.global_settings.effective())
     }
 
     /// The effective settings of the window's project, the user settings without one. Unlike

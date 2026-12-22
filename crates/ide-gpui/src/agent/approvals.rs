@@ -197,8 +197,7 @@ impl AgentPanel {
         let (allowed, a) = input("cargo test", RuleList::Allowed, window, cx);
         let (blocked, b) = input("rm -rf *", RuleList::Blocked, window, cx);
         self.rules = Some(Rules { security: None, allowed, blocked, _subscriptions: vec![a, b] });
-        let call =
-            self.backend.call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).agent_security) });
+        let call = self.backend.call(cx, |host, _| async move { Ok(host.global_settings.effective().agent_security) });
         self.after(
             call,
             |this, security, _| {
@@ -215,7 +214,7 @@ impl AgentPanel {
     /// it), and shows the result.
     fn edit_rules(&mut self, list: RuleList, pattern: String, add: bool, cx: &mut Context<Self>) {
         let call = self.backend.call(cx, move |host, w| async move {
-            let mut security = ops::project::settings_get_global(&host).agent_security;
+            let mut security = host.global_settings.effective().agent_security;
             let patterns = match list {
                 RuleList::Allowed => &mut security.allowed_commands,
                 RuleList::Blocked => &mut security.blocked_commands,

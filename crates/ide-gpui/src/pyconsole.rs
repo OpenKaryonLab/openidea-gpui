@@ -256,7 +256,7 @@ fn continuation(code: &str) -> String {
 
 /// The settings `languages.python.interpreter` of the window's project.
 fn interpreter_setting(backend: &Backend) -> String {
-    ops::project::settings_get(&backend.host, &backend.window).languages.python.interpreter.clone()
+    backend.effective().languages.python.interpreter.clone()
 }
 
 static CONSOLES: AtomicU64 = AtomicU64::new(1);

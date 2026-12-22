@@ -345,7 +345,7 @@ pub async fn generate(
     if patch.trim().is_empty() {
         return Err(IdeError::invalid("No changes to describe: include changes in the commit first."));
     }
-    let settings = ops::project::settings_get(&host, &window).vcs.commit;
+    let settings = crate::backend::effective_settings(&host, &window).vcs.commit;
     let providers = ops::agent::agent_providers(&host, &window).await?;
     let (tx, mut events) = futures::channel::mpsc::unbounded::<AgentEvent>();
     let subscriber = format!("{window}#commit-message");
