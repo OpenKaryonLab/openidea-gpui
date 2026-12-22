@@ -98,6 +98,8 @@ pub struct Host {
     /// The connection of a remote window's host: its commands run on the project's machine.
     remote_link: Option<Arc<remote_link::RemoteLink>>,
     pub(crate) local_desktop: bool,
+    /// See [`rpc::ServerInfo::instance`].
+    pub(crate) instance: String,
     local_database_tunnels: bool,
     /// Finders of non-Git working copies ([`Host::with_vcs_provider`]); Git is built in.
     pub(crate) vcs_providers: Vec<Arc<dyn ide_vcs::BackendProvider>>,
@@ -307,6 +309,7 @@ impl Host {
             remote_link: None,
             plugin_host: RwLock::default(),
             local_desktop: false,
+            instance: uuid::Uuid::new_v4().to_string(),
             local_database_tunnels: false,
             vcs_providers: Vec::new(),
             subversion: None,

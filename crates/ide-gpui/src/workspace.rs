@@ -3980,7 +3980,7 @@ impl Workspace {
             cx.notify();
         }));
         self._subscriptions.push(cx.subscribe_in(&session, window, |this, _, event, window, cx| match event {
-            crate::remote::SessionEvent::Reconnected => this.reconnected(window, cx),
+            crate::remote::SessionEvent::Reconnected { restarted } => this.reconnected(*restarted, window, cx),
         }));
         if let Ok(ports) = self.panel(ToolId::Ports).downcast::<crate::remote::PortsPanel>() {
             ports.update(cx, |p, cx| p.set_session(session.clone(), cx));
@@ -3991,10 +3991,10 @@ impl Workspace {
     }
 
     /// The remote project's machine is back: everything the window shows of it is brought up to date.
-    fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editors.update(cx, |a, cx| a.reconnected(window, cx));
-        self.term.update(cx, |t, cx| t.reconnected(cx));
-        self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.reconnected(cx));
+    fn reconnected(&mut self, restarted: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors.update(cx, |a, cx| a.reconnected(restarted, window, cx));
+        self.term.update(cx, |t, cx| t.reconnected(restarted, cx));
+        self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.reconnected(restarted, cx));
         self.tree.update(cx, |t, cx| t.reload(window, cx));
         self.git_bar.read(cx).git().clone().update(cx, |g, cx| g.refresh(cx));
         self.backend.call(cx, |host, w| async move { ops::lsp::lsp_resend_diagnostics(&host, &w) }).detach();

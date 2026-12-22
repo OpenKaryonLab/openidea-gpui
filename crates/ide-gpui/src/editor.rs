@@ -208,6 +208,8 @@ pub struct DocView {
     sync: DocSync,
     /// The connection to the project's machine is gone: nothing is sent, the document may be another one there.
     offline: bool,
+    /// The connection is back and the file is being opened again: a save waits for that.
+    reopening: bool,
     pub(crate) provider: Option<Rc<Provider>>,
     /// Newer versions of the dependencies of a Gradle script or version catalog.
     pub updates: crate::depupdates::Updates,
@@ -619,6 +621,7 @@ impl DocView {
             quiet: Vec::new(),
             unsent: Rc::default(),
             offline: false,
+            reopening: false,
             siblings: Vec::new(),
             save_wanted: false,
             save_auto: false,
@@ -3433,8 +3436,14 @@ impl DocView {
 
     /// The project's machine is out of reach: edits stay here until [`DocView::reopened`].
     pub fn set_offline(&mut self) {
-        self.offline = true;
+        (self.offline, self.reopening) = (true, false);
         (self.saving, self.save_steps) = (false, None);
+    }
+
+    /// The file could not be opened again: a save that waited for it is refused.
+    fn reopen_failed(&mut self, cx: &mut Context<Self>) {
+        self.reopening = false;
+        self.pump(cx);
     }
 
     /// The project's machine is back and has the file open as `info`: the same document, or a fresh one when its
@@ -3442,12 +3451,13 @@ impl DocView {
     pub(crate) fn reopened(
         &mut self,
         info: &ide_workspace::DocumentInfo,
+        restarted: bool,
         keep: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.offline = false;
-        if info.id == self.doc {
+        (self.offline, self.reopening) = (false, false);
+        if info.id == self.doc && !restarted {
             self.sync.resync();
         } else {
             self.doc = info.id;
@@ -3462,6 +3472,9 @@ impl DocView {
     /// Sends what is due: the next sync request, then a wanted reload or save once the backend has
     /// everything the editor has typed.
     fn pump(&mut self, cx: &mut Context<Self>) {
+        if self.reopening {
+            return;
+        }
         if self.offline {
             self.reload_wanted = false;
             if std::mem::take(&mut self.save_wanted) && !std::mem::take(&mut self.save_auto) {
@@ -4781,29 +4794,39 @@ impl EditorArea {
         }
     }
 
+    fn views_of(&self, doc: DocId, path: &Path, cx: &App) -> Vec<Entity<DocView>> {
+        let views = self.views().into_iter().chain(self.diff_views());
+        views.filter(|v| v.read(cx).doc == doc && v.read(cx).path == path).collect()
+    }
+
     /// The project's machine is back: every document is opened again there. A server that kept running answers
     /// with the same document; a new one gets the unsaved text.
-    pub fn reconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reconnected(&mut self, restarted: bool, window: &mut Window, cx: &mut Context<Self>) {
         for tab in self.tabs.clone() {
             let (path, doc) = (tab.read(cx).path.clone(), tab.read(cx).doc);
             let (reply, answer) = futures::channel::oneshot::channel();
+            for view in self.views_of(doc, &path, cx) {
+                view.update(cx, |v, _| v.reopening = v.offline);
+            }
             self.docs.push(DocOp::Open(path.clone(), None, reply));
             cx.spawn_in(window, async move |this, cx| {
                 let opened = answer.await.unwrap_or_else(|_| Err(ide_core::IdeError::cancelled()));
                 this.update_in(cx, |this, window, cx| {
+                    let of_file = this.views_of(doc, &path, cx);
                     let info = match opened {
                         Ok((info, ..)) => info,
                         Err(e) => {
+                            for view in of_file {
+                                view.update(cx, |v, cx| v.reopen_failed(cx));
+                            }
                             let message = format!("Cannot open {}: {}", path.display(), e.message);
                             return this.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
                         }
                     };
-                    if info.id == doc || !this.tabs.contains(&tab) {
+                    if (info.id == doc && !restarted) || !this.tabs.contains(&tab) {
                         // The document had its reference already, or its tab was closed meanwhile.
                         this.docs.push(DocOp::Close(info.id));
                     }
-                    let views = this.views().into_iter().chain(this.diff_views());
-                    let of_file: Vec<_> = views.filter(|v| v.read(cx).doc == doc && v.read(cx).path == path).collect();
                     let unsent = |v: &Entity<DocView>, cx: &App| !v.read(cx).sync.is_idle();
                     // One view sends the unsaved text to a new server; the others receive it as its edit.
                     let keeper = of_file
@@ -4813,7 +4836,7 @@ impl EditorArea {
                     let keeper = keeper.cloned();
                     for view in of_file {
                         let keep = keeper.as_ref() == Some(&view);
-                        view.update(cx, |v, cx| v.reopened(&info, keep, window, cx));
+                        view.update(cx, |v, cx| v.reopened(&info, restarted, keep, window, cx));
                     }
                     this.changed(cx);
                 })

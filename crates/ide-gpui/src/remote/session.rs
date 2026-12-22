@@ -36,7 +36,8 @@ pub enum State {
 }
 
 pub enum SessionEvent {
-    Reconnected,
+    /// `restarted`: by another server than before, which knows none of the documents, terminals and runs.
+    Reconnected { restarted: bool },
 }
 
 /// What a window needs to open a project the connect dialog connected to.
@@ -57,6 +58,8 @@ pub struct RemoteSession {
     pub location: String,
     pub root: String,
     state: State,
+    /// The server the window's documents, terminals and runs belong to.
+    instance: String,
     /// Why the connection is gone.
     message: String,
     transport: Option<Transport>,
@@ -97,6 +100,7 @@ impl RemoteSession {
         Self {
             local: Backend::core(cx).host(),
             data: Backend::data_dir(cx),
+            instance: backend.host.remote_link().map(|l| l.instance()).unwrap_or_default(),
             backend,
             target,
             location,
@@ -308,7 +312,10 @@ impl RemoteSession {
                 self.message.clear();
                 self.transport = Some(connected.transport);
                 self.tunnels = connected.tunnels;
-                cx.emit(SessionEvent::Reconnected);
+                let instance = self.backend.host.remote_link().map(|l| l.instance()).unwrap_or_default();
+                let restarted = instance.is_empty() || instance != self.instance;
+                self.instance = instance;
+                cx.emit(SessionEvent::Reconnected { restarted });
             }
             Err(e) => {
                 self.message = e.message.clone();

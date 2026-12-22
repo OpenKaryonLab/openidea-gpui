@@ -5,7 +5,9 @@
 mod common;
 
 use common::Rig;
-use gpui_kit::{AnyWindowHandle, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    AnyWindowHandle, Entity, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px,
+};
 use ide_gpui::backend::{Backend, Dirs};
 use ide_gpui::editor::DocView;
 use ide_gpui::remote::{Port, State};
@@ -191,12 +193,18 @@ fn connect(cx: &mut TestAppContext, dir: tempfile::TempDir, host: &str, password
     click(&mut dialog, "accept-key");
     let mut dialog = wait(cx, "the trust question", |cx| window_with(cx, "accept-remote"));
     click(&mut dialog, "accept-remote");
+    let rig = opened(cx, dir);
+    assert_eq!(rig.cx.windows().len(), 1, "the dialog closes once the project is open");
+    rig
+}
+
+/// The window of the remote project, once it is open.
+fn opened(cx: &mut TestAppContext, dir: tempfile::TempDir) -> Rig {
     let ws = wait(cx, "the project window", |cx| {
         let ws = cx.update(|cx| Workspace::last_opened(cx))?.upgrade()?;
-        ws.read_with(cx, |w, _| w.project().is_some()).then_some(ws)
+        ws.read_with(cx, |w, _| w.remote().is_some() && w.project().is_some()).then_some(ws)
     });
     let handle = cx.update(|cx| Workspace::window_of(&ws.downgrade(), cx)).unwrap();
-    assert_eq!(cx.windows().len(), 1, "the dialog closes once the project is open");
     Rig { dir, ws, cx: VisualTestContext::from_window(handle, cx) }
 }
 
@@ -227,14 +235,16 @@ fn type_at_start(rig: &mut Rig, view: &Entity<DocView>, text: &str) {
 
 fn save(rig: &mut Rig, view: &Entity<DocView>, file: &Path, text: &str) {
     view.update(&mut rig.cx, |v, cx| v.save(cx));
-    rig.until("the save", |cx| {
+    rig.until_clocked("the save", |cx| {
         !view.read_with(cx, |v, _| v.is_dirty()) && std::fs::read_to_string(file).is_ok_and(|t| t == text)
     });
 }
 
 /// A file is edited on the other machine, a port is forwarded, and the window comes back after `drop` cut the
 /// connection, with the text typed meanwhile.
-fn walk(rig: &mut Rig, project: &Path, mut drop: impl FnMut(), shell: bool) {
+///
+/// `project` is the folder's name on the other machine, `here` where this one finds it.
+fn walk(rig: &mut Rig, project: &Path, here: &Path, mut drop: impl FnMut(), shell: bool) {
     let ws = rig.ws.clone();
     ws.read_with(&rig.cx, |w, _| {
         let info = w.project().unwrap();
@@ -243,6 +253,7 @@ fn walk(rig: &mut Rig, project: &Path, mut drop: impl FnMut(), shell: bool) {
     });
     let file = project.join("note.txt");
     let view = open(rig, &file);
+    let file = here.join("note.txt");
     type_at_start(rig, &view, "one ");
     save(rig, &view, &file, "one text\n");
 
@@ -261,12 +272,23 @@ fn walk(rig: &mut Rig, project: &Path, mut drop: impl FnMut(), shell: bool) {
     });
     let there = session.read_with(&rig.cx, |s, _| s.ports().into_iter().find(|p| p.port.1 == port).unwrap().port);
     let forward: &'static str = Box::leak(format!("port-forward-{}", there.label()).into_boxed_str());
-    rig.cx.run_until_parked();
-    if rig.cx.debug_bounds(forward).is_some_and(|b| b.bottom() < gpui_kit::px(790.)) {
-        click(&mut rig.cx, forward);
-    } else {
-        session.update(&mut rig.cx, |s, cx| s.forward(there.clone(), cx));
-    }
+    // Whatever else listens on this machine may put the row below the visible part of the list.
+    rig.until("the row in view", |cx| {
+        let (Some(rows), Some(button)) = (cx.debug_bounds("ports-rows"), cx.debug_bounds(forward)) else {
+            return false;
+        };
+        let below = button.bottom() - rows.bottom();
+        if below > px(0.) {
+            cx.simulate_event(ScrollWheelEvent {
+                position: rows.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), -below)),
+                ..Default::default()
+            });
+            return false;
+        }
+        true
+    });
+    click(&mut rig.cx, forward);
     let local = |rig: &Rig, port: &Port| {
         session.read_with(&rig.cx, |s, _| s.ports().into_iter().find(|p| p.port == *port).and_then(|p| p.local))
     };
@@ -330,7 +352,7 @@ fn a_project_over_ssh_is_edited_and_survives_lost_connections(cx: &mut TestAppCo
     let machine = Machine::start(dir.path());
     let host = format!("dev@127.0.0.1:{}", machine.port);
     let mut rig = connect(cx, dir, &host, Some("secret"), &folder);
-    walk(&mut rig, &folder, || machine.drop_connections(), true);
+    walk(&mut rig, &folder, &folder, || machine.drop_connections(), true);
 
     // The server itself was started again: it knows neither the document nor what was typed into it.
     let file = folder.join("note.txt");
@@ -438,5 +460,79 @@ fn a_project_on_a_real_ssh_host(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let mut rig = connect(cx, dir, "box", None, &folder);
-    walk(&mut rig, &folder, || sshd.cut(), true);
+    let server = Daemon(rig.dir.path().join("server-home"));
+    walk(&mut rig, &folder, &folder, || sshd.cut(), true);
+
+    // A server started again gives out the ids of its documents anew.
+    let file = folder.join("note.txt");
+    let view = open(&mut rig, &file);
+    type_at_start(&mut rig, &view, "kept ");
+    server.stop();
+    let (ws, term) = (rig.ws.clone(), rig.ws.read_with(&rig.cx, |w, _| w.terminal().clone()));
+    rig.until("the notice", |cx| ws.read_with(cx, |w, cx| !w.remote().unwrap().read(cx).is_connected()));
+    rig.until_clocked("the new server", |cx| ws.read_with(cx, |w, cx| w.remote().unwrap().read(cx).is_connected()));
+    save(&mut rig, &view, &file, "kept two one text\n");
+    rig.until("the end of the shell", |cx| term.read_with(cx, |t, _| t.exit_code(0).is_some()));
+    // Nobody starts another server once the host is gone.
+    drop(sshd);
+}
+
+/// The `openidea-server` daemon with this home. It goes on while a shell runs in it.
+struct Daemon(PathBuf);
+
+impl Daemon {
+    fn stop(&self) {
+        let list = std::process::Command::new("ps").args(["-eo", "pid=,args="]).output().unwrap().stdout;
+        let home = self.0.to_str().unwrap();
+        for line in String::from_utf8_lossy(&list).lines().filter(|l| l.contains("--daemon") && l.contains(home)) {
+            let pid = line.split_whitespace().next().unwrap().parse().unwrap();
+            // SAFETY: a process of this test: its folder is in the arguments.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Reopen in Container on a real Docker daemon. `OPENIDEA_TEST_IMAGE` is an image of this machine's architecture and
+/// a compatible libc; `devcontainer` is on the PATH.
+#[gpui_kit::test]
+#[ignore = "needs Docker, the Dev Containers CLI, OPENIDEA_TEST_IMAGE and OPENIDEA_SERVER_BINARY"]
+fn a_project_reopened_in_its_container(cx: &mut TestAppContext) {
+    let image = std::env::var("OPENIDEA_TEST_IMAGE").unwrap();
+    let home = temp();
+    let config = format!(r#"{{"image": "{image}", "runArgs": ["--network=host", "--init"], "remoteUser": "root"}}"#);
+    let files: &[(&str, &[u8])] = &[("note.txt", b"text\n"), (".devcontainer/devcontainer.json", config.as_bytes())];
+    let mut local = common::rig_with(cx, files);
+    local.trust();
+    let folder = local.project().canonicalize().unwrap();
+    struct Container(PathBuf);
+    impl Container {
+        fn ids(&self) -> Vec<String> {
+            let label = format!("label=devcontainer.local_folder={}", self.0.display());
+            let out = std::process::Command::new("docker").args(["ps", "-aq", "--filter", &label]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect()
+        }
+        fn run(&self, args: &[&str]) {
+            assert!(std::process::Command::new("docker").args(args).args(self.ids()).status().unwrap().success());
+        }
+    }
+    impl Drop for Container {
+        fn drop(&mut self) {
+            for id in self.ids() {
+                std::process::Command::new("docker").args(["rm", "-f", &id]).output().ok();
+            }
+        }
+    }
+    let container = Container(folder.clone());
+    local.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::ReopenInContainer), cx));
+    let mut dialog = wait(cx, "the trust question", |cx| window_with(cx, "accept-remote"));
+    click(&mut dialog, "accept-remote");
+    let mut rig = opened(cx, home);
+    let inside = Path::new("/workspaces").join(folder.file_name().unwrap());
+    walk(&mut rig, &inside, &folder, || container.run(&["restart", "-t", "0"]), false);
 }

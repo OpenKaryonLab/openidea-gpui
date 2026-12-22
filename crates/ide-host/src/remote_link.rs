@@ -57,11 +57,17 @@ pub struct RemoteLink {
     on_event: Box<dyn Fn(LinkEvent) + Send + Sync>,
     /// The project's folder over there, once it was opened.
     root: RwLock<Option<PathBuf>>,
+    instance: RwLock<String>,
 }
 
 impl RemoteLink {
     pub fn root(&self) -> Option<PathBuf> {
         self.root.read().clone()
+    }
+
+    /// The server of the latest connection, see [`ServerInfo::instance`]; empty when it did not say.
+    pub fn instance(&self) -> String {
+        self.instance.read().clone()
     }
 
     pub fn set_root(&self, root: PathBuf) {
@@ -83,6 +89,7 @@ impl RemoteLink {
         });
         Arc::new(Self {
             root: RwLock::default(),
+            instance: RwLock::default(),
             peer: RwLock::default(),
             generation: AtomicU64::new(0),
             channels: Mutex::default(),
@@ -124,6 +131,7 @@ impl RemoteLink {
                 return Err(IdeError::new(ide_core::error::ErrorKind::Cancelled, "Another connection was started."));
             }
             *slot = Some((generation, peer.clone()));
+            *self.instance.write() = info.instance.clone();
         }
         let link = Arc::downgrade(self);
         tokio::spawn(async move {

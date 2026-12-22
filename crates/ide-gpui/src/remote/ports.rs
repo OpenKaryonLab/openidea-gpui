@@ -162,6 +162,14 @@ impl Render for PortsPanel {
             .child(header)
             .when_some(error, |d, e| d.child(div().px_2().py_1().text_color(p.danger).child(e)))
             .when(empty, |d| d.child(centered("No open ports")))
-            .child(div().id("ports-rows").flex_1().min_h_0().overflow_y_scroll().children(rows))
+            .child(
+                div()
+                    .id("ports-rows")
+                    .debug_selector(|| "ports-rows".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
     }
 }
