@@ -1410,7 +1410,7 @@ impl LspManager {
             return self.archive_class(jar, entry, false).await;
         }
         let cancel = CancellationToken::new();
-        self.jdtls(&self.project_root, &cancel).await?;
+        self.jdtls(self.jdtls_class_route(path, false), &cancel).await?;
         // classFileContents accepts file URIs for classes outside the Java model.
         Ok(crate::uri::path_to_uri_string(path))
     }
