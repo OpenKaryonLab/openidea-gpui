@@ -296,7 +296,9 @@ impl AgentPanel {
         }
         let p = *theme::palette(cx);
         let now = now_ms();
-        let rows = task.background.iter().map(|b| {
+        let several = task.background.len() > 1;
+        let open = !several || self.background_open;
+        let rows = task.background.iter().filter(|_| open).map(|b| {
             let id = b.id.clone();
             let stop = format!("agent-background-stop-{}", b.id);
             let kind = match b.kind.as_str() {
@@ -338,7 +340,35 @@ impl AgentPanel {
                 .border_t_1()
                 .border_color(p.border)
                 .text_size(metrics::fs_small())
-                .child(div().text_color(p.fg_secondary).child(format!("Background tasks ({})", task.background.len())))
+                .child(
+                    div()
+                        .id("agent-background-toggle")
+                        .debug_selector(|| "agent-background-toggle".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .text_color(p.fg_secondary)
+                        .when(several, |d| {
+                            d.cursor_pointer()
+                                .rounded(metrics::control_radius())
+                                .hover(|d| d.bg(p.hover))
+                                .child(crate::icons::icon(
+                                    if open { "chevron-down" } else { "chevron-right" },
+                                    px(12.),
+                                    cx,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.background_open = !this.background_open;
+                                    cx.notify();
+                                }))
+                        })
+                        .child(crate::locale::message(
+                            "Background tasks \u{b7} {count} running",
+                            "count",
+                            &task.background.len().to_string(),
+                        )),
+                )
                 .children(rows)
                 .into_any_element(),
         )

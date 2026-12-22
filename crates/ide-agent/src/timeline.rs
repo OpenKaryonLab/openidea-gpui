@@ -80,6 +80,10 @@ impl Timeline {
             }
             "tool_call" => {
                 let id = str_field(update, "toolCallId");
+                    && matches!(
+                        tool_status(update.get("status")),
+                        Some(AgentToolStatus::Completed | AgentToolStatus::Failed)
+                    );
                 let entry = AgentEntry::Tool {
                     id: id.clone(),
                     title: str_field(update, "title"),
@@ -89,7 +93,7 @@ impl Timeline {
                     output: None,
                     images: Vec::new(),
                     diffs: Vec::new(),
-                    started_ms: Some(crate::now_ms()),
+                    started_ms: (!unseen).then(crate::now_ms),
                     ended_ms: None,
                     command: None,
                 };
@@ -122,7 +126,13 @@ impl Timeline {
                             .collect()
                     })
                     .unwrap_or_default();
-                let entry = AgentEntry::Plan { items };
+                let explanation = update
+                    .get("explanation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let entry = AgentEntry::Plan { items, explanation };
                 let index = match self.plan {
                     Some(i) => {
                         self.entries[i] = entry;
@@ -170,6 +180,21 @@ impl Timeline {
             *status = s;
             if matches!(s, AgentToolStatus::Completed | AgentToolStatus::Failed) && ended_ms.is_none() {
                 *ended_ms = Some(crate::now_ms());
+            let tokens = |key: &str| {
+                meta.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+            };
+            known.pre_tokens = tokens("preTokens").or(known.pre_tokens);
+            known.post_tokens = tokens("postTokens").or(known.post_tokens);
+            if update.get("status").is_some() {
+                known.stopped = meta.get("stopped").and_then(Value::as_bool) == Some(true);
+            }
+            if update.get("status").and_then(Value::as_str) == Some("completed") {
+                // Its completion can come after the turn it was thought to be cut off with.
+                let now = crate::now_ms();
+                *ended_ms = Some(now);
+                if started_ms.is_none() {
+                    *started_ms = meta.get("durationMs").and_then(Value::as_f64).map(|took| now - took);
+                }
             }
         }
         if let Some(raw) = update.pointer("/rawInput/command").or_else(|| update.pointer("/rawInput/cmd"))
@@ -323,6 +348,7 @@ impl Timeline {
                     if matches!(status, AgentToolStatus::Pending | AgentToolStatus::Running) =>
                 {
                     *status = AgentToolStatus::Failed;
+                    }
                     changed.push(i);
                 }
                 AgentEntry::Permission { chosen, .. } if chosen.is_none() => {
@@ -637,6 +663,27 @@ mod tests {
     }
 
     #[test]
+    fn plan_carries_its_explanation_and_clears_it_when_the_next_update_has_none() {
+        let mut t = Timeline::default();
+        let plan = |explanation: Value| {
+            json!({
+                "sessionUpdate": "plan",
+                "entries": [{"content": "x", "priority": "medium", "status": "in_progress"}],
+                "explanation": explanation,
+            })
+        };
+        t.apply(&plan(json!("  Ship the goal view  ")));
+        let AgentEntry::Plan { explanation, .. } = &t.entries[0] else { panic!() };
+        assert_eq!(explanation.as_deref(), Some("Ship the goal view"));
+        // A plan saved before explanations existed restores without one.
+        let legacy = serde_json::json!({"type": "plan", "items": [{"content": "x", "status": "pending"}]});
+        let restored: AgentEntry = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(restored, AgentEntry::Plan { explanation: None, .. }));
+        t.apply(&plan(json!(null)));
+        let AgentEntry::Plan { explanation, .. } = &t.entries[0] else { panic!() };
+        assert_eq!(*explanation, None);
+    }
+
     fn end_turn_records_when_the_last_message_was_answered() {
         let user = |sent: f64| AgentEntry::User {
             text: "q".into(),

@@ -234,7 +234,7 @@ fn the_conversation_renders_markdown_folds_tools_follows_and_finds(cx: &mut Test
     let thought = index_of(&a, |e| matches!(e, AgentEntry::Thought { .. }));
     click(a.cx(), &format!("agent-thought-{thought}"));
     assert!(a.read(|p, _| p.expanded.iter().any(|(_, i)| *i == thought)));
-    assert!(a.entries().iter().any(|e| matches!(e, AgentEntry::Plan { items } if items.len() == 3)));
+    assert!(a.entries().iter().any(|e| matches!(e, AgentEntry::Plan { items, .. } if items.len() == 3)));
 
     // Keep the stream between ticks 10 and 11 while the test scrolls. A busy UI can
     // otherwise drain all thirty chunks in a single run_until_parked.
@@ -1005,6 +1005,25 @@ fn the_working_row_meters_limits_and_background_tasks_show_what_the_agent_does(c
     assert_eq!(a.received("_openidea/stop_task").len(), 1);
     rig::refresh(a.cx());
     assert!(!rig::shown(a.cx(), "agent-background"));
+}
+
+/// Several background tasks share one row with their count until it is opened; one alone is listed as it is.
+#[gpui_kit::test]
+fn several_background_tasks_fold_into_one_row(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let task = a.new_task("background two");
+    a.wait("both tasks", |p| p.task(&task).is_some_and(|t| t.background.len() == 2));
+    assert!(rig::shown(a.cx(), "agent-background"));
+    assert!(!rig::shown(a.cx(), "agent-background-stop-bg1"));
+    click(a.cx(), "agent-background-toggle");
+    assert!(rig::shown(a.cx(), "agent-background-stop-bg1") && rig::shown(a.cx(), "agent-background-stop-bg2"));
+    click(a.cx(), "agent-background-stop-bg1");
+    a.wait("one task", |p| p.task(&task).is_some_and(|t| t.background.len() == 1));
+    a.update(|p, _, cx| {
+        p.background_open = false;
+        cx.notify()
+    });
+    assert!(rig::shown(a.cx(), "agent-background-stop-bg2"), "one task is never folded");
 }
 
 fn changes(a: &AgentRig) -> Vec<(String, u32, u32)> {

@@ -419,7 +419,7 @@ def prompt(message):
             {"content": "Read the code", "status": "completed", "priority": "medium"},
             {"content": "Write the fix", "status": "in_progress", "priority": "medium"},
             {"content": "Run the tests", "status": "pending", "priority": "medium"},
-        ]})
+        ], **({"explanation": rest} if rest else {})})
         say(session, "Planned.")
     elif word == "slow":
         stop = slow(session, rest)
@@ -433,8 +433,13 @@ def prompt(message):
         reply_to(session, text)
     elif word == "form":
         form(session)
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "k1", "status": "completed", "_meta": meta})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": "k2", "status": "failed",
+                         "content": [{"type": "content", "content": {"type": "text", "text": "No quota"}}],
     elif word == "background":
         background["bg1"] = {"task_id": "bg1", "task_type": "local_bash", "description": "npm run watch"}
+        if rest == "two":
+            background["bg2"] = {"task_id": "bg2", "task_type": "local_bash", "description": "npm run lint"}
         update(session, {"sessionUpdate": "openidea_background_tasks", "tasks": list(background.values())})
         say(session, "Started a watcher.")
     elif word == "retry":

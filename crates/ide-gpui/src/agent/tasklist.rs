@@ -21,6 +21,7 @@ const ARCHIVE: usize = 4;
 const UNARCHIVE: usize = 5;
 const DELETE: usize = 6;
 const IN_EDITOR: usize = 7;
+const SESSION_ID: usize = 8;
 
 impl AgentPanel {
     /// Whether `task` has a reply the user hasn't seen, or was marked so.

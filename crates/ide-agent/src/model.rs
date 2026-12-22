@@ -687,9 +687,14 @@ pub enum AgentEntry {
         /// The command an `execute` call runs, from its structured input; `None` when the agent gave none.
         #[serde(default)]
         command: Option<String>,
+        #[serde(default)]
+        #[specta(optional)]
     },
     Plan {
         items: Vec<AgentPlanItem>,
+        /// What the plan works toward, when the agent states it (Codex's plan explanation).
+        #[serde(default)]
+        explanation: Option<String>,
     },
     /// A subagent the agent started: its own session, whose entries are listed separately.
     Subagent {

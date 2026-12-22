@@ -215,6 +215,9 @@ impl Translator {
         if parent.is_none() && message.get("model").and_then(Value::as_str) != Some("<synthetic>") {
             self.note_usage(message.get("usage"), message.get("model"));
         }
+        if parent.is_none() {
+            // The conversation went on: the next boundary is not that of one that failed.
+        }
         let mut out = Vec::new();
         for block in message.get("content").and_then(Value::as_array).into_iter().flatten() {
             match block.get("type").and_then(Value::as_str) {
@@ -481,6 +484,9 @@ impl Translator {
             }
             _ => Vec::new(),
         }
+    pub fn new_turn(&mut self) {
+    }
+
     }
 
     /// Marks subagent `session` waiting for (or no longer waiting for) the user.

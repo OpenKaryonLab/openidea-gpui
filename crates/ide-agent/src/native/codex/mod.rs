@@ -1261,9 +1261,12 @@ impl CodexShim {
                 t.turn = None;
             }
             t.completed = Some(id.to_owned());
+            let error = t.error.take();
+            let status = turn.get("status").and_then(Value::as_str);
+            let why = turn.get("error").filter(|e| !e.is_null()).or(error.as_ref());
+            }
             t.items.clear();
             t.last_chunk = None;
-            let error = t.error.take();
             if t.prompt.as_ref().is_some_and(|p| p.turn.as_deref().is_none_or(|p| p == id))
                 && let Some(p) = t.prompt.take()
             {

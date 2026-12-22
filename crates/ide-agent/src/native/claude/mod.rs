@@ -902,6 +902,9 @@ impl Session {
                         let msg = json!({ "type": "assistant", "message": e.get("message"), "parent_tool_use_id": Value::Null });
                         updates.extend(st.tr.on_message(&msg));
                     }
+                                "duration_ms": n("durationMs") } });
+                        updates.extend(st.tr.on_message(&msg));
+                    }
                     _ => {}
                 }
             }
@@ -933,6 +936,7 @@ impl Session {
             if st.cancel_at.take().is_some_and(|t| t.elapsed() < EARLY_CANCEL) {
                 return Ok(TurnEnd::Stop("cancelled"));
             }
+            st.tr.new_turn();
             let (tx, rx) = oneshot::channel();
             st.turn = Some(Turn { uuids: vec![uuid], done: Some(tx), cancelled: false, failure: None });
             if !proc.send(&message) {
@@ -1085,6 +1089,7 @@ impl Session {
                         st.terminal_only = strings(msg.get("terminal_slash_commands"));
                     }
                     Some("status") => {
+                        let cancelled = st.turn.as_ref().is_some_and(|t| t.cancelled);
                         if let Some(mode) = msg.get("permissionMode").and_then(Value::as_str)
                             && mode != st.settings.mode
                         {
@@ -1206,7 +1211,7 @@ impl Session {
             let (Some(used), Some(size)) = (n("totalTokens"), n("maxTokens").filter(|m| *m > 0)) else { return };
             let update = me.st.lock().tr.on_context_usage(used, size);
             if let Some(shim) = me.shim() {
-                shim.notify(vec![update]);
+                shim.notify(updates);
             }
         });
     }

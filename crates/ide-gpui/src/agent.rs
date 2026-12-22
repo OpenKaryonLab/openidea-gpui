@@ -18,6 +18,7 @@ pub mod organize;
 pub mod plugins;
 pub mod recovery;
 pub mod replies;
+pub mod rows;
 pub mod skills;
 pub mod status;
 pub mod tab;
@@ -324,6 +325,9 @@ pub struct AgentPanel {
     drafts: HashMap<(String, usize), ask::Draft>,
     /// The message whose context menu is open, and where.
     pub message_menu: Option<(usize, Point<Pixels>)>,
+    /// The file whose context menu is open, and where.
+    /// Several background tasks are listed one by one rather than counted.
+    pub background_open: bool,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -507,6 +511,7 @@ impl AgentPanel {
             shell: HashMap::new(),
             drafts: HashMap::new(),
             message_menu: None,
+            background_open: false,
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -864,6 +869,7 @@ impl AgentPanel {
             self.find = None;
             self.context = None;
             self.message_menu = None;
+            self.background_open = false;
             self.changes = None;
             self.recovery_menu = None;
         }
@@ -1735,6 +1741,8 @@ impl AgentPanel {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(index, cx))),
                 )
                 .into_any_element()
+                let took = started_ms.map(|s| ended_ms.unwrap_or(now) - s);
+                    .into_any_element()
             }
             AgentEntry::Tool { title, kind, status, output, diffs, started_ms, ended_ms, command, .. } => {
                 let (mark, color) = match status {
@@ -1810,6 +1818,11 @@ impl AgentPanel {
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(AgentPanelEvent::OpenFile { path: path.clone(), line: None, column: None })
                                 }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
                         }))
                         .children(output.map(|(o, lines)| {
                             let toggle = format!("agent-tool-output-{index}");
@@ -1835,20 +1848,9 @@ impl AgentPanel {
                 )
                 .into_any_element()
             }
-            AgentEntry::Plan { items } => base
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(small("Plan".into(), p.fg_muted))
-                .children(items.iter().map(|i| {
-                    let (mark, color) = match i.status.as_str() {
-                        "completed" => ("\u{2611}", p.fg_muted),
-                        "in_progress" => ("\u{25b8}", p.fg_strong),
-                        _ => ("\u{2610}", p.fg_secondary),
-                    };
-                    small(format!("{mark} {}", i.content), color)
-                }))
-                .into_any_element(),
+            AgentEntry::Plan { items, explanation } => {
+                base.child(self.plan_row(index, items, explanation.as_deref(), expanded, cx)).into_any_element()
+            }
             AgentEntry::Subagent { id, title, description, status, error, tools, activity, cancellable, .. } => {
                 let (label, color) = match status {
                     AgentSubagentStatus::Running => ("Running", p.accent),

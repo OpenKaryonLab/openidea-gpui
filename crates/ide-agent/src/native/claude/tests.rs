@@ -8,6 +8,7 @@
 //! signed-in `claude`; uses Haiku).
 
 use super::*;
+use crate::{AgentEntry, AgentToolStatus, timeline::Timeline};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;

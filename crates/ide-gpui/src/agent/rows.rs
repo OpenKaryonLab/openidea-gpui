@@ -1,0 +1,111 @@
+//! Rows of the conversation with a shape of their own (`toolEntries.tsx`): an agent's plan, folded to its headline, a
+
+use super::{AgentPanel, AgentPanelEvent, timeline};
+use crate::theme::{self, metrics};
+use crate::{ctxpop, locale};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::path::PathBuf;
+
+/// `Plan 1/3`, and what the plan works toward, or else the step it is at.
+pub fn plan_headline(items: &[AgentPlanItem], explanation: Option<&str>) -> (String, Option<String>) {
+    let done = items.iter().filter(|i| i.status == "completed").count();
+    let label =
+        locale::messages("Plan {done}/{total}", &[("done", &done.to_string()), ("total", &items.len().to_string())]);
+    let current = items
+        .iter()
+        .find(|i| i.status == "in_progress")
+        .or_else(|| items.iter().find(|i| i.status != "completed"))
+        .map(|i| i.content.as_str());
+    (label, explanation.or(current).map(str::to_owned))
+}
+
+impl AgentPanel {
+    /// A plan: one line with its progress, opened to show the goal and every step.
+    pub(super) fn plan_row(
+        &self,
+        index: usize,
+        items: &[AgentPlanItem],
+        explanation: Option<&str>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = *theme::palette(cx);
+        let (label, headline) = plan_headline(items, explanation);
+        let toggle = format!("agent-plan-{index}");
+        let tip = headline.as_ref().map_or_else(|| label.clone(), |h| format!("{label} \u{b7} {h}"));
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .text_size(metrics::fs_small())
+            .child(
+                div()
+                    .id(SharedString::from(toggle.clone()))
+                    .debug_selector(move || toggle)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .rounded(metrics::control_radius())
+                    .hover(|d| d.bg(p.hover))
+                    .text_color(p.fg_muted)
+                    .child(crate::icons::icon(if expanded { "chevron-down" } else { "chevron-right" }, px(12.), cx))
+                    .child(div().flex_none().text_color(p.fg_secondary).child(label))
+                    .children(headline.map(|h| div().flex_1().min_w_0().truncate().child(format!("\u{b7} {h}"))))
+                    .tooltip(theme::tooltip(tip))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(index, cx))),
+            )
+            .when(expanded, |d| {
+                d.children(explanation.map(|goal| {
+                    let selector = format!("agent-plan-goal-{index}");
+                    div()
+                        .debug_selector(move || selector)
+                        .pl_4()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child(goal.to_owned())
+                }))
+                .children(items.iter().map(|i| {
+                    let (mark, color) = match i.status.as_str() {
+                        "completed" => ("\u{2611}", p.fg_muted),
+                        "in_progress" => ("\u{25b8}", p.fg_strong),
+                        _ => ("\u{2610}", p.fg_secondary),
+                    };
+                    div().pl_4().text_color(color).child(format!("{mark} {}", i.content))
+                }))
+            })
+            .into_any_element()
+    }
+
+    /// Runs `item` of the file menu.
+    fn file_command(&mut self, item: usize, cx: &mut Context<Self>) {
+        match item {
+            OPEN => cx.emit(AgentPanelEvent::OpenFile { path, line: None, column: None }),
+            REVEAL => cx.reveal_path(&path),
+            COPY_PATH => cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string())),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_plan_reads_by_its_goal_or_its_current_step() {
+        let item = |content: &str, status: &str| AgentPlanItem { content: content.into(), status: status.into() };
+        let items = [item("Read", "completed"), item("Write", "in_progress"), item("Test", "pending")];
+        assert_eq!(plan_headline(&items, None), ("Plan 1/3".into(), Some("Write".into())));
+        assert_eq!(plan_headline(&items, Some("Ship it")), ("Plan 1/3".into(), Some("Ship it".into())));
+        assert_eq!(plan_headline(&items[..1], None), ("Plan 1/1".into(), None));
+    }
+
+    #[test]
+    fn icons_are_bundled() {
+            assert!(crate::icons::known(icon), "{icon}");
+        }
+    }
+}
