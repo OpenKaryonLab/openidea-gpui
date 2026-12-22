@@ -5,7 +5,6 @@ use crate::backend::Backend;
 use crate::theme::{self, metrics};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::*;
-use ide_host::ops;
 use ide_workspace::SettingsScope;
 
 actions!(help, [WhatsNew]);
