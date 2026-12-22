@@ -2010,7 +2010,7 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         let mut out = Vec::new();
-        detect_node(dir.path(), &mut out);
+        detect_node(dir.path(), &|_| false, &mut out);
         out.into_iter().map(|c| (c.id, c.cwd.map(|d| d.0.to_string_lossy().into_owned()))).collect()
     }
 
