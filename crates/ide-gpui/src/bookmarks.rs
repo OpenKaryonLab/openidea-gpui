@@ -19,10 +19,13 @@ actions!(
         ToggleBookmark,
         ShowBookmarks,
         ToggleBookmarkWithMnemonic,
+        BookmarkOpenTabs,
         RenameBookmark,
         RenameBookmarkAtCaret,
         DeleteBookmark,
         OpenBookmark,
+        BookmarkUp,
+        BookmarkDown,
         ToggleMnemonic0,
         ToggleMnemonic1,
         ToggleMnemonic2,
@@ -403,6 +406,21 @@ impl Bookmarks {
         self.save(cx);
     }
 
+    /// Puts `files` into `list` as file bookmarks; one bookmarked in another list moves.
+    pub fn add_files(&mut self, files: &[PathBuf], list: &str, cx: &mut Context<Self>) {
+        if !known_in(&self.lists, list) {
+            return;
+        }
+        for path in files {
+            if !self.has_path(path) {
+                self.paths.push(PathBookmark { path: path.clone(), dir: false });
+            }
+            self.path_lists.insert(path.clone(), list.to_owned());
+        }
+        self.settle();
+        self.save(cx);
+    }
+
     pub fn describe(&mut self, path: &Path, line: u32, description: &str, cx: &mut Context<Self>) {
         if let Some(b) = self.items.iter_mut().find(|b| b.path == path && b.line == line) {
             b.description = Some(clip(description)).filter(|d| !d.is_empty());
@@ -458,6 +476,9 @@ pub struct BookmarksPanel {
     list_menu: Option<(String, Point<Pixels>)>,
     selected_list: Option<String>,
     folded: std::collections::HashSet<String>,
+    /// Autoscroll to Source: selecting a line or a file shows it in the editor.
+    autoscroll: bool,
+    options_menu: Option<Point<Pixels>>,
     _observe: Subscription,
 }
 
@@ -472,6 +493,7 @@ impl BookmarksPanel {
             this.selected = None;
             cx.notify();
         });
+        let autoscroll = crate::session::ui_load(&store.read(cx).data, "bookmarks-autoscroll").unwrap_or(false);
         Self {
             editors,
             store,
@@ -482,6 +504,8 @@ impl BookmarksPanel {
             list_menu: None,
             selected_list: None,
             folded: Default::default(),
+            autoscroll,
+            options_menu: None,
             _observe: observe,
         }
     }
@@ -594,6 +618,70 @@ impl BookmarksPanel {
             return;
         }
         self.editors.update(cx, |e, cx| e.open(path, at, window, cx));
+    }
+
+    pub fn autoscroll(&self) -> bool {
+        self.autoscroll
+    }
+
+    pub fn toggle_autoscroll(&mut self, cx: &mut Context<Self>) {
+        self.autoscroll = !self.autoscroll;
+        crate::session::ui_store(&self.store.read(cx).data, "bookmarks-autoscroll", &self.autoscroll);
+        cx.notify();
+    }
+
+    fn select(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let again = self.selected.replace(i) == Some(i);
+        self.selected_list = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+        let s = self.store.read(cx);
+        let (path, line) = match self.mark_of(i, cx) {
+            Mark::Path(i) => (s.paths[i].path.clone(), 0),
+            Mark::Line(k) => (s.items[k].path.clone(), s.items[k].line),
+        };
+        if self.autoscroll && !again && !path.is_dir() {
+            self.editors.update(cx, |e, cx| e.reveal_source(path, Pos::new(line, 0), window, cx));
+        }
+    }
+
+    /// The rows on screen, in their order.
+    fn on_screen(&self, cx: &App) -> Vec<usize> {
+        let s = self.store.read(cx);
+        let all = 0..s.paths.len() + s.items.len();
+        let of = |list: &BookmarkList| {
+            let id = list.id.clone();
+            all.clone().filter(move |&i| s.list_of(self.mark_of(i, cx)) == id)
+        };
+        s.lists.iter().filter(|l| !self.folded.contains(&l.id)).flat_map(of).collect()
+    }
+
+    fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.on_screen(cx);
+        let at = self.selected.and_then(|i| rows.iter().position(|r| *r == i));
+        let next = match (at, down) {
+            (Some(at), true) => at + 1,
+            (Some(at), false) => at.wrapping_sub(1),
+            (None, _) => 0,
+        };
+        if let Some(&i) = rows.get(next) {
+            self.select(i, window, cx);
+        }
+    }
+
+    /// Bookmark Open Tabs…: asks for a new list and puts the files of the open tabs into it.
+    pub fn bookmark_open_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.editors.read(cx).tabs();
+        let files: Vec<PathBuf> = tabs
+            .iter()
+            .map(|t| t.read(cx).path.clone())
+            .filter(|p| !ide_core::is_virtual_uri(&p.to_string_lossy()))
+            .collect();
+        if files.is_empty() {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Info, "No files are open in tabs", cx));
+        }
+        let store = self.store.clone();
+        self.ask_new_list(move |id, cx| store.update(cx, |s, cx| s.add_files(&files, id, cx)), window, cx);
     }
 
     fn mark_of(&self, i: usize, cx: &App) -> Mark {
@@ -769,13 +857,12 @@ impl Render for BookmarksPanel {
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(div().flex_none().text_color(p.fg_muted).text_size(metrics::fs_small()).child(note))
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        this.selected = Some(i);
-                        this.selected_list = None;
                         if e.click_count() >= 2 {
+                            this.selected = Some(i);
+                            this.selected_list = None;
                             this.open(i, window, cx);
                         } else {
-                            window.focus(&this.focus, cx);
-                            cx.notify();
+                            this.select(i, window, cx);
                         }
                     }))
                     .on_mouse_down(
@@ -967,6 +1054,50 @@ impl Render for BookmarksPanel {
             )
             .into_any_element()
         });
+        let options_menu = self.options_menu.map(|at| {
+            let rows = [ctxpop::Row::item(0, "Autoscroll to Source").active(self.autoscroll)];
+            let (pick, close) = (cx.entity(), cx.entity());
+            ctxpop::menu(
+                "bookmark-options-menu",
+                at,
+                &rows,
+                move |_| {
+                    let panel = pick.clone();
+                    Box::new(move |_, _, cx| {
+                        panel.update(cx, |this, cx| {
+                            this.options_menu = None;
+                            this.toggle_autoscroll(cx)
+                        })
+                    })
+                },
+                move |_, cx| {
+                    close.update(cx, |this, cx| {
+                        this.options_menu = None;
+                        cx.notify()
+                    })
+                },
+                cx,
+            )
+            .into_any_element()
+        });
+        let options = icons::icon("more", metrics::ICON, cx);
+        let options = div()
+            .id("bookmarks-options")
+            .debug_selector(|| "bookmarks-options".to_owned())
+            .size(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(metrics::control_radius())
+            .cursor_pointer()
+            .hover(|d| d.bg(p.hover))
+            .child(options)
+            .tooltip(theme::tooltip("Options".to_owned()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.options_menu = Some(window.mouse_position());
+                cx.notify()
+            }));
         let trash = div()
             .id("bookmarks-remove-all")
             .debug_selector(|| "bookmarks-remove-all".to_owned())
@@ -990,6 +1121,8 @@ impl Render for BookmarksPanel {
                     this.open(i, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &BookmarkUp, window, cx| this.step(false, window, cx)))
+            .on_action(cx.listener(|this, _: &BookmarkDown, window, cx| this.step(true, window, cx)))
             .on_action(cx.listener(|this, _: &DeleteBookmark, window, cx| {
                 if let Some(i) = this.selected {
                     this.remove(i, cx);
@@ -1010,7 +1143,8 @@ impl Render for BookmarksPanel {
                     .items_center()
                     .px(px(8.))
                     .child(div().flex_1().text_color(p.fg_muted).child(format!("Bookmarks \u{b7} {count}")))
-                    .child(trash),
+                    .child(trash)
+                    .child(options),
             )
             .child(div().id("bookmark-list").flex_1().min_h_0().overflow_y_scroll().px(px(4.)).children(rows).children(
                 (count == 0 && self.store.read(cx).lists.len() == 1).then(|| {
@@ -1023,6 +1157,7 @@ impl Render for BookmarksPanel {
             ))
             .children(menu)
             .children(list_menu)
+            .children(options_menu)
             .into_any_element()
     }
 }

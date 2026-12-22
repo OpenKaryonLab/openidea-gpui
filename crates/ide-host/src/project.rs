@@ -70,6 +70,8 @@ pub struct Project {
     /// `logs`/`run`/`server`), excluded whenever they sit inside a watched root so opening `~`
     /// or `/` cannot watch, index or snapshot the IDE's own state.
     internal_dirs: Vec<PathBuf>,
+    /// Entries of the External Libraries archives, for Files with non-project items.
+    pub(crate) library_files: crate::ops::library_files::Cache,
     /// Last reported trust state of attached workspace members, so trust changes on an
     /// attached-only root still emit `ProjectTrustChanged` for the workspace window.
     pub(crate) member_trust: RwLock<BTreeMap<PathBuf, bool>>,
@@ -288,6 +290,7 @@ impl Host {
         {
             let settings = settings.clone();
             let root = root.clone();
+            let detected_roots = detected_roots.clone();
             let data_dir = self.local_data_dir.clone();
             let config_dir = self.config_dir.clone();
             let build_cache = self.local_data_dir.join("cache").join(&project_key).join("build");
@@ -455,11 +458,28 @@ impl Host {
                 ide_sdk::php::configure_intelephense_storage(cfg, &data_dir);
                 if cfg.name == "jdtls" {
                     let (excluded_poms, build_files) = jdtls_maven_import(root, &effective);
+                    let mut excluded_folders = effective.project_structure.excluded.clone();
+                    let detected = if root == window_root {
+                        detected_roots.read().clone()
+                    } else {
+                        ide_workspace::roots::detect(root)
+                    };
+                    for folder in linked_roots(root, &effective, &detected).roots {
+                        if folder.is_detected_worktree()
+                            && !excluded_folders.iter().any(|existing| {
+                                let existing = existing.trim_matches('/');
+                                folder.path == existing
+                                    || folder.path.strip_prefix(existing).is_some_and(|rest| rest.starts_with('/'))
+                            })
+                        {
+                            excluded_folders.push(folder.path);
+                        }
+                    }
                     ide_sdk::apply::configure_maven_import(
                         cfg,
                         root,
                         &excluded_poms,
-                        &effective.project_structure.excluded,
+                        &excluded_folders,
                         build_files.as_deref(),
                     );
                     ide_sdk::apply::configure_gradle_import(
@@ -509,7 +529,7 @@ impl Host {
             // a cycle that leaks every closed project's documents, registry and language manager.
             let documents = Arc::downgrade(&documents);
             lsp.set_apply_edit_hook(Box::new(move |edit| {
-                documents.upgrade().is_some_and(|documents| documents.apply_workspace_edit(&edit).is_ok())
+                documents.upgrade().is_some_and(|documents| documents.apply_server_edit(edit).is_ok())
             }));
         }
         let syntax = Arc::new(SyntaxCache::new(self.syntax()));
@@ -658,30 +678,6 @@ impl Host {
                             sink.clone(),
                         );
                     }
-                    // Build files / conventional folders changed: re-detect roots.
-                    let touched = changed.iter().chain(&batch.removed).filter_map(|p| p.strip_prefix(&root).ok());
-                    if touched.into_iter().any(ide_workspace::roots::affects_roots) {
-                        ide_build::gradle::forget_build_dirs(&root);
-                        let fresh = ide_workspace::roots::detect(&root);
-                        if *detected_roots.read() != fresh {
-                            // Detected excluded folders (`target`, `build`) leave the index too.
-                            let effective = settings.effective();
-                            let members = member_excludes.read();
-                            let mut fresh_excludes = exclude_globs(&root, &effective, &fresh, &members);
-                            fresh_excludes.extend(internal_excludes.iter().cloned());
-                            index.set_scope(
-                                index_roots(
-                                    &root,
-                                    content_roots(&effective, &root, &build_cache, trusted.load(Ordering::Acquire)),
-                                    &effective,
-                                    &members,
-                                ),
-                                fresh_excludes,
-                            );
-                            *detected_roots.write() = fresh;
-                            sink.emit(IdeEvent::ProjectRootsChanged { root: root.clone().into() });
-                        }
-                    }
                     // A repository was cloned / initialised / removed below the project:
                     // its `.git/HEAD` appeared or went. A linked worktree's `.git` is a
                     // plain gitfile, and that file is the only marker written inside the
@@ -732,6 +728,41 @@ impl Host {
                     // the signal. A `git clone` / `git init` inside the project already arrives
                     // through the `.git` paths above; this covers the whole tree being brought in.
                     git_dirs |= batch.created.iter().any(|p| p.join(".git").exists());
+                    // Build files, conventional folders, or linked Git worktrees changed: re-detect roots.
+                    let touched = changed.iter().chain(&batch.removed).filter_map(|p| p.strip_prefix(&root).ok());
+                    let build_roots_changed = touched.into_iter().any(ide_workspace::roots::affects_roots);
+                    let removed_worktree = !batch.removed.is_empty()
+                        && detected_roots.read().iter().any(|r| {
+                            r.is_detected_worktree() && batch.removed.iter().any(|p| *p == root.join(&r.path))
+                        });
+                    if build_roots_changed || git_dirs || removed_worktree {
+                        if build_roots_changed {
+                            ide_build::gradle::forget_build_dirs(&root);
+                        }
+                        let fresh = ide_workspace::roots::detect(&root);
+                        if *detected_roots.read() != fresh {
+                            // Detected excluded folders (`target`, `build`, linked worktrees)
+                            // leave the index and watcher too.
+                            let effective = settings.effective();
+                            let members = member_excludes.read();
+                            let mut fresh_excludes = exclude_globs(&root, &effective, &fresh, &members);
+                            fresh_excludes.extend(internal_excludes.iter().cloned());
+                            index.set_scope(
+                                index_roots(
+                                    &root,
+                                    content_roots(&effective, &root, &build_cache, trusted.load(Ordering::Acquire)),
+                                    &effective,
+                                    &members,
+                                ),
+                                fresh_excludes.clone(),
+                            );
+                            if let Some(watcher) = watcher_weak.get().and_then(std::sync::Weak::upgrade) {
+                                watcher.set_excludes(&fresh_excludes);
+                            }
+                            *detected_roots.write() = fresh;
+                            sink.emit(IdeEvent::ProjectRootsChanged { root: root.clone().into() });
+                        }
+                    }
                     if git_dirs {
                         scan_repositories(
                             &root,
@@ -934,6 +965,7 @@ impl Host {
             detected_roots,
             member_excludes,
             internal_dirs,
+            library_files: Default::default(),
             member_trust: RwLock::new(initial_member_trust),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
@@ -1343,6 +1375,7 @@ impl Host {
             detected_roots: Arc::default(),
             member_excludes: Arc::default(),
             internal_dirs: host_internal_dirs(&self.config_dir, &self.data_dir, &self.local_data_dir),
+            library_files: Default::default(),
             member_trust: RwLock::default(),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
@@ -2016,23 +2049,43 @@ impl Project {
     /// excluded roots, the ignored names and the "Exclude files" patterns (files,
     /// and everything under such folders).
     pub fn search_excludes(&self) -> Vec<String> {
-        let mut folders = self.roots().excluded_globs();
-        folders.extend(nested_member_globs(&self.root, &self.member_excludes.read()));
-        self.search_masks(&folders)
+        self.search_excludes_in(&self.root)
     }
 
     /// [`Self::search_excludes`] for paths below `dir` (the project folder or a content root),
     /// relative to it: an attached project's own excluded folders apply there, not this project's.
     pub fn search_excludes_in(&self, dir: &Path) -> Vec<String> {
-        let own = self.member_excludes.read().get(dir).cloned();
-        match own {
-            Some(own) => self.search_masks(&own),
-            None => self.search_excludes(),
-        }
+        self.search_excludes_for(dir, &ide_search::SearchScope::Project)
     }
 
-    fn search_masks(&self, folders: &[String]) -> Vec<String> {
-        let mut out: Vec<String> = folders.iter().map(|d| format!("{}/**", d.trim_start_matches('/'))).collect();
+    pub(crate) fn search_excludes_for(&self, dir: &Path, scope: &ide_search::SearchScope) -> Vec<String> {
+        let own = self.member_excludes.read().get(dir).cloned();
+        let mut out = if let Some(own) = own {
+            scope.project_path_masks(dir, &own)
+        } else {
+            let mut scope = scope;
+            if let ide_search::SearchScope::Directory { path } = scope {
+                let selected = self.root.join(path);
+                let members = self.member_excludes.read();
+                if let Some(owner) =
+                    members.keys().filter(|r| selected.starts_with(r)).max_by_key(|r| r.components().count())
+                {
+                    if !owner.starts_with(&self.root) {
+                        // The external member contributes its own masks, not main-project paths
+                        // which happen to begin with the member's display name.
+                        return Vec::new();
+                    }
+                    // A nested member may be covered by the main walk, but a selected link
+                    // still cannot use the exception to leave that member.
+                    if !dunce::canonicalize(&selected).is_ok_and(|target| target.starts_with(owner)) {
+                        scope = &ide_search::SearchScope::Project;
+                    }
+                }
+            }
+            let mut folders = self.roots().excluded_globs();
+            folders.extend(nested_member_globs(&self.root, &self.member_excludes.read()));
+            scope.project_path_masks(&self.root, &folders)
+        };
         let settings = self.settings.effective();
         let names =
             settings.files.ignored_names.iter().cloned().chain(settings.project_structure.exclude_file_patterns());
@@ -2134,6 +2187,21 @@ impl Project {
             self.documents.redetect_languages();
             self.index.languages_changed(before);
         }
+    }
+
+    /// Re-detects project roots (build files, environments, linked worktrees) and refreshes
+    /// index and watcher scopes when they changed.
+    pub fn refresh_detected_roots(&self) {
+        if self.light {
+            return;
+        }
+        let fresh = ide_workspace::roots::detect(&self.root);
+        if *self.detected_roots.read() == fresh {
+            return;
+        }
+        *self.detected_roots.write() = fresh;
+        self.refresh_index_scope();
+        self.sink.emit(IdeEvent::ProjectRootsChanged { root: self.root.clone().into() });
     }
 
     /// Applies changed content roots and exclude settings to the index (which
@@ -2740,11 +2808,50 @@ fn with_gradle_roots(
     out
 }
 
+/// Project-relative paths of explicitly attached workspace projects or content roots inside `root`.
+fn attached_in_root(root: &Path, settings: &ide_core::settings::Settings) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |p: &Path| {
+        if p != root
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            let rel = ide_workspace::roots::normalize(&rel.to_string_lossy());
+            if !rel.is_empty() && !out.contains(&rel) {
+                out.push(rel);
+            }
+        }
+    };
+    if let Ok(Some(ws)) = ide_workspace::workspace::Workspace::load(root)
+        && !ws.is_container(root)
+    {
+        for p in &ws.projects {
+            push(p);
+        }
+    }
+    for raw in &settings.project_structure.content_roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+        push(&dunce::canonicalize(&abs).unwrap_or(abs));
+    }
+    out
+}
+
 fn linked_roots(root: &Path, settings: &ide_core::settings::Settings, detected: &[SourceFolder]) -> ProjectRoots {
     let unlinked = ide_build::maven::UnlinkedProjects::load(root, &settings.languages.java.maven);
+    let attached = attached_in_root(root, settings);
     let detected = detected
         .iter()
         .filter(|folder| !folder.detected_from.as_ref().is_some_and(|pom| unlinked.contains(pom)))
+        .filter(|folder| {
+            !(folder.is_detected_worktree()
+                && attached.iter().any(|a| {
+                    a == &folder.path || a.strip_prefix(&folder.path).is_some_and(|rest| rest.starts_with('/'))
+                }))
+        })
         .cloned()
         .collect();
     ProjectRoots::compute(detected, &settings.project_structure)
@@ -2838,6 +2945,32 @@ fn internal_exclude_globs(root: &Path, internal_dirs: &[PathBuf]) -> Vec<String>
         }
     }
     globs
+}
+
+/// Glob matcher for directories excluded below `root` (user `files.exclude`, Project Structure
+/// excludes and auto-detected excluded roots/worktrees).
+pub(crate) fn excluded_dir_matcher(root: &Path, settings: &ide_core::settings::Settings) -> globset::GlobSet {
+    let detected = ide_workspace::roots::detect(root);
+    let globs = exclude_globs(root, settings, &detected, &BTreeMap::new());
+    let mut set = globset::GlobSetBuilder::new();
+    for raw in &globs {
+        let p = raw.trim().trim_end_matches('/');
+        let anchored = p.starts_with('/');
+        let p = p.trim_start_matches("./").trim_start_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        let mut patterns = vec![p.to_owned()];
+        if !anchored && !p.contains('/') {
+            patterns.push(format!("**/{p}"));
+        }
+        for pat in patterns {
+            if let Ok(g) = globset::GlobBuilder::new(&pat).literal_separator(true).build() {
+                set.add(g);
+            }
+        }
+    }
+    set.build().unwrap_or_else(|_| globset::GlobSet::empty())
 }
 
 pub(crate) fn project_key(root: &Path) -> String {

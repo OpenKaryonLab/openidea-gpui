@@ -798,7 +798,7 @@ impl Workspace {
             EndpointsEvent::Open(e) => self.open_file(e.path.to_path_buf(), Some(Pos::new(e.line, e.col)), window, cx),
             EndpointsEvent::Reveal(e) => {
                 let (path, at) = (e.path.to_path_buf(), Pos::new(e.line, e.col));
-                self.editors().clone().update(cx, |a, cx| a.scroll_to_source(path, at, window, cx));
+                self.editors().clone().update(cx, |a, cx| a.reveal_source(path, at, window, cx));
             }
             EndpointsEvent::Submit(text) => {
                 let dir = ide_host::ops::fs::fs_scratches_dir(&self.backend().host);

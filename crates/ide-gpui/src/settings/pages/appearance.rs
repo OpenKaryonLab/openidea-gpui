@@ -134,6 +134,9 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::int("appearance.projectColorStrength", "Project color strength (%)", 10, 70),
                     Opt::toggle("appearance.projectColorFullWidth", "Use full-width project color")
                         .hint("Keep the color even across the toolbar instead of fading it out from the left."),
+                    Opt::toggle("appearance.treeStickyScroll", "Show sticky folders while scrolling")
+                        .hint("Folders that contain the top row stay pinned in the Project view."),
+                    Opt::int("appearance.treeStickyScrollMaxRows", "Maximum number of sticky folders", 1, 20),
                 ],
             ))
             .section(Section::new(
@@ -155,7 +158,14 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             )),
         PageSpec::new("general", groups::APPEARANCE, "System Settings")
             .order(10)
-            .keywords(&["local history", "history"])
+            .keywords(&["local history", "history", "recent projects", "limit", "welcome"])
+            .section(Section::new(
+                "Project",
+                vec![
+                    Opt::int("general.recentProjectsLimit", "Keep recent projects", 0, 200)
+                        .hint("0 keeps the default of 30. Projects in a group always stay."),
+                ],
+            ))
             .section(Section::new(
                 "Local History",
                 vec![

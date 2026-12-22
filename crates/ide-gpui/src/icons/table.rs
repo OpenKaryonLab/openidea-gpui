@@ -309,6 +309,7 @@ pub static NAMES: &[(&str, &str)] = &[
     ("shelve", "expui/vcs/shelve"),
     ("show-execution-point", "expui/run/showCurrentFrame"),
     ("show-ignored", "expui/run/showIgnored"),
+    ("show-import-statements", "expui/actions/showImportStatements"),
     ("show-passed", "expui/run/showPassed"),
     ("show-read-access", "expui/actions/showReadAccess"),
     ("show-write-access", "expui/actions/showWriteAccess"),

@@ -294,3 +294,24 @@ fn ruby_fixture_opens_its_only_spec_and_goes_back_from_its_minitest_test(cx: &mu
     let library = rig.project().join("lib/shelf/library.rb");
     wait_active(&mut rig, &library);
 }
+
+#[gpui_kit::test]
+fn a_go_to_chooser_shows_the_file_color_of_tests(cx: &mut TestAppContext) {
+    use ide_gpui::quick::Item;
+    let mut rig = common::rig_with(cx, &[("src/a.go", b"package a\n"), ("src/a_test.go", b"package a\n")]);
+    let item = |name: &str| Item {
+        label: name.into(),
+        detail: String::new(),
+        path: rig.project().join(name),
+        pos: Some(ide_core::Pos::new(0, 0)),
+        find: None,
+        run: None,
+        pinned: false,
+    };
+    let items = vec![item("src/a.go"), item("src/a_test.go")];
+    let quick = rig.ws.read_with(&rig.cx, |w, _| w.quick().clone());
+    rig.cx.update(|window, cx| quick.update(cx, |q, cx| q.pick("Choose Implementation".into(), items, window, cx)));
+    rig.cx.run_until_parked();
+    let tints = rig.cx.update(|_, cx| quick.update(cx, |q, cx| q.row_tints(cx)));
+    assert!(tints[0].is_none() && tints[1].is_some(), "{tints:?}");
+}

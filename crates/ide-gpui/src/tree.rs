@@ -16,7 +16,7 @@ use ide_host::ops;
 use ide_vcs::{ChangeKind, FileStatus};
 use ide_vfs::{EntryKind, FileEntry};
 use ide_workspace::LibraryRoots;
-use ide_workspace::roots::SourceFolder;
+use ide_workspace::roots::{RootKind, SourceFolder};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -136,6 +136,11 @@ pub mod cmd {
     pub const ADD_MAVEN: usize = 81;
     /// `DOTNET + i`: the `i`-th of `dotnetcmds::COMMANDS`.
     pub const DOTNET: usize = 110;
+    pub const UNMARK: usize = 82;
+    pub const STICKY: usize = 83;
+    pub const OPEN_PROJECT: usize = 84;
+    /// `MARK + i`: the `i`-th entry of [`super::ROLES`].
+    pub const MARK: usize = 90;
     pub const LOCAL_HISTORY: usize = 38;
     pub const PUT_LABEL: usize = 39;
     pub const NEW_PACKAGE: usize = 100;
@@ -147,6 +152,15 @@ pub mod cmd {
     /// `EXTERNAL_TOOL + i`: the `i`-th tool of `exttools::grouped`.
     pub const EXTERNAL_TOOL: usize = 100_000;
 }
+
+/// The roles of Mark Directory as, with the label that takes each away.
+const ROLES: [(RootKind, &str, &str); 5] = [
+    (RootKind::Source, "Sources Root", "Unmark as Sources Root"),
+    (RootKind::Test, "Test Sources Root", "Unmark as Test Sources Root"),
+    (RootKind::Resources, "Resources Root", "Unmark as Resources Root"),
+    (RootKind::TestResources, "Test Resources Root", "Unmark as Test Resources Root"),
+    (RootKind::Excluded, "Excluded", "Cancel Exclusion"),
+];
 
 /// The toggles of the options menu, kept in the UI state file under `tree`.
 #[derive(Serialize, Deserialize)]
@@ -289,6 +303,8 @@ pub enum TreeEvent {
     CompareDirectories(PathBuf, PathBuf),
     CompareFiles(Vec<PathBuf>),
     Terminal(PathBuf),
+    /// Open In › OpenIDEA: the folder opens as a project of its own.
+    OpenProject(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
     /// An external tool of the settings, by name, on this file or folder.
@@ -325,6 +341,68 @@ pub enum FileCommand {
 fn rearrangeable(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str());
     matches!(ext, Some("py" | "pyi" | "pyw" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx"))
+}
+
+fn sticky_setting(cx: &App) -> Option<usize> {
+    let appearance = Backend::appearance(cx)?;
+    appearance.tree_sticky_scroll.then(|| usize::from(appearance.tree_sticky_scroll_max_rows.clamp(1, 20)))
+}
+
+/// Whether the folder `name` is a native project of the Flutter, React Native or Capacitor app whose root holds the
+/// files `siblings`.
+fn is_native_folder(name: &str, siblings: &[&str]) -> bool {
+    let has = |file: &str| siblings.contains(&file);
+    let config = |stem: &str, exts: &[&str]| {
+        siblings.iter().any(|s| s.strip_prefix(stem).is_some_and(|ext| exts.contains(&ext)))
+    };
+    let mobile = matches!(name, "android" | "ios");
+    // `.metadata` tells a Flutter app from a plain Dart package.
+    ((mobile || matches!(name, "macos" | "linux" | "windows" | "web")) && has("pubspec.yaml") && has(".metadata"))
+        || (mobile
+            && has("package.json")
+            && (config("metro.config.", &["js", "cjs", "mjs"])
+                || config("capacitor.config.", &["ts", "json", "js", "cjs", "mjs"])))
+}
+
+/// The folders pinned over the top of the list, as row index and top edge: those holding the row under each slot.
+/// `rows` are depth and whether the row is a folder. The last one is pushed up while its contents scroll out.
+fn sticky_rows(rows: &[(usize, bool)], scroll: f32, height: f32, max: usize) -> Vec<(usize, f32)> {
+    let mut pinned: Vec<(usize, f32)> = Vec::new();
+    while pinned.len() < max {
+        let slot = pinned.len();
+        let top = scroll + slot as f32 * height;
+        let probe = (top / height).max(0.) as usize;
+        let Some(&(mut depth, dir)) = rows.get(probe) else { break };
+        let mut chain = Vec::new();
+        // The row itself, partly under the slot already.
+        if dir && probe as f32 * height < top && rows.get(probe + 1).is_some_and(|next| next.0 > depth) {
+            chain.push(probe);
+        }
+        for i in (0..probe).rev() {
+            if depth == 0 {
+                break;
+            }
+            if rows[i].0 < depth {
+                depth = rows[i].0;
+                if rows[i].1 {
+                    chain.push(i);
+                }
+            }
+        }
+        chain.reverse();
+        let Some(&row) = chain.get(slot) else { break };
+        if slot > 0 && chain[slot - 1] != pinned[slot - 1].0 {
+            break;
+        }
+        let end = (row + 1..rows.len()).find(|&i| rows[i].0 <= rows[row].0).unwrap_or(rows.len());
+        let rest = slot as f32 * height;
+        let y = rest.min((end as f32 - 1.) * height - scroll);
+        pinned.push((row, y));
+        if y < rest {
+            break;
+        }
+    }
+    pinned
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,7 +502,6 @@ fn generated_kind(rel: &str, roots: &[SourceFolder]) -> Option<icons::FolderKind
 /// The icon kind of a project folder from the effective roots: a marked root, a folder inside an
 /// excluded one, a folder holding a build file (module, Maven root), else plain.
 pub fn folder_kind(rel: &str, roots: &[SourceFolder], excluded: bool) -> icons::FolderKind {
-    use ide_workspace::roots::RootKind;
     let inside =
         |root: &str| root.is_empty() || rel == root || rel.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
     if let Some(exact) = roots.iter().find(|r| r.path == rel && !r.path.is_empty()) {
@@ -464,7 +541,6 @@ fn within(rel: &str, dir: &str) -> bool {
 /// `Jvm` inside a Java or Kotlin source or test root, `Python` inside a Python module: which package kind New offers
 /// for the folder `rel` (project-tree/packages.ts `packageKindAt`).
 pub fn package_kind(rel: &str, roots: &[SourceFolder]) -> Option<PackageKind> {
-    use ide_workspace::roots::RootKind;
     let root = roots.iter().filter(|r| within(rel, &r.path)).max_by_key(|r| r.path.len());
     if root.is_some_and(|r| r.kind == RootKind::Excluded) {
         return None;
@@ -660,6 +736,8 @@ pub struct Tree {
     editors: Entity<EditorArea>,
     backend: Backend,
     scroll: UniformListScrollHandle,
+    /// The most folders kept pinned over the list while it scrolls; `None` with Sticky Folders off.
+    sticky: Option<usize>,
     /// The last rename (`refactor_move_files`), which Undo takes back with the references it updated.
     renamed: Option<Renamed>,
     _subscription: Subscription,
@@ -692,6 +770,18 @@ impl Tree {
             if matches!(event, BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. })) {
                 this.load_roots(cx);
                 this.load_extras(cx);
+                // Which entries are excluded comes with the listings.
+                let shown: Vec<PathBuf> = this
+                    .children
+                    .keys()
+                    .filter(|d| this.root.as_ref().is_some_and(|r| d.starts_with(r)))
+                    .cloned()
+                    .collect();
+                this.load_all(shown, window, cx);
+            }
+            if matches!(event, BackendEvent::Ide(IdeEvent::SettingsChanged { .. })) {
+                this.sticky = sticky_setting(cx);
+                cx.notify();
             }
             if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
                 // `go work use` and `go mod tidy`: the module folders and libraries are read again.
@@ -786,6 +876,7 @@ impl Tree {
             editors,
             backend,
             scroll: UniformListScrollHandle::new(),
+            sticky: sticky_setting(cx),
             renamed: None,
             _subscription: subscription,
             _area: area,
@@ -818,6 +909,28 @@ impl Tree {
         }
         self.rebuild();
         cx.notify();
+    }
+
+    /// The selected folder when the tree has the keyboard and the folder is excluded: a search of the whole
+    /// project would leave it out.
+    pub fn excluded_folder(&self, window: &Window, cx: &App) -> Option<PathBuf> {
+        let [path] = self.selection().try_into().ok()?;
+        if !self.focus.contains_focused(window, cx) || !self.rows.iter().any(|r| r.path == path && r.dir) {
+            return None;
+        }
+        let rel = path.strip_prefix(self.root.as_ref()?).ok().map(|_| self.relative(&path))?;
+        let holders = self.roots.iter().filter(|r| within(&rel, &r.path));
+        holders.max_by_key(|r| r.path.len()).is_some_and(|r| r.kind == RootKind::Excluded).then_some(path)
+    }
+
+    /// The archives under External Libraries, as the folders their entries are listed in.
+    pub fn library_archives(&self) -> Vec<PathBuf> {
+        let archives = self.libs.iter().flatten().filter(|(_, dir)| !dir);
+        archives
+            .map(|(path, _)| path)
+            .filter(|p| ide_vfs::is_archive_file(p))
+            .map(|p| ide_vfs::archive_root(p))
+            .collect()
     }
 
     /// The name and the path (home as `~`) the root row shows.
@@ -1514,8 +1627,154 @@ impl Tree {
             self.select(path, cx);
             self.peek(cx);
         }
-        self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+        self.show_row(to);
         cx.notify();
+    }
+
+    /// Scrolls to the row when it is out of sight or under the pinned folders.
+    fn show_row(&self, i: usize) {
+        let holders = self.holders(i);
+        let slots = self.sticky.map_or(0, |max| holders.min(max));
+        let (scroll, height) = self.scrolled();
+        if slots > 0 && (i as f32) * height < scroll + slots as f32 * height {
+            self.scroll.scroll_to_item_strict_with_offset(i, ScrollStrategy::Top, slots);
+        } else {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// How many folders above row `i` hold it.
+    fn holders(&self, i: usize) -> usize {
+        let Some(mut depth) = self.rows.get(i).map(|r| r.depth) else { return 0 };
+        let mut found = 0;
+        for row in self.rows[..i].iter().rev() {
+            if depth == 0 {
+                break;
+            }
+            if row.depth < depth {
+                depth = row.depth;
+                found += usize::from(row.dir);
+            }
+        }
+        found
+    }
+
+    /// How far the list is scrolled, and the height of a row.
+    fn scrolled(&self) -> (f32, f32) {
+        (-f32::from(self.scroll.0.borrow().base_handle.offset().y), f32::from(metrics::row()))
+    }
+
+    /// The pinned folders over the list: a click selects the folder and scrolls back to it, the chevron folds it.
+    fn sticky_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let max = self.sticky?;
+        let p = *theme::palette(cx);
+        let (scroll, height) = self.scrolled();
+        let shape: Vec<(usize, bool)> = self.rows.iter().map(|r| (r.depth, r.dir)).collect();
+        let pinned = sticky_rows(&shape, scroll, height, max);
+        let bottom = pinned.last()?.1 + height;
+        // The first ones last: a pushed folder slides under the one that holds it.
+        let rows = pinned.into_iter().enumerate().rev().filter_map(|(slot, (i, y))| {
+            let row = self.rows.get(i)?;
+            let selected = self.is_selected(&row.path);
+            Some(
+                div()
+                    .id(("sticky", i))
+                    .debug_selector(move || format!("tree-sticky-{slot}"))
+                    .absolute()
+                    .top(px(y))
+                    .left_0()
+                    .right_0()
+                    .h(metrics::row())
+                    .px(px(6.))
+                    .bg(p.island)
+                    .child(
+                        div()
+                            .size_full()
+                            .pl(px(4.) + metrics::TREE_INDENT * row.depth as f32)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .rounded(metrics::control_radius())
+                            .when(selected, |d| d.bg(p.selected))
+                            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                            .text_color(if row.dimmed { p.fg_subtle } else { p.fg })
+                            .child(
+                                div()
+                                    .id(("sticky-toggle", i))
+                                    .debug_selector(move || format!("tree-sticky-toggle-{slot}"))
+                                    .size(metrics::ICON)
+                                    .flex_none()
+                                    .child(icons::icon("chevron-down", metrics::ICON, cx))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus, cx);
+                                        this.scroll_to_slot(i, slot);
+                                        this.activate(i, window, cx);
+                                    })),
+                            )
+                            .child(icons::folder_icon(row.kind, metrics::ICON, cx))
+                            .child(div().min_w_0().truncate().child(row.name.clone())),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if this.rows.get(i).is_some_and(|r| !this.is_selected(&r.path)) {
+                                this.click_select(i, Modifiers::none());
+                            }
+                            this.open_menu(Pop::Item(event.position), cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.click_select(i, event.modifiers());
+                        this.scroll_to_slot(i, slot);
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(bottom))
+                .overflow_hidden()
+                .block_mouse_except_scroll()
+                .border_b_1()
+                .border_color(p.border)
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// Scrolls the row to the pinned slot at once, so the folders pinned in the next frame are the right ones.
+    fn scroll_to_slot(&self, row: usize, slot: usize) {
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let y = metrics::row() * row.saturating_sub(slot) as f32;
+        handle.set_offset(point(handle.offset().x, -y.min(handle.max_offset().y)));
+    }
+
+    fn toggle_sticky(&mut self, cx: &mut Context<Self>) {
+        let on = self.sticky.is_none();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let scope = ide_workspace::SettingsScope::Global;
+            ops::project::settings_set(&host, &w, scope, "appearance.treeStickyScroll".into(), on.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if let Err(e) = result {
+                    this.overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+                }
+                this.sticky = sticky_setting(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn peek(&self, cx: &mut Context<Self>) {
@@ -2344,6 +2603,96 @@ impl Tree {
 }
 
 impl Tree {
+    fn is_native_project(&self, dir: &Path) -> bool {
+        let Some(entries) = dir.parent().and_then(|parent| self.children.get(parent)) else { return false };
+        let is_file = |e: &&FileEntry| e.target_kind.unwrap_or(e.kind) == EntryKind::File;
+        let files: Vec<&str> = entries.iter().filter(is_file).map(|e| e.name.as_str()).collect();
+        dir.file_name().is_some_and(|n| is_native_folder(&n.to_string_lossy(), &files))
+    }
+
+    /// "Mark Directory as" for folders of the project, "Mark File as" for files, which can only be
+    /// excluded; `None` for a mixed selection, the project folder and files of an excluded folder.
+    fn mark_menu(&self, sel: &[PathBuf]) -> Option<MenuRow> {
+        let root = self.root.as_ref()?;
+        let rels: Vec<String> = sel
+            .iter()
+            .map(|p| p.strip_prefix(root).ok().map(|_| self.relative(p)).filter(|rel| !rel.is_empty()))
+            .collect::<Option<_>>()?;
+        let dirs = sel.iter().filter(|p| self.rows.iter().any(|r| r.path == **p && r.dir)).count();
+        if rels.is_empty() || (dirs != 0 && dirs != sel.len()) {
+            return None;
+        }
+        let marked = |rel: &str| self.roots.iter().find(|r| r.path == rel);
+        let current: Vec<Option<RootKind>> = rels.iter().map(|rel| marked(rel).map(|r| r.kind)).collect();
+        if dirs == 0 {
+            let inside_excluded = |rel: &String| {
+                let parents = self.roots.iter().filter(|r| r.path != *rel && within(rel, &r.path));
+                parents.max_by_key(|r| r.path.len()).is_some_and(|r| r.kind == RootKind::Excluded)
+            };
+            if rels.iter().any(inside_excluded) {
+                return None;
+            }
+            let row = if current.iter().all(|c| *c == Some(RootKind::Excluded)) {
+                MenuRow::item(cmd::UNMARK, "Cancel Exclusion")
+            } else {
+                MenuRow::item(cmd::MARK + ROLES.len() - 1, "Excluded")
+            };
+            return Some(MenuRow::Sub { label: "Mark File as".into(), rows: vec![row] });
+        }
+        let mut rows: Vec<MenuRow> = ROLES
+            .iter()
+            .enumerate()
+            .filter(|(_, (kind, ..))| !current.contains(&Some(*kind)))
+            .map(|(i, (_, label, _))| MenuRow::item(cmd::MARK + i, *label))
+            .collect();
+        let shared = current[0].filter(|kind| current.iter().all(|c| *c == Some(*kind)));
+        if let Some((kind, _, unmark)) = ROLES.iter().find(|(kind, ..)| Some(*kind) == shared) {
+            // Which build file excluded the folder: what Cancel Exclusion overrides.
+            let from = marked(&rels[0]).and_then(|r| r.detected_from.as_deref());
+            let same = rels.iter().all(|rel| marked(rel).and_then(|r| r.detected_from.as_deref()) == from);
+            if let Some(from) = from.filter(|_| same && *kind == RootKind::Excluded) {
+                rows.push(MenuRow::Sep);
+                rows.push(MenuRow::data(0, crate::locale::message("Excluded by {file}", "file", from)).when(false));
+            }
+            rows.push(MenuRow::item(cmd::UNMARK, *unmark));
+        }
+        Some(MenuRow::Sub { label: "Mark Directory as".into(), rows })
+    }
+
+    /// Stores the role of the folders or files in the project's Project Structure settings.
+    fn mark_as(&mut self, role: Option<RootKind>, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let rels: Vec<String> = paths.iter().map(|p| self.relative(p)).filter(|rel| !rel.is_empty()).collect();
+        let task = self.backend.call(cx, move |host, w| async move {
+            let project = host.project(&w)?;
+            let detected = project.roots().detected;
+            let before = project.settings.effective().project_structure.clone();
+            let after =
+                rels.iter().fold(before.clone(), |ps, rel| ide_workspace::roots::mark(&ps, rel, role, &detected));
+            for (key, old, new) in [
+                ("sourceRoots", before.source_roots, after.source_roots),
+                ("testRoots", before.test_roots, after.test_roots),
+                ("resourceRoots", before.resource_roots, after.resource_roots),
+                ("testResourceRoots", before.test_resource_roots, after.test_resource_roots),
+                ("excluded", before.excluded, after.excluded),
+                ("unmarked", before.unmarked, after.unmarked),
+            ] {
+                if old != new {
+                    let value = serde_json::json!(new).to_string();
+                    let scope = ide_workspace::SettingsScope::Project;
+                    ops::project::settings_set(&host, &w, scope, format!("projectStructure.{key}"), value)?;
+                }
+            }
+            Ok(())
+        });
+        let overlay = self.overlay.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = task.await {
+                overlay.update(cx, |o, cx| o.notify(Level::Error, e.message, cx));
+            }
+        })
+        .detach();
+    }
+
     fn item_rows(&self, cx: &App) -> Vec<MenuRow> {
         use cmd::*;
         let sel = self.selection();
@@ -2357,6 +2706,7 @@ impl Tree {
         // An archive is compared as the folder it holds.
         let folders = dirs + sel.iter().filter(|p| ide_vfs::is_archive_file(p) && p.is_file()).count();
         let inside = self.root.is_some();
+        let native = single && dirs == 1 && self.is_native_project(&sel[0]);
         let convert = match sel.as_slice() {
             [one] => self.python_conversion(one),
             _ => None,
@@ -2440,7 +2790,10 @@ impl Tree {
                     MenuRow::item(FINDER, "Finder").when(single),
                     MenuRow::item(ASSOCIATED_APP, "Associated Application").when(file),
                     MenuRow::item(TERMINAL, "Terminal").when(single),
-                ],
+                ]
+                .into_iter()
+                .chain(native.then(|| MenuRow::data(OPEN_PROJECT, "OpenIDEA")))
+                .collect(),
             },
             MenuRow::Sub {
                 label: "Git".into(),
@@ -2479,6 +2832,9 @@ impl Tree {
             }
             .when(single),
         ];
+        if let Some(mark) = self.mark_menu(&sel) {
+            rows.extend([MenuRow::Sep, mark]);
+        }
         let go_ops = sel.first().filter(|_| file).map_or(&[][..], |p| crate::golang::ModOp::for_file(p));
         let go_work_add = single && !file && self.go_work_candidate(sel.first());
         if !go_ops.is_empty() || go_work_add {
@@ -2623,6 +2979,7 @@ impl Tree {
             MenuRow::item(COMPACT, "Compact Middle Packages").hint(mark(self.compact)),
             MenuRow::item(FILE_NESTING, "File Nesting").hint(mark(self.nesting)),
             MenuRow::item(NESTING_RULES, "File Nesting Rules…"),
+            MenuRow::item(STICKY, "Sticky Folders").hint(mark(self.sticky.is_some())),
             MenuRow::Sep,
             MenuRow::item(SORT_NAME, "Sort by Name").hint(mark(self.sort == Sort::Name)),
             MenuRow::item(SORT_TYPE, "Sort by Type").hint(mark(self.sort == Sort::Type)),
@@ -2954,6 +3311,14 @@ impl Tree {
                     }
                 });
             }
+            OPEN_PROJECT => {
+                if let Some(dir) = paths.into_iter().next() {
+                    cx.emit(TreeEvent::OpenProject(dir));
+                }
+            }
+            STICKY => self.toggle_sticky(cx),
+            UNMARK => self.mark_as(None, &paths, cx),
+            id if (MARK..MARK + ROLES.len()).contains(&id) => self.mark_as(Some(ROLES[id - MARK].0), &paths, cx),
             MOVE | COPY_TO => self.ask_destination(command == MOVE, window, cx),
             AUTOSCROLL => {
                 let on = !self.autoscroll;
@@ -3526,6 +3891,11 @@ impl Render for Tree {
         .track_scroll(&self.scroll)
         .px(px(6.))
         .flex_1();
+        let sticky = self.sticky_view(cx);
+        // The list scrolls to a row while it is laid out: the folders pinned over it follow in the next frame.
+        if self.sticky.is_some() && self.scroll.0.borrow().deferred_scroll_to_item.is_some() {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let menu = self.menu_view(cx);
         div()
             .key_context("Tree")
@@ -3582,7 +3952,7 @@ impl Render for Tree {
             .flex_col()
             .children(root)
             .children(query)
-            .child(list)
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(list).children(sticky))
             .children(menu)
     }
 }
@@ -3593,6 +3963,35 @@ mod folder_tests {
     use core::prelude::v1::test;
     use icons::FolderKind;
     use ide_workspace::roots::RootKind;
+
+    #[test]
+    fn sticky_folders_hold_the_top_row_and_slide_out_with_their_contents() {
+        // a/ (b/ (1 2) 3) c/ (4)
+        let rows = [(0, true), (1, true), (2, false), (2, false), (1, false), (0, true), (1, false)];
+        let at = |scroll| sticky_rows(&rows, scroll, 10., 5);
+        assert_eq!(at(0.), [], "nothing is hidden yet");
+        assert_eq!(at(5.), [(0, 0.), (1, 10.)]);
+        assert_eq!(at(10.), [(0, 0.), (1, 10.)]);
+        // The last file of b/ leaves: b/ moves up under a/.
+        assert_eq!(at(25.), [(0, 0.), (1, 5.)]);
+        assert_eq!(at(30.), [(0, 0.)]);
+        // a/ goes the same way, and c/ is not pinned before its own row is.
+        assert_eq!(at(45.), [(0, -5.)]);
+        assert_eq!(at(55.), [(5, 0.)]);
+        assert_eq!(sticky_rows(&rows, 10., 10., 1), [(0, 0.)], "no more than the limit");
+    }
+
+    #[test]
+    fn native_folders_need_the_markers_of_their_app() {
+        let flutter = ["pubspec.yaml", ".metadata"];
+        assert!(is_native_folder("macos", &flutter) && is_native_folder("android", &flutter));
+        assert!(!is_native_folder("lib", &flutter));
+        assert!(!is_native_folder("android", &["pubspec.yaml"]), "a plain Dart package");
+        assert!(is_native_folder("ios", &["package.json", "metro.config.cjs"]));
+        assert!(is_native_folder("ios", &["package.json", "capacitor.config.ts"]));
+        assert!(!is_native_folder("web", &["package.json", "metro.config.js"]));
+        assert!(!is_native_folder("ios", &["package.json"]));
+    }
 
     fn root(path: &str, kind: RootKind, from: Option<&str>) -> SourceFolder {
         SourceFolder { path: path.into(), kind, detected_from: from.map(str::to_owned) }

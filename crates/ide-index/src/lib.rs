@@ -178,14 +178,18 @@ impl ProjectIndex {
 
     /// Changes what is indexed besides the root (content roots) and the exclude
     /// globs, rescanning in the background (unchanged files are not re-read).
+    /// When exclusions only tighten without changing roots, already-indexed
+    /// paths are pruned in place instead of re-walking the whole project.
     /// Returns whether anything changed.
     pub fn set_scope(&self, content_roots: impl Into<IndexRoots>, excludes: Vec<String>) -> bool {
         let content_roots = content_roots.into();
-        if self.shared.filter().same_config(&content_roots, &excludes) {
+        let current = self.shared.filter();
+        if current.same_config(&content_roots, &excludes) {
             return false;
         }
+        let prune_only = current.strictly_narrowed(&content_roots, &excludes);
         self.shared.set_filter(filter::PathFilter::new(&self.root, &content_roots, &excludes));
-        self.shared.enqueue(Job::Rescan);
+        self.shared.enqueue(if prune_only { Job::PruneExcluded } else { Job::Rescan });
         true
     }
 
@@ -296,7 +300,10 @@ impl ProjectIndex {
     pub fn find_files(&self, query: &str, limit: usize) -> Vec<FileMatch> {
         let recent = self.shared.recent.lock().clone();
         let d = self.shared.data.read();
-        matching::find_files(&d, &matching::Recents::new(&recent), query, Some(&self.root), limit)
+        let recents = matching::Recents::new(&recent);
+        matching::with_wildcards(query, Some(&self.root), |q| {
+            matching::find_files(&d, &recents, q, Some(&self.root), limit)
+        })
     }
 
     /// All indexed files with this exact basename, for resolving printed source locations.
@@ -432,14 +439,16 @@ impl ProjectIndex {
 
     /// Fuzzy search for folders that hold indexed files; `rel_path` ends in `/`.
     pub fn find_dirs(&self, query: &str, limit: usize) -> Vec<FileMatch> {
-        matching::find_dirs(&self.shared.data.read(), query, Some(&self.root), limit)
+        let d = self.shared.data.read();
+        matching::with_wildcards(query, Some(&self.root), |q| matching::find_dirs(&d, q, Some(&self.root), limit))
     }
 
     /// Fuzzy symbol search; CamelHump aware (`OCo` → `OrderController`).
     pub fn find_symbols(&self, query: &str, filter: SymbolFilter, limit: usize) -> Vec<SymbolMatch> {
         let recent = self.shared.recent.lock().clone();
         let d = self.shared.data.read();
-        matching::find_symbols(&d, &matching::Recents::new(&recent), query, filter, limit)
+        let recents = matching::Recents::new(&recent);
+        matching::with_wildcards(query, None, |q| matching::find_symbols(&d, &recents, q, filter, limit))
     }
 
     /// Scoped symbol search with cooperative interruption, including lock waits.
@@ -496,7 +505,9 @@ impl ProjectIndex {
 
     /// Symbols named exactly one of `names` whose file is inside `root`, at most `limit` per name.
     pub fn symbols_named_any(&self, names: &[String], root: &Path, limit: usize) -> Vec<SymbolMatch> {
-        matching::symbols_named_any(&self.shared.data.read(), names, root, limit)
+        // The index uses filesystem spelling, while a saved session may use a path alias.
+        let canonical = dunce::canonicalize(root).ok();
+        matching::symbols_named_any(&self.shared.data.read(), names, canonical.as_deref().unwrap_or(root), limit)
     }
 
     /// Incrementally re-indexes changed paths (called from the vfs watcher).
@@ -630,6 +641,27 @@ impl ProjectIndex {
             }
         };
         (filter.contains(&path) && filter.rel(&path).is_some()).then_some(path)
+    }
+}
+
+/// Files outside the project index, such as the entries of library archives, matched and scored
+/// like the index's own files.
+pub struct FileList {
+    data: data::IndexData,
+}
+
+impl FileList {
+    /// `files` as (path, the path matched and shown); their order breaks ties between equal matches.
+    pub fn new(files: impl IntoIterator<Item = (PathBuf, String)>) -> Self {
+        let mut data = data::IndexData::default();
+        for (path, rel) in files {
+            data.insert(data::FileEntry::new(path, rel, data::FileRecord::default()).0, Vec::new());
+        }
+        Self { data }
+    }
+
+    pub fn find_files(&self, query: &str, limit: usize) -> Vec<FileMatch> {
+        matching::find_files(&self.data, &matching::Recents::new(&[]), query, None, limit)
     }
 }
 

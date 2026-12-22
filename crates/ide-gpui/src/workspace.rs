@@ -845,6 +845,7 @@ impl Workspace {
                         ws.update(cx, |w, cx| w.compare_directories(left, right, window, cx)).ok();
                     });
                 }
+                TreeEvent::OpenProject(dir) => this.open_project(dir.clone(), None, window, cx),
                 TreeEvent::Terminal(dir) => {
                     this.show_tool(ToolId::Terminal, cx);
                     let dir = dir.clone();
@@ -1111,6 +1112,9 @@ impl Workspace {
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
                 IntelEvent::Open(path, _) if path.is_dir() => this.open_folder(path.clone(), window, cx),
                 IntelEvent::Open(path, pos) => this.open_file(path.clone(), *pos, window, cx),
+                IntelEvent::Reveal(path, pos) => {
+                    this.editors.update(cx, |area, cx| area.reveal_source(path.clone(), *pos, window, cx))
+                }
                 IntelEvent::Show(tool) => this.show_tool(*tool, cx),
                 IntelEvent::QuickFixes(path, pos) => {
                     this.open_file(path.clone(), Some(*pos), window, cx);
@@ -3328,13 +3332,23 @@ impl Workspace {
     pub fn find_in_files(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
         let open: Vec<PathBuf> = self.editors.read(cx).tabs().iter().map(|v| v.read(cx).path.clone()).collect();
-        self.find_popup.update(cx, |p, cx| p.show(replacing, active, open, window, cx));
+        let excluded = self.tree.read(cx).excluded_folder(window, cx);
+        self.find_popup.update(cx, |p, cx| {
+            p.show(replacing, active, open, window, cx);
+            if let Some(dir) = excluded {
+                p.panel().clone().update(cx, |panel, cx| panel.search_in(&dir, window, cx));
+            }
+        });
     }
 
     pub fn search_everywhere(&mut self, tab: crate::everywhere::Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.publish_plugin_facts(cx);
         let active = self.active_editor(cx).map(|v| v.read(cx).path.clone());
-        self.everywhere.update(cx, |e, cx| e.show(tab, active, window, cx));
+        let libraries = self.tree.read(cx).library_archives();
+        self.everywhere.update(cx, |e, cx| {
+            e.set_libraries(libraries);
+            e.show(tab, active, window, cx)
+        });
     }
 
     pub fn quick_open(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
@@ -3997,6 +4011,7 @@ impl Workspace {
                 crate::settingsync::changed(&self.backend, cx);
                 cx.refresh_windows();
                 crate::settings::keymap::sync(cx);
+                self.backend.apply_recent_limit();
                 self.apply_settings(window, cx);
                 self.update_project_name(window, cx);
             }

@@ -64,6 +64,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-o", OpenFolder, ws),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", crate::everywhere::SearchActions, ws),
+        KeyBinding::new("alt-n", crate::everywhere::ToggleNonProject, Some("QuickOpen")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", CommentLine, ed),
         #[cfg(not(target_os = "macos"))]
@@ -293,7 +294,12 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-f3", crate::bookmarks::ShowBookmarks, ws),
         KeyBinding::new("alt-f3", crate::bookmarks::ToggleBookmarkWithMnemonic, ws),
         KeyBinding::new("alt-enter", crate::problems::ShowQuickFixes, Some("ProblemsPanel")),
+        KeyBinding::new("cmd-c", crate::todo::CopyTodo, Some("TodoPanel")),
+        KeyBinding::new("f4", crate::todo::JumpToTodo, Some("TodoPanel")),
         KeyBinding::new("enter", crate::bookmarks::OpenBookmark, Some("BookmarksPanel")),
+        KeyBinding::new("f4", crate::bookmarks::OpenBookmark, Some("BookmarksPanel")),
+        KeyBinding::new("up", crate::bookmarks::BookmarkUp, Some("BookmarksPanel")),
+        KeyBinding::new("down", crate::bookmarks::BookmarkDown, Some("BookmarksPanel")),
         KeyBinding::new("f2", crate::bookmarks::RenameBookmark, Some("BookmarksPanel")),
         KeyBinding::new("delete", crate::bookmarks::DeleteBookmark, Some("BookmarksPanel")),
         KeyBinding::new("backspace", crate::bookmarks::DeleteBookmark, Some("BookmarksPanel")),
@@ -437,6 +443,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("up", ResultUp, Some("SearchResults")),
         KeyBinding::new("down", ResultDown, Some("SearchResults")),
         KeyBinding::new("enter", ResultOpen, Some("SearchResults")),
+        KeyBinding::new("f4", ResultOpen, Some("SearchResults")),
     ];
     crate::settings::keymap::set_defaults(&defaults, cx);
     cx.bind_keys(defaults);
@@ -537,6 +544,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "Toggle Bookmark with Mnemonic",
         ),
         a::<bm::ShowBookmarks>("Navigate", "navigate.showBookmarks", "Show Bookmarks"),
+        a::<bm::BookmarkOpenTabs>("Navigate", "bookmarks.bookmarkOpenTabs", "Bookmark Open Tabs\u{2026}"),
         a::<NextTab>("Window", "editor.nextTab", "Select Next Tab"),
         a::<PrevTab>("Window", "editor.prevTab", "Select Previous Tab"),
         a::<crate::workspace::GoToTab1>("Window", "editor.goToTab1", "Select Tab 1"),

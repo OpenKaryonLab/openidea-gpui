@@ -1617,6 +1617,8 @@ impl Provider {
 
 pub enum IntelEvent {
     Open(PathBuf, Option<Pos>),
+    /// Autoscroll to Source: shows the place and leaves the keyboard where it is.
+    Reveal(PathBuf, Pos),
     Show(ToolId),
     /// A short list to choose from: label, file, position.
     Pick(String, Vec<(String, PathBuf, Pos)>),
@@ -1857,6 +1859,10 @@ impl Intel {
 
     pub fn open(&mut self, path: PathBuf, pos: Option<Pos>, cx: &mut Context<Self>) {
         cx.emit(IntelEvent::Open(path, pos));
+    }
+
+    pub fn reveal(&mut self, path: PathBuf, pos: Pos, cx: &mut Context<Self>) {
+        cx.emit(IntelEvent::Reveal(path, pos));
     }
 
     pub fn quick_fixes(&mut self, path: PathBuf, at: Pos, cx: &mut Context<Self>) {
