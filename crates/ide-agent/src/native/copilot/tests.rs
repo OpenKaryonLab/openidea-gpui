@@ -126,7 +126,7 @@ fn main_loop_state_tracks_starts_and_terminal_events() {
 
 #[test]
 fn resolves_copilot_home_from_agent_env_or_user_home() {
-    let home = std::path::Path::new("/home/test");
+    let home = std::path::Path::new(if cfg!(windows) { r"C:\home\test" } else { "/home/test" });
     assert_eq!(
         super::config_dir(&[("COPILOT_HOME".into(), "/custom/copilot".into())], Some(home)).as_deref(),
         Some(std::path::Path::new("/custom/copilot"))

@@ -1,6 +1,6 @@
 //! Thin wrapper around the `git` executable used for every mutating operation.
 
-use ide_core::process::{own_group, terminate_tree};
+use ide_core::process::{ChildTree, own_group};
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -951,6 +951,7 @@ fn capture_with_stdout(
             error.into()
         }
     })?;
+    let tree = ChildTree::follow(&child);
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let stdin_pipe = child.stdin.take();
@@ -1038,7 +1039,7 @@ fn capture_with_stdout(
         let mut backoff = Duration::from_micros(100);
         let status = loop {
             if cancel.is_cancelled() || overflow.load(std::sync::atomic::Ordering::Acquire) {
-                terminate_tree(&mut child, KILL_GRACE);
+                tree.terminate(&mut child, KILL_GRACE);
                 let _ = stdout.join();
                 let _ = stderr.join();
                 if let Some(w) = writer {
@@ -1331,6 +1332,7 @@ fn stream_command(
     tracing::debug!(?args, "git (streaming)");
     let mut session = CommandSession::start(&mut cmd);
     let mut child = cmd.spawn().map_err(spawn_error)?;
+    let tree = ChildTree::follow(&child);
 
     let (tx, rx) = mpsc::channel::<Event>();
     let mut readers = Vec::new();
@@ -1348,7 +1350,7 @@ fn stream_command(
     let mut open = readers.len();
     while open > 0 {
         if should_cancel() {
-            terminate_tree(&mut child, KILL_GRACE);
+            tree.terminate(&mut child, KILL_GRACE);
             for r in readers {
                 let _ = r.join();
             }
@@ -1382,7 +1384,7 @@ fn stream_command(
             break status;
         }
         if should_cancel() {
-            terminate_tree(&mut child, KILL_GRACE);
+            tree.terminate(&mut child, KILL_GRACE);
             return Err(IdeError::cancelled());
         }
         std::thread::sleep(Duration::from_millis(10));

@@ -2305,7 +2305,7 @@ mod tests {
     fn repositories_in_folders_the_project_ignores_are_not_tracked() {
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
-        let kept = root.join("libs/kept");
+        let kept = root.join("libs").join("kept");
         let (excluded, ignored) = (root.join("research/clones/x"), root.join("scratch/y"));
         for repo in [&root, &kept, &excluded, &ignored] {
             std::fs::create_dir_all(repo).unwrap();

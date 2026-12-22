@@ -1824,7 +1824,8 @@ mod tests {
         assert!(!script.contains('"'));
 
         let tmp = tempfile::tempdir().unwrap();
-        let bundle = tmp.path().join("PSES [test] & tools");
+        // PowerShell answers with the long name of a folder that Windows' TEMP names in its short form.
+        let bundle = dunce::canonicalize(tmp.path()).unwrap().join("PSES [test] & tools");
         let module = bundle.join("PowerShellEditorServices");
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(

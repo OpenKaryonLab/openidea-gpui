@@ -661,6 +661,8 @@ mod tests {
         git(dir, &["config", "user.name", "Test User"]);
         git(dir, &["config", "user.email", "test@example.com"]);
         git(dir, &["config", "commit.gpgsign", "false"]);
+        // For the repository's own Git calls too: Git for Windows installs with `true`.
+        git(dir, &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("file.txt"), "base\n").unwrap();
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "base"]);

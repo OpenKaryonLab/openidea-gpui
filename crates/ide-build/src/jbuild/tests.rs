@@ -2558,7 +2558,9 @@ fn parallel_compilation_matches_sequential_outputs_byte_for_byte() {
     };
 
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    // The written classes come back with their real paths.
+    let real = dunce::canonicalize(tmp.path()).unwrap();
+    let root = real.as_path();
     write(
         root,
         "base/src/main/java/demo/Base.java",

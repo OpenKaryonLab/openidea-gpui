@@ -111,8 +111,14 @@ fn open_panel(rig: &mut common::Rig, view: &Entity<DocView>) {
 
 fn token_here(rig: &mut common::Rig, view: &Entity<DocView>) -> ide_gpui::tokeninfo::Found {
     let v = view.clone();
+    let mut last = String::new();
     rig.until("the token", |cx| {
         cx.executor().advance_clock(Duration::from_millis(700));
+        let now = v.read_with(cx, |v, cx| format!("{:?}", v.token_outcome(cx)));
+        if now != last {
+            eprintln!("the inspector: {now}");
+            last = now;
+        }
         v.read_with(cx, |v, cx| matches!(v.token_outcome(cx), Outcome::Token(_)))
     });
     match outcome(rig, view) {

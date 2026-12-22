@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn collect_and_import_include_the_broken_report_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("target/site/jacoco");
+        let dir = tmp.path().join("target").join("site").join("jacoco");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broken.xml");
         std::fs::write(&path, "<report><package></sourcefile></report>").unwrap();

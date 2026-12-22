@@ -32,6 +32,13 @@ pub fn run_interrupt_helper() -> Option<i32> {
     Some(if sent { 0 } else { 1 })
 }
 
+/// A process started in the background of a shell, or in a process group of its own, may ignore
+/// Ctrl+C, and so does every program it starts then: a Stop could only kill those.
+pub(crate) fn let_children_be_interrupted() {
+    // SAFETY: only clears the inherited "ignore Ctrl+C" attribute of this process.
+    unsafe { SetConsoleCtrlHandler(None, 0) };
+}
+
 pub(crate) fn interrupt(job: &ide_core::process::Job, pid: u32) -> bool {
     // Pin the process object until the helper has attached. A launcher may already
     // have exited and left its job alive, in which case its old PID is not a target.

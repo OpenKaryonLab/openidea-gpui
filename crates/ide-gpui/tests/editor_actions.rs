@@ -59,11 +59,12 @@ fn special_characters_are_encoded_in_html_only(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_path_is_copied_with_the_line_of_the_caret(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("src/a.yml", b"a:\n  b: 1\n")]);
-    let view = open(&mut rig, "src/a.yml");
+    let name = format!("src{}a.yml", std::path::MAIN_SEPARATOR);
+    let view = open(&mut rig, &name);
     select(&mut rig, &view, 5..5);
     let clip = |rig: &mut Rig| rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap();
     run(&mut rig, CopyPathWithLineNumber);
-    assert_eq!(clip(&mut rig), format!("src{}a.yml:2", std::path::MAIN_SEPARATOR));
+    assert_eq!(clip(&mut rig), format!("{name}:2"));
     run(&mut rig, CopyAbsolutePathWithLineNumber);
     let file = view.read_with(&rig.cx, |v, _| v.path.clone());
     assert!(file.is_absolute());

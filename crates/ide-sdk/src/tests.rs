@@ -3188,7 +3188,8 @@ fn angular_language_server_probes_its_own_package_then_the_project() {
 #[test]
 fn angular_language_server_is_found_behind_version_manager_shims() {
     let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().canonicalize().unwrap().join("app");
+    // As the app opens it: `cmd` runs nothing in a `\\?\` folder.
+    let project = dunce::canonicalize(tmp.path()).unwrap().join("app");
     std::fs::create_dir_all(&project).unwrap();
     let install = |node_modules: &Path| {
         let package = node_modules.join("@angular/language-server");
@@ -3263,6 +3264,23 @@ fn angular_language_server_is_found_behind_version_manager_shims() {
     s.languages.node.interpreter = node.join("node").to_string_lossy().into_owned();
     let root = root_of(&package);
     let env = [("OPENIDEA_TEST_NPM_ROOT", root.as_str())];
+    #[cfg(windows)]
+    {
+        let mut cfg = server("angular-language-server");
+        cfg.command = npm_shim(&shims, "ngserver").to_string_lossy().into_owned();
+        cfg.env.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        configure_server(&mut cfg, &project, &project, &s);
+        eprintln!("DIAG command {} error {:?} args {:?}", cfg.command, cfg.launch_error, cfg.args);
+        let path = cfg.env.get("PATH").cloned().unwrap_or_default();
+        for with in [format!("{};{path}", shims.display()), format!("{};C:\\Windows\\System32", shims.display())] {
+            let mut cmd = std::process::Command::new(shims.join("npm.cmd"));
+            cmd.args(["root", "-g"]).current_dir(&project).env("PATH", &with).env(env[0].0, env[0].1);
+            let out = ide_core::process::prepare(&mut cmd).output();
+            let sent = cmd.get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).map(|v| v.len());
+            eprintln!("DIAG path {} sent {sent:?} out {out:?}", with.len());
+        }
+        eprintln!("DIAG PATH {path}");
+    }
     assert_eq!(probes(&npm_shim(&shims, "ngserver"), &s, &env), with_project(&package));
     // Not without the manager's own npm, nor for an executable elsewhere: the npm
     // on PATH may be another installation's.
