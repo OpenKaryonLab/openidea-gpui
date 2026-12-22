@@ -964,14 +964,17 @@ impl Workspace {
                 this.branch_changed(git, window, cx);
             }),
             cx.observe(&git, {
-                let mut stamp = (u64::MAX, 0);
+                let mut stamp = None;
                 move |this, git, cx| {
                     let g = git.read(cx);
-                    if stamp != (g.revision, g.changes.len()) {
-                        stamp = (g.revision, g.changes.len());
+                    let now = Some((g.revision, g.changes.len(), g.repo));
+                    if stamp != now {
+                        stamp = now;
                         let changes = g.changes.clone();
                         this.tree.update(cx, |t, cx| t.set_status(&changes, cx));
                         this.editors.update(cx, |a, cx| a.set_status(&changes, cx));
+                        let changed = crate::coverage::changed_files(git.read(cx));
+                        this.coverage().update(cx, |c, cx| c.set_changes(changed, cx));
                     }
                     cx.notify()
                 }
