@@ -4014,6 +4014,9 @@ impl Workspace {
         };
         let options = crate::titlebar::window_options(bounds);
         gpui_kit::open_window(options, cx, |window, cx| {
+            window.on_next_frame(|_, _| {
+                crate::startup::painted();
+            });
             cx.new(|cx| {
                 let Some(shared) = start.clone().filter(|_| share) else { return Workspace::new(start, window, cx) };
                 let this = Workspace::new(None, window, cx);

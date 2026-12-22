@@ -41,6 +41,7 @@ fn main() {
         std::process::exit(ide_mcp::stdio::run(&ide_mcp::discovery_path(&data), project));
     }
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    ide_gpui::startup::begin();
     // A Finder launch has no shell PATH. Both calls change the environment, so they run before any thread starts.
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
@@ -89,6 +90,7 @@ fn main() {
             cx.quit();
             return;
         }
+        ide_gpui::startup::mark("backend");
         #[cfg(unix)]
         core.set(Backend::core(cx)).ok();
         ide_gpui::theme::init(cx);
@@ -117,6 +119,7 @@ fn main() {
         })
         .detach();
         ide_gpui::commands::open_arguments(args, cx);
+        ide_gpui::startup::mark("window");
         ide_gpui::mcp::startup(&Backend::core(cx).host());
         if ide_gpui::whatsnew::check_after_update(&Backend::core(cx).host()) {
             Workspace::show_whats_new_in_first(cx);

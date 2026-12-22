@@ -173,6 +173,7 @@ pub mod settingsync;
 #[cfg(unix)]
 pub mod signals;
 pub mod snippet;
+pub mod startup;
 pub mod statusbar;
 pub mod structural;
 pub mod structure;
