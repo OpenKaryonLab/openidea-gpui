@@ -7,6 +7,7 @@ pub mod decorations;
 pub mod events;
 pub mod prompts;
 pub mod requests;
+pub mod settings;
 pub mod status;
 pub mod ui;
 pub mod view;
@@ -25,7 +26,7 @@ use ide_extension::Risk;
 use ide_host::Host;
 use ide_host::plugins::{
     ActiveTheme, CommandDecl, Consent, InstallPreview, MarketPlugin, PackageFile, PluginEvent, PluginHost, PluginInfo,
-    PluginsSnapshot, ThemeDef, ThemeKind,
+    PluginStatus, PluginsSnapshot, ThemeDef, ThemeKind,
 };
 use ide_plugin::Limits;
 use serde_json::Value;
@@ -228,6 +229,35 @@ pub fn consent_for(preview: &InstallPreview) -> Consent {
     }
 }
 
+/// The consent to run an installed plugin as it is; its optional capabilities as in [`consent_for`].
+pub fn consent_to_run(plugin: &PluginInfo) -> Consent {
+    let optional = plugin.capabilities.iter().filter(|c| c.optional && (c.granted || c.risk == Risk::Low));
+    Consent { optional: optional.map(|c| c.id.clone()).collect(), ..Consent::default() }
+}
+
+fn asked_lines(capabilities: &[ide_extension::CapabilityInfo]) -> Vec<String> {
+    let mut lines = vec!["It asks for:".to_owned()];
+    lines.extend(capabilities.iter().map(|c| {
+        let optional = match (c.optional, c.granted || c.risk == Risk::Low) {
+            (false, _) => "",
+            (true, true) => " (optional)",
+            (true, false) => " (optional, not granted)",
+        };
+        format!("\u{2022} {}{optional}: {}", c.id, c.description)
+    }));
+    lines
+}
+
+/// What the question before a waiting plugin runs says.
+pub fn run_text(plugin: &PluginInfo) -> String {
+    let mut lines = vec![plugin.description.clone()];
+    if !plugin.capabilities.is_empty() {
+        lines.extend(asked_lines(&plugin.capabilities));
+    }
+    lines.retain(|l| !l.is_empty());
+    lines.join("\n")
+}
+
 /// What the install question says about `preview`.
 pub fn consent_text(preview: &InstallPreview) -> String {
     let mut lines = Vec::new();
@@ -246,15 +276,7 @@ pub fn consent_text(preview: &InstallPreview) -> String {
     if preview.capabilities.is_empty() {
         lines.push(if preview.has_code { "It asks for no permissions." } else { "It holds no code." }.into());
     } else {
-        lines.push("It asks for:".into());
-        lines.extend(preview.capabilities.iter().map(|c| {
-            let optional = match (c.optional, c.granted || c.risk == Risk::Low) {
-                (false, _) => "",
-                (true, true) => " (optional)",
-                (true, false) => " (optional, not granted)",
-            };
-            format!("\u{2022} {}{optional}: {}", c.id, c.description)
-        }));
+        lines.extend(asked_lines(&preview.capabilities));
     }
     lines.extend(preview.warnings.iter().map(|w| format!("Warning: {w}")));
     lines.join("\n")
@@ -497,6 +519,8 @@ pub enum PluginsEvent {
     Changed,
     /// Install from Disk… or Import IntelliJ Theme… asks for a path.
     Pick { theme: bool },
+    /// Ask whether this plugin, which waits for consent, may run.
+    Review(Box<PluginInfo>),
 }
 
 impl EventEmitter<PluginsEvent> for PluginsPage {}
@@ -648,10 +672,14 @@ impl PluginsPage {
             .collect();
         let active = self.snapshot.as_ref().and_then(|s| s.active_theme.as_ref()).filter(|a| a.plugin_id == plugin.id);
         let (id, enabled) = (plugin.id.clone(), plugin.enabled);
+        let settings = settings::page_id(&plugin.id, None, false, cx);
+        let waiting = plugin.enabled && plugin.status == PluginStatus::NeedsConsent;
         let toggle_id = format!("plugin-toggle-{}", plugin.id);
         let remove_id = format!("plugin-uninstall-{}", plugin.id);
         let status = if let Some(error) = &plugin.error {
             Some((error.clone(), p.danger))
+        } else if waiting {
+            Some((crate::locale::text("Waiting for your permission").to_string(), p.warning))
         } else if !plugin.enabled {
             Some(("Disabled".to_owned(), p.fg_muted))
         } else {
@@ -719,6 +747,29 @@ impl PluginsPage {
                     .flex_row()
                     .gap_1()
                     .flex_none()
+                    .when(waiting, |d| {
+                        let (selector, asked) = (format!("plugin-review-{}", plugin.id), plugin.clone());
+                        d.child(
+                            Button::new(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector)
+                                .small()
+                                .primary()
+                                .label(crate::locale::text("Review Permissions\u{2026}"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PluginsEvent::Review(Box::new(asked.clone())))
+                                })),
+                        )
+                    })
+                    .children(settings.map(|page| {
+                        let selector = format!("plugin-settings-{}", plugin.id);
+                        Button::new(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector)
+                            .small()
+                            .label(crate::locale::text("Settings"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                crate::settings::open(this.backend.clone(), Some(&page), window, cx)
+                            }))
+                    }))
                     .child(
                         Button::new(SharedString::from(toggle_id.clone()))
                             .debug_selector(move || toggle_id)

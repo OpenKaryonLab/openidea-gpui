@@ -2130,3 +2130,37 @@ fn a_configuration_runs_on_a_compose_target_with_ports_of_its_own(cx: &mut TestA
     let local = config(&rig).extras;
     assert_eq!((local.target.as_deref(), local.compose_override), (Some(""), None));
 }
+
+#[gpui_kit::test]
+fn the_console_menu_compares_the_output_with_the_clipboard(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let run = run(&rig);
+    start(&mut rig, sh("print", "echo one; echo two"));
+    show_run(&mut rig);
+    wait_exit(&mut rig, &run, 0);
+    rig.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("one\nthree".into())));
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-2");
+    let ws = rig.ws.clone();
+    let diff = |cx: &gpui_kit::VisualTestContext| {
+        ws.read_with(cx, |w, cx| w.editors().read(cx).diff_tab().and_then(|(tab, _)| tab.read(cx).sides().cloned()))
+    };
+    rig.until("the comparison", |cx| diff(cx).is_some());
+    let (clipboard, console) = diff(&rig.cx).unwrap();
+    assert_eq!(clipboard, "one\nthree");
+    assert!(console.contains("one\ntwo"), "{console:?}");
+
+    // Select All, then Copy, from the same menu.
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-1");
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-0");
+    let copied = rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap();
+    assert!(copied.contains("one") && copied.contains("two") && !copied.contains("three"), "{copied:?}");
+    right_click(&mut rig, "run-console");
+    click(&mut rig, "run-console-menu-3");
+    rig.until("the output cleared", |cx| {
+        run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| !v.read(cx).text().contains("two")))
+    });
+}

@@ -317,6 +317,8 @@ pub struct Run {
     find: Option<(Entity<FindBar>, Subscription)>,
     find_open: bool,
     more_at: Option<Point<Pixels>>,
+    /// Where the console's context menu is open.
+    console_at: Option<Point<Pixels>>,
     /// Bumped by each `schedule_reload`; only the last one of a burst reloads.
     reload_serial: u64,
     /// The last reload asked of the host; an older answer is dropped.
@@ -468,6 +470,7 @@ impl Run {
             find: None,
             find_open: false,
             more_at: None,
+            console_at: None,
             reload_serial: 0,
             reload_request: 0,
             cmake_serial: 0,
@@ -3020,6 +3023,55 @@ impl Run {
             )
     }
 
+    /// The context menu of the console shown.
+    fn console_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const COPY: usize = 0;
+        const SELECT_ALL: usize = 1;
+        const COMPARE: usize = 2;
+        const CLEAR: usize = 3;
+        use crate::ctxpop::Row;
+        let at = self.console_at?;
+        let view = self.tabs.get(self.active)?.view.clone();
+        let selection = view.read(cx).selection();
+        let rows = [
+            Row::item(COPY, "Copy").when(selection.is_some()),
+            Row::item(SELECT_ALL, "Select All"),
+            Row::Sep,
+            Row::item(COMPARE, "Compare with Clipboard").when(crate::compare::clipboard_has_text(cx)),
+            Row::Sep,
+            Row::item(CLEAR, "Clear All"),
+        ];
+        let (run, close) = (cx.entity(), cx.entity());
+        let pick = move |id: usize| -> crate::ctxpop::Pick {
+            let (run, view, selection) = (run.clone(), view.clone(), selection.clone());
+            Box::new(move |_, window, cx| {
+                let workspace = run.update(cx, |r, cx| {
+                    r.console_at = None;
+                    cx.notify();
+                    r.workspace.clone()
+                });
+                window.focus(&view.focus_handle(cx), cx);
+                match id {
+                    COPY => view.update(cx, |v, cx| v.copy(cx)),
+                    SELECT_ALL => view.update(cx, |v, cx| v.select_all(cx)),
+                    COMPARE => {
+                        let selected = selection.is_some();
+                        let output = selection.clone().unwrap_or_else(|| view.read(cx).text().trim_end().to_owned());
+                        workspace.update(cx, |w, cx| w.compare_output(output, selected, window, cx)).ok();
+                    }
+                    _ => run.update(cx, |r, cx| r.clear(r.active, cx)),
+                }
+            })
+        };
+        let close = move |_: &mut Window, cx: &mut App| {
+            close.update(cx, |r, cx| {
+                r.console_at = None;
+                cx.notify()
+            })
+        };
+        Some(crate::ctxpop::menu("run-console-menu", at, &rows, pick, close, cx).into_any_element())
+    }
+
     fn find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<FindBar>> {
         let view = self.tabs.get(self.active)?.view.clone();
         if !self.find.as_ref().is_some_and(|(bar, _)| bar.read(cx).view_id() == view.entity_id()) {
@@ -3042,6 +3094,7 @@ impl Render for Run {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
         let wrap = self.soft_wrap;
+        let console_menu = self.console_menu(cx);
         self.window.set(Some(window.window_handle()));
         if let Some(tab) = self.tabs.get(self.active) {
             tab.view.update(cx, |v, cx| v.set_soft_wrap(wrap, cx));
@@ -3334,12 +3387,25 @@ impl Render for Run {
                             .child(div().flex_1().min_h_0().p_1().map(|d| match active {
                                 Some(tab) if showing_reports => d.child(tab.sanitizers.1.clone()),
                                 Some(_) if output_el.is_some() => d.child(output_el.unwrap()),
-                                Some(tab) => d.child(tab.view.clone()),
+                                Some(tab) => {
+                                    let view = tab.view.clone();
+                                    d.debug_selector(|| "run-console".into()).child(view.clone()).on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                            // A program that tracks the mouse gets the click, unless Shift is held.
+                                            if e.modifiers.shift || !view.read(cx).takes_mouse() {
+                                                this.console_at = Some(e.position);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                }
                                 None => d.text_color(theme.muted_foreground).child(empty),
                             })),
                     ),
             )
             .children(more_menu)
+            .children(console_menu)
     }
 }
 
