@@ -168,6 +168,7 @@ pub fn rig_opened(
         })
         .unwrap()
     });
+    dismiss_slow_sync(&ws, cx);
     let mut rig = Rig { dir, ws, cx: VisualTestContext::from_window(handle, cx) };
     let ws = rig.ws.clone();
     rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some()));
@@ -204,6 +205,23 @@ fn stand_in_for_adb() {
         let adb = if cfg!(unix) { script } else { dir.join("fake-adb.exe") };
         // SAFETY: before the first window of the process opens and any adb lookup.
         unsafe { std::env::set_var("OPENIDEA_ADB", adb) };
+    });
+}
+
+/// The other tests can use up the machine's inotify instances. The balloon that says so covers part of the window,
+/// and with the clock standing still it would stay: it goes as soon as it shows and keeps its log entry.
+fn dismiss_slow_sync(ws: &Entity<Workspace>, cx: &mut TestAppContext) {
+    let overlay = ws.read_with(cx, |w, _| w.overlay().clone());
+    cx.update(|cx| {
+        cx.observe(&overlay, |overlay, cx| {
+            let slow =
+                |text: &str| text.starts_with("External file changes sync may be slow") && text.contains("inotify");
+            overlay.update(cx, |o, cx| {
+                let ids: Vec<_> = o.balloons().iter().filter(|b| slow(&b.text)).map(|b| b.id).collect();
+                ids.into_iter().for_each(|id| o.dismiss_balloon(id, cx));
+            });
+        })
+        .detach();
     });
 }
 
