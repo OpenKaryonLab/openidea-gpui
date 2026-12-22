@@ -349,6 +349,8 @@ fn an_event_raised_after_the_app_quit_goes_nowhere(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     cx.executor().allow_parking();
     let mut app = cx.new_app();
+    // As the test macro holds them for each of its apps: the window's events can still be found then.
+    let counts = app.update(|cx| cx.ref_counts_drop_handle());
     let backend = app.update(|cx| {
         Backend::init(cx, Dirs::under(dir.path())).unwrap();
         Backend::for_window(cx)
@@ -356,8 +358,9 @@ fn an_event_raised_after_the_app_quit_goes_nowhere(cx: &mut TestAppContext) {
     cx.run_until_parked();
     app.quit();
     backend.emit(ide_core::IdeEvent::AskpassDone { id: 1 });
-    drop((backend, app));
+    drop(app);
     cx.run_until_parked();
+    drop((backend, counts));
 }
 
 #[gpui_kit::test]
