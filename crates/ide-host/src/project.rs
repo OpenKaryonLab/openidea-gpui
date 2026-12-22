@@ -26,6 +26,8 @@ pub struct Project {
     pub(crate) files_events_active: Arc<AtomicBool>,
     /// Cancelled synchronously when this project incarnation begins closing.
     pub(crate) closed: CancellationToken,
+    /// Stops the background unwatched-document sync loop; cancelled with `closed`.
+    unwatched_sync: CancellationToken,
     pub root: PathBuf,
     /// Window-scoped event sink, for commands that emit project events.
     pub sink: SharedSink,
@@ -37,6 +39,8 @@ pub struct Project {
     pub history: Arc<LocalHistory>,
     /// Undo stack of file move / rename refactorings.
     pub moves: FileMoves,
+    /// Per refactoring in [`Self::moves`], where it put Git index entries: its undo moves only these back.
+    pub(crate) index_moves: parking_lot::Mutex<std::collections::HashMap<u32, std::collections::HashSet<PathBuf>>>,
     pub index: Arc<ProjectIndex>,
     pub lsp: Arc<LspManager>,
     /// Git repositories: the one containing the project root and those nested below it.
@@ -49,6 +53,8 @@ pub struct Project {
     /// Held for a whole scan of `backends`, so overlapping scans (project open, trust change)
     /// finish in turn and the last one reads the current trust.
     backend_scan: Arc<Mutex<()>>,
+    /// Set by a Retry that dropped repositories, until a scan updates the metadata watches.
+    repos_retried: Arc<AtomicBool>,
     /// Folders with a working-copy marker that a scan did not make roots (svn missing, a format
     /// it cannot read), with the marker's time then: saving files there does not scan again
     /// until the marker or the svn settings change.
@@ -111,7 +117,10 @@ pub struct Project {
     pub(crate) content_watchers: Mutex<Vec<(PathBuf, Watcher)>>,
     /// Watchers of folders outside the project that language servers registered file
     /// watchers for (a virtualenv elsewhere, a path dependency).
+    #[cfg(not(windows))]
     lsp_watchers: Mutex<Vec<(PathBuf, Watcher)>>,
+    #[cfg(windows)]
+    lsp_watchers: Mutex<ide_vfs::RecursiveWatchSet>,
     pub(crate) _scratch_watcher: Option<Watcher>,
     /// Git metadata of repositories whose git directory lies outside the project folder.
     pub(crate) git_metadata: Option<Arc<ide_vcs::MetadataWatch>>,
@@ -286,6 +295,10 @@ impl Host {
             lsp.set_jdtls_shared_hook(Box::new(move || {
                 !is_workspace && settings.effective().languages.java.jdtls_shared
             }));
+        }
+        {
+            let settings = settings.clone();
+            lsp.set_locale_hook(Box::new(move || settings.effective().appearance.locale));
         }
         {
             let settings = settings.clone();
@@ -581,11 +594,12 @@ impl Host {
         }
         let vcs_providers: Arc<[Arc<dyn BackendProvider>]> = providers.into();
         let backend_scan: Arc<Mutex<()>> = Arc::default();
+        let repos_retried: Arc<AtomicBool> = Arc::default();
         let unresolved_markers: Arc<Mutex<HashMap<PathBuf, Option<std::time::SystemTime>>>> = Arc::default();
         for repo in repos.read().all() {
             repo.set_execution_allowed(trusted.load(Ordering::Acquire));
         }
-        let git_metadata = git_metadata_watch(&root, &sink);
+        let git_metadata = git_metadata_watch(&root, &sink, &repos);
         if let Some(watch) = &git_metadata {
             watch.set_repos(repos.read().all(), &root);
         }
@@ -623,6 +637,7 @@ impl Host {
             let watcher_weak = watcher_weak.clone();
             let (backends, vcs_providers, backend_scan, unresolved_markers) =
                 (backends.clone(), vcs_providers.clone(), backend_scan.clone(), unresolved_markers.clone());
+            let repos_retried = repos_retried.clone();
             let markers: Vec<String> = vcs_providers.iter().filter_map(|p| p.marker().map(str::to_owned)).collect();
             Watcher::start(
                 &root.clone(),
@@ -638,7 +653,7 @@ impl Host {
                     phpstan.files_removed(batch.removed.iter());
                     swiftlint.files_removed(batch.removed.iter());
                     lsp.project_files_changed(batch.created.iter().chain(&batch.removed));
-                    lsp.watched_files_changed(&batch.created, &batch.modified, &batch.removed, &batch.excluded_dirs);
+                    watched_files_changed(&lsp, batch);
                     if composer_changed(&root, changed.iter().chain(&batch.removed))
                         || ts_config_changed(changed.iter().chain(&batch.removed))
                     {
@@ -654,6 +669,10 @@ impl Host {
                     }
                     // Atomic saves by external tools surface as `created`.
                     documents.on_disk_changed(&[&changed[..], &ignored].concat());
+                    // Dropped events: an open file's own may be among them.
+                    if let Some(scope) = &batch.rescan {
+                        documents.on_events_dropped(|path| scope.covers_file(path));
+                    }
                     if let Some(plugins) = crate::plugins::editor_plugin_host() {
                         plugins.invalidate_endpoints(&root, &[changed.clone(), batch.removed.clone()].concat());
                         plugins.post_files_changed(&window, &root, &files_events_active, batch);
@@ -763,6 +782,9 @@ impl Host {
                             sink.emit(IdeEvent::ProjectRootsChanged { root: root.clone().into() });
                         }
                     }
+                    // A repository folder or symlink removed from the project: removing a symlink
+                    // reports only the link path itself, not a `.git` entry inside it.
+                    git_dirs |= batch.removed.iter().any(|p| known.iter().any(|r| r == p || r.starts_with(p)));
                     if git_dirs {
                         scan_repositories(
                             &root,
@@ -772,11 +794,17 @@ impl Host {
                             &sink,
                             &build_cache,
                             trusted.load(Ordering::Acquire),
+                            &repos_retried,
                         );
                     }
-                    let vcs_moved = batch.vcs.iter().any(|p| vcs_path_changed(p));
-                    if git_dirs || vcs_moved {
+                    let vcs: Vec<PathBuf> = batch.vcs.iter().filter(|p| vcs_path_changed(p)).cloned().collect();
+                    let touched = [&changed[..], &batch.removed, &batch.ignored, &vcs].concat();
+                    forget_blames(repos.read().all(), &touched);
+                    emit_mailmap_changed(&sink, repos.read().all(), &touched, git_metadata.as_deref(), &root);
+                    if git_dirs {
                         sink.emit(IdeEvent::VcsChanged { root: root.clone().into() });
+                    } else if !vcs.is_empty() {
+                        emit_vcs_changed(&sink, &root, repos.read().all(), &vcs);
                     }
                     // A working copy appeared below the project (a checkout made inside it, a
                     // folder moved in) or one went: its marker is the signal, as `.git` is above.
@@ -877,6 +905,9 @@ impl Host {
                     Box::new(move |batch| {
                         let changed: Vec<PathBuf> = batch.created.iter().chain(&batch.modified).cloned().collect();
                         documents.on_disk_changed(&changed);
+                        if let Some(scope) = &batch.rescan {
+                            documents.on_events_dropped(|path| scope.covers_file(path));
+                        }
                     }),
                 )
                 .map_err(|e| tracing::warn!("scratches watcher: {e}"))
@@ -898,6 +929,7 @@ impl Host {
                     &lsp,
                     Some(&kotlin_bridge),
                     Some(&phpstan),
+                    &repos,
                 )?;
                 Some((r.clone(), w))
             })
@@ -907,10 +939,19 @@ impl Host {
             let (root, repos, settings, sink) = (root.clone(), repos.clone(), settings.clone(), sink.clone());
             let (build_cache, git_metadata) = (build_cache.clone(), git_metadata.clone());
             let (backends, providers, trust) = (backends.clone(), vcs_providers.clone(), trusted.clone());
-            let scan = backend_scan.clone();
+            let (scan, retried) = (backend_scan.clone(), repos_retried.clone());
             let trusted = trusted.load(Ordering::Acquire);
             std::thread::Builder::new().name("openidea-vcs-roots".into()).spawn(move || {
-                scan_repositories(&root, &repos, git_metadata.as_deref(), &settings, &sink, &build_cache, trusted);
+                scan_repositories(
+                    &root,
+                    &repos,
+                    git_metadata.as_deref(),
+                    &settings,
+                    &sink,
+                    &build_cache,
+                    trusted,
+                    &retried,
+                );
                 let backend_scan =
                     BackendScan { backends: &backends, providers: &providers, lock: &scan, trusted: &trust };
                 backend_scan.run(&root, &settings, &sink, &build_cache);
@@ -930,10 +971,12 @@ impl Host {
         let plugin_diagnostics =
             crate::plugins::diagnostics::Diagnostics::new(sink.clone(), self.runtime.clone(), &documents, &root);
         documents.add_observer(plugin_diagnostics.clone());
+        let closed = CancellationToken::new();
         let project = Arc::new(Project {
             plugin_diagnostics,
             trusted,
-            closed: CancellationToken::new(),
+            unwatched_sync: closed.child_token(),
+            closed,
             flutter: ide_flutter::FlutterDaemon::new(
                 root.clone(),
                 sink.clone(),
@@ -951,12 +994,14 @@ impl Host {
             documents,
             history,
             moves: FileMoves::new(),
+            index_moves: Default::default(),
             index,
             lsp,
             repos,
             backends,
             vcs_providers,
             backend_scan,
+            repos_retried,
             unresolved_markers,
             svn,
             external_log_repos: RwLock::default(),
@@ -984,7 +1029,7 @@ impl Host {
             tsc_watch: Some(tsc_watch),
             watcher,
             content_watchers: Mutex::new(content_watchers),
-            lsp_watchers: Mutex::new(Vec::new()),
+            lsp_watchers: Mutex::default(),
             _scratch_watcher: scratch_watcher,
             git_metadata,
             _db_sources_watch: db_sources_watch,
@@ -1061,6 +1106,7 @@ impl Host {
                 }
             });
         }
+        project.start_unwatched_document_sync(&self.runtime);
         project.lsp.prewarm_java_configuration();
         if let Some(bridge) = &project.kotlin_bridge {
             bridge.start(&self.runtime);
@@ -1373,10 +1419,12 @@ impl Host {
         let plugin_diagnostics =
             crate::plugins::diagnostics::Diagnostics::new(sink.clone(), self.runtime.clone(), &documents, &dir);
         documents.add_observer(plugin_diagnostics.clone());
+        let closed = CancellationToken::new();
         let project = Arc::new(Project {
             plugin_diagnostics,
             trusted: Arc::new(AtomicBool::new(false)),
-            closed: CancellationToken::new(),
+            unwatched_sync: closed.child_token(),
+            closed,
             flutter: ide_flutter::FlutterDaemon::new(
                 dir.clone(),
                 sink.clone(),
@@ -1393,12 +1441,14 @@ impl Host {
             documents,
             history,
             moves: FileMoves::new(),
+            index_moves: Default::default(),
             index,
             lsp,
             repos: Arc::default(),
             backends: Arc::default(),
             vcs_providers: Arc::new([]),
             backend_scan: Arc::default(),
+            repos_retried: Arc::default(),
             unresolved_markers: Arc::default(),
             svn: None,
             external_log_repos: RwLock::default(),
@@ -1426,7 +1476,7 @@ impl Host {
             tsc_watch: None,
             watcher: Arc::new(watcher),
             content_watchers: Mutex::new(Vec::new()),
-            lsp_watchers: Mutex::new(Vec::new()),
+            lsp_watchers: Mutex::default(),
             _scratch_watcher: None,
             git_metadata: None,
             _db_sources_watch: None,
@@ -1454,6 +1504,63 @@ impl Project {
 
     pub fn require_trust(&self) -> IdeResult<()> {
         if self.is_trusted() { Ok(()) } else { Err(IdeError::unavailable(RESTRICTED_MODE)) }
+    }
+
+    fn is_covered_by_watchers(&self, path: &Path) -> bool {
+        self.watcher.covers_file(path)
+            || self.content_watchers.lock().iter().any(|(_, w)| w.covers_file(path))
+            || self._scratch_watcher.as_ref().is_some_and(|w| w.covers_file(path))
+    }
+
+    fn is_covered_by_watchers_nonblocking(&self, path: &Path) -> bool {
+        self.watcher.covers_file(path)
+            || self.content_watchers.try_lock().is_some_and(|w| w.iter().any(|(_, w)| w.covers_file(path)))
+            || self._scratch_watcher.as_ref().is_some_and(|w| w.covers_file(path))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_unwatched_document_sync(&self) {
+        self.unwatched_sync.cancel();
+    }
+
+    /// The project watcher cannot see every open file (for example, dependency sources
+    /// outside its roots or generated sources in excluded build folders). Check only
+    /// those open documents on a blocking worker, rather than scanning those directories.
+    fn start_unwatched_document_sync(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let project = Arc::downgrade(self);
+        let stop = self.unwatched_sync.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let Some(project_arc) = project.upgrade() else { break };
+                if stop.is_cancelled() {
+                    break;
+                }
+                if !project_arc
+                    .documents
+                    .has_unwatched_documents(|path| project_arc.is_covered_by_watchers_nonblocking(path))
+                {
+                    continue;
+                }
+                let stop_blocking = stop.clone();
+                if tokio::task::spawn_blocking(move || {
+                    if stop_blocking.is_cancelled() {
+                        return false;
+                    }
+                    project_arc.documents.sync_unwatched_from_disk(|path| project_arc.is_covered_by_watchers(path));
+                    true
+                })
+                .await
+                .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        });
     }
 
     /// LightEdit: follow external changes to the files of `dir` (its own entries only).
@@ -1520,6 +1627,9 @@ fn light_watcher(
         Box::new(move |batch| {
             let changed: Vec<PathBuf> = batch.created.iter().chain(&batch.modified).cloned().collect();
             documents.on_disk_changed(&changed);
+            if let Some(scope) = &batch.rescan {
+                documents.on_events_dropped(|path| scope.covers_file(path));
+            }
             record_external_changes(&history, &changed, &batch.removed);
         }),
         ide_vfs::WatchMode::Flat,
@@ -1533,7 +1643,8 @@ fn flutter_tool(root: &Path, settings: &Arc<SettingsStore>, command: &'static st
 }
 
 /// Looks for repositories nested below the project (and the one containing it);
-/// emits `VcsChanged` when the set of roots changed.
+/// emits `VcsChanged` when the set of roots changed, or once after `retried` was set.
+#[allow(clippy::too_many_arguments)]
 fn scan_repositories(
     root: &Path,
     repos: &RwLock<Repos>,
@@ -1542,11 +1653,18 @@ fn scan_repositories(
     sink: &SharedSink,
     build_cache: &Path,
     trusted: bool,
+    retried: &AtomicBool,
 ) {
     match discover_repositories(root, settings, build_cache, trusted) {
         Ok(found) => {
-            if found.roots() != repos.read().roots() {
+            // A Retry dropped repositories without updating the metadata watches.
+            let retried = retried.swap(false, Ordering::AcqRel);
+            if retried || found.roots() != repos.read().roots() {
                 if let Some(watch) = git_metadata {
+                    // Restricted Mode decides which mailmaps the watch follows.
+                    for repo in found.all() {
+                        repo.set_execution_allowed(trusted);
+                    }
                     watch.set_repos(found.all(), root);
                 }
                 *repos.write() = found;
@@ -1607,7 +1725,8 @@ fn repository_searched(root: &Path, dir: &Path, settings: &ide_core::settings::S
             .mappings
             .excluded
             .iter()
-            .any(|p| dunce::canonicalize(VcsMappings::resolve(root, p)).is_ok_and(|e| e == dir))
+            .map(|p| VcsMappings::resolve(root, p))
+            .any(|p| p == dir || dunce::canonicalize(p).is_ok_and(|e| dunce::canonicalize(dir).is_ok_and(|d| e == d)))
         && Repos::searched(root, dir, &repository_scan_skips(settings))
 }
 
@@ -1749,7 +1868,35 @@ impl Project {
             &self.sink,
             &self.build_cache_dir(),
             self.is_trusted(),
+            &self.repos_retried,
         );
+    }
+
+    /// Retry for unavailable repositories: drops the linked worktrees Git removed and keeps every
+    /// other known repository (one that is only unreachable comes back by itself). The roots dropped.
+    pub fn retry_repositories(&self) -> Vec<PathBuf> {
+        // Bound first: the read lock must not last through the disk checks.
+        let snapshot = self.repos.read().clone();
+        let removed = snapshot.unregistered_worktrees();
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        // As in `discover_repositories`: a set with Directory Mappings went through `Repos::mapped`.
+        let mapped = !self.settings.effective().vcs.mappings.is_empty();
+        // Removed from the current set, so a set a scan published meanwhile only loses these.
+        let mut repos = self.repos.write();
+        let Some(kept) = repos.without(&removed, mapped.then_some(self.root.as_path())) else {
+            return Vec::new();
+        };
+        let roots = kept.roots();
+        let dropped = repos.roots().into_iter().filter(|r| !roots.contains(r)).collect();
+        *repos = kept;
+        drop(repos);
+        // The metadata watches stay until the next scan (a kept repository that is away can't
+        // list its git directories now); that scan publishes even though the roots are the same.
+        self.repos_retried.store(true, Ordering::Release);
+        self.sink.emit(IdeEvent::VcsChanged { root: self.root.clone().into() });
+        dropped
     }
 
     /// Looks for the non-Git working copies again: they are found in a trusted project only,
@@ -2276,6 +2423,7 @@ impl Project {
                 &self.lsp,
                 self.kotlin_bridge.as_ref(),
                 self.phpstan.as_ref(),
+                &self.repos,
             ) {
                 watchers.push((r, w));
             }
@@ -2384,12 +2532,13 @@ fn member_excludes(settings: &SettingsStore, root: &Path) -> BTreeMap<PathBuf, V
         true => linked_roots(root, &settings.effective(), &[]).excluded_globs(),
         false => Vec::new(),
     };
+    let mut reader = settings.reader();
     workspace
         .projects
         .into_iter()
         .filter(|p| p != root && p.is_dir())
         .map(|p| {
-            let own = settings.for_project(&p).effective();
+            let own = reader.effective(&p);
             let mut globs = shared.clone();
             globs.extend(linked_roots(&p, &own, &ide_workspace::roots::detect(&p)).excluded_globs());
             (p, globs)
@@ -2601,6 +2750,7 @@ fn extra_content_roots(
 /// Local History follow its changes like the project folder's.
 impl Project {
     /// Watches `roots` (outside the project) for the language servers that asked to.
+    #[cfg(not(windows))]
     fn watch_for_language_servers(&self, roots: Vec<PathBuf>) {
         let mut watchers = self.lsp_watchers.lock();
         watchers.retain(|(r, _)| roots.contains(r));
@@ -2611,7 +2761,7 @@ impl Project {
             let lsp = Arc::downgrade(&self.lsp);
             let on_change = Box::new(move |batch: &ide_vfs::FsBatch| {
                 if let Some(lsp) = lsp.upgrade() {
-                    lsp.watched_files_changed(&batch.created, &batch.modified, &batch.removed, &batch.excluded_dirs);
+                    watched_files_changed(&lsp, batch);
                 }
             });
             // Not project files: nothing else hears of them.
@@ -2620,6 +2770,27 @@ impl Project {
                 Err(e) => tracing::warn!("language server watcher {}: {e}", root.display()),
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn watch_for_language_servers(&self, roots: Vec<PathBuf>) {
+        let lsp = Arc::downgrade(&self.lsp);
+        let closed = self.closed.clone();
+        let mut watchers = self.lsp_watchers.lock();
+        let roots = if closed.is_cancelled() { Vec::new() } else { roots };
+        watchers.replace(roots, move |batch| {
+            if !closed.is_cancelled()
+                && let Some(lsp) = lsp.upgrade()
+            {
+                watched_files_changed(&lsp, batch);
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stop_language_server_watches(&self) {
+        let watches = std::mem::take(&mut *self.lsp_watchers.lock());
+        drop(watches);
     }
 }
 
@@ -2634,8 +2805,9 @@ fn content_root_watcher(
     lsp: &Arc<LspManager>,
     kotlin_bridge: Option<&Arc<crate::kotlin_bridge::KotlinBridge>>,
     phpstan: Option<&Arc<crate::phpstan::Phpstan>>,
+    repos: &Arc<RwLock<Repos>>,
 ) -> Option<Watcher> {
-    let (kotlin_bridge, phpstan) = (kotlin_bridge.cloned(), phpstan.cloned());
+    let (kotlin_bridge, phpstan, repos) = (kotlin_bridge.cloned(), phpstan.cloned(), Arc::downgrade(repos));
     let (index, documents, history, lsp) = (index.clone(), documents.clone(), history.clone(), lsp.clone());
     let (root, events) = (dir.to_path_buf(), sink.clone());
     Watcher::start(
@@ -2660,10 +2832,17 @@ fn content_root_watcher(
                 phpstan.files_removed(batch.removed.iter());
             }
             documents.on_disk_changed(&[&changed[..], &ignored].concat());
+            if let Some(scope) = &batch.rescan {
+                documents.on_events_dropped(|path| scope.covers_file(path));
+            }
             record_external_changes(&history, &changed, &batch.removed);
+            let vcs: Vec<PathBuf> = batch.vcs.iter().filter(|p| vcs_path_changed(p)).cloned().collect();
+            if let Some(repos) = repos.upgrade() {
+                forget_blames(repos.read().all(), &[&changed[..], &batch.removed, &batch.ignored, &vcs].concat());
+            }
             // A member outside the project folder: its repository changes (commit, checkout,
             // fetch, pull) reach the UI only through this watcher.
-            if batch.vcs.iter().any(|p| vcs_path_changed(p)) {
+            if !vcs.is_empty() {
                 events.emit(IdeEvent::VcsChanged { root: root.clone().into() });
             }
         }),
@@ -2889,6 +3068,32 @@ fn linked_roots(root: &Path, settings: &ide_core::settings::Settings, detected: 
     ProjectRoots::compute(detected, &settings.project_structure)
 }
 
+/// Tells the language servers of `batch`, generated sources in excluded build output and
+/// git-ignored files included (`target/generated-sources/…`, `.svelte-kit/**`): a server
+/// that watches those globs picks up what a generator wrote without a restart.
+fn watched_files_changed(lsp: &ide_lsp::LspManager, batch: &ide_vfs::FsBatch) {
+    let generated = &batch.generated;
+    let ignored = &batch.ignored_changes;
+    let ignored = [&ignored.created[..], &ignored.modified, &ignored.removed];
+    if generated.is_empty() {
+        lsp.watched_files_changed_with_ignored(
+            &batch.created,
+            &batch.modified,
+            &batch.removed,
+            &batch.excluded_dirs,
+            ignored,
+        );
+        return;
+    }
+    lsp.watched_files_changed_with_ignored(
+        &[&batch.created[..], &generated.created].concat(),
+        &[&batch.modified[..], &generated.modified].concat(),
+        &[&batch.removed[..], &generated.removed].concat(),
+        &batch.excluded_dirs,
+        ignored,
+    );
+}
+
 fn exclude_globs(
     root: &Path,
     settings: &ide_core::settings::Settings,
@@ -2980,7 +3185,7 @@ fn internal_exclude_globs(root: &Path, internal_dirs: &[PathBuf]) -> Vec<String>
 }
 
 /// Glob matcher for directories excluded below `root` (user `files.exclude`, Project Structure
-/// excludes and auto-detected excluded roots/worktrees).
+/// excludes, agent worktree directories, and auto-detected excluded roots/worktrees).
 pub(crate) fn excluded_dir_matcher(root: &Path, settings: &ide_core::settings::Settings) -> globset::GlobSet {
     let detected = ide_workspace::roots::detect(root);
     let globs = exclude_globs(root, settings, &detected, &BTreeMap::new());
@@ -3071,7 +3276,7 @@ impl DocumentObserver for LspObserver {
     ) {
         self.0.did_change(doc, version, changes, full_text);
     }
-    fn saved(&self, doc: ide_core::DocId, _path: &Path, text: &str) {
+    fn saved(&self, doc: ide_core::DocId, _path: &Path, text: &str, _bytes: &[u8]) {
         self.0.did_save(doc, text);
     }
     fn closed(&self, doc: ide_core::DocId, _path: &Path) {
@@ -3143,8 +3348,8 @@ impl DocumentObserver for HistoryObserver {
             tracing::warn!("local history: {e}");
         }
     }
-    fn saved(&self, _doc: ide_core::DocId, path: &Path, text: &str) {
-        if let Err(e) = self.history.record_saved(path, text, "Saved") {
+    fn saved(&self, _doc: ide_core::DocId, path: &Path, text: &str, bytes: &[u8]) {
+        if let Err(e) = self.history.record_saved(path, text, "Saved", bytes) {
             tracing::warn!("local history: {e}");
         }
     }
@@ -3164,7 +3369,7 @@ struct DeployObserver {
 }
 
 impl DocumentObserver for DeployObserver {
-    fn saved(&self, _doc: ide_core::DocId, path: &Path, _text: &str) {
+    fn saved(&self, _doc: ide_core::DocId, path: &Path, _text: &str, _bytes: &[u8]) {
         if !self.trusted.load(Ordering::Acquire) {
             return;
         }
@@ -3388,16 +3593,187 @@ mod maven_linkage_tests {
 
 /// Commits, checkouts and resets made outside the IDE in a git directory the project
 /// watcher doesn't see (the project is a subfolder of its repository, or a linked worktree).
-fn git_metadata_watch(root: &Path, sink: &SharedSink) -> Option<Arc<ide_vcs::MetadataWatch>> {
-    let (root, sink) = (root.to_path_buf(), sink.clone());
-    ide_vcs::MetadataWatch::new(move |paths| {
-        if paths.iter().any(|p| vcs_path_changed(p)) {
-            sink.emit(IdeEvent::VcsChanged { root: root.clone().into() });
+fn git_metadata_watch(
+    root: &Path,
+    sink: &SharedSink,
+    repos: &Arc<RwLock<Repos>>,
+) -> Option<Arc<ide_vcs::MetadataWatch>> {
+    let (root, sink, repos) = (root.to_path_buf(), sink.clone(), Arc::downgrade(repos));
+    let this = Arc::new(std::sync::OnceLock::<std::sync::Weak<ide_vcs::MetadataWatch>>::new());
+    let watch = {
+        let this = this.clone();
+        ide_vcs::MetadataWatch::new(move |paths| {
+            let changed: Vec<PathBuf> = paths.iter().filter(|p| vcs_path_changed(p)).cloned().collect();
+            if changed.is_empty() {
+                return;
+            }
+            if let Some(repos) = repos.upgrade() {
+                let guard = repos.read();
+                forget_blames(guard.all(), &changed);
+                let watch = this.get().and_then(std::sync::Weak::upgrade);
+                emit_mailmap_changed(&sink, guard.all(), &changed, watch.as_deref(), &root);
+                emit_vcs_changed(&sink, &root, guard.all(), &changed);
+            } else {
+                sink.emit(IdeEvent::VcsChanged { root: root.clone().into() });
+            }
+        })
+        .map(Arc::new)
+        .map_err(|e| tracing::warn!("{}", e.message))
+        .ok()?
+    };
+    let _ = this.set(Arc::downgrade(&watch));
+    Some(watch)
+}
+
+/// Emits one `VcsChanged` per repository affected by `paths`, falling back to `project_root`
+/// when a changed path cannot be attributed to a known repository.
+fn emit_vcs_changed(sink: &SharedSink, project_root: &Path, repos: &[Arc<Repo>], paths: &[PathBuf]) {
+    match affected_repo_roots(repos, paths) {
+        Some(roots) if !roots.is_empty() => {
+            for repo_root in roots {
+                sink.emit(IdeEvent::VcsChanged { root: repo_root.into() });
+            }
         }
-    })
-    .map(Arc::new)
-    .map_err(|e| tracing::warn!("{}", e.message))
-    .ok()
+        _ => sink.emit(IdeEvent::VcsChanged { root: project_root.to_path_buf().into() }),
+    }
+}
+
+/// Resolves VCS metadata paths to the affected repository root(s). A path inside a linked
+/// worktree's own `git_dir` (e.g. `.git/worktrees/<id>/index`) attributes only to that worktree,
+/// whereas a path in a shared `common_dir` (e.g. `refs/`, `packed-refs`) attributes to every
+/// repository sharing that `common_dir`. Returns `None` if any path matches no known repository.
+fn affected_repo_roots(repos: &[Arc<Repo>], paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    if repos.is_empty() || paths.is_empty() {
+        return None;
+    }
+    let canonical = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let matches_dir = |path: &Path, raw: &Path, canon: &Path| {
+        path.starts_with(raw)
+            .then_some(raw.as_os_str().len())
+            .or_else(|| path.starts_with(canon).then_some(canon.as_os_str().len()))
+    };
+    let meta: Vec<_> = repos
+        .iter()
+        .map(|r| {
+            let dirs = r.metadata_dirs().ok().map(|[git_dir, common_dir]| {
+                let canon = [canonical(&git_dir), canonical(&common_dir)];
+                ([git_dir, common_dir], canon)
+            });
+            (r.root(), dirs)
+        })
+        .collect();
+    let mut matched: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |root: &Path| {
+        if !matched.iter().any(|r| r == root) {
+            matched.push(root.to_path_buf());
+        }
+    };
+    for path in paths {
+        // Prefer the most specific `git_dir` match first so `.git/worktrees/<id>/...` maps only
+        // to that linked worktree rather than the main repository whose `git_dir` is `.git`.
+        let best_git_dir = meta
+            .iter()
+            .filter_map(|(root, dirs)| {
+                let (raw, canon) = dirs.as_ref()?;
+                matches_dir(path, &raw[0], &canon[0]).map(|len| (*root, len))
+            })
+            .max_by_key(|(_, len)| *len);
+        // Check whether `path` sits inside any repository's shared `common_dir` outside another
+        // worktree's private `git_dir` (e.g. `refs/heads/*`, `packed-refs`, `config`).
+        let specific_worktree = meta.iter().any(|(_, dirs)| {
+            let Some((raw, canon)) = dirs else { return false };
+            canon[0] != canon[1] && matches_dir(path, &raw[0], &canon[0]).is_some()
+        });
+        let mut hit = false;
+        if specific_worktree {
+            if let Some((root, _)) = best_git_dir {
+                push_unique(root);
+                hit = true;
+            }
+        } else {
+            // Check shared `common_dir` matches first (e.g. refs updated for main + linked worktrees).
+            let common_len = meta
+                .iter()
+                .filter_map(|(_, dirs)| {
+                    let (raw, canon) = dirs.as_ref()?;
+                    matches_dir(path, &raw[1], &canon[1])
+                })
+                .max();
+            if let Some(best_len) = common_len {
+                // Only treat as shared common_dir when it is at least as specific as best_git_dir
+                // and not a repo-local file (like main's own `index` or `HEAD`).
+                let local_only = matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some(
+                        "index"
+                            | "HEAD"
+                            | "MERGE_HEAD"
+                            | "CHERRY_PICK_HEAD"
+                            | "REVERT_HEAD"
+                            | "ORIG_HEAD"
+                            | "FETCH_HEAD"
+                    )
+                );
+                if local_only {
+                    if let Some((root, _)) = best_git_dir {
+                        push_unique(root);
+                        hit = true;
+                    }
+                } else {
+                    for (root, dirs) in &meta {
+                        if let Some((raw, canon)) = dirs
+                            && matches_dir(path, &raw[1], &canon[1]) == Some(best_len)
+                        {
+                            push_unique(root);
+                            hit = true;
+                        }
+                    }
+                }
+            } else if let Some((root, _)) = best_git_dir {
+                push_unique(root);
+                hit = true;
+            }
+        }
+        if !hit {
+            let innermost =
+                repos.iter().map(|r| r.root()).filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len());
+            push_unique(innermost?);
+        }
+    }
+    Some(matched)
+}
+
+/// Drops the kept revision blames (Annotate, inline blame) that `changed` makes stale; the IDE's
+/// own index refreshes are left out, as for `VcsChanged`.
+fn forget_blames(repos: &[Arc<Repo>], changed: &[PathBuf]) {
+    if changed.is_empty() {
+        return;
+    }
+    for repo in repos {
+        repo.forget_blames_on_change(changed);
+    }
+}
+
+/// Tells the Log which repositories' commits show other authors now.
+fn emit_mailmap_changed(
+    sink: &SharedSink,
+    repos: &[Arc<Repo>],
+    changed: &[PathBuf],
+    watch: Option<&ide_vcs::MetadataWatch>,
+    covered: &Path,
+) {
+    let roots: Vec<_> = repos.iter().filter(|repo| repo.mailmap_changed(changed)).map(|repo| repo.root()).collect();
+    if roots.is_empty() {
+        return;
+    }
+    // A config edit or a replaced symlink can redirect mailmap.file. Watch the new target
+    // before the Log rereads it so a subsequent edit cannot be missed.
+    if let Some(watch) = watch {
+        watch.set_repos(repos, covered);
+    }
+    for root in roots {
+        sink.emit(IdeEvent::MailmapChanged { root: root.to_path_buf().into() });
+    }
 }
 
 /// Whether a VCS metadata path changed for a reason other than our own status run
@@ -3997,6 +4373,144 @@ mod external_git_metadata_tests {
             assert!(*seen.lock() > 0, "no VcsChanged for a commit in {}", repo.display());
             host.close_project("main");
         }
+    }
+
+    /// Retry drops a worktree Git removed without unwatching another mapped repository that is
+    /// away (nothing would watch it again once back); the next scan stops watching the dropped
+    /// worktree's main repository though the roots are the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_keeps_watching_a_repository_that_is_away() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let project_dir = base.join("project");
+        std::fs::create_dir(&project_dir).unwrap();
+        git(&project_dir, &["init", "-q", "-b", "main"]);
+        git(&project_dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let mut worktrees = Vec::new();
+        for name in ["a", "b"] {
+            let main = base.join(format!("main-{name}"));
+            std::fs::create_dir(&main).unwrap();
+            git(&main, &["init", "-q", "-b", "main"]);
+            git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            let wt = base.join(format!("wt-{name}"));
+            git(&main, &["worktree", "add", "-q", "-b", name, wt.to_str().unwrap()]);
+            worktrees.push((main, wt));
+        }
+        let host = Host::new(HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) });
+        host.open_project("main", &project_dir).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        let project = host.project("main").unwrap();
+        let [(main_a, wt_a), (main_b, wt_b)] = &worktrees[..] else { unreachable!() };
+        project
+            .settings
+            .set(ide_workspace::settings::SettingsScope::Project, "vcs.mappings.added", serde_json::json!([wt_a, wt_b]))
+            .unwrap();
+        project.refresh_repositories();
+        let watch = project.git_metadata.clone().unwrap();
+        let b_git_dir = dunce::canonicalize(main_b.join(".git/worktrees/wt-b")).unwrap();
+        let a_common = dunce::canonicalize(main_a.join(".git")).unwrap();
+        assert!(watch.watched_dirs().contains(&b_git_dir));
+        assert!(watch.watched_dirs().contains(&a_common));
+
+        git(main_a, &["worktree", "remove", wt_a.to_str().unwrap()]);
+        std::fs::rename(wt_b, base.join("away")).unwrap();
+        assert_eq!(project.retry_repositories(), std::slice::from_ref(wt_a));
+        assert_eq!(project.repos().roots(), [project_dir.clone(), wt_b.clone()]);
+        assert!(watch.watched_dirs().contains(&b_git_dir));
+
+        // The next scan (a Directory Mappings change, say) stops watching A's main repository.
+        std::fs::rename(base.join("away"), wt_b).unwrap();
+        project.refresh_repositories();
+        assert!(!watch.watched_dirs().iter().any(|d| d.starts_with(&a_common)));
+        assert!(watch.watched_dirs().contains(&b_git_dir));
+        host.close_project("main");
+    }
+
+    #[test]
+    fn affected_repo_roots_scopes_multi_repo_and_worktree_metadata_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let wt_a = base.join("wt-a");
+        for dir in [&repo_a, &repo_b] {
+            std::fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        }
+        git(&repo_a, &["worktree", "add", "-q", "-b", "topic", wt_a.to_str().unwrap()]);
+
+        let repos: Vec<Arc<ide_vcs::Repo>> = [&repo_a, &repo_b, &wt_a]
+            .into_iter()
+            .map(|p| Arc::new(ide_vcs::Repo::discover(p).unwrap().unwrap()))
+            .collect();
+        let [a_git, a_common] = repos[0].metadata_dirs().unwrap();
+        let [b_git, _] = repos[1].metadata_dirs().unwrap();
+        let [wt_git, _] = repos[2].metadata_dirs().unwrap();
+
+        // A change in repo-b's index attributes only to repo-b.
+        assert_eq!(super::affected_repo_roots(&repos, &[b_git.join("index")]), Some(vec![repo_b.clone()]));
+        // A change in wt-a's own git_dir attributes only to wt-a, not repo-a.
+        assert_eq!(super::affected_repo_roots(&repos, &[wt_git.join("index")]), Some(vec![wt_a.clone()]));
+        // A change in repo-a's own HEAD attributes only to repo-a, not wt-a.
+        assert_eq!(super::affected_repo_roots(&repos, &[a_git.join("HEAD")]), Some(vec![repo_a.clone()]));
+        // A shared ref update in common_dir attributes to both repo-a and wt-a, not repo-b.
+        let mut shared = super::affected_repo_roots(&repos, &[a_common.join("refs/heads/main")]).unwrap();
+        shared.sort();
+        let mut expected = vec![repo_a.clone(), wt_a.clone()];
+        expected.sort();
+        assert_eq!(shared, expected);
+        // An unmatched path falls back to None (project-wide refresh).
+        assert_eq!(super::affected_repo_roots(&repos, &[base.join("unrelated/.git/index")]), None);
+
+        #[cfg(unix)]
+        {
+            let link = base.join("workspace/linked-b");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&repo_b, &link).unwrap();
+            let linked = vec![Arc::new(ide_vcs::Repo::discover(&link).unwrap().unwrap())];
+            // MetadataWatch reports canonical paths from the target's `.git` directory.
+            assert_eq!(super::affected_repo_roots(&linked, &[b_git.join("index")]), Some(vec![link.clone()]));
+            assert_eq!(super::affected_repo_roots(&linked, &[b_git.join("refs/heads/main")]), Some(vec![link]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod internal_exclude_tests {
+    use super::{host_internal_dirs, internal_exclude_globs};
+    use ide_vfs::ExcludeMatcher;
+    use std::path::Path;
+
+    #[test]
+    fn opening_home_excludes_server_runtime_dirs_but_keeps_project_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("root");
+        let server_home = home.join(".openidea");
+        let config_dir = server_home.join("config");
+        let data_dir = server_home.join("data");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let internal_dirs = host_internal_dirs(&config_dir, &data_dir, &data_dir);
+        let globs = internal_exclude_globs(&home, &internal_dirs);
+        let matcher = ExcludeMatcher::new(&globs);
+
+        assert!(matcher.is_excluded(Path::new(".openidea/data/history/abc/index.jsonl")));
+        assert!(matcher.is_excluded(Path::new(".openidea/data/index/xyz/segments")));
+        assert!(matcher.is_excluded(Path::new(".openidea/logs/server.log")));
+        assert!(matcher.is_excluded(Path::new(".openidea/run/h-123.sock")));
+        assert!(matcher.is_excluded(Path::new(".openidea/server/0.1.59/openidea-server")));
+
+        // The user's settings, project-level `.openidea/settings.toml` and source files remain visible.
+        assert!(!matcher.is_excluded(Path::new(".openidea/config/settings.toml")));
+        assert!(!matcher.is_excluded(Path::new(".openidea/settings.toml")));
+        assert!(!matcher.is_excluded(Path::new("src/main.rs")));
+
+        // Opening a normal subdirectory adds no internal excludes.
+        let subproject = home.join("repo");
+        std::fs::create_dir_all(&subproject).unwrap();
+        assert!(internal_exclude_globs(&subproject, &internal_dirs).is_empty());
     }
 }
 

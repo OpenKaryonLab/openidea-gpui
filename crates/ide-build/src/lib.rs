@@ -482,4 +482,26 @@ mod tests {
         let versions: Vec<_> = dependency_coordinates(root, &model).into_iter().map(|c| c.version).collect();
         assert_eq!(versions, ["1.2", "2.3"]);
     }
+
+    #[test]
+    fn builds_of_nested_worktrees_are_not_discovered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["app", "wt/app", "lib"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("build.gradle"), "").unwrap();
+            std::fs::write(
+                root.join(dir).join("pom.xml"),
+                "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("wt/.git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+        std::fs::write(root.join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let dirs: Vec<_> = gradle::load_linked(root, &Default::default()).into_iter().map(|g| g.dir).collect();
+        assert_eq!(dirs, ["app", "lib"]);
+        assert_eq!(maven::load(root).projects.len(), 2);
+        // The opened folder may itself be the worktree.
+        assert!(gradle::load(&root.join("wt")).is_some());
+    }
 }

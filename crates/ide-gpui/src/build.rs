@@ -3,15 +3,17 @@
 
 use crate::backend::Backend;
 use crate::icons;
+use crate::prompt::Level;
 use crate::theme::{self, metrics};
-use crate::workspace::Workspace;
+use crate::workspace::{ToolId, Workspace};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_build::compile::{BuildEvent, BuildKind, BuildMessage};
-use ide_core::{RequestId, Severity};
+use ide_core::error::ErrorKind;
+use ide_core::{IdeEvent, RequestId, Severity, TaskId};
 use ide_host::ops::{self, Channel};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -168,6 +170,63 @@ impl Job {
             Job::T4 { .. } => "Running T4 template\u{2026}",
         }
     }
+
+    /// The name in the status bar's background tasks.
+    fn title(&self) -> &'static str {
+        match self {
+            Job::Project { kind: BuildKind::Rebuild, .. } => "Rebuild Project",
+            Job::Project { .. } | Job::DotnetBuild { .. } => "Build Project",
+            Job::DotnetFormat { .. } => "Format Code",
+            Job::DotnetPublish { .. } => "Publish",
+            Job::DotnetEf { .. } => "Run dotnet ef",
+            Job::T4 { .. } => "Run T4 Template",
+        }
+    }
+}
+
+/// Whether `when`, a value of the Compiler settings (`always` | `onError` | `never`), covers this moment.
+fn covers(when: &str, failed: bool) -> bool {
+    when == "always" || (when == "onError" && failed)
+}
+
+/// The build in the status bar's background tasks, which can stop it there.
+struct Progress {
+    id: TaskId,
+    title: &'static str,
+    sink: ide_core::SharedSink,
+    _cancel: ide_core::task::CancelHandle,
+}
+
+impl Progress {
+    fn begin(job: &Job, request: RequestId, backend: &Backend) -> Self {
+        let id = TaskId::next();
+        let host = backend.host.clone();
+        let this = Self {
+            id,
+            title: job.title(),
+            sink: backend.host.window_sink(&backend.window),
+            _cancel: ide_core::task::on_cancel(id, move || ops::project::cancel_request(&host, request)),
+        };
+        this.say(this.title, None, false);
+        this
+    }
+
+    fn say(&self, title: &str, message: Option<String>, done: bool) {
+        self.sink.emit(IdeEvent::Task {
+            id: self.id,
+            title: title.to_owned(),
+            message,
+            fraction: None,
+            done,
+            cancellable: !done,
+        });
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.say(self.title, None, true);
+    }
 }
 
 type BuildCallback = Box<dyn FnOnce(bool, &mut Context<BuildPanel>)>;
@@ -194,11 +253,17 @@ pub struct BuildPanel {
     files: Vec<PathBuf>,
     then: Option<BuildCallback>,
     window: Option<AnyWindowHandle>,
+    focus: FocusHandle,
+    /// Takes the keyboard focus the next time the panel is drawn.
+    want_focus: bool,
+    /// Started by the user, not as a step before a launch.
+    requested: bool,
+    progress: Option<Progress>,
     _events: Option<Task<()>>,
 }
 
 impl BuildPanel {
-    pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, _: &mut Context<Self>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, backend: Backend, cx: &mut Context<Self>) -> Self {
         let show_warnings = crate::session::ui_load(&backend.dirs.data, SHOW_WARNINGS_KEY).unwrap_or(true);
         Self {
             workspace,
@@ -221,6 +286,10 @@ impl BuildPanel {
             files: Vec::new(),
             then: None,
             window: None,
+            focus: cx.focus_handle(),
+            want_focus: false,
+            requested: false,
+            progress: None,
             _events: None,
         }
     }
@@ -284,27 +353,68 @@ impl BuildPanel {
                 self.messages.push(message);
                 self.stale = true;
             }
-            BuildEvent::Progress { message, .. } => self.status = Some(message),
+            BuildEvent::Progress { message, .. } => {
+                if let Some(p) = &self.progress {
+                    p.say(self.title.as_deref().unwrap_or("Build Project"), Some(message.clone()), false);
+                }
+                self.status = Some(message);
+            }
             _ => {}
         }
         cx.notify();
     }
 
+    /// Opens the Build tool window, and moves the keyboard focus to it when `focus`.
+    fn show(&mut self, focus: bool, cx: &mut Context<Self>) {
+        self.want_focus |= focus;
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace.update(cx, |w, cx| w.show_tool(ToolId::Build, cx)).ok();
+        });
+        cx.notify();
+    }
+
+    /// Opens and focuses the window as Settings › Compiler asks: when a build starts, or when it `failed`.
+    fn show_by_settings(&mut self, failed: bool, cx: &mut Context<Self>) {
+        let settings = self.backend.effective().build;
+        if covers(&settings.open_tool_window, failed) {
+            self.show(covers(&settings.focus_tool_window, failed), cx);
+        }
+    }
+
+    /// Tells how a build the user started ended, with a way to its output while the window is closed.
+    fn tell(&mut self, level: Level, text: String, cx: &mut Context<Self>) {
+        let (panel, workspace) = (cx.weak_entity(), self.workspace.clone());
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |w, cx| {
+                    let show = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                        panel.update(cx, |b, cx| b.show(true, cx)).ok();
+                    });
+                    let offer = level != Level::Info || !w.tool_shown(ToolId::Build);
+                    let actions = if offer { vec![("Show Build", show as _)] } else { Vec::new() };
+                    w.overlay().update(cx, |o, cx| o.notify_with(level, text, actions, cx));
+                })
+                .ok();
+        });
+    }
+
     /// Build / Rebuild Project: `cmake` names the CMake build configuration to run (the selected target's, see
     /// [`Workspace::selected_cmake_build`]), else the whole project builds.
     pub fn start(&mut self, kind: BuildKind, cmake: Option<String>, cx: &mut Context<Self>) {
-        self.begin(Job::Project { kind, cmake }, None, cx);
+        self.begin(Job::Project { kind, cmake }, None, true, cx);
     }
 
     /// Starts a build and tells `then` whether it succeeded (false when one is running already). `cmake` names the
-    /// CMake build configuration to run (a target's), else the whole project builds.
+    /// CMake build configuration to run (a target's), else the whole project builds. The window stays closed until
+    /// the build fails.
     pub fn start_then(&mut self, kind: BuildKind, cmake: Option<String>, then: BuildCallback, cx: &mut Context<Self>) {
-        self.begin(Job::Project { kind, cmake }, Some(then), cx);
+        self.begin(Job::Project { kind, cmake }, Some(then), false, cx);
     }
 
     /// Runs `job` and tells `then` whether it succeeded.
     pub fn run_job(&mut self, job: Job, then: BuildCallback, cx: &mut Context<Self>) {
-        self.begin(job, Some(then), cx);
+        self.begin(job, Some(then), false, cx);
     }
 
     /// What runs now or ran last.
@@ -312,7 +422,7 @@ impl BuildPanel {
         &self.last
     }
 
-    fn begin(&mut self, job: Job, then: Option<BuildCallback>, cx: &mut Context<Self>) {
+    fn begin(&mut self, job: Job, then: Option<BuildCallback>, requested: bool, cx: &mut Context<Self>) {
         if self.running {
             if let Some(then) = then {
                 then(false, cx);
@@ -321,6 +431,7 @@ impl BuildPanel {
         }
         self.then = then;
         self.running = true;
+        self.requested = requested;
         self.cancelling = false;
         self.last = job.clone();
         let compiles = job.compiles();
@@ -330,6 +441,10 @@ impl BuildPanel {
         let request = RequestId::next();
         self.request = Some(request);
         self.status = Some(crate::locale::text(job.running()).to_string());
+        self.progress = Some(Progress::begin(&job, request, &self.backend));
+        if requested {
+            self.show_by_settings(false, cx);
+        }
         let (tx, mut rx): (_, UnboundedReceiver<BuildEvent>) = unbounded();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let channel = Channel::new(move |e: BuildEvent| {
@@ -379,6 +494,8 @@ impl BuildPanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = false;
+                this.progress = None;
+                this.cancelling |= result.as_ref().is_err_and(|e| e.kind == ErrorKind::Cancelled);
                 let ok = result.as_ref().is_ok_and(|r| r.success);
                 this.request = None;
                 this.duration_ms = result.as_ref().ok().map(|r| r.duration_ms);
@@ -397,17 +514,34 @@ impl BuildPanel {
                     cx.notify();
                     return;
                 }
+                let warnings = result.as_ref().map_or(0, |r| r.warnings);
                 this.status = Some(match result {
-                    Ok(r) => format!(
-                        "{} {}: {} errors, {} warnings in {:.1} s",
-                        r.title,
-                        if r.success { "finished" } else { "failed" },
-                        r.errors,
-                        r.warnings,
-                        r.duration_ms / 1000.
+                    Ok(r) => crate::locale::messages(
+                        if r.success {
+                            "{title} finished: {errors} errors, {warnings} warnings in {seconds} s"
+                        } else {
+                            "{title} failed: {errors} errors, {warnings} warnings in {seconds} s"
+                        },
+                        &[
+                            ("title", &r.title),
+                            ("errors", &r.errors.to_string()),
+                            ("warnings", &r.warnings.to_string()),
+                            ("seconds", &format!("{:.1}", r.duration_ms / 1000.)),
+                        ],
                     ),
                     Err(e) => e.message,
                 });
+                if let (true, Some(text)) = (this.requested, this.status.clone()) {
+                    let level = match (ok, warnings) {
+                        (false, _) => Level::Error,
+                        (true, 0) => Level::Info,
+                        (true, _) => Level::Warning,
+                    };
+                    this.tell(level, text, cx);
+                }
+                if !ok {
+                    this.show_by_settings(true, cx);
+                }
                 if let Some(then) = this.then.take() {
                     then(ok, cx);
                 }
@@ -474,6 +608,9 @@ impl BuildPanel {
 impl Render for BuildPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window = Some(window.window_handle());
+        if std::mem::take(&mut self.want_focus) {
+            window.focus(&self.focus, cx);
+        }
         self.regroup();
         let p = *theme::palette(cx);
         let (running, last) = (self.running, self.last.clone());
@@ -491,37 +628,36 @@ impl Render for BuildPanel {
                 .tooltip(theme::tooltip(tip.to_owned()))
                 .child(icons::icon(icon, metrics::ICON, cx))
         };
-        let header =
-            div()
-                .flex_none()
-                .h(px(28.))
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| this.begin(last.clone(), None, cx)))
-                }))
-                .child(
-                    button("build-stop", "stop", "Stop Build", running, cx)
-                        .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
-                )
-                .child(
-                    button("build-warnings", "warning", "Show Warnings", true, cx)
-                        .when(self.show_warnings, |d| d.bg(p.selected))
-                        .on_click(cx.listener(|this, _, _, cx| this.set_show_warnings(!this.show_warnings, cx))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_color(p.fg_muted)
-                        .child(self.status.clone().unwrap_or_default()),
-                );
+        let header = div()
+            .flex_none()
+            .h(px(28.))
+            .px_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(button("build-run", "rerun", "Rebuild Last", !running, cx).when(!running, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| this.begin(last.clone(), None, true, cx)))
+            }))
+            .child(
+                button("build-stop", "stop", "Stop Build", running, cx)
+                    .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))),
+            )
+            .child(
+                button("build-warnings", "warning", "Show Warnings", true, cx)
+                    .when(self.show_warnings, |d| d.bg(p.selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_show_warnings(!this.show_warnings, cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_color(p.fg_muted)
+                    .child(self.status.clone().unwrap_or_default()),
+            );
         let list = uniform_list(
             "build-rows",
             self.rows.len(),
@@ -618,7 +754,13 @@ impl Render for BuildPanel {
             }),
         )
         .size_full();
-        div().size_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().child(list))
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(div().flex_1().min_h_0().child(list))
     }
 }
 
@@ -651,6 +793,13 @@ mod tests {
             [("/b".into(), vec![2])]
         );
         assert_eq!(general, [4]);
+    }
+
+    #[test]
+    fn the_compiler_settings_cover_the_start_and_the_failure() {
+        assert!(covers("always", false) && covers("always", true));
+        assert!(!covers("onError", false) && covers("onError", true));
+        assert!(!covers("never", false) && !covers("never", true));
     }
 
     #[test]

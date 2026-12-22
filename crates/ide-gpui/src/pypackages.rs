@@ -314,7 +314,7 @@ impl PackagesPanel {
     }
 
     fn setting(&self) -> String {
-        let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
+        let settings = self.backend.effective();
         settings.languages.python.interpreter.clone()
     }
 

@@ -425,6 +425,13 @@ fn same_origin(original: &reqwest::Url, url: &reqwest::Url) -> bool {
         && url.port_or_known_default() == original.port_or_known_default()
 }
 
+/// Whether `url` has the same origin (scheme, host, and port) as `original`.
+fn same_origin(original: &reqwest::Url, url: &reqwest::Url) -> bool {
+    url.scheme() == original.scheme()
+        && url.host_str() == original.host_str()
+        && url.port_or_known_default() == original.port_or_known_default()
+}
+
 /// The request for one hop: `req`'s headers and body against `url`, the
 /// sensitive headers dropped when the redirect crosses to another origin
 /// (different scheme, host, or port).

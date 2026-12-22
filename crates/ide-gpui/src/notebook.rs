@@ -400,7 +400,7 @@ impl NotebookView {
     /// The indent of a cell: the language's, as Code Style and what the cell's own text uses say.
     fn set_indent(&self, editor: &Entity<EditorState>, code: bool, cx: &mut App) {
         let language = if code { "python" } else { "markdown" };
-        let settings = ops::project::settings_get(&self.backend.host, &self.backend.window);
+        let settings = self.backend.effective();
         let known = crate::indent::convention(&self.backend.host, language);
         let detected = crate::indent::detect(editor.read(cx).value().as_ref());
         let indent = crate::indent::effective(&settings, language, known, None, detected);

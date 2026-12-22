@@ -1120,10 +1120,7 @@ impl CompletionProvider for Provider {
             })
         });
         let parens = self.parens();
-        let docs_on = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window)
-            .editor
-            .completion
-            .show_documentation;
+        let docs_on = self.backend.effective().editor.completion.show_documentation;
         let extras_cell = self.extras.clone();
         let listed_cell = self.listed.clone();
         let (view, config) = (self.view.clone(), self.backend.dirs.config.clone());
@@ -1218,8 +1215,7 @@ impl CompletionProvider for Provider {
             ide_host::ops::lsp::lsp_resolve_completion(&host, &w, doc, asked).await
         });
         let (extras, parens) = (self.extras.clone(), self.parens());
-        let completion =
-            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
+        let completion = self.backend.effective().editor.completion;
         cx.spawn(async move |cx| {
             let mut resolved = ask.await?;
             if resolved.documentation.is_none() {

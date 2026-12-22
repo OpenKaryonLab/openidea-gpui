@@ -14,7 +14,7 @@ fn ask(env: &[(String, String)], prompt: &str) -> JoinHandle<Option<String>> {
     ask_for(env, prompt, None)
 }
 
-/// [`ask`] for the git command `command`.
+/// [`ask`] for the git command `command`, whose answers can be saved.
 fn ask_for(env: &[(String, String)], prompt: &str, command: Option<u64>) -> JoinHandle<Option<String>> {
     let var = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect(name);
     let port: u16 = var(ide_ssh::askpass::PORT_ENV).parse().unwrap();
@@ -69,7 +69,7 @@ fn credential_prompts_are_answered_in_the_window(cx: &mut gpui_kit::TestAppConte
     // A host key question is answered with Yes or No; two prompts wait in order.
     let first = ask(&env, "Are you sure you want to continue connecting (yes/no/[fingerprint])? ");
     rig.until("the host key question", |cx| shown(cx, "askpass-yes"));
-    let second = ask(&env, "Password for 'https://me@example.com': ");
+    let second = ask_for(&env, "Password for 'https://me@example.com': ", Some(7));
     let askpass = rig.ws.read_with(&rig.cx, |w, _| w.askpass().clone());
     rig.until("the second prompt queued", |cx| askpass.read_with(cx, |a, _| a.queue().len() == 2));
     click(&mut rig.cx, "askpass-no");

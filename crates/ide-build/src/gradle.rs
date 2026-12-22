@@ -338,7 +338,7 @@ fn build_dirs(root: &Path) -> Vec<PathBuf> {
 /// Walks for builds now; the result also refreshes [`cached_builds`].
 fn builds(root: &Path) -> Builds {
     let markers: Vec<_> = SETTINGS_FILES.iter().chain(BUILD_FILES).copied().collect();
-    let discovered = ide_core::project_roots::discover(root, &markers);
+    let discovered = ide_core::project_roots::discover_jvm(root, &markers, |_| false);
     let idea = idea_links(root).into_iter().map(|dir| root.join(dir)).filter(|dir| !discovered.contains(dir)).collect();
     let builds = Builds { discovered, idea };
     let now = Instant::now();

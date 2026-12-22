@@ -3,6 +3,7 @@
 
 use super::{CommitAnswer, CommitRequest, CommitSelection, PluginContextKey, PluginEvent, PluginEventSink};
 use ide_core::ipc_path::to_ipc;
+use ide_core::real_path::strip_real_prefix;
 use ide_core::{CancellationToken, TextEdit};
 use ide_extension::Capability;
 use ide_extension::Package;
@@ -4321,6 +4322,13 @@ impl HostApi for PluginApi {
             Err(e) => return Err(not_writable(real, e)),
         };
         let private = self.plugin_dir().is_ok_and(|dir| real.starts_with(dir));
+        if !private
+            && let Some(workspace) = self.shared.workspace()
+            && let Some(root) = self.project_of(real)
+            && !workspace.trusted(&root)
+        {
+            return Err(HostError::Denied("project is not trusted for file writes".into()));
+        }
         check_write_path(real)?;
         if private {
             let bytes = ide_vfs::encode(text, &encoding, has_bom).map_err(|e| not_writable(real, e))?;
@@ -4333,11 +4341,18 @@ impl HostApi for PluginApi {
     fn write_bytes_file(&self, real: &Path, bytes: &[u8]) -> Result<(), HostError> {
         check_unsaved(self.shared.workspace(), real)?;
         let private = self.plugin_dir().is_ok_and(|dir| real.starts_with(dir));
+        if !private
+            && let Some(workspace) = self.shared.workspace()
+            && let Some(root) = self.project_of(real)
+            && !workspace.trusted(&root)
+        {
+            return Err(HostError::Denied("project is not trusted for file writes".into()));
+        }
         check_write_path(real)?;
         if private {
             ide_vfs::write_atomic_private(real, bytes).map(drop).map_err(|e| not_writable(real, e))
         } else {
-            ide_vfs::write_atomic(real, bytes).map(drop).map_err(|e| not_writable(real, e))
+            ide_vfs::save_file(real, bytes).map(drop).map_err(|e| not_writable(real, e))
         }
     }
 }
@@ -4345,8 +4360,11 @@ impl HostApi for PluginApi {
 /// Approved write paths are already resolved. Refuse substitutions since approval.
 fn check_write_path(path: &Path) -> Result<(), HostError> {
     let parent = path.parent().ok_or_else(|| HostError::Invalid("no directory to put it in".into()))?;
-    let checked = ide_plugin::resolve_writable_in_root(parent, &to_ipc(path)).map_err(HostError::Invalid)?;
-    if checked != path {
+    // IPC slash conversion breaks Windows verbatim paths. Creating the parent after approval
+    // can also make canonicalization add a verbatim prefix. Every other component must match.
+    let native = path.to_str().ok_or_else(|| HostError::Invalid("invalid UTF-8 in write path".into()))?;
+    let checked = ide_plugin::resolve_writable_in_root(parent, native).map_err(HostError::Invalid)?;
+    if strip_real_prefix(&checked, path) != Some(Path::new("")) {
         return Err(HostError::Invalid(format!("{}: file path changed before writing", path.display())));
     }
     Ok(())

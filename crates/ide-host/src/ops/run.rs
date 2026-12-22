@@ -47,8 +47,9 @@ pub(super) fn project_configs(
     let root_suppressed = ide_run::load_suppressed_config_ids(root)?;
     let mut all = detected_and_saved(root, settings, &user, &root_suppressed);
     if let Some(workspace) = ide_workspace::workspace::Workspace::load(root)? {
+        let mut reader = ide_workspace::ProjectSettingsReader::new(config_dir);
         for member in workspace.projects.into_iter().filter(|p| p != root && p.is_dir()) {
-            let settings = ide_workspace::SettingsStore::load(config_dir, Some(&member)).effective();
+            let settings = reader.effective(&member);
             let saved = ide_run::load_user_configs(&member)?;
             let suppressed = ide_run::load_suppressed_config_ids(&member)?;
             let configs = detected_and_saved(&member, &settings, &saved, &suppressed);
@@ -579,6 +580,10 @@ async fn start_inner(
         );
     }
     let run_dir = project.root.join(config.cwd.as_deref().unwrap_or(Path::new("")));
+    // A single Java source file runs on the project's JDK: JDK 6/8 compile it with javac
+    // first (their launchers have no JEP 330 source mode), and its Eclipse module's class
+    // path is honoured. The rewritten command starts below like any other.
+    java_file::prepare(&project.root, root, &settings, &mut config, &on_output, cancel).await?;
     add_java_agents(&mut config, &on_output, Some(&run_dir));
     if config.kind == "gradle"
         && !config.env.contains_key("JAVA_HOME")
@@ -851,10 +856,10 @@ fn split_build_log(
     let name: String =
         config.id.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
     let project_key = project.cache_dir.file_name().unwrap_or_default();
-    let path = std::env::temp_dir().join("openidea-xcode-build").join(project_key).join(format!("{name}.log"));
-    let file = std::fs::create_dir_all(path.parent().unwrap_or(&path))
-        .and_then(|()| std::fs::File::create(&path))
-        .map(std::io::BufWriter::new);
+    let dir = ide_core::private_temp::dir("xcode-build").map(|d| d.join(project_key));
+    let path = dir.as_ref().map(|d| d.join(format!("{name}.log"))).unwrap_or_default();
+    let file =
+        dir.and_then(std::fs::create_dir_all).and_then(|()| std::fs::File::create(&path)).map(std::io::BufWriter::new);
     let file = match file {
         Ok(file) => Some(file),
         Err(e) => {
@@ -1105,6 +1110,7 @@ pub async fn run_attach(host: &Host, window: &str, id: RunId, on_output: Channel
 
 pub mod commands;
 pub(crate) mod container;
+mod java_file;
 pub use commands::*;
 
 #[cfg(test)]

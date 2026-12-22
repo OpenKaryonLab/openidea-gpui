@@ -63,10 +63,15 @@ pub fn get() -> Option<GitCredentials> {
 /// `Password for 'https://user@host'`); `None` for anything else (SSH prompts,
 /// passphrases, host-key questions — none of git's business here).
 pub fn prompt_key(prompt: &str) -> Option<String> {
-    if let Some(key) = key_file(prompt.trim_end_matches(' ')) {
+    let prompt = prompt.trim_end_matches(' ');
+    if let Some(key) = key_file(prompt) {
         return Some(format!("{SSH_KEY}{key}"));
     }
-    let quoted = prompt.split('\'').nth(1)?;
+    let quoted =
+        prompt.strip_prefix("Username for '").or_else(|| prompt.strip_prefix("Password for '"))?.strip_suffix("':")?;
+    if quoted.contains('\'') || quoted.chars().any(char::is_control) {
+        return None;
+    }
     let (scheme, rest) = quoted.split_once("://")?;
     if !matches!(scheme, "http" | "https") {
         return None;
@@ -94,6 +99,11 @@ fn key_file(prompt: &str) -> Option<&str> {
             .strip_suffix("':")?,
     };
     (!path.is_empty() && !path.contains('\'') && !path.chars().any(char::is_control)).then_some(path)
+}
+
+/// Whether `prompt` is `ssh` asking for the passphrase of a key file.
+pub(crate) fn is_key_prompt(prompt: &str) -> bool {
+    key_file(prompt.trim_end_matches(' ')).is_some()
 }
 
 /// `ssh` asking again: the passphrase it was just given (possibly the saved one) was wrong.
@@ -259,6 +269,13 @@ mod tests {
             prompt_key("Password for 'https://user%40mail.com@example.com:8443/x': ").as_deref(),
             Some("https://example.com:8443")
         );
+        for prompt in [
+            "Notice 'https://example.test'",
+            "Password for 'https://example.test': extra",
+            "Password for 'https://example.test",
+        ] {
+            assert_eq!(prompt_key(prompt), None);
+        }
         assert_eq!(prompt_key("git@github.com's password: "), None);
         assert_eq!(
             prompt_key("Enter passphrase for key '/u/.ssh/id_ed25519': ").as_deref(),

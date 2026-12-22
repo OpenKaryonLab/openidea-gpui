@@ -161,6 +161,8 @@ pub struct Server {
     trace_ready: Mutex<bool>,
     /// `config` with the settings hook applied, as the current instance was launched.
     effective: Mutex<Option<LanguageServerConfig>>,
+    /// BCP 47 locale sent in `initialize` for the current (or last) instance.
+    effective_locale: Mutex<Option<String>>,
     pub resolved_binary: RwLock<Option<PathBuf>>,
     languages: Mutex<Vec<LanguageId>>,
     state: Mutex<State>,
@@ -231,6 +233,7 @@ impl Server {
             trace: Default::default(),
             trace_ready: Mutex::new(false),
             effective: Mutex::new(None),
+            effective_locale: Mutex::new(None),
             resolved_binary: RwLock::new(None),
             languages: Mutex::new(vec![language]),
             state: Mutex::new(State {
@@ -294,6 +297,17 @@ impl Server {
         let st = self.state.lock();
         if st.generation == generation && matches!(st.conn, Conn::Starting | Conn::Ready(_)) {
             *self.effective.lock() = Some(config);
+        }
+    }
+
+    pub fn effective_locale(&self) -> Option<String> {
+        self.effective_locale.lock().clone()
+    }
+
+    pub fn set_effective_locale(&self, generation: u64, locale: String) {
+        let st = self.state.lock();
+        if st.generation == generation && matches!(st.conn, Conn::Starting | Conn::Ready(_)) {
+            *self.effective_locale.lock() = Some(locale);
         }
     }
 
@@ -900,6 +914,10 @@ impl Server {
             closed_at: None,
             diagnostics: None,
         });
+        // A late holder of a retired instance must not replace the current copy.
+        if t.holders > 0 && generation < t.generation {
+            return false;
+        }
         if t.holders == 0 || t.generation != generation {
             *t = Transient { holders: 1, generation, taken: false, closed_at: None, diagnostics: None };
             return true;
@@ -908,12 +926,17 @@ impl Server {
         false
     }
 
+    #[cfg(test)]
+    fn holds_transient(&self, path: &Path) -> bool {
+        self.transient.lock().get(path).is_some_and(|t| t.holders > 0)
+    }
+
     /// Drops a holder of `path`; true when the caller must send `didClose`
     /// (last holder, same instance, and the user did not open the file meanwhile).
     pub fn release_transient(&self, path: &Path, generation: u64) -> bool {
         let mut map = self.transient.lock();
         let Some(t) = map.get_mut(path) else { return false };
-        if t.holders == 0 {
+        if t.generation != generation || t.holders == 0 {
             return false;
         }
         t.holders -= 1;
@@ -1610,5 +1633,31 @@ mod tests {
         assert_eq!(crash_excerpt(&plain, 2), "listening\nbye");
         // "Error" in prose is not a headline.
         assert_eq!(crash_excerpt(&["No Error here: fine", "a", "b"], 2), "a\nb");
+    }
+
+    #[test]
+    fn a_release_from_a_retired_generation_does_not_drop_the_current_hold() {
+        let s = server();
+        let path = PathBuf::from("/p/f.mk");
+        assert!(s.hold_transient(&path, 1));
+        assert!(s.hold_transient(&path, 2));
+        assert!(!s.release_transient(&path, 1), "a retired generation must not close the current copy");
+        assert!(s.suppresses_diagnostics(&path), "the current generation still holds the file");
+        assert!(s.holds_transient(&path));
+        assert!(s.release_transient(&path, 2));
+        assert!(!s.holds_transient(&path));
+    }
+
+    #[test]
+    fn a_hold_from_a_retired_generation_does_not_replace_the_current_hold() {
+        let s = server();
+        let path = PathBuf::from("/p/f.mk");
+        assert!(s.hold_transient(&path, 2));
+        assert!(!s.hold_transient(&path, 1), "an older generation must not take the file over");
+        assert!(s.holds_transient(&path));
+        assert!(s.suppresses_diagnostics(&path));
+        assert!(!s.release_transient(&path, 1));
+        assert!(s.holds_transient(&path), "the current generation still holds the file");
+        assert!(s.release_transient(&path, 2));
     }
 }

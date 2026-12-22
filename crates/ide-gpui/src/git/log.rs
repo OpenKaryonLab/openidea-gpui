@@ -400,7 +400,7 @@ impl LogPanel {
         let git = self.git.read(cx);
         match kind {
             FilterKind::Branch => git.branches.iter().map(|b| b.name.clone()).collect(),
-            FilterKind::User => git.users.clone(),
+            FilterKind::User => git.people(),
             FilterKind::Date => DATE_PRESETS.iter().map(|(l, _)| (*l).to_owned()).collect(),
         }
     }
@@ -1487,7 +1487,7 @@ impl LogPanel {
     /// Reloads the status, the branches and the log.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.git.update(cx, |g, cx| {
-            g.refresh(cx);
+            g.refresh_roots(cx);
             g.reload_log(cx);
         });
         if self.cherry_on {

@@ -184,9 +184,16 @@ async fn a_working_copy_through_the_shared_commands() {
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("a.txt".into(), ChangeKind::Untracked)]);
     vcs::vcs_stage(&host, "main", vec![a.clone()]).await.unwrap();
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("a.txt".into(), ChangeKind::Added)]);
-    let rev = vcs::vcs_commit(&host, "main", None, "add a 中文".into(), commit_options(std::slice::from_ref(&a)))
-        .await
-        .unwrap();
+    let rev = vcs::vcs_commit(
+        &host,
+        "main",
+        None,
+        "add a 中文".into(),
+        commit_options(std::slice::from_ref(&a)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
     assert_eq!(rev, "2");
     let log = vcs::vcs_log(&host, "main", None, LogQuery { limit: 10, ..Default::default() }).await.unwrap();
     assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["add a 中文", "layout"]);
@@ -235,7 +242,16 @@ async fn a_working_copy_through_the_shared_commands() {
     std::fs::write(&a, "merged\n").unwrap();
     vcs::vcs_stage(&host, "main", vec![a.clone()]).await.unwrap();
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("a.txt".into(), ChangeKind::Modified)]);
-    vcs::vcs_commit(&host, "main", None, "merged".into(), commit_options(std::slice::from_ref(&a))).await.unwrap();
+    vcs::vcs_commit(
+        &host,
+        "main",
+        None,
+        "merged".into(),
+        commit_options(std::slice::from_ref(&a)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
 
     // VCS › Subversion: properties, locks, repository info, cleanup.
     svn::svn_set_property(&host, "main", a.clone(), "review".into(), Some("yes".into())).await.unwrap();
@@ -267,8 +283,16 @@ async fn an_image_at_a_revision() {
     let png = root.join("pic.png");
     std::fs::write(&png, b"\x89PNG first").unwrap();
     vcs::vcs_stage(&host, "main", vec![png.clone()]).await.unwrap();
-    let rev =
-        vcs::vcs_commit(&host, "main", None, "pic".into(), commit_options(std::slice::from_ref(&png))).await.unwrap();
+    let rev = vcs::vcs_commit(
+        &host,
+        "main",
+        None,
+        "pic".into(),
+        commit_options(std::slice::from_ref(&png)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
     std::fs::write(&png, b"\x89PNG second").unwrap();
     let image = vcs::vcs_image_at(&host, "main", png.clone(), rev).await.unwrap().unwrap();
     assert_eq!(image, format!("data:image/png;base64,{}", ide_vfs::base64(b"\x89PNG first")));
@@ -456,9 +480,16 @@ async fn svn_changelists_through_the_backend_changelist_commands() {
 
     // A commit drops the committed file's list.
     fx.svn(&root, &["changelist", "-q", "ui", "a.txt"]);
-    vcs::vcs_commit(&host, "main", Some(root.clone()), "a".into(), commit_options(std::slice::from_ref(&a)))
-        .await
-        .unwrap();
+    vcs::vcs_commit(
+        &host,
+        "main",
+        Some(root.clone()),
+        "a".into(),
+        commit_options(std::slice::from_ref(&a)),
+        ide_core::RequestId::next(),
+    )
+    .await
+    .unwrap();
     assert!(lists().await.is_empty());
 }
 
@@ -799,22 +830,11 @@ async fn undo_of_a_delete_takes_the_deletion_back() {
     fx.svn(&root, &["add", "-q", "notes.txt", "docs"]);
     fx.svn(&root, &["commit", "-q", "-m", "notes"]);
     std::fs::write(&file, "edited before the delete\n").unwrap();
-    let (host, project) = open(&fx.base, &root).await;
+    let (host, _project) = open(&fx.base, &root).await;
 
-    // What Delete does (`delete_recorded`: the same paths, history, removal and backend hook),
-    // without the system Trash `fs_delete_with_undo` moves things to.
-    let delete = |path: &Path| {
-        let paths = ide_workspace::file_ops::deletion_paths(path).unwrap();
-        let undo = project.history.capture_deletion_undo(&paths, 1 << 20);
-        if path.is_dir() {
-            std::fs::remove_dir_all(path).unwrap()
-        } else {
-            std::fs::remove_file(path).unwrap()
-        }
-        project.with_backend_of(path, |b| b.files_deleted(&paths)).unwrap();
-        undo
-    };
-    let undo = delete(&file);
+    // Delete Permanently: the same paths, history, removal and backend hook, without the system Trash.
+    let delete = |path: PathBuf| ide_host::ops::fs::fs_delete_with_undo(&host, "main", path, Some(true));
+    let undo = delete(file.clone()).await.unwrap();
     assert_eq!(kinds(&vcs::vcs_status(&host, "main").await.unwrap()), [("notes.txt".into(), ChangeKind::Deleted)]);
     ide_host::ops::fs::fs_undo_delete(&host, "main", undo).await.unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited before the delete\n");
@@ -822,7 +842,7 @@ async fn undo_of_a_delete_takes_the_deletion_back() {
     assert!(fx.svn(&root, &["status", "notes.txt"]).starts_with('M'), "no longer scheduled for deletion");
 
     // A folder: every file in it comes back, none scheduled for deletion.
-    let undo = delete(&root.join("docs"));
+    let undo = delete(root.join("docs")).await.unwrap();
     assert!(fx.svn(&root, &["status", "docs"]).lines().all(|l| l.starts_with('D')));
     ide_host::ops::fs::fs_undo_delete(&host, "main", undo).await.unwrap();
     assert_eq!(std::fs::read_to_string(root.join("docs/b.txt")).unwrap(), "b\n");
@@ -836,7 +856,7 @@ async fn undo_of_a_delete_takes_the_deletion_back() {
     fx.svn(&root, &["move", "-q", "docs/a.txt", "moved.txt"]);
     let before = kinds(&vcs::vcs_status(&host, "main").await.unwrap());
     for path in [added.clone(), root.join("moved.txt")] {
-        let undo = delete(&path);
+        let undo = delete(path.clone()).await.unwrap();
         ide_host::ops::fs::fs_undo_delete(&host, "main", undo).await.unwrap();
         assert!(path.is_file());
     }
@@ -1062,7 +1082,9 @@ async fn a_working_copy_through_the_server_protocol() {
     assert_eq!(status[0]["unstaged"], "untracked");
     let options = json!({ "amend": false, "signOff": false, "author": null, "runHooks": true, "stage": [notes] });
     let revision =
-        invoke("vcs_commit", json!({ "repo": null, "message": "Add notes", "options": options })).await.unwrap();
+        invoke("vcs_commit", json!({ "repo": null, "message": "Add notes", "options": options, "request": 1 }))
+            .await
+            .unwrap();
     assert_eq!(revision, "2");
     assert_eq!(invoke("vcs_status", json!({})).await.unwrap(), json!([]));
     let query = json!({ "branch": null, "path": null, "author": null, "text": null, "skip": 0, "limit": 10 });
@@ -1838,4 +1860,54 @@ async fn a_project_inside_a_checkout_cannot_change_its_format() {
     let err = svn::svn_upgrade(&host, "main", ide_core::RequestId::next(), sub, newest).await.unwrap_err();
     assert_eq!(err.kind, ide_core::error::ErrorKind::InvalidInput, "{err:?}");
     assert_eq!(format(), before);
+}
+
+/// Update Project in two working copies (issue #7433): the console gets svn's own output for
+/// each, the files it changed and the revision reached, not only a summary line.
+#[tokio::test]
+async fn update_output_of_two_working_copies() {
+    let Some(fx) = fixture() else { return };
+    let seed = fx.checkout("seed");
+    for name in ["a.txt", "gone.txt"] {
+        std::fs::write(seed.join(name), "one\n").unwrap();
+    }
+    fx.svn(&seed, &["add", "-q", "a.txt", "gone.txt"]);
+    fx.svn(&seed, &["commit", "-q", "-m", "seed"]);
+    let project_root = fx.base.join("project");
+    std::fs::create_dir(&project_root).unwrap();
+    let trunk = format!("{}/trunk", fx.url);
+    for name in ["boot", "antd"] {
+        fx.svn(&fx.base, &["checkout", "-q", &trunk, project_root.join(name).to_str().unwrap()]);
+    }
+    std::fs::write(seed.join("a.txt"), "two\n").unwrap();
+    std::fs::write(seed.join("new.txt"), "new\n").unwrap();
+    fx.svn(&seed, &["add", "-q", "new.txt"]);
+    fx.svn(&seed, &["rm", "-q", "gone.txt"]);
+    fx.svn(&seed, &["commit", "-q", "-m", "two"]);
+
+    let host = Host::new(common::host_config(&fx.base)).with_subversion(false);
+    host.trust.decide(&project_root, true, false).unwrap();
+    let project = host.open_project("main", &project_root).unwrap();
+    until("both working copies", || project.backends().len() == 2).await;
+    for name in ["boot", "antd"] {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let channel = ide_host::ops::Channel::new(move |line: String| sink.lock().unwrap().push(line));
+        let op = vcs::RemoteOp::UpdateProjectBranch { rebase: false };
+        let repo = Some(project_root.join(name));
+        vcs::vcs_remote(&host, "main", repo, ide_core::RequestId::next(), op, channel, None).await.unwrap();
+        let lines = lines.lock().unwrap().clone();
+        let changed: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| {
+                l.split_once(char::is_whitespace).filter(|(code, _)| code.len() == 1).map(|(_, p)| p.trim())
+            })
+            .map(|p| p.rsplit(['/', '\\']).next().unwrap())
+            .collect();
+        assert!(lines.iter().any(|l| l.starts_with("Updating ")), "{name}: {lines:?}");
+        for file in ["a.txt", "new.txt", "gone.txt"] {
+            assert!(changed.contains(&file), "{name}: {file} in {lines:?}");
+        }
+        assert!(lines.last().is_some_and(|l| l.starts_with("Updated to revision ")), "{name}: {lines:?}");
+    }
 }

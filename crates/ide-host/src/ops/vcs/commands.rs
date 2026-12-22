@@ -221,6 +221,14 @@ pub struct VcsRoot {
     #[serde(default)]
     #[specta(optional)]
     pub unavailable: bool,
+    /// Monotonic token advancing when this repository's refs, HEAD, or branch config change.
+    #[serde(default)]
+    #[specta(optional)]
+    pub refs_version: Option<u64>,
+    /// Whether this Git repository has at least one tag, so tag lists can load lazily on expand.
+    #[serde(default)]
+    #[specta(optional)]
+    pub has_tags: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Type)]
@@ -557,8 +565,8 @@ pub enum PatchSource {
     Staging { entries: Vec<StagingPatchEntry>, reverse: bool },
     /// Changes made by these commits (oldest first).
     Commits { commits: Vec<String>, reverse: bool },
-    /// Selected files between two revisions, including both paths of a rename.
-    Revisions { before: String, after: String, paths: Vec<PathBuf> },
+    /// Selected files between revisions. A null endpoint denotes the working tree.
+    Revisions { before: Option<String>, after: Option<String>, paths: Vec<PathBuf> },
 }
 
 fn patch_export_base(project: &Project, base: PathBuf) -> IdeResult<PathBuf> {
@@ -651,7 +659,21 @@ fn unavailable_vcs_root(root: &Path) -> VcsRoot {
         has_remotes: None,
         resolved_conflicts: Vec::new(),
         unavailable: true,
+        refs_version: None,
+        has_tags: None,
     }
+}
+
+/// Retry for unavailable repositories: drops the linked worktrees Git removed while the project
+/// knew them; a repository that is only unreachable stays and comes back by itself.
+#[command(trust = always)]
+pub async fn vcs_refresh_roots(host: &Host, window: &str) -> IdeResult<()> {
+    let project = host.project(window)?;
+    blocking(move || {
+        project.retry_repositories();
+        Ok(())
+    })
+    .await
 }
 
 /// The project's repositories, the primary one first.
@@ -701,6 +723,10 @@ pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
                     .collect();
                 let has_remotes = trusted.then(|| r.has_remotes().ok()).flatten();
                 let shallow = r.is_shallow().unwrap_or(false);
+                let (refs_version, has_tags) = match r.refs_state() {
+                    Ok((version, has_tags)) => (Some(version), Some(has_tags)),
+                    Err(_) => (None, None),
+                };
                 if r.is_stale() {
                     return unavailable_vcs_root(r.root());
                 }
@@ -723,6 +749,8 @@ pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
                     has_remotes,
                     resolved_conflicts,
                     unavailable: false,
+                    refs_version,
+                    has_tags,
                 }
             })
             .collect();
@@ -1077,6 +1105,28 @@ pub async fn vcs_log_refs(
     blocking(move || project.with_git_log_or_default(repo.as_deref(), |r| r.log_refs())).await
 }
 
+/// Monotonic version advancing when `repo`'s refs, HEAD, or branch/shallow config change.
+#[command(trust = always)]
+pub async fn vcs_refs_version(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<Option<u64>> {
+    let project = LogAccess::new(host, window, repo.as_deref());
+    blocking(move || project.with_git_log_or_default(repo.as_deref(), |r| r.refs_state().map(|(v, _)| Some(v)))).await
+}
+
+/// Ref decoration labels for only the requested commit ids (omits commits with no refs).
+#[command(trust = always)]
+pub async fn vcs_commit_refs(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    ids: Vec<String>,
+) -> IdeResult<BTreeMap<String, Vec<String>>> {
+    let project = LogAccess::new(host, window, repo.as_deref());
+    blocking(move || {
+        project.with_git_log_or_default(repo.as_deref(), |r| Ok(r.commit_refs(&ids)?.into_iter().collect()))
+    })
+    .await
+}
+
 #[command(trust = always)]
 pub async fn vcs_log_users(host: &Host, window: &str, repo: Option<PathBuf>) -> IdeResult<Vec<String>> {
     let project = LogAccess::new(host, window, repo.as_deref());
@@ -1369,6 +1419,31 @@ pub async fn vcs_add_to_ignore(
 }
 
 #[command(trust = trusted)]
+pub async fn vcs_ignored_additions(host: &Host, window: &str, path: PathBuf) -> IdeResult<Vec<IpcPath>> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    blocking(move || {
+        project.with_repo_of(&path, |r| Ok(r.ignored_additions(&path)?.into_iter().map(Into::into).collect()))
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_unstage_ignored_additions(
+    host: &Host,
+    window: &str,
+    path: PathBuf,
+    paths: Vec<PathBuf>,
+) -> IdeResult<()> {
+    let project = host.project(window)?;
+    project.require_trust()?;
+    blocking(move || {
+        project.with_disk_sync(|| project.with_repo_of(&path, |r| r.unstage_ignored_additions(&path, &paths)))
+    })
+    .await
+}
+
+#[command(trust = trusted)]
 pub async fn vcs_unstage(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
@@ -1465,6 +1540,7 @@ pub async fn vcs_rollback_submodules(
     .await
 }
 
+/// Commit hooks may run for a long time. Cancel with `cancel_request(request)`.
 #[command(trust = trusted)]
 pub async fn vcs_commit(
     host: &Host,
@@ -1472,16 +1548,24 @@ pub async fn vcs_commit(
     repo: Option<PathBuf>,
     message: String,
     options: CommitOptions,
+    request: RequestId,
 ) -> IdeResult<String> {
     host.require_trust(window)?;
-    // Commit hooks may run for a long time.
     let project = host.project(window)?;
-    blocking(move || {
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking(move || {
         project.with_backend_recorded(repo.as_deref(), None, |r| {
-            r.commit(&message, &options, &|path| project.vcs_encoding(path, None))
+            let encoding = |path: &Path| project.vcs_encoding(path, None);
+            match r.as_git() {
+                Some(git) => git.commit_with_cancel(&message, &options, &encoding, &cancel),
+                None if cancel.is_cancelled() => Err(ide_core::IdeError::cancelled()),
+                None => r.commit(&message, &options, &encoding),
+            }
         })
     })
-    .await
+    .await;
+    host.end_request(request);
+    result
 }
 
 /// Keeps the prepared amend commit after a conflicting history replay.
@@ -2271,7 +2355,9 @@ pub async fn vcs_stage_hunks(host: &Host, window: &str, path: PathBuf, hunks: Ve
     let project = host.project(window)?;
     blocking(move || {
         let encoding = project.vcs_encoding(&path, Some(":0"))?;
-        let current = project.documents.load_file_as(&path, encoding.charset.name())?.text;
+        // The index side is decoded with this conversion; read the working file the same way.
+        let current =
+            project.documents.load_file_as(&path, encoding.charset.name(), encoding.has_ascii_conversion())?.text;
         project.with_repo_of(&path, |r| {
             let selected: Vec<usize> = hunks.iter().map(|&h| h as usize).collect();
             r.stage_hunks(&path, &current, &selected, encoding)
@@ -3041,7 +3127,7 @@ pub async fn vcs_get_from_revision(
             per_repo(&project, &restored, Some("Get from Revision"), |r, paths| r.restore_from(&revision, paths))?;
         }
         for path in removed.iter().filter(|p| p.symlink_metadata().is_ok()) {
-            crate::ops::fs::delete_recorded(Some(&project), path, false)?;
+            crate::ops::fs::delete_recorded(Some(&project), path, false, false)?;
         }
         Ok(())
     })
@@ -3157,7 +3243,7 @@ pub async fn vcs_create_patch(
                 export_patch(r.create_commits_patch(&commits, reverse)?, r.root(), base)
             }),
             PatchSource::Revisions { before, after, paths } => project.with_repo_at(repo.as_deref(), |r| {
-                export_patch(r.create_revisions_patch(&before, &after, &paths)?, r.root(), base)
+                export_patch(r.create_comparison_patch(before.as_deref(), after.as_deref(), &paths)?, r.root(), base)
             }),
         }
     })
@@ -3900,6 +3986,7 @@ ide_command::domain!(
     vcs_git_version,
     vcs_has_hook,
     vcs_ignore_blame_revision,
+    vcs_ignored_additions,
     vcs_init,
     vcs_line_hunks,
     vcs_staging_line_hunks,
@@ -3908,6 +3995,8 @@ ide_command::domain!(
     vcs_log_details_batch,
     vcs_invalidate_log_signatures,
     vcs_log_refs,
+    vcs_refs_version,
+    vcs_commit_refs,
     vcs_log_users,
     vcs_merge,
     vcs_merge_affected_files,
@@ -3945,6 +4034,7 @@ ide_command::domain!(
     vcs_reword,
     vcs_extract_commit_changes,
     vcs_roots,
+    vcs_refresh_roots,
     vcs_detected_roots,
     vcs_shelf_delete,
     vcs_shelf_diff,
@@ -3969,6 +4059,7 @@ ide_command::domain!(
     vcs_undo_commit,
     vcs_unshelve,
     vcs_unstage,
+    vcs_unstage_ignored_additions,
     vcs_restore_unstaged,
     vcs_rollback_submodules,
     vcs_worktree_include,

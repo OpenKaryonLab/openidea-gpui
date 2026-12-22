@@ -259,10 +259,7 @@ impl CompletionProvider for CellProvider {
             ide_host::ops::lsp::lsp_completion(&host, &w, id, doc, pos, character).await
         });
         let parens = self.parens();
-        let docs_on = ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window)
-            .editor
-            .completion
-            .show_documentation;
+        let docs_on = self.backend.effective().editor.completion.show_documentation;
         let (extras_cell, listed) = (self.extras.clone(), self.listed.clone());
         cx.spawn(async move |_| {
             let mut items = ask.await?.map(|list| list.items).unwrap_or_default();
@@ -324,8 +321,7 @@ impl CompletionProvider for CellProvider {
             ide_host::ops::lsp::lsp_resolve_completion(&host, &w, doc, asked).await
         });
         let parens = self.parens();
-        let completion =
-            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.completion;
+        let completion = self.backend.effective().editor.completion;
         let extras = self.extras.clone();
         cx.spawn(async move |cx| {
             let Some(mut resolved) = ask.await? else { return Ok(lsp_item(&host_item, &text, offset, index, parens)) };

@@ -218,6 +218,12 @@ pub enum IdeEvent {
         /// A `LineEnding` in its serialized form: `lf`, `crLf` or `cr`.
         line_ending: String,
     },
+    /// An open file was made read-only or writable outside the IDE (`chmod`, a VCS sync), which
+    /// the editor only reads when it opens the file.
+    DocReadOnly {
+        doc: DocId,
+        read_only: bool,
+    },
     /// Full replacement of diagnostics for one file from one producer.
     Diagnostics {
         path: crate::IpcPath,
@@ -254,6 +260,11 @@ pub enum IdeEvent {
         /// Repository roots or file/directory paths of the Paths filter; an empty list clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<crate::IpcPath>>,
+    },
+    /// A mailmap of the repository at `root` changed: the Log shows other authors for the same
+    /// commits and its User filter matches others.
+    MailmapChanged {
+        root: crate::IpcPath,
     },
     LanguageServer {
         server: ServerId,
@@ -516,6 +527,9 @@ pub enum DebugEvent {
     Terminated,
     Exited {
         code: i32,
+        /// The signal the IDE stopped the program with, when its adapter did not report
+        /// `exited` itself (java-debug on a launch Stop).
+        signal: Option<i32>,
     },
     /// java-debug's `hotcodereplace` event: `change_type` is `BUILD_COMPLETE` (classes
     /// changed and can be reloaded), `STARTING`, `END`, `WARNING` or `ERROR`.
@@ -660,6 +674,13 @@ mod tests {
         };
         assert_eq!((line, column), (Some(1), Some(1)));
         assert_eq!((end_line, end_column, focus, preview), (None, None, None, None));
+    }
+
+    #[test]
+    fn exited_event_signal_is_optional() {
+        let exited = |code, signal| serde_json::to_value(DebugEvent::Exited { code, signal }).unwrap();
+        assert_eq!(exited(0, None), json!({"kind": "exited", "code": 0, "signal": null}));
+        assert_eq!(exited(143, Some(15)), json!({"kind": "exited", "code": 143, "signal": 15}));
     }
 
     #[test]

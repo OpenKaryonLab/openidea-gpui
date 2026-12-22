@@ -2309,7 +2309,7 @@ pub fn with_project_cargo_options(config: RunConfig, host: &ide_host::Host, wind
     if !takes_cargo_options(&config) {
         return config;
     }
-    let rust = ide_host::ops::project::settings_get(host, window).languages.rust;
+    let rust = crate::backend::effective_settings(host, window).languages.rust;
     let root = host.project_root(window).ok();
     let defaults = root.as_deref().map(default_packages).unwrap_or_default();
     with_cargo_options(config, &rust.features, &rust.profile, &defaults)
@@ -2386,7 +2386,7 @@ pub fn root_package(root: &Path) -> Option<String> {
 
 /// Whether the project's Rust tests run with `cargo nextest run` (Rust settings, Test runner).
 pub fn nextest(host: &ide_host::Host, window: &str) -> bool {
-    ide_host::ops::project::settings_get(host, window).languages.rust.test_runner == "nextest"
+    crate::backend::effective_settings(host, window).languages.rust.test_runner == "nextest"
 }
 
 /// The configuration that runs `target`; `file` is the absolute path, `rel` the one inside the project.

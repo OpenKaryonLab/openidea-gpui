@@ -420,7 +420,7 @@ pub fn default_web_dir() -> PathBuf {
 /// Generates a random 24-byte URL-safe hex authentication token.
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 24];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable");
     let mut out = String::with_capacity(48);
     for b in bytes {
         use std::fmt::Write;
@@ -680,8 +680,10 @@ async fn handle_http(req: Request<Incoming>, state: Arc<ServerState>) -> Respons
         AuthStatus::QueryTokenValid => {
             if let Some(ref token) = state.auth_token {
                 let rest = strip_query_param(req.uri().query(), "token");
+                // Collapse leading slashes so `//evil.example/?token=...` cannot become a protocol-relative redirect.
+                let safe_path = format!("/{}", raw_path.trim_start_matches('/'));
                 let target =
-                    if raw_path.ends_with('/') { format!("{raw_path}{rest}") } else { format!("{raw_path}/{rest}") };
+                    if safe_path.ends_with('/') { format!("{safe_path}{rest}") } else { format!("{safe_path}/{rest}") };
                 return Response::builder()
                     .status(StatusCode::FOUND)
                     .header(header::LOCATION, target)

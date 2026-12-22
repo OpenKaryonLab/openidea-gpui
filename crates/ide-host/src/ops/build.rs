@@ -615,9 +615,7 @@ pub async fn build_sync(
     let p = project.clone();
     let config = host.config_dir.clone();
     let result = blocking(move || {
-        let scopes = workspace::scopes(&p, &config)?;
-        let selected: Vec<_> =
-            scopes.iter().filter(|scope| workspace::selected(scope, &p.root, tool, build_dir.as_deref())).collect();
+        let selected = workspace::selected_scopes(&p, &config, tool, build_dir.as_deref())?;
         if selected.is_empty() {
             return Err(IdeError::not_found("Build project is no longer linked"));
         }
@@ -713,6 +711,11 @@ pub async fn build_sync(
             && let Some(bridge) = &project.kotlin_bridge
         {
             bridge.configure_maven(offline, bridge_profiles.clone());
+        }
+        if tool == BuildTool::Maven && model.maven.is_some() {
+            // Sources a generator wrote since the language server last heard of them.
+            let (lsp, root) = (project.lsp.clone(), project.root.clone());
+            tokio::spawn(async move { lsp.notify_generated_sources(&root).await });
         }
         let lsp = project.lsp.clone();
         let documents = project.documents.clone();
@@ -1356,8 +1359,9 @@ pub async fn build_run(
             cmake_plan(&root, kind, &configs, &id)?
         } else if let Some(workspace) = ide_workspace::workspace::Workspace::load(&root)? {
             let mut combined: Option<compile::BuildPlan> = None;
+            let mut reader = ide_workspace::ProjectSettingsReader::new(&config_dir);
             for member in workspace.projects.iter().filter(|p| file.as_ref().is_none_or(|f| f.starts_with(p))) {
-                let settings = ide_workspace::SettingsStore::load(&config_dir, Some(member)).effective();
+                let settings = reader.effective(member);
                 let member_cache = workspace::cache_at(&root, &cache, member);
                 let model = with_profiles(load(member, &member_cache, &settings), &member_cache);
                 launch_caches.push(member_cache);
@@ -1398,7 +1402,19 @@ pub async fn build_run(
                 // No build tool: a Java project builds from its Project Structure.
                 Err(e) if e.kind == ide_core::error::ErrorKind::NotFound => {
                     let (ps, roots, jdk) = structure_inputs(&root, &settings, &detected);
-                    if let (Some(jdk), Some(jar)) = (jdk.as_ref(), ide_sdk::java::java_build_jar(&data_dir)) {
+                    let javac = || {
+                        compile::structure_plan(
+                            &root,
+                            &ps,
+                            &roots,
+                            jdk.as_ref(),
+                            &settings.languages.java.language_level,
+                            kind,
+                            &cache,
+                        )
+                    };
+                    let jar = ide_sdk::java::java_build_jar(&data_dir);
+                    let java = if let (Some(jdk), Some(jar)) = (jdk.as_ref(), jar) {
                         let ctx = compile::StructureBuildContext {
                             root: &root,
                             ps: &ps,
@@ -1433,7 +1449,7 @@ pub async fn build_run(
                                 }
                                 return Ok(res);
                             }
-                            Ok(None) => return Err(e),
+                            Ok(None) => None,
                             Err(err) if err.kind == ide_core::error::ErrorKind::Cancelled => return Err(err),
                             Err(err) => {
                                 tracing::warn!(
@@ -1444,19 +1460,25 @@ pub async fn build_run(
                                     text: format!("Incremental build failed, falling back to javac: {}\n", err.message),
                                     stderr: true,
                                 });
+                                javac()?
                             }
                         }
+                    } else {
+                        javac()?
+                    };
+                    match java {
+                        Some(plan) => plan,
+                        None if file.is_none() => {
+                            let excludes = crate::project::excluded_dir_matcher(&root, &settings);
+                            let skip = |dir: &Path| {
+                                dir.strip_prefix(&root)
+                                    .is_ok_and(|rel| !rel.as_os_str().is_empty() && excludes.is_match(rel))
+                            };
+                            let plan = compile::go_modules_plan(&root, kind, &skip, &token)?.ok_or(e)?;
+                            prepare_plan(plan, &root, &settings)
+                        }
+                        None => return Err(e),
                     }
-                    compile::structure_plan(
-                        &root,
-                        &ps,
-                        &roots,
-                        jdk.as_ref(),
-                        &settings.languages.java.language_level,
-                        kind,
-                        &cache,
-                    )?
-                    .ok_or(e)?
                 }
                 Err(e) => return Err(e),
             }
@@ -1821,6 +1843,38 @@ mod build_tool_settings_tests {
                 assert_eq!(step.env["PROFILE"], "release");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn build_project_compiles_deep_go_modules_without_a_workspace_file() {
+        if ide_core::process::find_executable("go", &ide_core::tool_path::search_path()).is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        for name in ["services/team/notes/api", "shared"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("go.mod"), format!("module example.com/{name}\ngo 1.22\n")).unwrap();
+            std::fs::write(dir.join("lib.go"), "package lib\n").unwrap();
+        }
+        let host = Host::new(crate::HostConfig::for_test(&base));
+        host.trust.decide(&root, true, false).unwrap();
+        host.open_project("main", &root).unwrap();
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let sink = steps.clone();
+        let events = Channel::new(move |event| {
+            if let BuildEvent::Step { cwd, .. } = event {
+                sink.lock().unwrap().push(PathBuf::from(cwd));
+            }
+        });
+        let built = build_run(&host, "main", BuildKind::Build, None, None, RequestId::next(), vec![], events).await;
+        host.shutdown().await;
+        let built = built.unwrap();
+        assert_eq!(built.system, compile::BuildSystem::Go);
+        assert!(built.success, "{:?}", built.messages);
+        assert_eq!(*steps.lock().unwrap(), [root.join("services/team/notes/api"), root.join("shared")]);
     }
 
     #[test]

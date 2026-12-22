@@ -512,6 +512,53 @@ async fn java_sources_changed_on_disk_send_the_open_files_to_jdtls_again() {
     h.mgr.shutdown_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_maven_sources_reach_a_java_server_that_does_not_import_them() {
+    let h = harness_for("java", "java", &[("java-analyzer", incremental_caps())], &[]);
+    std::fs::write(h.root.join("pom.xml"), "<project/>").unwrap();
+    let api = h.root.join("target/generated-sources/openapi/src/main/java/api");
+    std::fs::create_dir_all(&api).unwrap();
+    let owners = api.join("OwnersApi.java");
+    std::fs::write(&owners, "package api; public interface OwnersApi {}").unwrap();
+    let (_, main) = h.open("Main.java", "import api.OwnersApi; class Main { OwnersApi owners; }");
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    let s = h.launcher.state("java-analyzer");
+    let resent = || {
+        s.notified("textDocument/didChange")
+            .iter()
+            .filter(|v| v["textDocument"]["uri"] == uri_of(&main) && v["contentChanges"][0]["text"].is_string())
+            .count()
+    };
+    let changes = || -> Vec<(String, u64)> {
+        s.notified("workspace/didChangeWatchedFiles")
+            .iter()
+            .flat_map(|v| v["changes"].as_array().cloned().unwrap_or_default())
+            .map(|c| (c["uri"].as_str().unwrap_or_default().to_owned(), c["type"].as_u64().unwrap_or_default()))
+            .collect()
+    };
+    let owners_uri = uri_of(&owners);
+
+    // A Maven build or reload generated the sources while the server ran.
+    h.mgr.notify_generated_sources(&h.root).await;
+    eventually(|| changes() == vec![(owners_uri.clone(), 1)]).await;
+    // The open file that refers to them is checked again.
+    eventually(|| resent() == 1).await;
+    // Nothing new: nothing sent.
+    h.mgr.notify_generated_sources(&h.root).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(changes().len(), 1);
+    // Regenerated, then cleaned.
+    let file = std::fs::File::options().write(true).open(&owners).unwrap();
+    file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    drop(file);
+    h.mgr.notify_generated_sources(&h.root).await;
+    eventually(|| changes().last() == Some(&(owners_uri.clone(), 2))).await;
+    std::fs::remove_file(&owners).unwrap();
+    h.mgr.notify_generated_sources(&h.root).await;
+    eventually(|| changes().last() == Some(&(owners_uri.clone(), 3))).await;
+    h.mgr.shutdown_all().await;
+}
+
 // ------------------------------------------------------------------ tests
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1277,11 +1324,15 @@ async fn registered_file_watchers_choose_the_changes_a_server_hears_of() {
 
     let sp = h.root.join(".venv/lib/python3.14/site-packages");
     let notified = || s.notified("workspace/didChangeWatchedFiles");
-    h.mgr.watched_files_changed(
+    let ignored = h.root.join(".generated/settings.mk");
+    let unmatched = h.root.join(".generated/notes.txt");
+    let deleted = h.root.join(".generated/deleted.mk");
+    h.mgr.watched_files_changed_with_ignored(
         &[h.root.join("go.mod"), h.root.join("notes.txt"), h.root.join("pyrightconfig.json")],
         &[h.root.join("pyrightconfig.json"), external.join("idna/core.py")],
-        &[h.root.join("old.mk")],
+        &[h.root.join("old.mk"), deleted.clone()],
         &[sp.join("idna"), h.root.join("node_modules/x")],
+        [&[ignored.clone(), unmatched], &[], std::slice::from_ref(&deleted)],
     );
     eventually(|| !notified().is_empty()).await;
     assert_eq!(
@@ -1292,6 +1343,8 @@ async fn registered_file_watchers_choose_the_changes_a_server_hears_of() {
             { "uri": uri_of(&external.join("idna/core.py")), "type": 2 },
             { "uri": uri_of(&h.root.join("old.mk")), "type": 3 },
             { "uri": uri_of(&sp.join("idna")), "type": 1 },
+            { "uri": uri_of(&ignored), "type": 1 },
+            { "uri": uri_of(&deleted), "type": 3 },
         ])
     );
 
@@ -1304,7 +1357,13 @@ async fn registered_file_watchers_choose_the_changes_a_server_hears_of() {
         .await
         .unwrap();
     assert_eq!(roots.lock().last(), Some(&vec![]));
-    h.mgr.watched_files_changed(&[h.root.join("go.mod"), h.root.join("b.mk")], &[], &[], &[sp.join("idna")]);
+    h.mgr.watched_files_changed_with_ignored(
+        &[h.root.join("go.mod"), h.root.join("b.mk")],
+        &[],
+        std::slice::from_ref(&deleted),
+        &[sp.join("idna")],
+        [&[ignored], &[], std::slice::from_ref(&deleted)],
+    );
     eventually(|| notified().len() == 2).await;
     assert_eq!(notified()[1]["changes"], json!([{ "uri": uri_of(&h.root.join("b.mk")), "type": 1 }]));
     h.mgr.shutdown_all().await;
@@ -7196,6 +7255,48 @@ async fn references_never_reopen_or_close_the_users_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_references_search_does_not_hold_docs_while_serialising_did_open() {
+    let (h, s) = scope_harness();
+    grep_candidates(&h);
+    // Quotes force JSON escaping; the open phase is long enough that a docs lock
+    // held across serialising every candidate stalls did_change.
+    let body = format!("target {}\n", "\"".repeat(256 * 1024));
+    for i in 0..40 {
+        std::fs::write(h.root.join(format!("c{i:02}.mk")), &body).unwrap();
+    }
+    let (doc, _) = h.open("a.mk", "def target\n");
+    let (typed, _) = h.open("d.mk", "use target\n");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    eventually(|| s.docs.lock().len() == 2).await;
+
+    let mgr = h.mgr.clone();
+    let search = tokio::spawn(async move {
+        mgr.references_streaming(doc, Pos::new(0, 5), true, true, true, Default::default(), None).await
+    });
+
+    let mut version = 2u32;
+    let mut text = "use target\n".to_owned();
+    let mut slowest = Duration::ZERO;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !search.is_finished() && std::time::Instant::now() < deadline {
+        let ch = if version.is_multiple_of(2) { "x" } else { "u" };
+        text.replace_range(0..1, ch);
+        let snapshot = text.clone();
+        let started = std::time::Instant::now();
+        h.mgr.did_change(typed, version, &[change(rng(0, 0, 0, 1), ch)], &|| snapshot.clone());
+        slowest = slowest.max(started.elapsed());
+        version += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    search.await.unwrap().unwrap();
+    let candidate_opens =
+        s.notified("textDocument/didOpen").iter().filter(|p| p["textDocument"]["version"] == 0).count();
+    assert!(candidate_opens >= 40, "the search must open the candidate files, got {candidate_opens}");
+    // Before the fix this waited several seconds while every candidate was serialised under `docs`.
+    assert!(slowest < Duration::from_millis(500), "did_change waited {slowest:?} while candidate files were opened");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn references_report_a_capped_candidate_search() {
     let (h, s) = scope_harness();
     h.mgr.set_candidates_hook(Box::new(|q, _| ide_lsp::CandidateFiles {
@@ -10844,4 +10945,37 @@ async fn lsp_console_trace_goes_with_the_project() {
     let Harness { mgr: owned, .. } = h;
     drop(owned);
     eventually(|| mgr.upgrade().is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_sends_active_locale_and_restarts_on_locale_change() {
+    let h = harness_for("java", "java", &[("java-analyzer", incremental_caps())], &[]);
+    let locale = Arc::new(Mutex::new(String::from("zh")));
+    {
+        let locale = locale.clone();
+        h.mgr.set_locale_hook(Box::new(move || locale.lock().clone()));
+    }
+    h.open("StreamReader.java", "class StreamReader {}\n");
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    let state = h.launcher.state("java-analyzer");
+    assert_eq!(state.requested("initialize")[0]["locale"], "zh-CN");
+
+    // Reconfiguring without a locale or config change does not restart the server.
+    h.mgr.reconfigure().await;
+    assert_eq!(state.requested("initialize").len(), 1);
+
+    // Switching the UI locale restarts the server with the new BCP 47 tag.
+    *locale.lock() = "en".into();
+    h.mgr.reconfigure().await;
+    eventually(|| state.requested("initialize").len() == 2).await;
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    assert_eq!(state.requested("initialize")[1]["locale"], "en");
+
+    // Switching to Traditional Chinese restarts with zh-TW.
+    *locale.lock() = "zh-TW".into();
+    h.mgr.reconfigure().await;
+    eventually(|| state.requested("initialize").len() == 3).await;
+    h.wait_status("java-analyzer", ServerStatus::Ready).await;
+    assert_eq!(state.requested("initialize")[2]["locale"], "zh-TW");
+    h.mgr.shutdown_all().await;
 }

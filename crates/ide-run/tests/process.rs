@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use ide_core::{IdeEvent, RunId, SharedSink};
-use ide_run::{OutputChunk, ProcessManager, RunConfig, StartOptions};
+use ide_run::{OutputChunk, ProcessManager, RunConfig, RunInfo, StartOptions};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,15 +50,26 @@ fn cfg(id: &str, command: &str, args: &[&str]) -> RunConfig {
 type Chunks = Arc<Mutex<Vec<OutputChunk>>>;
 
 fn start(h: &Harness, config: &RunConfig) -> (RunId, Chunks) {
+    let (info, chunks) = launch(h, config);
+    assert!(info.running);
+    (info.id, chunks)
+}
+
+/// Starts `config` without expecting it to be running yet: a short command may have exited already.
+fn start_short(h: &Harness, config: &RunConfig) -> (RunId, Chunks) {
+    let (info, chunks) = launch(h, config);
+    (info.id, chunks)
+}
+
+fn launch(h: &Harness, config: &RunConfig) -> (RunInfo, Chunks) {
     let chunks: Chunks = Arc::default();
     let sink = chunks.clone();
     let info = h
         .pm
         .start(h.root.path(), config, &StartOptions::default(), h.sink.clone(), Box::new(move |c| sink.lock().push(c)))
         .expect("start");
-    assert!(info.running);
     assert_eq!(info.config_id, config.id);
-    (info.id, chunks)
+    (info, chunks)
 }
 
 fn wait_exit(h: &Harness, id: RunId, timeout: Duration) -> Option<i32> {
@@ -96,6 +107,17 @@ fn wait_for(chunks: &Chunks, needle: &str) -> String {
         assert!(Instant::now() < deadline, "timed out waiting for {needle:?}; got {out:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn descendant_output_after_exit_does_not_hold_run_open() {
+    let h = harness();
+    let config = cfg("t:yes-bg", "/bin/sh", &["-c", "(yes) & exit 0"]);
+    let (id, _chunks) = start_short(&h, &config);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let code = wait_exit(&h, id, deadline.saturating_duration_since(Instant::now()));
+    assert_eq!(code, Some(0));
+    assert!(Instant::now() < deadline, "RunExited arrived only after the drain deadline window");
 }
 
 #[test]
@@ -630,7 +652,7 @@ fn long_java_classpath_is_shortened() {
     let file = first
         .split(' ')
         .map(|a| a.trim_matches('\'').trim_start_matches('@'))
-        .find(|a| a.contains("openidea-classpath"))
+        .find(|a| a.contains("/classpath/classpath-"))
         .unwrap_or_else(|| panic!("no pathing jar / argfile in {first}"));
     assert!(!Path::new(file).exists(), "{file} not deleted");
 }

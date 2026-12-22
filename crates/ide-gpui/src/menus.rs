@@ -491,12 +491,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         bar.update(cx, |b, cx| b.create_venv(window, cx))
     });
     on!(project == Some(true), BuildProject, |this, _, cx| {
-        this.show_tool(ToolId::Build, cx);
         let cmake = this.selected_cmake_build(cx);
         this.build().update(cx, |b, cx| b.start(ide_build::compile::BuildKind::Build, cmake, cx));
     });
     on!(project == Some(true), RebuildProject, |this, _, cx| {
-        this.show_tool(ToolId::Build, cx);
         let cmake = this.selected_cmake_build(cx);
         this.build().update(cx, |b, cx| b.start(ide_build::compile::BuildKind::Rebuild, cmake, cx));
     });

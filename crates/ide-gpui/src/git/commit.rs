@@ -1899,11 +1899,22 @@ impl CommitPanel {
                     div().text_sm().text_color(theme.muted_foreground).child(crate::locale::text(reason))
                 }),
             )
-            .children(
-                git.busy
-                    .clone()
-                    .map(|b| div().text_sm().child(format!("{} {}", crate::locale::text(&b), git.progress))),
-            )
+            .children(git.busy.clone().map(|b| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_1().truncate().child(format!("{} {}", crate::locale::text(&b), git.progress)))
+                    .when(git.committing(), |d| {
+                        d.child(div().debug_selector(|| "commit-cancel".to_owned()).child(
+                            Button::new("commit-cancel").ghost().small().label(crate::locale::text("Cancel")).on_click(
+                                cx.listener(|this, _, _, cx| this.git.update(cx, |g, cx| g.cancel_commit(cx))),
+                            ),
+                        ))
+                    })
+            }))
             .when(!git.output.is_empty(), |d| {
                 d.child(
                     div()
@@ -2002,7 +2013,7 @@ impl Render for CommitPanel {
                     .px_2()
                     .child(
                         tool("commit-refresh", "refresh", "Refresh", false, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.git.update(cx, |g, cx| g.refresh(cx)))),
+                            .on_click(cx.listener(|this, _, _, cx| this.git.update(cx, |g, cx| g.refresh_roots(cx)))),
                     )
                     .child(
                         tool("commit-commit", "commit", "Commit\u{2026}", false, cx)
