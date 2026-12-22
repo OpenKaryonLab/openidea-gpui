@@ -1322,3 +1322,16 @@ fn unstage_during_another_git_operation_says_why_nothing_happened(cx: &mut TestA
     assert!(said.iter().any(|t| t.contains("Fetching") && t.contains("Try again")), "{said:?}");
     assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-only"]).trim(), "a.txt");
 }
+
+#[gpui_kit::test]
+fn a_missing_folder_dialog_is_reported_and_a_chosen_folder_is_returned(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let folder = rig.project();
+    let mut answer = |a: Result<Option<Vec<PathBuf>>, &str>| {
+        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.chosen_folder(a, cx)))
+    };
+    assert_eq!(answer(Ok(Some(vec![folder.clone()]))), Some(folder));
+    assert_eq!(answer(Ok(None)), None);
+    assert_eq!(answer(Err("no desktop portal")), None);
+    assert_eq!(notice(&rig).as_deref(), Some("Cannot open the folder dialog: no desktop portal"));
+}
