@@ -715,7 +715,7 @@ const GRADLE_BUILDS: &[&str] = &["build.gradle.kts", "build.gradle"];
 
 fn detect_gradle(root: &Path, skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<RunConfig>) {
     let markers: Vec<&str> = GRADLE_SETTINGS.iter().chain(GRADLE_BUILDS).copied().collect();
-    for dir in ide_core::project_roots::discover_skipping(root, &markers, skip_dir) {
+    for dir in ide_core::project_roots::discover_jvm(root, &markers, skip_dir) {
         detect_gradle_build(root, &dir, out);
     }
 }
@@ -757,7 +757,7 @@ fn collect_texts_from_subdirs(root: &Path, names: &[&str]) -> String {
 }
 
 fn detect_maven(root: &Path, excluded_poms: &[PathBuf], skip_dir: &dyn Fn(&Path) -> bool, out: &mut Vec<RunConfig>) {
-    for dir in ide_core::project_roots::discover_skipping(root, &["pom.xml"], skip_dir) {
+    for dir in ide_core::project_roots::discover_jvm(root, &["pom.xml"], skip_dir) {
         let pom = dir.join("pom.xml");
         let relative = pom.strip_prefix(root).unwrap_or(&pom);
         if !excluded_poms.iter().any(|excluded| excluded == relative) {
@@ -2010,7 +2010,7 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         let mut out = Vec::new();
-        detect_node(dir.path(), &mut out);
+        detect_node(dir.path(), &|_| false, &mut out);
         out.into_iter().map(|c| (c.id, c.cwd.map(|d| d.0.to_string_lossy().into_owned()))).collect()
     }
 

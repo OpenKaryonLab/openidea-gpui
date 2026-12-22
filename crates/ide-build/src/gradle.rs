@@ -299,7 +299,7 @@ static BUILD_DIRS: Mutex<Option<BuildDirsCache>> = Mutex::new(None);
 /// Walks for builds now; the result also refreshes [`cached_build_dirs`].
 fn build_dirs(root: &Path) -> Vec<PathBuf> {
     let markers: Vec<_> = SETTINGS_FILES.iter().chain(BUILD_FILES).copied().collect();
-    let dirs = ide_core::project_roots::discover(root, &markers);
+    let dirs = ide_core::project_roots::discover_jvm(root, &markers, |_| false);
     let now = Instant::now();
     let mut guard = BUILD_DIRS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);

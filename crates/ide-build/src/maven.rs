@@ -1127,7 +1127,10 @@ const MAX_PROJECTS: usize = 1000;
 /// aggregate POM directly inside `src/` counts too (issue #1001: `src/pom.xml`
 /// with its modules beside it, `src/app/pom.xml` and so on).
 fn top_level_poms(root: &Path) -> Vec<PathBuf> {
-    ide_core::project_roots::discover(root, &["pom.xml"]).into_iter().map(|dir| dir.join("pom.xml")).collect()
+    ide_core::project_roots::discover_jvm(root, &["pom.xml"], |_| false)
+        .into_iter()
+        .map(|dir| dir.join("pom.xml"))
+        .collect()
 }
 
 /// Whether `root` holds a Maven build (cheap: the same search as [`load`] without parsing).

@@ -899,7 +899,18 @@ impl LspManager {
             // Java completion and navigation see the import jdtls made of both.
             self.project_root.clone()
         } else {
-            sketch.or_else(|| launch::find_root(&project, path, &cfg.root_markers)).unwrap_or_else(|| {
+            // A linked worktree inside the project is a copy of it: its builds get no Java server.
+            let marked = || {
+                launch::find_root(&project, path, &cfg.root_markers).map(|root| {
+                    let copy = matches!(cfg.name.as_str(), "java-analyzer" | "jdtls")
+                        && root
+                            .ancestors()
+                            .take_while(|d| *d != project)
+                            .any(ide_core::project_roots::is_linked_worktree);
+                    if copy { project.clone() } else { root }
+                })
+            };
+            sketch.or_else(marked).unwrap_or_else(|| {
                 // Outside the project (library sources, …): reuse a running instance.
                 servers
                     .iter()
@@ -5697,6 +5708,25 @@ mod external_go_routing_tests {
             assert_eq!(route(&manager, &dependency).id, first.id);
             assert_eq!(route(&manager, &dependency).id, first.id);
             assert_eq!(manager.servers.lock().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn java_builds_of_nested_worktrees_get_no_server_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["app", "sub/wt/app"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("pom.xml"), "<project/>").unwrap();
+        }
+        std::fs::write(root.join("sub/wt/.git"), "gitdir: ../../.git/worktrees/wt").unwrap();
+        let manager = manager(root);
+        let language = LanguageId::new("java");
+        let config = manager.languages.get(&language).unwrap();
+        for server in config.language_servers.iter().filter(|s| matches!(s.name.as_str(), "java-analyzer" | "jdtls")) {
+            let route = |path: &str| manager.server_for(server, &language, &root.join(path)).root.clone();
+            assert_eq!(route("sub/wt/app/A.java"), root);
+            assert_eq!(route("app/A.java"), root.join("app"));
         }
     }
 
