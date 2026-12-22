@@ -59,6 +59,10 @@ pub fn entries(selection: bool, read_only: bool, python: bool) -> Vec<Entry> {
             item("Super Method", Box::new(GotoSuperMethod)),
             item("Test", Box::new(crate::gototest::GotoTest)),
             item("Related Symbol\u{2026}", Box::new(GotoRelated)),
+            Entry::Sep,
+            item("Type Hierarchy", Box::new(crate::hierarchy::TypeHierarchy)),
+            item("Method Hierarchy", Box::new(crate::hierarchy::MethodHierarchy)),
+            item("Call Hierarchy", Box::new(crate::hierarchy::CallHierarchy)),
         ],
     ));
     v.push(Entry::Sep);

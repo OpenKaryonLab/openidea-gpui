@@ -278,6 +278,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("backspace", crate::bookmarks::DeleteBookmark, Some("BookmarksPanel")),
         KeyBinding::new("ctrl-h", crate::hierarchy::TypeHierarchy, ws),
         KeyBinding::new("ctrl-alt-h", crate::hierarchy::CallHierarchy, ws),
+        KeyBinding::new("ctrl-shift-h", crate::hierarchy::MethodHierarchy, ws),
         KeyBinding::new("ctrl-shift-0", crate::bookmarks::ToggleMnemonic0, ws),
         KeyBinding::new("ctrl-0", crate::bookmarks::GotoMnemonic0, ws),
         KeyBinding::new("ctrl-shift-1", crate::bookmarks::ToggleMnemonic1, ws),
@@ -497,6 +498,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<PrevProblem>("Navigate", "navigate.prevError", "Previous Highlighted Error"),
         a::<crate::hierarchy::TypeHierarchy>("Navigate", "navigate.typeHierarchy", "Type Hierarchy"),
         a::<crate::hierarchy::CallHierarchy>("Navigate", "navigate.callHierarchy", "Call Hierarchy"),
+        a::<crate::hierarchy::MethodHierarchy>("Navigate", "navigate.methodHierarchy", "Method Hierarchy"),
         a::<bm::ToggleBookmark>("Navigate", "navigate.toggleBookmark", "Toggle Bookmark"),
         a::<bm::ToggleBookmarkWithMnemonic>(
             "Navigate",

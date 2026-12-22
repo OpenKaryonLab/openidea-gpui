@@ -245,6 +245,7 @@ pub static NAMES: &[(&str, &str)] = &[
     ("show-write-access", "expui/actions/showWriteAccess"),
     ("skip-tests", "expui/run/showIgnored"),
     ("soft-wrap", "expui/general/softWrap"),
+    ("sort-alphabetically", "expui/objectBrowser/sortAlphabetically"),
     ("split", "expui/general/splitVertically"),
     ("step-into", "expui/run/stepInto"),
     ("step-out", "expui/run/stepOut"),

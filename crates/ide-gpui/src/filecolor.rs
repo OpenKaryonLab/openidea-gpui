@@ -56,7 +56,8 @@ impl Resolver {
         Self { settings: settings.file_colors.clone(), scopes, root, roots }
     }
 
-    fn in_scope(&self, scope: &str, path: &Path) -> bool {
+    /// Whether `path` is in the scope named `scope`: a built-in one or one of the settings.
+    pub(crate) fn in_scope(&self, scope: &str, path: &Path) -> bool {
         let rel = self
             .root
             .as_deref()
