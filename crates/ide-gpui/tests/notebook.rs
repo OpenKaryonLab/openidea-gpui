@@ -757,13 +757,13 @@ fn tab_without_a_list_indents(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn text_typed_during_a_run_is_sent_when_it_ends(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
     rig.trust();
     let (_, view) = open_notebook(&mut rig, "sums.ipynb");
-    let script = rig.dir.path().join("hang.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = rig.dir.path().join("hang");
+    std::fs::write(&script, "#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n").unwrap();
+    common::make_executable(&script);
+    let script = common::python_program(&script, rig.dir.path(), "hang");
     view.update(&mut rig.cx, |v, _| v.python = Some(script.display().to_string()));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
     rig.cx.run_until_parked();
