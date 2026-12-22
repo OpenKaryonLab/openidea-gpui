@@ -276,7 +276,7 @@ pub async fn cargo_crate_create(
 
 /// Settings › CMake and the toolbar switcher: every profile, saved ones then presets (with
 /// whether each is enabled), and why the presets file cannot be read, if it cannot.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CMakeProfileList {
     pub profiles: Vec<ide_core::settings::CMakeProfile>,

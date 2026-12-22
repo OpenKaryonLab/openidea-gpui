@@ -315,7 +315,7 @@ pub struct GeneratorInfo {
     pub dynamic: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Field {
     pub id: String,
@@ -331,7 +331,7 @@ pub struct Field {
     pub remember: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum FieldKind {
     #[serde(rename_all = "camelCase")]
@@ -360,19 +360,19 @@ pub enum FieldKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ChoiceOption {
     pub value: String,
     pub label: String,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct DependencyGroup {
     pub name: String,
     pub items: Vec<Dependency>,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct Dependency {
     pub id: String,
     pub name: String,
@@ -380,7 +380,7 @@ pub struct Dependency {
 }
 
 /// A program a generator needs, and whether this machine has it.
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Requirement {
     pub program: String,
@@ -391,7 +391,7 @@ pub struct Requirement {
     pub hint: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRequest {
     pub generator: String,
@@ -407,7 +407,7 @@ pub struct CreateRequest {
 }
 
 /// Progress of `scaffold_create`.
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ScaffoldEvent {
     /// A new step began.

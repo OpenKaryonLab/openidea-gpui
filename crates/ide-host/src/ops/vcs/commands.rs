@@ -3078,7 +3078,7 @@ pub enum PatchTarget {
     Repository,
 }
 
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchPreview {
     pub files: Vec<PatchFile>,
@@ -3240,14 +3240,14 @@ pub async fn vcs_apply_patch(
     .await
 }
 
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectPatchFailure {
     pub root: IpcPath,
     pub error: ide_core::IdeError,
 }
 
-#[derive(Serialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectPatchOutcome {
     pub outcome: ApplyOutcome,

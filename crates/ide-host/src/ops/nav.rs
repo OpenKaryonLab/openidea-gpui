@@ -153,13 +153,13 @@ pub async fn find_symbols_named(
     blocking(move || Ok(project.index.symbols_named_any(&names, &PathBuf::from(within), SYMBOLS_PER_NAME))).await
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn mark_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.mark_recent(&path);
     Ok(())
 }
 
-#[command(trust = always)]
+#[command(trust = always, remote = queued)]
 pub fn remove_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.remove_recent(&path);
     Ok(())

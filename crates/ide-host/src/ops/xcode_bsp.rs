@@ -12,7 +12,7 @@ use crate::Host;
 use ide_command::command;
 use ide_core::{CancellationToken, IdeError, IdeEvent, IdeResult, TaskId};
 use ide_run::xcode_index::{self, XcodeIndexBuild};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ fn exclude_from_git(root: &Path, name: &str) -> std::io::Result<bool> {
 }
 
 /// An Xcode project without a BSP config, at the project root.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct XcodeBspSetup {
     /// The `.xcworkspace` (preferred) or `.xcodeproj` the config is generated for.

@@ -28,6 +28,7 @@ mod project;
 mod proxy;
 mod python_signature;
 pub mod relay;
+pub mod remote_link;
 mod requests;
 pub mod rpc;
 pub mod shell_env;
@@ -94,6 +95,8 @@ impl HostConfig {
 }
 
 pub struct Host {
+    /// The connection of a remote window's host: its commands run on the project's machine.
+    remote_link: Option<Arc<remote_link::RemoteLink>>,
     pub(crate) local_desktop: bool,
     local_database_tunnels: bool,
     /// Finders of non-Git working copies ([`Host::with_vcs_provider`]); Git is built in.
@@ -247,6 +250,16 @@ impl Host {
         self
     }
 
+    /// Sends this host's commands to the server behind `link` (see [`remote_link`]).
+    pub fn with_remote_link(mut self, link: Arc<remote_link::RemoteLink>) -> Self {
+        self.remote_link = Some(link);
+        self
+    }
+
+    pub fn remote_link(&self) -> Option<&Arc<remote_link::RemoteLink>> {
+        self.remote_link.as_ref()
+    }
+
     /// Uses `home` as the user's home folder (when given) instead of the system's.
     pub fn with_home_dir(mut self, home: Option<PathBuf>) -> Self {
         if home.is_some() {
@@ -283,6 +296,7 @@ impl Host {
         let boot_override = if cfg!(test) { Some(data_dir.join("boot-services-test")) } else { None };
         let automations = automations::AutomationService::new(&data_dir, boot_override);
         let host = Self {
+            remote_link: None,
             plugin_host: RwLock::default(),
             local_desktop: false,
             local_database_tunnels: false,
@@ -400,6 +414,9 @@ impl Host {
     }
 
     pub fn require_trust(&self, window: &str) -> IdeResult<()> {
+        if let Some(link) = &self.remote_link {
+            return link.authorize();
+        }
         self.project(window)?.require_trust()
     }
 
@@ -407,6 +424,9 @@ impl Host {
     /// also runs from a window without a project, such as Settings opened from the Welcome
     /// screen: there is no project there to trust.
     pub fn require_trust_if_project(&self, window: &str) -> IdeResult<()> {
+        if let Some(link) = &self.remote_link {
+            return link.authorize();
+        }
         match self.project(window) {
             Ok(project) => project.require_trust(),
             Err(_) => Ok(()),

@@ -15,7 +15,7 @@ pub mod container_python;
 pub use container_python::{ContainerPython, sdk_container_python, sdk_container_python_refresh, sdk_wsl_pythons};
 
 /// Executables found for "run this file", and where single files are compiled to.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LocatedTools {
     pub tools: Vec<ide_sdk::locate::LocatedTool>,
@@ -23,7 +23,7 @@ pub struct LocatedTools {
 }
 
 /// An interpreter another project uses: the project root and the SDK itself.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInterpreter {
     pub project: ide_core::IpcPath,
@@ -219,7 +219,7 @@ pub async fn sdk_php_xdebug(
 
 /// The PHP language level of the project `path` belongs to (a workspace member, by path, as
 /// the language server configuration picks it).
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PhpLanguageLevels {
     /// The one Intelephense checks against; `None`: its default.
@@ -255,7 +255,7 @@ pub async fn sdk_php_language_level(host: &Host, window: &str, path: PathBuf) ->
 }
 
 /// The Composer project `path` belongs to, when its dependencies need `composer install`.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposerInstallState {
     pub root: ide_core::IpcPath,

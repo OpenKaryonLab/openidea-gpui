@@ -2,10 +2,10 @@
 //! `languages/*.toml`.
 
 use crate::platform::{Arch, AssetRule, Os, any_arch, rule};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolKind {
     LanguageServer,

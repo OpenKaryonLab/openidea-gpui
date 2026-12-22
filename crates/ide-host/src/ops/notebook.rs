@@ -206,7 +206,7 @@ fn remote_kernel(host: &Host, choice: &str) -> IdeResult<RemoteKernel> {
 }
 
 /// A Jupyter server notebooks can run on.
-#[derive(serde::Serialize, specta::Type)]
+#[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct JupyterServer {
     /// Base URL, ending in `/`.
     pub url: String,
