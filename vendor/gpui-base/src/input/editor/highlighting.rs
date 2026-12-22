@@ -141,6 +141,8 @@ pub struct InputEditorStyle {
     pub editor_gutter_background: Option<Hsla>,
     pub editor_gutter_border: Option<Hsla>,
     pub fold_icon_renderer: Option<FoldIconRenderer>,
+    /// OpenIDEA: the icon at the last line of an open block (`set_fold_end_arrows`).
+    pub fold_end_icon_renderer: Option<FoldIconRenderer>,
 }
 
 impl InputEditorStyle {
@@ -203,6 +205,7 @@ impl Default for InputEditorStyle {
             editor_gutter_background: None,
             editor_gutter_border: None,
             fold_icon_renderer: None,
+            fold_end_icon_renderer: None,
         }
     }
 }

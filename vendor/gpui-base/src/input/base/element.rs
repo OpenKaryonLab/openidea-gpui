@@ -111,6 +111,7 @@ fn displayed_line_number(number: usize) -> usize {
 }
 
 const FOLD_CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
+const FOLD_CHEVRON_UP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>"#;
 const FOLD_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
 
 /// Combine highlight lists into ordered, non-overlapping runs.
@@ -2269,6 +2270,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             is_folded: bool,
             display_row: usize,
             offset_y: Pixels,
+            // OpenIDEA: the line ends the block of `buffer_line`.
+            is_end: bool,
         }
 
         let line_number_hitbox = window.insert_hitbox(
@@ -2311,6 +2314,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         is_folded,
                         display_row: buffer_line,
                         offset_y,
+                        is_end: false,
+                    });
+                } else if state.fold_end_arrows
+                    && let Some(start) = state.fold_ending_at(buffer_line)
+                {
+                    infos.push(FoldInfo {
+                        buffer_line: start,
+                        is_folded: false,
+                        display_row: buffer_line,
+                        offset_y,
+                        is_end: true,
                     });
                 }
 
@@ -2340,15 +2354,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             );
 
             // Create and prepaint icon
-            let child = self
-                .state
-                .read(cx)
-                .editor_style
-                .fold_icon_renderer
+            let style = &self.state.read(cx).editor_style;
+            let renderer = if info.is_end {
+                &style.fold_end_icon_renderer
+            } else {
+                &style.fold_icon_renderer
+            };
+            let child = renderer
                 .as_ref()
                 .map(|render| render(ix, info.is_folded))
                 .unwrap_or_else(|| {
-                    let (path, svg) = if info.is_folded {
+                    let (path, svg) = if info.is_end {
+                        ("input-fold-chevron-up", FOLD_CHEVRON_UP_SVG)
+                    } else if info.is_folded {
                         ("input-fold-chevron-right", FOLD_CHEVRON_RIGHT_SVG)
                     } else {
                         ("input-fold-chevron-down", FOLD_CHEVRON_DOWN_SVG)
@@ -2376,11 +2394,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .child(child)
                 .on_mouse_down(MouseButton::Left, {
                     let state = self.state.clone();
-                    let buffer_line = info.buffer_line;
+                    let (buffer_line, is_end) = (info.buffer_line, info.is_end);
                     move |_, _: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
 
                         state.update(cx, |state, cx| {
+                            if is_end {
+                                return state.fold_from_end(buffer_line, cx);
+                            }
                             state.display_map.toggle_fold(buffer_line);
                             cx.notify();
                         });

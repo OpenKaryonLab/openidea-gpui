@@ -596,6 +596,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// colours once and then never see them as unset again, which is the same
     /// freeze in a different place.
     projected_editor_style: InputEditorStyle,
+    /// OpenIDEA: a chevron at the last line of an open fold.
+    pub(super) fold_end_arrows: bool,
     pub(super) fold_placeholder_renderer: Option<FoldPlaceholderRenderer>,
     pub(super) fold_background: Option<Hsla>,
     /// OpenIDEA: colours of the indent guides by nesting level (rainbow guides); empty draws them in the border colour.
@@ -1134,6 +1136,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             mask_pattern_set: false,
             editor_style: InputEditorStyle::default(),
             projected_editor_style: InputEditorStyle::default(),
+            fold_end_arrows: false,
             fold_placeholder_renderer: None,
             fold_background: None,
             indent_guide_colors: Vec::new(),
@@ -1250,6 +1253,31 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.fold_placeholder_renderer = renderer;
+        cx.notify();
+    }
+
+    /// OpenIDEA: shows a chevron at the last line of a block that collapses the block from there.
+    pub fn set_fold_end_arrows(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.fold_end_arrows != on {
+            self.fold_end_arrows = on;
+            cx.notify();
+        }
+    }
+
+    /// OpenIDEA: the block whose last line is `line`, by its first line: the innermost open one.
+    pub fn fold_ending_at(&self, line: usize) -> Option<usize> {
+        let map = &self.display_map;
+        map.fold_candidates()
+            .iter()
+            .filter(|f| f.end_line == line + 1 && f.start_line < line && !map.is_folded_at(f.start_line))
+            .map(|f| f.start_line)
+            .max()
+    }
+
+    /// OpenIDEA: collapses the block that starts at `line` and keeps that line in view.
+    pub(crate) fn fold_from_end(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.display_map.set_folded(line, true);
+        self.scroll_to(self.text.line_start_offset(line), None, cx);
         cx.notify();
     }
 

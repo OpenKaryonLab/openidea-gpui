@@ -1459,6 +1459,7 @@
   "Shell integration": "Интеграция с оболочкой",
   "Shell path": "Путь к оболочке",
   "Shortcuts": "Сочетания клавиш",
+  "Show a folding arrow at the last line of a block": "Показывать стрелку сворачивания в последней строке блока",
   "Show Bytecode": "Показать байт-код",
   "Show code vision above declarations": "Показывать подсказки над объявлениями",
   "Show Coverage": "Показать покрытие",

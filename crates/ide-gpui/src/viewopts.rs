@@ -121,6 +121,7 @@ pub fn reapply(
         s.set_soft_wrap(on_wrap, window, cx);
         s.set_show_whitespaces(on_whitespace, window, cx);
         s.set_wrapping_indent(wrap_indent(settings), window, cx);
+        s.set_fold_end_arrows(settings.editor.folding.show_bottom_arrows, cx);
     });
 }
 

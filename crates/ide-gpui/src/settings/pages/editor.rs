@@ -93,6 +93,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 vec![
                     Opt::toggle("editor.showWhitespace", "Show whitespaces"),
                     Opt::toggle("editor.appearance.colorPreviewBackground", "Show CSS color preview as background"),
+                    Opt::toggle("editor.folding.showBottomArrows", "Show a folding arrow at the last line of a block"),
                 ],
             ))
             .section(Section::new(
