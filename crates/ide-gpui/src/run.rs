@@ -147,6 +147,8 @@ struct RunTab {
     xcode_session: Option<ide_core::DebugSessionId>,
     xcresult: Option<xcresult::Bundle>,
     flutter: Option<std::sync::Arc<std::sync::Mutex<crate::flutter::Machine>>>,
+    /// The device a Flutter run went to.
+    device: Option<String>,
     view: Entity<TermView>,
     id: Rc<Cell<Option<RunId>>>,
     config: RunConfig,
@@ -166,6 +168,13 @@ struct RunTab {
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
     console: Console,
+}
+
+impl RunTab {
+    /// Whether a start of `config` on `device` would be this run again.
+    fn is_instance(&self, config: &RunConfig, device: Option<&str>) -> bool {
+        self.config.id == config.id && (config.kind != "flutter" || self.device.as_deref() == device)
+    }
 }
 
 /// Called when a before launch step or a launch is over: whether it succeeded.
@@ -749,6 +758,13 @@ impl Run {
 
     pub fn is_running(&self, config_id: &str) -> bool {
         self.tabs.iter().any(|t| t.config.id == config_id && t.exit.is_none())
+    }
+
+    /// Whether `config` runs where a start of it would go now: Flutter runs of one configuration are told apart by
+    /// their device, so it can run on several at once.
+    pub fn runs_here(&self, config: &RunConfig) -> bool {
+        let device = self.device_of(config);
+        self.tabs.iter().any(|t| t.exit.is_none() && t.is_instance(config, device.as_deref()))
     }
 
     /// The process is asked to start and has no id yet.
@@ -1815,10 +1831,10 @@ impl Run {
         }
         // The debugger replaced its own session of a Go target run: no question about the run it ended.
         let parallel = config.allow_parallel || matches!(job.watch, Some(OutputWatch::Delve(_)));
-        if job.started.is_some() && !parallel && self.is_running(&config.id) {
+        if job.started.is_some() && !parallel && self.runs_here(&config) {
             return job.fail(self, format!("{} is still running", config.name), cx);
         }
-        if !job.step && !parallel && self.is_running(&config.id) {
+        if !job.step && !parallel && self.runs_here(&config) {
             let confirm = self
                 .backend
                 .call(cx, |host, _| async move { Ok(ops::project::settings_get_global(&host).run.confirm_rerun) });
@@ -1863,12 +1879,13 @@ impl Run {
     /// Stops the running instances and starts again once they are gone (they may hold a port or a lock).
     /// `job` rides along so a debug run keeps its port watch across the stop.
     fn restart(&mut self, config: RunConfig, job: Job, cx: &mut Context<Self>) {
+        let device = self.device_of(&config);
         for i in 0..self.tabs.len() {
-            if self.tabs[i].config.id == config.id {
+            if self.tabs[i].is_instance(&config, device.as_deref()) {
                 self.stop(i, cx);
             }
         }
-        if self.is_running(&config.id) {
+        if self.runs_here(&config) {
             self.restarting.push((config, job));
         } else {
             self.launch(config, job, cx);
@@ -1999,6 +2016,7 @@ impl Run {
             xcode_session: None,
             xcresult,
             flutter: (config.kind == "flutter").then(Default::default),
+            device: self.device_of(&config),
             view,
             id,
             config,
@@ -2020,7 +2038,7 @@ impl Run {
         let mut config = launch;
         let reuse = match &job.automatic {
             Some(state) => self.scheduled_tab(state),
-            None => self.tabs.iter().position(|t| t.config.id == config.id && t.exit.is_some()),
+            None => self.tabs.iter().position(|t| t.exit.is_some() && t.is_instance(&config, tab.device.as_deref())),
         };
         let keep_active = job.quiet && !self.tabs.is_empty();
         let index = match reuse {
@@ -2407,7 +2425,7 @@ impl Run {
         if tab.config.kind == "cmake" {
             self.schedule_reload(cx);
         }
-        if let Some(at) = self.restarting.iter().position(|(c, _)| c.id == id).filter(|_| !self.is_running(&id)) {
+        if let Some(at) = self.restarting.iter().position(|(c, _)| c.id == id && !self.runs_here(c)) {
             let (config, job) = self.restarting.remove(at);
             self.launch(config, job, cx);
         }
@@ -3602,7 +3620,7 @@ impl Render for RunBar {
         let p = *theme::palette(cx);
         let run = self.run.read(cx);
         let selected = run.selected_config().cloned();
-        let running = selected.as_ref().is_some_and(|c| run.is_running(&c.id));
+        let running = selected.as_ref().is_some_and(|c| run.runs_here(c));
         let has_any = !run.configs().is_empty();
         let name = selected.as_ref().map(|c| c.name.clone());
         let profile = run.cmake_profile().map(str::to_owned);
