@@ -388,7 +388,8 @@ fn the_project_view_shows_the_branch_of_each_repository_root_and_its_sync_detail
     rig.cx.run_until_parked();
     assert_eq!(shown(&rig, &lib).unwrap().branch, "main");
     assert_eq!(shown(&rig, &dir).unwrap().branch, "main");
-    let beside = rig.cx.debug_bounds("tree-branch-0").expect("beside the project's own row");
+    assert!(rig.cx.debug_bounds("tree-branch-0").is_some(), "beside the folder of the submodule");
+    let beside = rig.cx.debug_bounds("tree-branch-root").expect("beside the project's own row");
     assert!(beside.size.width > gpui_kit::px(16.), "the long path gives way, not the branch: {beside:?}");
 
     // One commit that was not pushed, and one local change, in the submodule.
@@ -402,7 +403,7 @@ fn the_project_view_shows_the_branch_of_each_repository_root_and_its_sync_detail
     set(&mut rig, "vcs.git.showBranchInProjectView", false);
     settle(&mut rig, &git, "no branches", |g| g.root_branches.is_empty());
     rig.cx.run_until_parked();
-    assert!(rig.cx.debug_bounds("tree-branch-0").is_none());
+    assert!(rig.cx.debug_bounds("tree-branch-0").is_none() && rig.cx.debug_bounds("tree-branch-root").is_none());
 }
 
 fn set(rig: &mut Rig, key: &str, on: bool) {
