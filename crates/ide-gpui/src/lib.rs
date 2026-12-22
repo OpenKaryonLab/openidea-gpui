@@ -183,6 +183,7 @@ pub mod term;
 pub mod testcreate;
 pub mod testexport;
 pub mod testtree;
+pub mod templatehl;
 pub mod theme;
 pub mod titlebar;
 pub mod todo;

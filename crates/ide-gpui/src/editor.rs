@@ -373,8 +373,8 @@ impl DocView {
                 .default_value(info.text.clone());
             if !plain {
                 state = state.language(crate::syntax::grammar_of(&backend.host, &language));
-                if language == crate::helm::LANGUAGE {
-                    state.set_highlighter_factory(crate::helm::highlighter_factory(), cx);
+                if let Some(factory) = crate::templatehl::factory(&language) {
+                    state.set_highlighter_factory(factory, cx);
                 }
             }
             state

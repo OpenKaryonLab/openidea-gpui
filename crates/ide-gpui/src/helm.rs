@@ -14,32 +14,48 @@ use std::rc::Rc;
 
 pub const LANGUAGE: &str = "helm-template";
 
-/// Templates larger than this are coloured as YAML only.
+/// Templates larger than this are coloured by the grammar around the constructs only.
 const MAX_BYTES: usize = 256 * 1024;
 
 /// A piece of an action and its highlight name (`""` for none).
-type Token = (Range<usize>, &'static str);
+pub(crate) type Token = (Range<usize>, &'static str);
 
 const KEYWORDS: &[&str] = &["if", "else", "end", "range", "with", "define", "template", "block", "break", "continue"];
 
+/// Splits a template: the text with its own constructs blanked out (newlines and byte offsets kept), the byte
+/// ranges of those constructs, and the highlight names of their pieces.
+pub(crate) type Split = fn(&str) -> (String, Vec<Range<usize>>, Vec<Token>);
+
 /// The editor's highlighter for Helm templates.
 pub fn highlighter_factory() -> InputHighlighterFactory {
-    Rc::new(|_| Some(Box::new(HelmHighlighter::default()) as Box<dyn InputHighlighter>))
+    layered_factory(LANGUAGE, "yaml", split)
 }
 
-struct HelmHighlighter {
-    yaml: SyntaxHighlighter,
-    /// The text the YAML tree was parsed from: the template with its actions blanked out.
+/// A highlighter that colours a template language's constructs over the grammar of the text around them.
+pub(crate) fn layered_factory(language: &'static str, base: &'static str, split: Split) -> InputHighlighterFactory {
+    Rc::new(move |_| {
+        Some(Box::new(LayeredHighlighter {
+            language,
+            base,
+            split,
+            tree: SyntaxHighlighter::new(base),
+            masked: String::new(),
+            actions: Vec::new(),
+            tokens: Vec::new(),
+        }) as Box<dyn InputHighlighter>)
+    })
+}
+
+struct LayeredHighlighter {
+    language: &'static str,
+    base: &'static str,
+    split: Split,
+    tree: SyntaxHighlighter,
+    /// The text the tree was parsed from: the template with its actions blanked out.
     masked: String,
     /// The byte ranges of the actions and the highlight names of their pieces, in order.
     actions: Vec<Range<usize>>,
     tokens: Vec<Token>,
-}
-
-impl Default for HelmHighlighter {
-    fn default() -> Self {
-        Self { yaml: SyntaxHighlighter::new("yaml"), masked: String::new(), actions: Vec::new(), tokens: Vec::new() }
-    }
 }
 
 /// Whether the YAML tree of `old` can take `edit` to reach `new`: blanking out the actions
@@ -68,9 +84,9 @@ fn masked_by_edit(old: &str, new: &str, edit: &InputEdit) -> bool {
         && old.as_bytes()[old_end..] == new.as_bytes()[new_end..]
 }
 
-impl InputHighlighter for HelmHighlighter {
+impl InputHighlighter for LayeredHighlighter {
     fn language(&self) -> SharedString {
-        LANGUAGE.into()
+        self.language.into()
     }
 
     fn update(
@@ -83,16 +99,16 @@ impl InputHighlighter for HelmHighlighter {
     ) {
         let text = text.to_string();
         let (masked, actions, tokens) =
-            if text.len() <= MAX_BYTES { split(&text) } else { (text, Vec::new(), Vec::new()) };
+            if text.len() <= MAX_BYTES { (self.split)(&text) } else { (text, Vec::new(), Vec::new()) };
         self.actions = actions;
         self.tokens = tokens;
         // Typing outside the actions' delimiters reparses incrementally; otherwise the
         // blanked-out text changed elsewhere too and the tree is not reused.
         let edit = edit.filter(|e| masked_by_edit(&self.masked, &masked, e));
         if edit.is_none() {
-            self.yaml = SyntaxHighlighter::new("yaml");
+            self.tree = SyntaxHighlighter::new(self.base);
         }
-        self.yaml.update(edit.map(tree_sitter_edit), &Rope::from_str(&masked), None);
+        self.tree.update(edit.map(tree_sitter_edit), &Rope::from_str(&masked), None);
         self.masked = masked;
     }
 
@@ -113,7 +129,7 @@ impl InputHighlighter for HelmHighlighter {
                 )
             })
             .collect();
-        overlay(self.yaml.styles(range, resolver), &self.actions, &tokens, range)
+        overlay(self.tree.styles(range, resolver), &self.actions, &tokens, range)
     }
 
     fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
@@ -202,7 +218,7 @@ fn action_end(text: &str, start: usize) -> usize {
 }
 
 /// The end of the quoted string starting at `start`.
-fn string_end(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn string_end(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
     let mut i = start + 1;
     while i < bytes.len() {
@@ -278,7 +294,7 @@ fn tokenize(text: &str, action: Range<usize>, out: &mut Vec<Token>) {
     }
 }
 
-fn ident_len(bytes: &[u8]) -> usize {
+pub(crate) fn ident_len(bytes: &[u8]) -> usize {
     bytes.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count()
 }
 
