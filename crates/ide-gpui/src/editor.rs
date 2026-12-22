@@ -498,6 +498,9 @@ impl DocView {
                 {
                     this.format_typed(ch, window, cx);
                 }
+                if matches!(event, InputEvent::Typed(text) if text.as_str() == "/") {
+                    this.document_typed(window, cx);
+                }
                 if let (InputEvent::CompletionAccepted(data), Some(p)) = (event, &this.provider) {
                     let calls = p.accepted(data.as_ref().and_then(|d| d.as_u64()).map(|n| n as usize), cx);
                     this.call_inside = calls.then(|| this.state.read(cx).cursor());
@@ -2552,6 +2555,50 @@ impl DocView {
             this.update_in(cx, |this, window, cx| match answer {
                 Ok(Some(edits)) => this.apply_typed(edits, window, cx),
                 _ => this.typed = None,
+            })
+            .ok();
+        });
+        self.typed = Some(TypedFormat { text, caret, saves, _task: task });
+    }
+
+    /// The third `/` of `///` typed above a C# declaration asks the language server for its XML documentation stub
+    /// (Smart Keys › Insert documentation comment stub). Only Roslyn has one: with another server the `///` stays.
+    fn document_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_typed(cx);
+        let (saves, saving) = self.save_state(cx);
+        if self.read_only || self.snippet.is_some() || self.rename_active() || saving || self.language != "csharp" {
+            return;
+        }
+        let Some(provider) = self.provider.clone() else { return };
+        let (text, caret, pos) = {
+            let s = self.state.read(cx);
+            let sels = crate::actions::selections(s);
+            if sels.len() != 1 || sels[0].anchor != sels[0].head {
+                return;
+            }
+            (s.text().clone(), s.selected_range(), lsp::pos_at(s.text(), sels[0].head))
+        };
+        if !crate::doccomment::opens_xml_doc(&text.to_string(), caret.start) || !crate::doccomment::stubs_on(self) {
+            return;
+        }
+        let format = self.format_indent;
+        let tab = if format.insert_spaces { format.width() } else { format.tab_size } as u32;
+        let call = move |host: std::sync::Arc<ide_host::Host>, w: std::sync::Arc<str>, _id, doc| async move {
+            ops::lsp::lsp_doc_comment_stub(&host, &w, doc, pos, tab, format.insert_spaces).await
+        };
+        let answer = provider.ask(&provider.typing, text.len(), cx, call);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                this.drop_stale_typed(cx);
+                let Some(asked) = this.typed.take() else { return };
+                if this.read_only || this.save_state(cx).1 || this.snippet.is_some() {
+                    return;
+                }
+                if let Ok(Some(edit)) = answer {
+                    let out = crate::doccomment::stub_edit(&asked.text, &edit);
+                    this.state.update(cx, |s, cx| crate::actions::apply(s, out, window, cx));
+                }
             })
             .ok();
         });

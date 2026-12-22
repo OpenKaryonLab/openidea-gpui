@@ -454,6 +454,19 @@ pub async fn lsp_signature_help(host: &Host, window: &str, doc: DocId, pos: Pos)
     }
 }
 
+/// The XML documentation comment stub for the `///` typed just before `pos` (Roslyn).
+#[command(trust = trusted)]
+pub async fn lsp_doc_comment_stub(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    tab_size: u32,
+    insert_spaces: bool,
+) -> IdeResult<Option<TextEdit>> {
+    host.project(window)?.lsp.doc_comment_stub(doc, pos, tab_size, insert_spaces).await
+}
+
 /// The Flutter Property Editor's arguments of the call at `pos`.
 #[command(trust = trusted)]
 pub async fn lsp_editable_arguments(
@@ -3716,6 +3729,7 @@ ide_command::domain!(
     lsp_document_highlights,
     lsp_edit_argument,
     lsp_editable_arguments,
+    lsp_doc_comment_stub,
     lsp_document_links,
     lsp_exception_class_at,
     lsp_execute_code_action,

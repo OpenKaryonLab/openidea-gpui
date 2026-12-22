@@ -199,10 +199,51 @@ fn tags_for(path: &std::path::Path, code: &str) -> Vec<String> {
     if crate::lsp::is_c_family(path) { c_doc_tags(code) } else { vec![] }
 }
 
+/// Whether `caret` is right after a `///` alone on its line.
+pub fn opens_xml_doc(text: &str, caret: usize) -> bool {
+    text[line_start(text, caret)..caret].trim_start_matches([' ', '\t']) == "///"
+        && text[caret..line_end(text, caret)].trim().is_empty()
+}
+
+/// The stub a language server answered with: `$0` is where the caret goes.
+pub fn stub_edit(text: &gpui_kit::component::input::Rope, edit: &ide_core::TextEdit) -> Out {
+    let at = |p| crate::lsp::offset_of(text, p);
+    let range = at(edit.range.start)..at(edit.range.end);
+    let stub = edit.new_text.replace("\r\n", "\n");
+    let caret = stub.find("$0").unwrap_or(stub.len());
+    Out { sels: vec![Sel::caret(range.start + caret)], edits: vec![(range, stub.replacen("$0", "", 1))] }
+}
+
+/// Smart Keys › Insert documentation comment stub.
+pub(crate) fn stubs_on(view: &DocView) -> bool {
+    let read = |s: &ide_core::settings::Settings| s.editor.smart_keys.insert_doc_stub;
+    match view.backend.host.project(&view.backend.window) {
+        Ok(project) => project.settings.read_effective(read),
+        Err(_) => view.backend.host.global_settings.read_effective(read),
+    }
+}
+
+/// Enter in a C# `///` line: the next line stays documentation and takes what is after the caret, as a split
+/// `<summary></summary>` needs.
+pub fn in_xml_doc(text: &str, caret: usize) -> Option<Enter> {
+    let (start, end) = (line_start(text, caret), line_end(text, caret));
+    let line = &text[start..end];
+    let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+    let body = line[indent.len()..].strip_prefix("///").filter(|b| !b.starts_with('/'))?;
+    if caret < end - body.len() {
+        return None;
+    }
+    let rest = &text[caret..end];
+    let insert = format!("\n{indent}/// ");
+    let at = caret + insert.len();
+    Some(Enter { range: caret..end - rest.trim_start_matches([' ', '\t']).len(), insert, caret: at })
+}
+
 /// Enter in the editor: the stub after `/**` (Smart Keys › Insert documentation comment stub), else the
 /// asterisks of a block comment. False when neither applies and Enter breaks the line as usual.
 pub(crate) fn enter(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) -> bool {
-    if view.read_only || !crate::lsp::is_c_family(&view.path) {
+    let csharp = view.language == "csharp";
+    if view.read_only || !(csharp || crate::lsp::is_c_family(&view.path)) {
         return false;
     }
     let (text, caret) = {
@@ -213,16 +254,15 @@ pub(crate) fn enter(view: &mut DocView, window: &mut Window, cx: &mut Context<Do
         }
         (s.text().to_string(), sels[0].head)
     };
-    let read = |s: &ide_core::settings::Settings| s.editor.smart_keys.insert_doc_stub;
-    let stub = match view.backend.host.project(&view.backend.window) {
-        Ok(project) => project.settings.read_effective(read),
-        Err(_) => view.backend.host.global_settings.read_effective(read),
-    };
     let path = view.path.clone();
-    let edit = stub.then(|| after_opener(&text, caret, |code| tags_for(&path, code))).flatten().or_else(|| {
-        let is_code = |open: usize| crate::cppgen::mask_code(&format!("{}x", &text[..open])).ends_with('x');
-        in_block_comment(&text, caret, opener(&text, caret, is_code)?)
-    });
+    let edit = if csharp {
+        in_xml_doc(&text, caret)
+    } else {
+        stubs_on(view).then(|| after_opener(&text, caret, |code| tags_for(&path, code))).flatten().or_else(|| {
+            let is_code = |open: usize| crate::cppgen::mask_code(&format!("{}x", &text[..open])).ends_with('x');
+            in_block_comment(&text, caret, opener(&text, caret, is_code)?)
+        })
+    };
     let Some(edit) = edit else { return false };
     view.state.update(cx, |s, cx| {
         let out = Out { edits: vec![(edit.range, edit.insert)], sels: vec![Sel::caret(edit.caret)] };
@@ -256,6 +296,30 @@ mod tests {
         out.replace_range(e.range.clone(), &e.insert);
         out.insert(e.caret, '|');
         Some(out)
+    }
+
+    #[test]
+    fn a_split_csharp_summary_stays_documentation() {
+        let split = |text: &str| {
+            let at = text.find('|').unwrap();
+            let mut text = text.replacen('|', "", 1);
+            let e = in_xml_doc(&text, at)?;
+            text.replace_range(e.range, &e.insert);
+            text.insert(e.caret, '|');
+            Some(text)
+        };
+        assert_eq!(
+            split("  /// <summary>| </summary>\n  int A;").as_deref(),
+            Some("  /// <summary>\n  /// |</summary>\n  int A;")
+        );
+        assert_eq!(split("/// text|").as_deref(), Some("/// text\n/// |"));
+        for no in ["// text|", "|/// text", "//// text|", "int a; /// b|"] {
+            assert_eq!(split(no), None, "{no}");
+        }
+        assert!(opens_xml_doc("a\n\t///\nint A;", 6));
+        for (text, at) in [("////", 4), ("x ///", 5), ("///a", 3), ("//", 2)] {
+            assert!(!opens_xml_doc(text, at), "{text}");
+        }
     }
 
     #[test]

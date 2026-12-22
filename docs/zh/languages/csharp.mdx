@@ -26,6 +26,8 @@ C# 在装了 Roslyn 语言服务器时用它，否则用 csharp-ls。Roslyn 是 
 
 需要安装 [.NET SDK](https://dotnet.microsoft.com/download)，并确保 `dotnet` 在 `PATH` 上。IDE 的构建、测试和包管理命令都通过它执行，语言服务器也用它安装。
 
+使用 Roslyn 时，在声明上方输入 `///` 会插入它的 XML 文档注释：`<summary>`（光标停在其中），然后按声明生成 `<typeparam>`、`<param>`、`<returns>`（属性为 `<value>`），函数体抛出的异常列为 `<exception>`。已经有文档注释的声明不会再生成，撤销一次即可去掉生成的内容。可用 **Settings › Editor › General › Smart Keys** 中的 **Insert documentation comment stub** 关闭。使用 csharp-ls 时，回车仍会延续 `///` 行，但不生成骨架。
+
 没有安装语言服务器时，打开 C# 或 F# 文件会弹出“Roslyn (C#) 未安装”（或 FsAutoComplete）的通知，点 **安装** 即可。SDK 低于 .NET 10 时，安装会说明这一点并建议改装 csharp-ls。也可以在 **设置 › 语言和框架 › 语言服务器** 中安装。
 
 | 工具           | 安装方式                                                                                                       |
