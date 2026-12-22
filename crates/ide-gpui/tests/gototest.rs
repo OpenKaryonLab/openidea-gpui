@@ -185,6 +185,8 @@ fn python_goes_to_its_test_and_back_and_create_test_extends_the_test_file(cx: &m
     );
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    wait_indexed(&mut rig, "models.py");
+    wait_indexed(&mut rig, "test_models.py");
     open(&mut rig, "src/tasks/models.py");
 
     rig.cx.simulate_keystrokes("cmd-shift-t");

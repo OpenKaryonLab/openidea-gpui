@@ -290,16 +290,9 @@ fn the_kotlin_superclass_card_moves_the_chosen_members_to_a_new_class(cx: &mut T
             })
         })
     };
-    let mut found = None;
-    for _ in 0..200 {
-        rig.cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        rig.cx.run_until_parked();
-        found = card(&rig);
-        if found.is_some() {
-            break;
-        }
-    }
-    let (superclass, name, members) = found.expect("the Extract Superclass card");
+    let v = view.clone();
+    rig.until_clocked("the Extract Superclass card", |cx| v.read_with(cx, |v, _| v.iface.is_some()));
+    let (superclass, name, members) = card(&rig).unwrap();
     assert!(superclass);
     assert_eq!(name, "AbstractShop");
     assert_eq!(members, ["val items", "fun add(item: String)", "fun count()"]);

@@ -25,7 +25,12 @@ impl Rig {
     pub fn until(&mut self, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
         let end = Instant::now() + Duration::from_secs(120);
         while !done(&mut self.cx) {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
+            if Instant::now() >= end {
+                let log = self.ws.read_with(&self.cx, |w, cx| {
+                    w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>()
+                });
+                panic!("timed out waiting for {what}; the IDE said {log:?}");
+            }
             self.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(5));
         }
