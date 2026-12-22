@@ -36,30 +36,6 @@ struct Completion {
     asked: bool,
 }
 
-/// Files dragged from Staged or Unstaged to the other.
-#[derive(Clone)]
-struct StageDrag {
-    from: Staging,
-    files: Vec<PathBuf>,
-    label: String,
-}
-
-impl Render for StageDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = theme::palette(cx);
-        div()
-            .px_2()
-            .py_1()
-            .rounded(metrics::TAB_RADIUS)
-            .bg(p.popup)
-            .border_1()
-            .border_color(p.border_popup)
-            .text_size(metrics::fs_small())
-            .text_color(p.fg)
-            .child(self.label.clone())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     List { id: String, name: String, active: bool },
@@ -67,11 +43,14 @@ pub enum Item {
     File { path: PathBuf, rel: String },
 }
 
-/// Changed files dragged out of the list, for an agent's composer.
+/// Changed files dragged out of the list, for an agent's composer or from Staged or Unstaged to the other.
 #[derive(Clone)]
 pub(crate) struct ChangesDrag {
     pub paths: Vec<PathBuf>,
     label: String,
+    from: Staging,
+    /// Those of `paths` that lie in `from`.
+    moved: Vec<PathBuf>,
 }
 
 impl Render for ChangesDrag {
@@ -1473,15 +1452,6 @@ impl CommitPanel {
             _ => None,
         };
         let staging = row.staging;
-        let drag = (staging != Staging::All && !row.files.is_empty()).then(|| {
-            let from = self.rows.iter().filter(|r| r.staging == staging && self.selected.contains(&r.key));
-            let mut files: Vec<PathBuf> =
-                if selected { from.flat_map(|r| r.files.iter().cloned()).collect() } else { row.files.clone() };
-            files.sort();
-            files.dedup();
-            let label = if files.len() == 1 { label.clone() } else { file_count(files.len()) };
-            StageDrag { from: staging, files, label }
-        });
         div()
             .id(("commit-row", i))
             .debug_selector(move || sel.clone())
@@ -1497,15 +1467,12 @@ impl CommitPanel {
             .when(selected, |d| d.bg(if focused { p.selected } else { p.selected_inactive }))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .when_some(whole, |d, rel| d.tooltip(theme::tooltip_raw(rel)))
-            .when_some(drag, |d, drag| d.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())))
             .when(staging != Staging::All, |d| {
-                d.can_drop(move |any, _, _| any.downcast_ref::<StageDrag>().is_some_and(|d| d.from != staging))
-                    .drag_over::<StageDrag>(move |d, _, _, _| d.bg(p.hover))
-                    .on_drop(
-                        cx.listener(|this, drag: &StageDrag, _, cx| {
-                            this.change_stage(drag.files.clone(), drag.from, cx)
-                        }),
-                    )
+                d.can_drop(move |any, _, _| any.downcast_ref::<ChangesDrag>().is_some_and(|d| d.from != staging))
+                    .drag_over::<ChangesDrag>(move |d, _, _, _| d.bg(p.hover))
+                    .on_drop(cx.listener(|this, drag: &ChangesDrag, _, cx| {
+                        this.change_stage(drag.moved.clone(), drag.from, cx)
+                    }))
             })
             .child(icon)
             .child(action)
@@ -1538,10 +1505,14 @@ impl CommitPanel {
     /// What a drag of `row` carries: every selected file when the row is one of them.
     fn dragged(&self, row: &TreeRow, selected: bool) -> ChangesDrag {
         let mut paths = Vec::new();
+        let mut moved = Vec::new();
         for r in self.rows.iter().filter(|r| if selected { self.selected.contains(&r.key) } else { r.key == row.key }) {
             for file in &r.files {
                 if !paths.contains(file) {
                     paths.push(file.clone());
+                }
+                if r.staging == row.staging && !moved.contains(file) {
+                    moved.push(file.clone());
                 }
             }
         }
@@ -1549,7 +1520,7 @@ impl CommitPanel {
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             many => file_count(many.len()),
         };
-        ChangesDrag { paths, label }
+        ChangesDrag { paths, label, from: row.staging, moved }
     }
 
     fn view_menu_view(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
