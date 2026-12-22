@@ -900,7 +900,7 @@ mod tests {
             assert!(!launch.env.contains_key("JAVA_TOOL_OPTIONS"));
             assert_eq!(spec, ProfileSpec::Jfr { dir: out.clone().into(), root: dir.path().to_path_buf().into(), mode });
             let text = std::fs::read_to_string(&script).unwrap();
-            assert!(text.contains("each(tasks.withType(JavaExec))"), "{text}");
+            assert!(text.contains("each(p.tasks.withType(JavaExec))"), "{text}");
             assert!(!text.contains("withType(Test)"), "{text}");
             assert!(text.contains("t.path.substring(1).replace(':', '_') + '.jfr'"), "{text}");
             assert!(text.contains("'-XX:FlightRecorderOptions=stackdepth=512'"), "{text}");

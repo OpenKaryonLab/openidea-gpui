@@ -376,6 +376,21 @@ async fn rearrange_puts_typescript_class_methods_in_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_type_hierarchy_does_not_go_on_reading_typescript_declarations() {
+    use crate::ops::lsp::lsp_type_hierarchy;
+    use ide_lsp::types::HierarchyDirection::Incoming;
+    let f = Fixture::new();
+    let path = f.project.root.join("board.ts");
+    std::fs::write(&path, "class Board {}\n").unwrap();
+    let doc = f.open(&path).await.id;
+    let ask = |request| lsp_type_hierarchy(&f.host, "main", request, doc, ide_core::Pos::new(0, 7), Incoming);
+    assert!(ask(ide_core::RequestId::next()).await.unwrap().is_empty());
+    let request = ide_core::RequestId::next();
+    f.host.cancel_request(request);
+    assert_eq!(ask(request).await.unwrap_err().kind, ide_core::error::ErrorKind::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outline_of_a_test_file_shows_suites_and_tests_and_follows_edits() {
     let f = Fixture::new();
     let path = f.project.root.join("cart.test.ts");

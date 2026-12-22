@@ -3099,7 +3099,6 @@
   "SSH configuration": "Конфигурация SSH",
   "Target Settings": "Параметры цели",
   "The project is mounted here; paths and the working directory are mapped into it.": "Проект монтируется сюда; пути и рабочая папка сопоставляются с этой папкой.",
-  "There are no SSH configurations yet.": "Конфигураций SSH пока нет.",
   "Unpin": "Открепить",
   "Upload changed project files before each run": "Загружать изменённые файлы проекта перед каждым запуском",
   "{name} (missing)": "{name} (отсутствует)",
@@ -3123,5 +3122,18 @@
   "This allows this exact host on any port; subdomains need separate permission.": "Разрешается только этот хост, на любом порту; для поддоменов нужно отдельное разрешение.",
   "This host comes from the plugin's “{setting}” setting.": "Этот хост взят из настройки плагина «{setting}».",
   "Waiting for your permission": "Ждёт вашего разрешения",
-  "{host} is not approved yet": "{host} ещё не разрешён"
+  "{host} is not approved yet": "{host} ещё не разрешён",
+  "Add SSH configurations in Settings › Tools › SSH Configurations.": "Добавьте конфигурации SSH в «Настройки › Инструменты › Конфигурации SSH».",
+  "No limit": "Без ограничения",
+  "no limit": "без ограничения",
+  "{value} is not a number above 0": "{value} — не число больше 0",
+  "Reading the container…": "Чтение контейнера…",
+  "Used now: CPU {cpu}, memory {memory}": "Сейчас занято: ЦП {cpu}, память {memory}",
+  "In the project's configuration: {cpu}, {memory}": "В конфигурации проекта: {cpu}, {memory}",
+  "The removed limit stays until the container is built again.": "Снятое ограничение действует, пока контейнер не собран заново.",
+  "CPUs": "Процессоры",
+  "Memory (GB)": "Память (ГБ)",
+  "Remove Limits": "Снять ограничения",
+  "Limits of {name}": "Ограничения {name}",
+  "Change Limits…": "Изменить ограничения…"
 }

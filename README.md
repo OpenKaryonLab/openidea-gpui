@@ -21,9 +21,9 @@
 | **0.2 s** | to open a project window |
 | **280 MB** | of memory with a 4,700-file project open |
 | **87 MB** | download, one executable, no JVM or browser engine |
-| **95** | languages and file formats |
-| **80** | language servers and **15** debug adapters, preconfigured |
-| **9,800+** | automated tests |
+| **111** | languages and file formats |
+| **89** | language servers and **15** debug adapters, preconfigured |
+| **12,500+** | automated tests |
 
 <sub>Speed and memory: version 0.2.0 on Linux, 4 vCPU at 2.1 GHz, software rendering, median of 5 warm starts, language servers not counted.</sub>
 

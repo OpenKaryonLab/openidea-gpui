@@ -1301,7 +1301,7 @@ fn requests_are_pinned_answered_by_keys_and_follow_command_rules(cx: &mut TestAp
     until(a.cx(), "the saved rule", |_| security(&backend).allowed_commands == ["echo *"]);
     let task = a.new_task("Say hi");
     assert!(said(&a, "Done."), "{:?}", a.replies());
-    assert!(last_permission(&a).is_some_and(|c| c.contains("whitelisted")), "{:?}", last_permission(&a));
+    assert_eq!(last_permission(&a), None, "an approved command is not shown as a request");
 
     // A block rule rejects it, even though it is allowed.
     a.update(|p, _, cx| p.select(None, cx));
