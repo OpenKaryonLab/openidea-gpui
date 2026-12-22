@@ -203,7 +203,6 @@ async fn a_workspace_module_outside_the_project_runs_in_the_workspace() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_kills_the_running_go_keeps_finished_modules_and_starts_no_further_one() {
-    use std::os::unix::fs::PermissionsExt;
     let mut files = two_modules();
     files[0] = ("go.work", "go 1.22\n\nuse (\n\t./a\n\t./b\n\t./c\n)\n");
     files.push(("c/go.mod", "module ex.com/c\n\ngo 1.22\n"));
@@ -217,8 +216,7 @@ async fn cancelling_kills_the_running_go_keeps_finished_modules_and_starts_no_fu
          sleep 30 &\necho \"$$ $! $(pwd)\" >> '{log}'\nwait\n",
         log = log.display()
     );
-    std::fs::write(&go, script).unwrap();
-    std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::write_executable_script(&go, script);
     settings(&p.host, "languages.go.goroot", serde_json::json!(go.parent().unwrap().parent().unwrap()));
 
     let id = RequestId::next();
@@ -241,6 +239,7 @@ async fn cancelling_kills_the_running_go_keeps_finished_modules_and_starts_no_fu
     }
 }
 
+#[cfg(unix)]
 fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {

@@ -210,6 +210,11 @@ fn with_enhanced(extra: &mut Value, config: &RunConfig) {
     }
 }
 
+/// The configuration's own Shorten command line; `None` for Automatic.
+fn chosen_shortening(config: &RunConfig) -> Option<&str> {
+    config.extras.params.get("shortenCommandLine").map(|v| v.trim()).filter(|v| !v.is_empty())
+}
+
 fn vm_args(f: &Facts) -> Vec<String> {
     console_vm_args(f.config, &f.parsed.vm_args).into_iter().chain(f.parsed.vm_args.iter().cloned()).collect()
 }
@@ -243,7 +248,7 @@ pub fn java_launch_config(f: &Facts, port: u16, project: Option<String>) -> Laun
     }
     extra.insert("vmArgs".into(), json!(join_java_args(&vm_args(f))));
     extra.insert("args".into(), json!(join_java_args(&f.parsed.program_args)));
-    extra.insert("shortenCommandLine".into(), json!(f.shorten.unwrap_or("none")));
+    extra.insert("shortenCommandLine".into(), json!(chosen_shortening(f.config).or(f.shorten).unwrap_or("none")));
     extra.insert("console".into(), json!("internalConsole"));
     extra.insert("stopOnEntry".into(), json!(false));
     let mut extra = Value::Object(extra);
@@ -487,6 +492,19 @@ mod tests {
         let l = java_launch_config(&facts(&c, &p, "/jdk/bin/java"), 1, None);
         assert_eq!(extra(&l)["javaExec"], "/jdk/bin/java");
         assert!(extra(&l).get("projectName").is_none());
+    }
+
+    #[test]
+    fn the_configurations_shortening_wins_over_the_automatic_one() {
+        let mut c = config("application", &["-cp", "${classpath}", "app.Main"]);
+        let p = javarun::parse_java_args(&c.args);
+        let of = |c: &RunConfig| {
+            let facts = Facts { shorten: Some("argfile"), ..facts(c, &p, "java") };
+            extra(&java_launch_config(&facts, 1, None))["shortenCommandLine"].clone()
+        };
+        assert_eq!(of(&c), "argfile");
+        c.extras.params.insert("shortenCommandLine".into(), "jarmanifest".into());
+        assert_eq!(of(&c), "jarmanifest");
     }
 
     #[test]

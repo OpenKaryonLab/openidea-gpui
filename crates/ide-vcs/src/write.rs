@@ -378,6 +378,15 @@ pub(crate) fn restore_unstaged(r: &Repo, paths: &[PathBuf]) -> IdeResult<()> {
     run_paths(r, &["restore", "--worktree"], &rel)
 }
 
+/// Writes the content `paths` have in `source` to the working tree, as a checkout does (filters, modes and
+/// links included); the index stays as it is.
+pub(crate) fn restore_from(r: &Repo, source: &str, paths: &[PathBuf]) -> IdeResult<()> {
+    if source.trim().is_empty() || source.starts_with('-') {
+        return Err(IdeError::invalid("invalid revision"));
+    }
+    run_paths(r, &["restore", &format!("--source={source}"), "--worktree"], &r.rel_paths(paths)?)
+}
+
 pub(crate) fn unstage(r: &Repo, paths: &[PathBuf]) -> IdeResult<()> {
     let rel = r.rel_paths(paths)?;
     if r.has_head()? {

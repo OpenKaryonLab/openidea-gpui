@@ -47,6 +47,8 @@ pub struct LiveTemplatesView {
     body: Entity<TextareaState>,
     /// The id of the template the fields show; `None` while they describe a new one.
     selected: Option<String>,
+    /// The groups folded in this window; the filter shows its matches inside them too.
+    folded: std::collections::BTreeSet<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -76,7 +78,26 @@ impl LiveTemplatesView {
                 cx.notify();
             }
         }));
-        Self { draft, filter, abbrev, group, description, contexts, body, selected: None, _subs: subs }
+        Self {
+            draft,
+            filter,
+            abbrev,
+            group,
+            description,
+            contexts,
+            body,
+            selected: None,
+            folded: Default::default(),
+            _subs: subs,
+        }
+    }
+
+    /// Folds or unfolds the templates of `group`.
+    pub fn toggle_group(&mut self, group: &str, cx: &mut Context<Self>) {
+        if !self.folded.remove(group) {
+            self.folded.insert(group.to_owned());
+        }
+        cx.notify();
     }
 
     fn text(&self, cx: &App) -> Option<String> {
@@ -156,6 +177,7 @@ impl LiveTemplatesView {
         let mut template = self.template_of_fields(Live::default(), cx);
         template.id = t::new_id(&template.group, &template.abbrev, &all);
         self.selected = Some(template.id.clone());
+        self.folded.remove(&template.group);
         self.stage(t::with_template(self.text(cx).as_deref(), template), cx);
     }
 
@@ -167,6 +189,7 @@ impl LiveTemplatesView {
             return;
         }
         let template = self.template_of_fields(base, cx);
+        self.folded.remove(&template.group);
         self.stage(t::with_template(self.text(cx).as_deref(), template), cx);
     }
 
@@ -200,7 +223,6 @@ impl Render for LiveTemplatesView {
                 needle.is_empty()
                     || [&t.abbrev, &t.description, &t.group].iter().any(|s| s.to_lowercase().contains(&needle))
             })
-            .take(MAX_ROWS)
             .collect();
         let mut list = div()
             .id("live-templates-list")
@@ -213,13 +235,32 @@ impl Render for LiveTemplatesView {
             .border_color(border)
             .rounded(px(6.));
         let mut group = None;
+        let mut rows = 0;
         for (i, template) in shown.into_iter().enumerate() {
+            let folded = needle.is_empty() && self.folded.contains(&template.group);
             if group != Some(template.group.as_str()) {
                 group = Some(template.group.as_str());
+                let (name, key) = (template.group.clone(), format!("live-template-group-{}", template.group));
                 list = list.child(
-                    div().px_2().pt_1().text_size(metrics::fs_small()).text_color(muted).child(template.group.clone()),
+                    div().flex().px_1().pt_1().child(
+                        Button::new(SharedString::from(key.clone()))
+                            .debug_selector(move || key.clone())
+                            .ghost()
+                            .xsmall()
+                            .child(crate::icons::icon(
+                                if folded { "chevron-right" } else { "chevron-down" },
+                                px(12.),
+                                cx,
+                            ))
+                            .child(template.group.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&name, cx))),
+                    ),
                 );
             }
+            if folded || rows == MAX_ROWS {
+                continue;
+            }
+            rows += 1;
             let (id, chosen) = (template.id.clone(), self.selected.as_deref() == Some(template.id.as_str()));
             let enabled = template.enabled != Some(false);
             let picked = template.clone();

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 
 const PROFILE_FILES: &[&str] = &["config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db"];
@@ -35,7 +35,7 @@ pub fn profiles(root: &Path) -> Vec<String> {
 }
 
 /// A profile and the name Hermes shows for it (`hermes profile list`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct HermesProfile {
     /// What `hermes -p` takes; `default` is the Hermes home itself.
     pub name: String,

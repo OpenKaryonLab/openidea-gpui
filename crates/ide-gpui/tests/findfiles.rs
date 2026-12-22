@@ -84,6 +84,11 @@ fn open_in_find_window_and_usages_make_tabs_and_excluded_rows_stay(cx: &mut Test
     let file = rig.project().join("a.txt");
     rig.until("the replacement", move |_| std::fs::read_to_string(&file).unwrap() == "one pin\ntwo needle\n");
     assert_eq!(std::fs::read_to_string(rig.project().join("sub/b.txt")).unwrap(), "needle\n");
+    // The list is searched again after the replace; usages asked for before it has a result take its place.
+    let p = main.clone();
+    rig.until("the list after the replace", move |cx| {
+        p.read_with(cx, |p, _| p.excluded_count() == 0 && p.groups().len() == 2 && !p.is_running())
+    });
 
     let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
     let places =
@@ -91,6 +96,40 @@ fn open_in_find_window_and_usages_make_tabs_and_excluded_rows_stay(cx: &mut Test
     rig.cx.update(|_, cx| intel.update(cx, |i, cx| i.references("Usages of x".into(), places, cx)));
     rig.until("a second tab", |cx| main.read_with(cx, |p, _| p.tab_labels().len() == 2));
     assert_eq!(main.read_with(&rig.cx, |p, _| p.tab_labels()[0].clone()), "Find");
+}
+
+/// The end of a replace searches again; it must not do so in the usages the user opened while it ran.
+#[gpui_kit::test]
+fn usages_opened_while_a_replace_runs_stay(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one needle\n"), ("b.txt", b"x\n")]);
+    rig.trust();
+    let main = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
+    let (query, replace) = main.read_with(&rig.cx, |p, _| (p.query_input().clone(), p.replace_input().clone()));
+    rig.cx.update(|window, cx| {
+        query.update(cx, |i, cx| i.set_value("needle", window, cx));
+        replace.update(cx, |i, cx| i.set_value("pin", window, cx));
+        main.update(cx, |p, cx| p.start(window, cx));
+    });
+    let p = main.clone();
+    rig.until("the search", move |cx| p.read_with(cx, |p, _| p.groups().len() == 1 && !p.is_running()));
+
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let places =
+        vec![(rig.project().join("b.txt"), ide_core::Range::new(ide_core::Pos::new(0, 0), ide_core::Pos::new(0, 1)))];
+    rig.cx.update(|window, cx| main.update(cx, |p, cx| p.replace_all(window, cx)));
+    rig.cx.update(|window, cx| {
+        overlay.update(cx, |o, cx| o.choose("Replace", window, cx));
+        intel.update(cx, |i, cx| i.references("Usages of x".into(), places, cx));
+    });
+    let o = overlay.clone();
+    rig.until("the end of the replace", move |cx| {
+        o.read_with(cx, |o, _| o.notice().is_some_and(|(_, text)| text.starts_with("Replaced 1")))
+    });
+    let p = main.clone();
+    rig.until("the usages", move |cx| p.read_with(cx, |p, _| p.groups().len() == 1 && !p.is_running()));
+    assert_eq!(main.read_with(&rig.cx, |p, _| p.title().map(str::to_owned)).as_deref(), Some("Usages of x"));
+    assert_eq!(main.read_with(&rig.cx, |p, _| p.tab_count()), 2);
 }
 
 #[gpui_kit::test]
@@ -270,4 +309,144 @@ fn the_usages_window_filters_read_and_write_accesses(cx: &mut TestAppContext) {
     rig.cx.simulate_click(write, gpui_kit::Modifiers::none());
     rig.cx.run_until_parked();
     assert_eq!(lines(&rig), [1, 2], "the last button cannot be turned off: read comes back");
+}
+
+fn usages(rig: &mut Rig, places: Vec<(std::path::PathBuf, u32)>) -> Entity<SearchPanel> {
+    use ide_core::{Pos, Range};
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let main = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let n = places.len();
+    let places = places.into_iter().map(|(p, l)| (p, Range::new(Pos::new(l, 0), Pos::new(l, 1)))).collect();
+    rig.cx.update(|_, cx| {
+        rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Search, cx));
+        intel.update(cx, |i, cx| i.references_classified("Usages of x".into(), places, None, Vec::new(), cx))
+    });
+    let p = main.clone();
+    rig.until("the usages", move |cx| p.read_with(cx, |p, _| p.listed_hits().len() == n));
+    main
+}
+
+fn click(rig: &mut Rig, name: &'static str, button: gpui_kit::MouseButton) {
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
+    rig.cx.simulate_mouse_down(at, button, gpui_kit::Modifiers::none());
+    rig.cx.simulate_mouse_up(at, button, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+const LEFT: gpui_kit::MouseButton = gpui_kit::MouseButton::Left;
+const RIGHT: gpui_kit::MouseButton = gpui_kit::MouseButton::Right;
+
+#[gpui_kit::test]
+fn usages_are_limited_to_production_or_test_sources_and_can_leave_out_imports(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("app.ts", b"import { x } from './x'\nx()\n"), ("app.test.ts", b"x()\n")]);
+    let (app, test) = (rig.project().join("app.ts"), rig.project().join("app.test.ts"));
+    let main = usages(&mut rig, vec![(app.clone(), 0), (app, 1), (test, 0)]);
+    let listed = |rig: &Rig| main.read_with(&rig.cx, |p, _| p.listed_hits());
+    let (import, call, tested) = (("app.ts".to_owned(), 0), ("app.ts".to_owned(), 1), ("app.test.ts".to_owned(), 0));
+    click(&mut rig, "usages-scope", LEFT);
+    click(&mut rig, "search-recent-1", LEFT);
+    assert_eq!(listed(&rig), [import.clone(), call.clone()], "production files");
+    click(&mut rig, "show-import-statements", LEFT);
+    assert_eq!(listed(&rig), std::slice::from_ref(&call));
+    click(&mut rig, "usages-scope", LEFT);
+    click(&mut rig, "search-recent-2", LEFT);
+    assert_eq!(listed(&rig), std::slice::from_ref(&tested), "test files");
+    click(&mut rig, "usages-scope", LEFT);
+    click(&mut rig, "search-recent-0", LEFT);
+    assert_eq!(listed(&rig), [tested.clone(), call.clone()]);
+    click(&mut rig, "show-import-statements", LEFT);
+    assert_eq!(listed(&rig), [tested, import, call]);
+}
+
+#[gpui_kit::test]
+fn the_usages_rows_jump_to_source_and_autoscroll_follows_the_arrow_keys(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"x 0\nx 1\nx 2\n")]);
+    let a = rig.project().join("a.txt");
+    usages(&mut rig, vec![(a.clone(), 0), (a.clone(), 1), (a, 2)]);
+    // Rows: the file, then its three usages.
+    click(&mut rig, "search-hit-2", RIGHT);
+    click(&mut rig, "search-recent-2", LEFT);
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let line = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.cursor(cx).line);
+    assert_eq!(line(&rig), 1, "Jump to Source");
+
+    click(&mut rig, "search-hit-2", RIGHT);
+    rig.cx.simulate_keystrokes("escape down");
+    rig.cx.run_until_parked();
+    assert_eq!(line(&rig), 1, "off by default");
+    click(&mut rig, "search-options", LEFT);
+    click(&mut rig, "search-recent-0", LEFT);
+    click(&mut rig, "search-hit-2", RIGHT);
+    rig.cx.simulate_keystrokes("escape down");
+    rig.cx.run_until_parked();
+    assert_eq!(line(&rig), 2);
+    rig.cx.simulate_keystrokes("up up");
+    rig.cx.run_until_parked();
+    assert_eq!(line(&rig), 0, "the keyboard stays in the list");
+}
+
+#[gpui_kit::test]
+fn the_results_are_exported_to_a_text_file_as_they_are_shown(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("main.txt", b"total\n"), ("src/cart.txt", b"a\n  return total\nb\ntotal = total\n")]);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Search, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
+    let query = panel.read_with(&rig.cx, |p, _| p.query_input().clone());
+    rig.cx.update(|window, cx| {
+        query.update(cx, |q, cx| q.set_value("total", window, cx));
+        panel.update(cx, |p, cx| p.start(window, cx));
+    });
+    let p = panel.clone();
+    rig.until("the results", move |cx| p.read_with(cx, |p, _| !p.is_running() && p.listed_hits().len() == 3));
+    let hits = panel.read_with(&rig.cx, |p, _| p.listed_hits());
+    let row = 1 + hits.iter().position(|h| h.1 == 1).unwrap() + usize::from(hits[0].0 == "main.txt");
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.toggle_exclude(row, cx)));
+    let out = rig.dir.path().join("out.txt");
+    click(&mut rig, "search-options", LEFT);
+    click(&mut rig, "search-recent-1", LEFT);
+    let target = out.clone();
+    rig.cx.simulate_new_path_selection(move |_| Some(target));
+    rig.until("the file", |_| std::fs::read_to_string(&out).is_ok_and(|t| !t.is_empty()));
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with("total\n3 matches in 2 files\n"), "{text}");
+    assert!(text.contains("    main.txt  (1 match)\n        1  total\n"), "{text}");
+    assert!(text.contains("    cart.txt  src  (2 matches)\n        4  total = total\n"), "{text}");
+}
+
+#[gpui_kit::test]
+fn the_recent_searches_can_be_cleared(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"needle\n")]);
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Search, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
+    let query = panel.read_with(&rig.cx, |p, _| p.query_input().clone());
+    rig.cx.update(|window, cx| {
+        query.update(cx, |q, cx| q.set_value("needle", window, cx));
+        panel.update(cx, |p, cx| p.start(window, cx));
+    });
+    click(&mut rig, "search-history", LEFT);
+    assert!(rig.cx.debug_bounds("search-recent-0").is_some(), "the search is remembered");
+    click(&mut rig, "search-recent-18446744073709551615", LEFT);
+    click(&mut rig, "search-history", LEFT);
+    assert!(rig.cx.debug_bounds("search-recent-0").is_none(), "the history is empty");
+}
+
+#[gpui_kit::test]
+fn the_preview_wraps_a_long_line_of_a_file_the_editor_wraps(cx: &mut TestAppContext) {
+    let long = format!("needle {}\n", "word ".repeat(400));
+    let mut rig = rig_with(cx, &[("a.md", long.as_bytes()), ("a.rs", long.as_bytes())]);
+    let height = |rig: &mut Rig, file: &str| {
+        let path = rig.project().join(file);
+        usages(rig, vec![(path, 0)]);
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.debug_bounds("search-preview-hit").expect("the hit's line").size.height
+    };
+    let plain = height(&mut rig, "a.rs");
+    assert!(height(&mut rig, "a.md") > plain * 2., "Markdown is soft-wrapped by default");
 }

@@ -149,7 +149,7 @@ impl AccountsDialog {
 
     fn read_project_account(&mut self, cx: &mut Context<Self>) {
         let read = self.gitlab.read(cx).backend.call(cx, |host, w| async move {
-            let root = host.project(&w)?.root.clone();
+            let root = host.project_root(&w)?;
             Ok(host.gitlab.project_account(&root))
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
@@ -334,7 +334,7 @@ impl AccountsDialog {
     pub fn set_project_account(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.project_account = id.clone();
         let task = self.gitlab.read(cx).backend.call(cx, move |host, w| async move {
-            let root = host.project(&w)?.root.clone();
+            let root = host.project_root(&w)?;
             host.gitlab.set_project_account(&root, id.as_deref())
         });
         self.after(task, cx);

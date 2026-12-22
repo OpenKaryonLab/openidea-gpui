@@ -75,6 +75,10 @@ pub const GUTTER_RECURSIVE: &str = "ui-icons/expui/gutter/recursiveMethod.svg";
 pub const GUTTER_OVERRIDING: &str = "ui-icons/expui/gutter/overridingMethod.svg";
 /// The web's `gutter-navigate`: a Python declaration's stub, or a stub's implementation.
 pub const GUTTER_STUB: &str = "ui-icons/expui/general/autoscrollToSource.svg";
+/// A Spring request mapping.
+pub const GUTTER_ENDPOINT: &str = "ui-icons/openidea/gutter/endpoint.svg";
+/// A colour of a style sheet, in that colour.
+pub const GUTTER_COLOR: &str = "ui-icons/openidea/color.svg";
 pub const GUTTER_BREAKPOINT: &str = "ui-icons/expui/breakpoints/breakpoint.svg";
 pub const GUTTER_BULB: &str = "ui-icons/expui/codeInsight/intentionBulb.svg";
 pub const GUTTER_BP_DISABLED: &str = "ui-icons/expui/breakpoints/breakpointDisabled.svg";
@@ -309,6 +313,8 @@ mod tests {
         assert_eq!(file_icon_name(".env.local"), "file-dotenv");
         assert_eq!(file_icon_name("README"), "file-readme");
         assert_eq!(file_icon_name("vite.config.ts"), "file-config");
+        assert_eq!(file_icon_name("shape.gleam"), "file-gleam");
+        assert_eq!(file_icon_name("tint.wgsl"), "file-wgsl");
         assert_eq!(file_icon_name("noext"), "file-text");
         assert_eq!(file_icon_name("a.zzz"), "file-unknown");
         assert_eq!(file_icon_name("x_test.go"), "file-go-test");

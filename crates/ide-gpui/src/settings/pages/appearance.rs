@@ -4,10 +4,62 @@
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
-use gpui_kit::{App, IntoElement as _, ParentElement as _, div};
+use gpui_kit::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    Window, div,
+};
 use serde_json::Value as Json;
 
 const THEMES: &[(&str, &str)] = &[("light", "Islands Light"), ("dark", "Islands Dark")];
+
+const FILLS: &[(&str, &str)] =
+    &[("scale", "Fill the window"), ("plain", "Original size"), ("tile", "Repeat over the window")];
+
+const ANCHORS: &[(&str, &str)] = &[
+    ("center", "Center"),
+    ("top-left", "Top left"),
+    ("top", "Top"),
+    ("top-right", "Top right"),
+    ("left", "Left"),
+    ("right", "Right"),
+    ("bottom-left", "Bottom left"),
+    ("bottom", "Bottom"),
+    ("bottom-right", "Bottom right"),
+];
+
+/// The notifications "Don't Show Again" was chosen for, each with a button that shows it again.
+fn muted(draft: &Entity<Draft>, _: PageScope, _: &mut Window, cx: &mut App) -> AnyElement {
+    let data = draft.read(cx).backend().dirs.data.clone();
+    let muted = crate::theme::palette(cx).fg_muted;
+    let list = crate::mutes::list(&data);
+    if list.is_empty() {
+        return div().text_color(muted).child(crate::locale::text("No hidden notifications")).into_any_element();
+    }
+    let rows = list.into_iter().enumerate().map(|(i, entry)| {
+        let scope: SharedString = match &entry.project {
+            Some(root) => root.display().to_string().into(),
+            None => crate::locale::text("All projects"),
+        };
+        let data = data.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_none().child(entry.topic.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().text_color(muted).child(scope))
+            .child(
+                Button::new(("muted-restore", i))
+                    .debug_selector(move || format!("muted-restore-{i}"))
+                    .label(crate::locale::text("Show Again"))
+                    .small()
+                    .on_click(move |_, window, _| {
+                        crate::mutes::restore(&data, &entry);
+                        window.refresh();
+                    }),
+            )
+    });
+    div().flex().flex_col().gap_1().w_full().children(rows).into_any_element()
+}
 
 pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
     let font = crate::backend::Backend::appearance(cx).map(|a| a.ui_font_family).unwrap_or_default();
@@ -78,11 +130,42 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                             .into_any_element()
                     }),
                     Opt::toggle("appearance.showStatusBar", "Show status bar"),
+                    Opt::toggle("appearance.projectColorsInToolbar", "Use project colors in main toolbar"),
+                    Opt::int("appearance.projectColorStrength", "Project color strength (%)", 10, 70),
+                    Opt::toggle("appearance.projectColorFullWidth", "Use full-width project color")
+                        .hint("Keep the color even across the toolbar instead of fading it out from the left."),
+                    Opt::toggle("appearance.treeStickyScroll", "Show sticky folders while scrolling")
+                        .hint("Folders that contain the top row stay pinned in the Project view."),
+                    Opt::int("appearance.treeStickyScrollMaxRows", "Maximum number of sticky folders", 1, 20),
                 ],
+            ))
+            .section(Section::new(
+                "Background Image",
+                vec![
+                    Opt::text("appearance.backgroundImage.path", "Image")
+                        .hint("Empty shows the image of the theme, if it has one."),
+                    Opt::int("appearance.backgroundImage.opacity", "Opacity (%)", 0, 100),
+                    Opt::select("appearance.backgroundImage.fill", "Placement", FILLS),
+                    Opt::select("appearance.backgroundImage.anchor", "Position", ANCHORS),
+                ],
+            )),
+        PageSpec::new("notifications", groups::APPEARANCE, "Notifications")
+            .order(15)
+            .keywords(&["don't show again", "muted", "balloon"])
+            .section(Section::new(
+                "Notifications that are not shown again",
+                vec![Opt::custom("Hidden notifications", &["restore"], muted)],
             )),
         PageSpec::new("general", groups::APPEARANCE, "System Settings")
             .order(10)
-            .keywords(&["local history", "history"])
+            .keywords(&["local history", "history", "recent projects", "limit", "welcome"])
+            .section(Section::new(
+                "Project",
+                vec![
+                    Opt::int("general.recentProjectsLimit", "Keep recent projects", 0, 200)
+                        .hint("0 keeps the default of 30. Projects in a group always stay."),
+                ],
+            ))
             .section(Section::new(
                 "Local History",
                 vec![

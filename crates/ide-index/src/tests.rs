@@ -270,6 +270,54 @@ fn symbol_ranking_is_idea_like() {
 }
 
 #[test]
+fn camel_hump_abbreviations_rank_their_word_starts_first() {
+    // IDEA's matcher: each query letter group starts a word of the name, in order.
+    let fx = Fixture::new(&[
+        ("boot/SpringBootApplication.java", "public @interface SpringBootApplication {}\n"),
+        ("batch/SampleBatchApplication.java", "public class SampleBatchApplication {}\n"),
+        ("web/WebEndpointResponse.java", "class WebEndpointResponse { static final int STATUS_BAD_REQUEST = 400; }\n"),
+        ("bind/Beans.java", "class Foo { void setBar(int v) {} void setBaz(int v) {} void setBanner(String b) {} }\n"),
+        ("bind/SettableBase.java", "class SettableBase {}\n"),
+        ("docs/sbom.adoc", ""),
+        ("bin/spring.bat", ""),
+        (
+            "auto/AutoConfigurationImportSelector.java",
+            "class AutoConfigurationImportSelector { Object getAutoConfigurationEntry() { return null; } }\n",
+        ),
+        (
+            "docker/DockerRegistryConfigAuthentication.java",
+            "class DockerRegistryConfigAuthentication { Object getAuthConfigEntry() { return null; } Object getAsyncExecutor() { return null; } Object getAllSources() { return null; } }\n",
+        ),
+        (
+            "jdbc/JdbcTemplate.java",
+            "class JdbcTemplate { int queryForInt() { return 0; } Object queryForObject() { return null; } }\n",
+        ),
+    ]);
+    let idx = fx.open();
+    let mut sba = symbols(&idx, "SBA", SymbolFilter::Types);
+    sba.truncate(2);
+    sba.sort();
+    assert_eq!(sba, ["SampleBatchApplication", "SpringBootApplication"]);
+    let sba = symbols(&idx, "SBA", SymbolFilter::All);
+    assert!(sba[..2].contains(&"SpringBootApplication".to_owned()), "{sba:?}");
+    // `getAuthConfigEntry` abbreviates to `gACE` too.
+    let mut ace = symbols(&idx, "gACE", SymbolFilter::All);
+    ace.truncate(2);
+    ace.sort();
+    assert_eq!(ace, ["getAuthConfigEntry", "getAutoConfigurationEntry"]);
+    assert_eq!(symbols(&idx, "qFO", SymbolFilter::All)[0], "queryForObject");
+    // Highlighted where the abbreviation matched: `O` of `Object`, not `o` of `For`.
+    let qfo = idx.find_symbols("qFO", SymbolFilter::All, 5);
+    assert_eq!(qfo[0].indices, [0, 5, 8]);
+    let sba = files(&idx, "SBA");
+    assert!(sba[..2].contains(&"boot/SpringBootApplication.java".to_owned()), "{sba:?}");
+    // A typed prefix still ranks above an abbreviation of the same letters.
+    let set = symbols(&idx, "setBa", SymbolFilter::All);
+    let base = set.iter().position(|s| s == "SettableBase").unwrap();
+    assert!(set[..base].contains(&"setBanner".to_owned()), "{set:?}");
+}
+
+#[test]
 fn recent_files_skip_deleted_files_but_keep_virtual_documents() {
     let fx = sample();
     let idx = fx.open();
@@ -675,13 +723,27 @@ fn css_selectors_are_found_by_exact_name() {
     ]);
     let idx = f.open();
     let found: Vec<(String, u32)> = idx
-        .symbols_named(".card", Some(SymbolKind::Class), 10)
+        .symbols_named(".card", Some(ide_language::CSS_CLASS), 10)
         .into_iter()
         .map(|m| (m.rel_path, m.range.start.line))
         .collect();
     assert_eq!(found, vec![("web/a.css".into(), 0), ("web/b.scss".into(), 0), ("web/index.html".into(), 0)]);
     assert_eq!(idx.symbols_named("--gap", None, 10).len(), 1);
     assert!(idx.symbols_named(".card", Some(SymbolKind::Field), 10).is_empty());
+}
+
+#[test]
+fn css_selectors_are_symbols_not_classes() {
+    let f = Fixture::new(&[
+        ("web/a.css", ".card {}\n"),
+        ("web/b.scss", ".list { .card { } }\n"),
+        ("web/index.html", "<style>.card{}</style>\n"),
+        ("src/Card.java", "class Card {}\n"),
+    ]);
+    let idx = f.open();
+    assert_eq!(symbols(&idx, "card", SymbolFilter::Types), ["Card"]);
+    assert_eq!(symbols(&idx, "card", SymbolFilter::All).iter().filter(|n| *n == ".card").count(), 3);
+    assert_eq!(idx.inheritance().into_iter().map(|c| c.name).collect::<Vec<_>>(), ["Card"]);
 }
 
 #[test]
@@ -752,6 +814,22 @@ fn symbols_named_any_answers_every_name_inside_the_root_in_one_walk() {
         .collect();
     let expected = [("Config", "app/a.rs"), ("load", "app/a.rs"), ("load", "app/b.rs")];
     assert_eq!(found, expected.map(|(name, path)| (name.to_string(), path.to_string())));
+}
+
+#[test]
+fn symbols_named_any_resolves_directory_case_aliases() {
+    let fixture = Fixture::new(&[("app/a.rs", "struct Config;\n")]);
+    let alias = fixture.root.join("APP");
+    let expected = if alias.is_dir() {
+        "app/a.rs"
+    } else {
+        std::fs::create_dir(&alias).unwrap();
+        std::fs::write(alias.join("b.rs"), "struct Config;\n").unwrap();
+        "APP/b.rs"
+    };
+    let idx = fixture.open();
+    let found = idx.symbols_named_any(&["Config".to_string()], &alias, 2);
+    assert_eq!(found.into_iter().map(|m| m.rel_path).collect::<Vec<_>>(), vec![expected]);
 }
 
 #[test]
@@ -925,6 +1003,58 @@ fn plugin_inventory_respects_excludes_and_ignores_and_symbols_require_matching_t
     let symbols = index.symbols_for_text(&path, java).unwrap();
     assert!(symbols.iter().any(|s| s.name == "find"));
     assert!(index.symbols_for_text(&path, &java.replace("find", "renamed")).is_none());
+}
+
+#[test]
+fn files_matching_until_uses_hot_files_skips_ignored_and_stops_on_lock_waits() {
+    let f = Fixture::new(&[
+        ("charts/app/Chart.yaml", "name: app\n"),
+        ("charts/app/values.yaml", "replicas: 1\n"),
+        ("ignored/Chart.yaml", "name: ignored\n"),
+        (".git/HEAD", "ref: refs/heads/main\n"),
+    ]);
+    f.write(".gitignore", "ignored/\n");
+    let idx = f.open();
+
+    // Exact basename pre-filter matches non-ignored files at root and below a subdirectory.
+    let root_charts = match idx.files_matching_until(&f.root, |n| n == "Chart.yaml", |_| true, 10, &|| false) {
+        FilesMatch::Found(paths) => paths,
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert_eq!(root_charts, vec![f.root.join("charts/app/Chart.yaml")]);
+
+    let sub_yaml = match idx.files_matching_until(
+        &f.root.join("charts/app"),
+        |n| n.ends_with(".yaml"),
+        |rel| rel.components().count() == 1,
+        10,
+        &|| false,
+    ) {
+        FilesMatch::Found(mut paths) => {
+            paths.sort();
+            paths
+        }
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert_eq!(sub_yaml, vec![f.root.join("charts/app/Chart.yaml"), f.root.join("charts/app/values.yaml")]);
+
+    // Unignoring refreshes `FileRow.ignored` in place so the previously ignored file appears.
+    f.write(".gitignore", "");
+    idx.update(&[f.root.join("ignored/Chart.yaml")], &[]);
+    assert!(idx.wait_idle(WAIT));
+    let mut all_charts =
+        idx.files_matching(&f.root, |rel| rel.file_name() == Some(OsStr::new("Chart.yaml")), 10).unwrap();
+    all_charts.sort();
+    assert_eq!(all_charts, vec![f.root.join("charts/app/Chart.yaml"), f.root.join("ignored/Chart.yaml")]);
+
+    // Cooperative interruption stops immediately both during scan and while blocked on a write lock.
+    assert_eq!(idx.files_matching_until(&f.root, |_| true, |_| true, 10, &|| true), FilesMatch::Interrupted);
+    let _write_guard = idx.shared.data.write();
+    let deadline = std::time::Instant::now() + Duration::from_millis(10);
+    assert_eq!(
+        idx.files_matching_until(&f.root, |_| true, |_| true, 10, &|| std::time::Instant::now() >= deadline),
+        FilesMatch::Interrupted
+    );
 }
 
 #[test]
@@ -1419,4 +1549,63 @@ fn project_close_interrupts_a_paused_scan() {
         tx.send(()).unwrap();
     });
     rx.recv_timeout(Duration::from_secs(5)).expect("index worker stopped without Resume");
+}
+
+#[test]
+fn an_asterisk_stands_for_any_characters_when_no_name_holds_one() {
+    let f = Fixture::new(&[
+        ("src/UserAccountService.java", "class UserAccountService { void loadAccount() {} }"),
+        ("src/Other.java", "class Other {}"),
+    ]);
+    let idx = f.open();
+    for q in ["User*Service", "*Account*", "src/*Account*", "User*Service:12"] {
+        assert_eq!(files(&idx, q), ["src/UserAccountService.java"], "{q}");
+    }
+    assert_eq!(idx.find_symbols("User*Service", SymbolFilter::Types, 5)[0].name, "UserAccountService");
+    assert_eq!(idx.find_symbols("load*nt", SymbolFilter::All, 5)[0].name, "loadAccount");
+    assert!(files(&idx, "*").is_empty() && files(&idx, "**/").is_empty(), "nothing is left to look for");
+    #[cfg(unix)]
+    {
+        f.write("src/User*Service.txt", "");
+        let idx = f.open();
+        assert_eq!(files(&idx, "User*Service"), ["src/User*Service.txt"], "a real one comes first");
+    }
+}
+
+#[test]
+fn narrowing_excludes_via_set_scope_prunes_without_full_rescan() {
+    let fx = sample();
+    fx.write("build/gen.rs", "pub fn generated_artifact() {}\n");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink: SharedSink = {
+        let events = events.clone();
+        Arc::new(move |e: IdeEvent| events.lock().push(e))
+    };
+    let idx = fx.open_with(sink);
+    assert!(files(&idx, "gen.rs").contains(&"build/gen.rs".to_owned()));
+    assert!(symbols(&idx, "generated_artifact", SymbolFilter::All).contains(&"generated_artifact".to_owned()));
+
+    // Write a file behind the watcher's back: a full walk would discover it, pruning in place won't.
+    fx.write("src/order/Unreported.java", "class Unreported {}\n");
+    events.lock().clear();
+
+    assert!(idx.set_scope(Vec::new(), vec!["**/node_modules".into(), "**/target".into(), "/build".into()],));
+    assert!(idx.wait_idle(WAIT));
+
+    let indexing_events = events
+        .lock()
+        .iter()
+        .filter(|e| matches!(e, IdeEvent::IndexState { indexing: true, .. } | IdeEvent::Task { done: false, .. }))
+        .count();
+    assert_eq!(indexing_events, 0, "tightening excludes must not trigger a full Indexing scan");
+    assert!(files(&idx, "gen.rs").is_empty(), "newly excluded files must be pruned");
+    assert!(symbols(&idx, "generated_artifact", SymbolFilter::All).is_empty(), "pruned symbols must vanish");
+    assert!(files(&idx, "Unreported").is_empty(), "pruning must not walk the project");
+    assert!(files(&idx, "main.rs").contains(&"src/main.rs".to_owned()), "other files stay indexed");
+
+    // Widening excludes back still triggers a full rescan so previously excluded files return.
+    assert!(idx.set_scope(Vec::new(), vec!["**/node_modules".into(), "**/target".into()]));
+    assert!(idx.wait_idle(WAIT));
+    assert!(files(&idx, "gen.rs").contains(&"build/gen.rs".to_owned()));
+    assert!(symbols(&idx, "generated_artifact", SymbolFilter::All).contains(&"generated_artifact".to_owned()));
 }

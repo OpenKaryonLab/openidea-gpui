@@ -1,7 +1,52 @@
 use super::*;
 use ide_run::import::RunImportSource;
 
+/// The projects the import was offered for, the latest last: once per project.
+const OFFERED: &str = "jetbrains-run-import-offered";
+const MAX_OFFERED: usize = 200;
+
 impl Run {
+    /// A project with JetBrains run configurations (`.run`, `.idea`) offers to import them; nothing is imported
+    /// on its own.
+    pub fn offer_idea_import(&mut self, cx: &mut Context<Self>) {
+        let Some((root, true)) = self.key.clone() else { return };
+        let data = self.backend.dirs.data.clone();
+        let mut offered: Vec<PathBuf> = crate::session::ui_load(&data, OFFERED).unwrap_or_default();
+        if offered.contains(&root) {
+            return;
+        }
+        let task =
+            self.backend.call_trusted(cx, |host, w| async move { ops::run::run_import_sources(&host, &w).await });
+        cx.spawn(async move |this, cx| {
+            if !task.await.is_ok_and(|sources| sources.contains(&RunImportSource::Jetbrains)) {
+                return;
+            }
+            this.update(cx, |r, cx| {
+                if r.key.as_ref() != Some(&(root.clone(), true)) {
+                    return;
+                }
+                offered.push(root);
+                offered.drain(..offered.len().saturating_sub(MAX_OFFERED));
+                crate::session::ui_store(&data, OFFERED, &offered);
+                let run = cx.weak_entity();
+                let import = move |window: &mut Window, cx: &mut App| {
+                    run.update(cx, |r, cx| r.import_idea(window, cx)).ok();
+                };
+                let text = "This project has run configurations from IntelliJ IDEA (.run, .idea). Import them to run them here.";
+                let actions: Vec<(&'static str, Rc<dyn Fn(&mut Window, &mut App)>)> =
+                    vec![("Import\u{2026}", Rc::new(import))];
+                r.workspace
+                    .update(cx, |w, cx| {
+                        let overlay = w.overlay().clone();
+                        overlay.update(cx, |o, cx| o.offer(crate::prompt::Level::Info, text, actions, cx))
+                    })
+                    .ok();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn import_idea(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((root, true)) = self.key.clone() else { return };
         let existing = self.configs.clone();

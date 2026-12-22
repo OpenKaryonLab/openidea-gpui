@@ -380,7 +380,14 @@ impl Render for LspConsolePanel {
                             .gap_2()
                             .text_color(color)
                             .hover(|d| d.bg(p.hover))
-                            .child(div().flex_none().w(px(92.)).text_color(p.fg_subtle).child(clock(r.started)))
+                            .child(
+                                div()
+                                    .debug_selector(|| "lspconsole-time".to_owned())
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(p.fg_subtle)
+                                    .child(clock(r.started)),
+                            )
                             .child(div().flex_1().min_w_0().truncate().child(r.method.clone()))
                             .child(
                                 div()

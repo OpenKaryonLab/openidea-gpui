@@ -8,7 +8,6 @@ use ide_host::{Host, ops};
 use ide_run::{OutputChunk, RunConfig};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,13 +63,11 @@ async fn docker_targets_run_through_the_docker_cli() {
     let tmp = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(tmp.path()).unwrap();
     let docker = base.join("docker");
-    std::fs::write(
+    ide_core::script::write_executable_script(
         &docker,
         "#!/bin/sh\nif [ \"$1\" = context ]; then echo unix:///var/run/docker.sock; exit 0; fi\n\
          for a in \"$@\"; do echo \"arg:$a\"; done\necho \"DATA=$DATA\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     // SAFETY: the only test of this binary, before any thread looks docker up.
     unsafe {
         std::env::set_var("OPENIDEA_DOCKER", &docker);

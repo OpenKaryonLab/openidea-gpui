@@ -117,6 +117,12 @@ enum Parsed {
 /// The most keys mappings expand one typed key into (Vim stops a runaway mapping the same way, with `maxmapdepth`).
 const MAPPED_KEYS_LIMIT: usize = 1000;
 
+/// Prefixes of [`Outcome::action`] for what is not an IDE action: `window:l2`, `actionlist:pattern`.
+pub const WINDOW_COMMAND: &str = "window:";
+pub const ACTION_LIST: &str = "actionlist:";
+
+const WINDOW_KEYS: &str = "hjklwWptbvscqoxrRHJKL";
+
 /// The canonical spelling of special keys in mappings and in [`Vim::key`].
 pub fn canonical(key: &str) -> String {
     let lower = key.to_ascii_lowercase();
@@ -135,6 +141,9 @@ pub fn canonical(key: &str) -> String {
         "<up>" => "<Up>".into(),
         "<down>" => "<Down>".into(),
         _ if lower.starts_with("<c-") && lower.len() == 5 => format!("<C-{}>", &lower[3..4]),
+        _ if (lower.starts_with("<a-") || lower.starts_with("<m-")) && lower.len() == 5 => {
+            format!("<A-{}>", &lower[3..4])
+        }
         _ => key.to_owned(),
     }
 }
@@ -168,6 +177,21 @@ impl Vim {
 
     pub fn has_insert_maps(&self) -> bool {
         self.maps.get(&MapMode::Insert).is_some_and(|m| !m.is_empty())
+    }
+
+    /// Whether `key` may start or go on with a mapping of the mode.
+    pub fn mapped_key(&self, key: &str) -> bool {
+        let maps = self.map_mode().and_then(|m| self.maps.get(&m));
+        maps.is_some_and(|m| m.iter().any(|m| m.lhs.get(self.typed.len()).is_some_and(|k| k == key)))
+    }
+
+    /// Whether `<C-w>` has been pressed and waits for its window command.
+    pub fn window_pending(&self) -> bool {
+        self.pending.iter().any(|k| k == "<C-w>")
+    }
+
+    pub fn typing_command_line(&self) -> bool {
+        self.cmdline.is_some()
     }
 
     pub fn set_maps(&mut self, maps: HashMap<MapMode, Vec<Mapping>>) {
@@ -406,12 +430,49 @@ impl Vim {
                     match cmd {
                         "w" | "write" => self.action = Some("SaveDocument".into()),
                         "wa" | "wall" => self.action = Some("SaveAll".into()),
+                        "q" | "quit" => self.action = Some("CloseContent".into()),
                         "noh" | "nohlsearch" => {}
-                        _ => {}
+                        _ => self.window_ex(cmd),
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `:split`, `:vsplit`, `:only`, `:close`, `:wincmd [count] key` and `:actionlist [pattern]`.
+    fn window_ex(&mut self, cmd: &str) {
+        let (name, arg) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+        let whole = |short: &str, long: &str| name.starts_with(short) && long.starts_with(name);
+        if whole("actionl", "actionlist") {
+            self.action = Some(format!("{ACTION_LIST}{}", arg.trim()));
+        } else if whole("winc", "wincmd") {
+            let keys = parse_keys(&arg.split_whitespace().collect::<String>());
+            let (count, n) = count_of(&keys);
+            if let [key] = &keys[n..] {
+                self.window_command(key, count.unwrap_or(1));
+            }
+        } else if whole("sp", "split") {
+            self.window_command("s", 1);
+        } else if whole("vs", "vsplit") {
+            self.window_command("v", 1);
+        } else if whole("on", "only") {
+            self.window_command("o", 1);
+        } else if whole("clo", "close") {
+            self.window_command("c", 1);
+        }
+    }
+
+    fn window_command(&mut self, key: &str, count: usize) {
+        let key = match key {
+            "<Left>" => "h",
+            "<Down>" => "j",
+            "<Up>" => "k",
+            "<Right>" => "l",
+            k => k.strip_prefix("<C-").and_then(|k| k.strip_suffix('>')).unwrap_or(k),
+        };
+        if key.len() == 1 && WINDOW_KEYS.contains(key) {
+            self.action = Some(format!("{WINDOW_COMMAND}{key}{count}"));
         }
     }
 
@@ -447,6 +508,12 @@ impl Vim {
         let Some(k) = keys.get(i) else { return Parsed::More };
         let count = count1.unwrap_or(1);
         let visual = self.mode.visual();
+        if k == "<C-w>" {
+            let (count2, n) = count_of(&keys[i + 1..]);
+            let Some(key) = keys.get(i + 1 + n) else { return Parsed::More };
+            self.window_command(key, count2.unwrap_or(count));
+            return Parsed::Done;
+        }
         let op = match k.as_str() {
             "d" | "c" | "y" | ">" | "<" => Some(k.clone()),
             "g" => match keys.get(i + 1).map(String::as_str) {
@@ -1244,6 +1311,26 @@ pub fn diff(a: &str, b: &str) -> Option<(Range<usize>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_commands_name_the_key_and_the_count() {
+        let action = |keys: &str| {
+            let (mut vim, mut last) = (Vim::new(), None);
+            for k in parse_keys(keys) {
+                last = vim.key(&k, "one two\n", 0..0, false).action;
+            }
+            last
+        };
+        assert_eq!(action("<C-w>l").as_deref(), Some("window:l1"));
+        assert_eq!(action("2<C-w><C-w>").as_deref(), Some("window:w2"));
+        assert_eq!(action("<C-w>3<Left>").as_deref(), Some("window:h3"));
+        assert_eq!(action("<C-w>z"), None);
+        assert_eq!(action(":vs<CR>").as_deref(), Some("window:v1"));
+        assert_eq!(action(":wincmd 2 j<CR>").as_deref(), Some("window:j2"));
+        assert_eq!(action(":only<CR>").as_deref(), Some("window:o1"));
+        assert_eq!(action(":actionlist split<CR>").as_deref(), Some("actionlist:split"));
+        assert_eq!(action(":set nu<CR>"), None);
+    }
 
     #[test]
     fn a_motion_shares_the_text_and_an_edit_leaves_the_callers_text_alone() {

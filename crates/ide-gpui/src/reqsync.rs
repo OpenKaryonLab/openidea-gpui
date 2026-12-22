@@ -19,6 +19,7 @@ use ide_workspace::dependencies::RequirementsSync;
 use ide_workspace::dependencies::python::is_requirements_file;
 use ide_workspace::dependencies::python_sync::normalize;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 actions!(python, [SyncRequirements]);
 
@@ -368,12 +369,7 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, window: &mut Window, cx:
         host.cancel_request(open.read(cx).request);
     }
     let request = RequestId::next();
-    let scan = {
-        let path = path.clone();
-        ws.backend().call_trusted(cx, move |host, w| async move {
-            ops::dependencies::python_requirements_sync(&host, &w, path, request).await
-        })
-    };
+    let scanned = path.clone();
     let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
     let dialog = cx.new(|cx| SyncDialog::new(shown.clone(), request, cx));
     let id = dialog.entity_id();
@@ -394,6 +390,25 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, window: &mut Window, cx:
     let focus = dialog.read(cx).focus_handle();
     ws.show_dialog(dialog.clone().into(), Some(focus), window, cx);
     cx.spawn_in(window, async move |ws, cx| {
+        // What was just typed counts: the host scans once it has the text of the open files.
+        for _ in 0..200 {
+            let pending = ws.read_with(cx, |ws, cx| {
+                let tabs = ws.editors().read(cx).tabs();
+                current(ws) && tabs.iter().any(|t| t.read(cx).sync_state(t.read(cx).sync_len()) == Some(false))
+            });
+            if !pending.unwrap_or(false) {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(10)).await;
+        }
+        let scan = ws.read_with(cx, |ws, cx| {
+            current(ws).then(|| {
+                ws.backend().call_trusted(cx, move |host, w| async move {
+                    ops::dependencies::python_requirements_sync(&host, &w, scanned, request).await
+                })
+            })
+        });
+        let Ok(Some(scan)) = scan else { return };
         let found = scan.await;
         ws.update_in(cx, |ws, window, cx| {
             // The answer of a dialog that was closed or replaced is dropped.

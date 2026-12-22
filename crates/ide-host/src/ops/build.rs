@@ -300,7 +300,7 @@ pub async fn cargo_crate_create(
 
 /// Settings › CMake and the toolbar switcher: every profile, saved ones then presets (with
 /// whether each is enabled), and why the presets file cannot be read, if it cannot.
-#[derive(Clone, Debug, serde::Serialize, specta::Type)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CMakeProfileList {
     pub profiles: Vec<ide_core::settings::CMakeProfile>,
@@ -1649,6 +1649,136 @@ pub async fn build_compile_file(
     Ok(outcome)
 }
 
+/// Run dotnet format: `dotnet format` on a solution or project file (`verify`:
+/// `--verify-no-changes`), streaming like a build; cancellable with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn build_dotnet_format(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    verify: bool,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    let plan = move |file: &Path| compile::dotnet_format_plan(file, verify);
+    run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
+}
+
+/// Build a .NET project before it runs: `dotnet build <file> <options>`, streaming like a build;
+/// cancellable with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn build_dotnet_project(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    options: Vec<String>,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    let plan = move |file: &Path| compile::dotnet_build_plan(file, &options);
+    run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
+}
+
+/// Publish a .NET project: `dotnet publish <file> <options>`, streaming like a build;
+/// cancellable with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn build_dotnet_publish(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    options: Vec<String>,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    let plan = move |file: &Path| compile::dotnet_publish_plan(file, &options);
+    run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
+}
+
+/// EF Core migrations: builds `startup` (with `build`), then `dotnet ef <args>` on `file`, streaming like a build;
+/// cancellable with `cancel_request(request)`.
+#[allow(clippy::too_many_arguments)]
+#[command(trust = trusted)]
+pub async fn build_dotnet_ef(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    startup: std::path::PathBuf,
+    framework: String,
+    configuration: String,
+    build: bool,
+    args: Vec<String>,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    let startup = ide_core::project_roots::resolve(&host.project(window)?.root, &startup);
+    let plan = move |file: &Path| compile::dotnet_ef_plan(file, &startup, &framework, &configuration, build, &args);
+    run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
+}
+
+/// Render a T4 template with `t4` (dotnet-t4), streaming like a build; cancellable with
+/// `cancel_request(request)`. Fails with a missing-tool error when `t4` is not installed.
+#[command(trust = trusted)]
+pub async fn build_dotnet_t4(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    let data = host.local_data_dir.clone();
+    let program = blocking(move || {
+        ide_tools::Tools::new(&data)
+            .info("t4", &[])?
+            .path
+            .map(ide_core::IpcPath::into_path_buf)
+            .ok_or_else(|| IdeError::missing_tool("t4"))
+    })
+    .await?;
+    let plan = move |file: &Path| compile::t4_plan(&program, file);
+    run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
+}
+
+async fn run_dotnet_plan(
+    host: &Host,
+    window: &str,
+    file: std::path::PathBuf,
+    plan: impl FnOnce(&Path) -> IdeResult<compile::BuildPlan> + Send + 'static,
+    request: RequestId,
+    clear: Vec<std::path::PathBuf>,
+    on_event: Channel<BuildEvent>,
+) -> IdeResult<BuildResult> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let (root, sink) = (project.root.clone(), project.sink.clone());
+    let file = ide_core::project_roots::resolve(&root, &file);
+    let token = host.begin_project_request(window, request);
+    let result = blocking(move || {
+        for path in clear {
+            sink.emit(IdeEvent::Diagnostics {
+                path: path.into(),
+                source: compile::DIAGNOSTICS_SOURCE.into(),
+                items: Vec::new(),
+            });
+        }
+        let plan = plan(&file)?;
+        let result = compile::run(&root, &plan, &token, &|e| {
+            let _ = on_event.send(e);
+        })?;
+        for (path, items) in compile::diagnostics(&result.messages) {
+            sink.emit(IdeEvent::Diagnostics { path: path.into(), source: compile::DIAGNOSTICS_SOURCE.into(), items });
+        }
+        Ok::<_, IdeError>(result)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
 #[cfg(test)]
 mod build_tool_settings_tests {
     use super::*;
@@ -2040,6 +2170,11 @@ ide_command::domain!(
     build:
     build_compile_database,
     build_compile_file,
+    build_dotnet_ef,
+    build_dotnet_format,
+    build_dotnet_project,
+    build_dotnet_publish,
+    build_dotnet_t4,
     build_model,
     build_run,
     build_sync,

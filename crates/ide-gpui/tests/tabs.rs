@@ -294,7 +294,7 @@ fn the_empty_editor_hints_find_their_shortcuts_with_nothing_focused(cx: &mut Tes
         rig.cx.update(|window, _| ide_gpui::ctxmenu::shortcut(window, action, None))
     };
     let (recent, nav, open_file) =
-        if cfg!(target_os = "macos") { ("⌘E", "⌘↑", "⇧⌘O") } else { ("Ctrl+E", "Alt+Home", "Ctrl+Shift+O") };
+        if cfg!(target_os = "macos") { ("⌘E", "⌘↑", "⇧⌘O") } else { ("Ctrl+E", "Alt+Home", "Ctrl+Shift+N") };
     assert_eq!(label(&mut rig, &ide_gpui::quick::RecentFiles).as_deref(), Some(recent));
     assert_eq!(label(&mut rig, &ide_gpui::quick::NavigationBar).as_deref(), Some(nav));
     assert_eq!(label(&mut rig, &ide_gpui::quick::OpenFile).as_deref(), Some(open_file));
@@ -498,7 +498,7 @@ fn deleted_files_keep_dirty_tabs_and_recreated_ones_keep_theirs(cx: &mut TestApp
     let dir = rig.project.join("d");
     std::fs::remove_file(dir.join("lost.txt")).unwrap();
     fs_removed(&mut rig, &[&dir], &[&dir]);
-    rig.until("the missing file's tab closed", |r| r.tabs() == 4);
+    assert_eq!(rig.tabs(), 4, "the missing file's tab closed on this event, without one for the file itself");
     let names: Vec<String> = (0..4).map(|i| view(&rig, i).read_with(&rig.cx, |v, _| v.name())).collect();
     assert!(names.contains(&"kept.txt".to_owned()) && !names.contains(&"lost.txt".to_owned()), "{names:?}");
 }

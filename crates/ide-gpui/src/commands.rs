@@ -17,11 +17,36 @@ pub fn arguments(args: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
         .map(|(i, p)| {
             if i == 0 && (p == Path::new("diff") || p == Path::new("--diff")) {
                 PathBuf::from("--diff")
+            } else if p == Path::new(NEW_WINDOW) {
+                p
             } else {
                 std::path::absolute(&p).unwrap_or(p)
             }
         })
         .collect()
+}
+
+/// The files after it open in a window of their own instead of a tab; folders open as usual.
+const NEW_WINDOW: &str = "--new-window";
+
+/// What `--version` prints.
+pub fn version() -> String {
+    format!("OpenIDEA {}\nBuild #{}", env!("CARGO_PKG_VERSION"), option_env!("OPENIDEA_BUILD").unwrap_or("dev"))
+}
+
+/// The arguments without [`NEW_WINDOW`]; with it, the files are opened here and only the folders are left. `None`
+/// when that was all there was to open.
+fn new_windows(args: Vec<PathBuf>, cx: &mut App) -> Option<Vec<PathBuf>> {
+    if !args.iter().any(|a| a == Path::new(NEW_WINDOW)) {
+        return Some(args);
+    }
+    let (folders, files): (Vec<_>, Vec<_>) =
+        args.into_iter().filter(|a| a != Path::new(NEW_WINDOW)).partition(|a| a.is_dir());
+    let opened = !files.is_empty();
+    for file in files {
+        Workspace::open_sharing(file, cx);
+    }
+    (!opened || !folders.is_empty()).then_some(folders)
 }
 
 fn comparison(args: &[PathBuf], cx: &mut App) -> bool {
@@ -41,6 +66,7 @@ pub fn open_arguments(args: Vec<PathBuf>, cx: &mut App) {
     if comparison(&args, cx) {
         return;
     }
+    let Some(args) = new_windows(args, cx) else { return };
     if args.is_empty() {
         Workspace::open_new(None, cx);
     }
@@ -67,6 +93,7 @@ pub fn open_forwarded(args: Vec<PathBuf>, cx: &mut App) {
     if comparison(&args, cx) {
         return;
     }
+    let Some(args) = new_windows(args, cx) else { return };
     if args.is_empty() {
         match Workspace::last_opened(cx) {
             Some(ws) => Workspace::update_in_window(&ws, cx, |_, window, _| window.activate_window()),

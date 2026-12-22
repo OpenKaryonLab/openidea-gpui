@@ -184,7 +184,7 @@ fn target(call: &Call) -> IdeResult<Target> {
 }
 
 /// Every configuration file of the project the CLI can be pointed at.
-fn config_files(root: &Path) -> Vec<PathBuf> {
+pub(super) fn config_files(root: &Path) -> Vec<PathBuf> {
     let dir = root.join(".devcontainer");
     let mut files = vec![dir.join("devcontainer.json"), root.join(".devcontainer.json")];
     if ensure_inside(root, &dir).is_ok() {
@@ -892,7 +892,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exec_pins_the_approved_id_even_when_a_replacement_matches() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("devcontainer");
         let approved = "a".repeat(64);
@@ -911,8 +910,7 @@ shift 9
 printf '%s' "$5"
 "#,
         );
-        std::fs::write(&cli, script).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&cli, script);
         let command = "echo \"$A\" && ls -- 'x y'; exit 3";
         let envs = vec![("A".to_owned(), "1 2".to_owned()), ("B_".to_owned(), String::new())];
         let argv = exec_argv(&cli, Path::new("/usr/bin/docker"), &target(), &approved, &envs, command);

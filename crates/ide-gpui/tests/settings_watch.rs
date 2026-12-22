@@ -202,7 +202,8 @@ fn schema_mappings_and_server_settings_reconfigure_the_servers_other_keys_do_not
     let follow = |edit: &dyn Fn(&mut Settings)| {
         let mut after = before.clone();
         edit(&mut after);
-        ide_gpui::backend::servers_follow(&before, &after)
+        use ide_host::ops::project::{changed_keys, reaches_servers};
+        changed_keys(&before, &after).iter().any(|k| reaches_servers(k))
     };
     assert!(follow(&|s| s.json_schemas.push(JsonSchemaMapping {
         name: "config".into(),
@@ -223,4 +224,44 @@ fn schema_mappings_and_server_settings_reconfigure_the_servers_other_keys_do_not
     }));
     assert!(!follow(&|s| s.editor.show_whitespace = true));
     assert!(!follow(&|_| {}));
+}
+
+#[gpui_kit::test]
+fn a_hand_edit_of_the_projects_file_changes_its_excluded_folders(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("src/a.txt", b"a\n"), ("gen/b.txt", b"b\n")]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let generated = rig.project().join("gen/b.txt");
+    let excluded = |on: bool| {
+        let backend = backend.clone();
+        let file = generated.clone();
+        move |_: &mut gpui_kit::VisualTestContext| {
+            backend.host.project(&backend.window).is_ok_and(|p| p.index.files_named("b.txt").contains(&file) != on)
+        }
+    };
+    rig.until("the open project", excluded(false));
+    let dir = rig.project().join(".openidea");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.toml"), "[projectStructure]\nexcluded = [\"gen\"]\n").unwrap();
+    rig.until("the excluded folder", excluded(true));
+}
+
+#[gpui_kit::test]
+fn the_recent_projects_limit_trims_the_list_and_zero_keeps_the_default(cx: &mut TestAppContext) {
+    let mut rig = common::rig(cx);
+    let recent = rig.ws.read_with(&rig.cx, |w, _| w.backend().recent.clone());
+    for i in 0..8 {
+        recent.touch(&rig.dir.path().join(format!("p{i}")), None).unwrap();
+    }
+    assert!(recent.list().len() >= 8);
+    let config = rig.dir.path().join("config/settings.toml");
+    std::fs::write(&config, "[general]\nrecentProjectsLimit = 3\n").unwrap();
+    rig.until("the shorter list", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        recent.list().len() == 3
+    });
+    std::fs::write(&config, "[general]\nrecentProjectsLimit = 0\n").unwrap();
+    rig.until("the default", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        recent.max() == 30
+    });
 }

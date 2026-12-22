@@ -151,6 +151,8 @@ fn a_refactoring_that_leaves_the_text_alone_takes_no_undo_step_of_the_editor(cx:
     focus_editor(&mut rig, &a);
     let p = rig.project();
     let text = |rig: &Rig| a.read_with(&rig.cx, |v, cx| v.text(cx));
+    // Windows can report a file missing for a moment while it is being replaced.
+    let on_disk = |name: &str| std::fs::read_to_string(p.join(name)).ok();
 
     run_edit(&mut rig, WorkspaceEdit { files: vec![edit(p.join("a.txt"), vec![(0, 0)])], preconditions: Vec::new() });
     rig.until("the first refactoring", |cx| a.read_with(cx, |v, cx| v.text(cx) == "world\n" && v.refactoring()));
@@ -166,11 +168,11 @@ fn a_refactoring_that_leaves_the_text_alone_takes_no_undo_step_of_the_editor(cx:
     };
     run_edit(&mut rig, other);
     rig.until("the second refactoring", |cx| {
-        std::fs::read_to_string(p.join("b.txt")).unwrap() == "world\n" && a.read_with(cx, |v, _| v.refactoring())
+        on_disk("b.txt").as_deref() == Some("world\n") && a.read_with(cx, |v, _| v.refactoring())
     });
     rig.cx.simulate_keystrokes(common::UNDO);
     rig.until("its undo", |cx| {
-        std::fs::read_to_string(p.join("b.txt")).unwrap() == "hello\n" && a.read_with(cx, |v, _| !v.refactoring())
+        on_disk("b.txt").as_deref() == Some("hello\n") && a.read_with(cx, |v, _| !v.refactoring())
     });
     assert_eq!(text(&rig), "xhello\n");
     rig.cx.simulate_keystrokes(common::UNDO);

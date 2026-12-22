@@ -414,3 +414,26 @@ fn cmd_g_steps_from_inside_the_find_field(cx: &mut TestAppContext) {
     assert_eq!(selected(&rig), 0..2);
     assert!(view(&rig).read_with(&rig.cx, |v, _| v.find.open));
 }
+
+#[gpui_kit::test]
+fn a_replacement_template_reads_groups_and_an_unknown_one_changes_nothing(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"foo.old\n")]);
+    open(&mut rig, "a.txt");
+    press(&mut rig, "cmd-r");
+    press(&mut rig, "alt-x");
+    rig.cx.simulate_input("(\\w+)\\.old");
+    rig.cx.run_until_parked();
+    focus_replace(&mut rig);
+    rig.cx.simulate_input("$2");
+    press(&mut rig, "alt-a");
+    assert_eq!(text(&rig), "foo.old\n");
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("find-replace-error").is_some(), "the bar says why");
+
+    press(&mut rig, "backspace backspace");
+    rig.cx.simulate_input("$1_new");
+    press(&mut rig, "alt-a");
+    assert_eq!(text(&rig), "foo_new\n");
+    assert!(rig.cx.debug_bounds("find-replace-error").is_none());
+}

@@ -271,6 +271,9 @@ fn server_cfg(name: &str) -> LanguageServerConfig {
         fallback: false,
         replaces: Vec::new(),
         dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -332,6 +335,7 @@ fn harness_languages(languages: &[MockLanguage<'_>], adjust: impl Fn(&mut Langua
             formatter: None,
             scratch_template: None,
             rainbow_brackets: Default::default(),
+            editing: Default::default(),
             tree_sitter: None,
             language_servers: servers
                 .iter()
@@ -2251,6 +2255,41 @@ async fn navigation_waits_for_a_server_that_is_still_loading() {
     }
 }
 
+/// A picked action that a loading server resolves to nothing, or withdraws, is asked again instead of doing nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picked_action_waits_for_a_server_that_is_still_loading() {
+    let mut caps = incremental_caps();
+    caps["codeActionProvider"] = json!({ "resolveProvider": true });
+    let lazy = json!({ "title": "Generate", "kind": "refactor", "data": 1 });
+    for withdrawn in [false, true] {
+        let h = harness(&[("mock", caps.clone())]);
+        let (doc, path) = h.open("a.mk", "x");
+        h.wait_status("mock", ServerStatus::Ready).await;
+        let s = h.launcher.state("mock");
+        s.respond("textDocument/codeAction", json!([lazy]));
+        s.respond("codeAction/resolve", lazy.clone());
+        if withdrawn {
+            s.errors.lock().insert("codeAction/resolve".into(), (-32801, "content modified".into()));
+        }
+        let status = |quiescent| json!({ "health": "ok", "quiescent": quiescent });
+        s.peer().notify("experimental/serverStatus", status(false)).unwrap();
+        h.wait_status("mock", ServerStatus::Busy).await;
+        let action = h.mgr.code_actions(doc, rng(0, 0, 0, 0), Vec::new()).await.unwrap().remove(0);
+        let mgr = h.mgr.clone();
+        let picked = tokio::spawn(async move { mgr.resolve_code_action(doc, action).await });
+        eventually(|| !s.requested("codeAction/resolve").is_empty()).await;
+
+        let mut done = lazy.clone();
+        let edit = json!({ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }, "newText": "y" });
+        done["edit"] = json!({ "changes": { (uri_of(&path)): [edit] } });
+        s.respond("codeAction/resolve", done);
+        s.errors.lock().clear();
+        s.peer().notify("experimental/serverStatus", status(true)).unwrap();
+        let picked = tokio::time::timeout(Duration::from_secs(10), picked).await.unwrap().unwrap().unwrap();
+        assert_eq!(picked.edit.expect("the action's edit").files.len(), 1, "withdrawn {withdrawn}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn progress_titled_with_an_executable_path_shows_the_program_name() {
     let h = harness(&[("mock", incremental_caps())]);
@@ -2753,6 +2792,101 @@ async fn withdrawn_editor_decoration_requests_are_asked_again() {
         assert!(answered.unwrap_or(false), "{method} was not asked again");
         assert_eq!(s.requested(method).len(), 2, "{method}");
     }
+}
+
+/// A server that supports semantic token deltas is asked for one after its first answer, and
+/// the edits are applied to the tokens it sent; a delta it can't give falls back to everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_tokens_are_updated_with_deltas() {
+    let mut caps = incremental_caps();
+    caps["semanticTokensProvider"]["full"] = json!({ "delta": true });
+    let h = harness(&[("mock", caps)]);
+    let (doc, _) = h.open("a.mk", "let x = 1\nlet y = 2");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    const FULL: &str = "textDocument/semanticTokens/full";
+    const DELTA: &str = "textDocument/semanticTokens/full/delta";
+
+    s.respond(FULL, json!({ "resultId": "1", "data": [0, 4, 1, 1, 1, 1, 4, 1, 1, 1] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 4, 1, 1, 1, 1, 4, 1, 1, 1]);
+    assert!(s.requested(DELTA).is_empty());
+
+    // `y` loses its declaration modifier and becomes a function.
+    s.respond(DELTA, json!({ "resultId": "2", "edits": [{ "start": 8, "deleteCount": 2, "data": [0, 0] }] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 4, 1, 1, 1, 1, 4, 1, 0, 0]);
+    assert_eq!(s.requested(DELTA)[0]["previousResultId"], "1");
+    assert_eq!(s.requested(FULL).len(), 1);
+
+    // The next delta builds on the one before.
+    s.respond(DELTA, json!({ "resultId": "3", "edits": [{ "start": 5, "deleteCount": 5 }] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 4, 1, 1, 1]);
+    assert_eq!(s.requested(DELTA)[1]["previousResultId"], "2");
+
+    // An edit outside the tokens it was computed from: everything is asked for again.
+    s.respond(DELTA, json!({ "resultId": "4", "edits": [{ "start": 50, "deleteCount": 1 }] }));
+    s.respond(FULL, json!({ "resultId": "5", "data": [1, 4, 1, 0, 0] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [1, 4, 1, 0, 0]);
+    assert_eq!(s.requested(FULL).len(), 2);
+
+    // So is a delta the server refuses.
+    s.errors.lock().insert(DELTA.into(), (-32603, "unknown result id".into()));
+    s.respond(FULL, json!({ "data": [0, 0, 3, 0, 0] }));
+    assert_eq!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().data, [0, 0, 3, 0, 0]);
+    assert_eq!(s.requested(DELTA).last().unwrap()["previousResultId"], "5");
+    assert_eq!(s.requested(FULL).len(), 3);
+
+    // Without a `resultId` there is nothing to build on.
+    s.errors.lock().remove(DELTA);
+    let deltas = s.requested(DELTA).len();
+    h.mgr.semantic_tokens(doc).await.unwrap();
+    assert_eq!(s.requested(DELTA).len(), deltas);
+    assert_eq!(s.requested(FULL).len(), 4);
+}
+
+/// A server that can't send a whole file's tokens (gopls refuses files over 100 KB) but answers
+/// ranges: the document is asked by range from then on, without a whole-file request each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_tokens_fall_back_to_ranges_when_the_whole_file_fails() {
+    let mut caps = incremental_caps();
+    caps["semanticTokensProvider"]["range"] = json!(true);
+    let h = harness(&[("mock", caps)]);
+    let (doc, _) = h.open("a.mk", "let x = 1\nlet y = 2\nlet z = 3");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    const FULL: &str = "textDocument/semanticTokens/full";
+    const RANGE: &str = "textDocument/semanticTokens/range";
+
+    s.errors.lock().insert(FULL.into(), (0, "semantic tokens: range a.mk too large (258839 > 100000)".into()));
+    let answer = h.mgr.semantic_tokens(doc).await.unwrap().unwrap();
+    assert!(answer.by_range && answer.data.is_empty());
+    assert_eq!(answer.token_types, ["function", "variable"]);
+
+    // Range answers are relative to the start of the file, like whole-file ones.
+    s.respond(RANGE, json!({ "data": [1, 4, 1, 1, 1, 1, 4, 1, 0, 0] }));
+    let lines = Range::new(Pos::new(1, 0), Pos::new(2, 9));
+    let tokens = h.mgr.semantic_tokens_range(doc, lines, CancellationToken::new()).await.unwrap().unwrap();
+    assert_eq!(tokens.data, [1, 4, 1, 1, 1, 2, 4, 1, 0, 0]);
+    assert_eq!(
+        s.requested(RANGE)[0]["range"],
+        json!({"start":{"line":1,"character":0},"end":{"line":2,"character":9}})
+    );
+
+    // The whole file is not asked again for this server instance.
+    assert!(h.mgr.semantic_tokens(doc).await.unwrap().unwrap().by_range);
+    assert_eq!(s.requested(FULL).len(), 1);
+}
+
+/// Without range support a failed whole-file request stays an error: there is nothing to fall back to.
+#[tokio::test(flavor = "multi_thread")]
+async fn semantic_tokens_without_range_support_report_the_failure() {
+    let h = harness(&[("mock", incremental_caps())]);
+    let (doc, _) = h.open("a.mk", "let x = 1");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let s = h.launcher.state("mock");
+    s.errors.lock().insert("textDocument/semanticTokens/full".into(), (0, "too large".into()));
+    assert!(h.mgr.semantic_tokens(doc).await.is_err());
+    let lines = Range::new(Pos::new(0, 0), Pos::new(0, 9));
+    assert!(h.mgr.semantic_tokens_range(doc, lines, CancellationToken::new()).await.unwrap().is_none());
 }
 
 /// A server disabled in settings while its crash backoff is still sleeping stays gone: the
@@ -7831,12 +7965,16 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
     let server = h.mgr.servers()[0].id;
     assert_eq!(
         s.requested("initialize")[0]["capabilities"]["experimental"]["interactiveResolve"],
-        json!({"inputTypes": ["string"]})
+        json!({"inputTypes": ["string", "enum", "lazyEnum", "file"]})
     );
     let new_file = h.root.join("probe_test.go");
-    let edit = json!({"documentChanges": [{"kind": "create", "uri": uri_of(&new_file)}, {
-        "textDocument": {"uri": uri_of(&path), "version": 1},
-        "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// generated\n"}]
+    let insert = |text: &str| json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": text});
+    // As gopls sends them: the open file at the version it was sent, and a new file at version 0,
+    // as every file gopls read from disk.
+    let implemented = json!({"documentChanges": [{"textDocument": {"uri": uri_of(&path), "version": 1}, "edits": [insert("// generated\n")]}]});
+    let test_added = json!({"documentChanges": [{"kind": "create", "uri": uri_of(&new_file)}, {
+        "textDocument": {"uri": uri_of(&new_file), "version": 0},
+        "edits": [insert("package probe_test\n"), insert("\nimport \"testing\"\n")]
     }]});
     *s.responder.lock() = Some(Arc::new(move |s, method, p| {
         if method == "command/resolve" {
@@ -7848,9 +7986,12 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
             });
         }
         if method == "workspace/executeCommand" {
-            if p["command"] != "gopls.add_test" {
+            let edit = if p["command"] == "gopls.add_test" {
+                test_added.clone()
+            } else {
                 assert_eq!(p["formAnswers"], json!([{"id": "interface", "value": "pkg.I"}]));
-            }
+                implemented.clone()
+            };
             let reply: Value = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(s.peer().request(
                     "workspace/applyEdit",
@@ -7866,9 +8007,12 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
     }));
     let applied = Arc::new(Mutex::new(Vec::new()));
     let received = applied.clone();
+    // The project's documents answer, as the IDE's hook does.
+    let documents =
+        ide_workspace::Documents::new(Arc::new(ide_core::NullSink), Box::new(|_, _| LanguageId::plain_text()));
     h.mgr.set_apply_edit_hook(Box::new(move |edit| {
-        received.lock().push(edit);
-        true
+        received.lock().push(edit.clone());
+        documents.apply_server_edit(edit).is_ok()
     }));
     let command = Command {
         title: "Implement".into(),
@@ -7918,6 +8062,7 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
     assert!(validated.form_fields.is_empty());
     h.mgr.execute_action_command(doc, server, validated.command, validated.form_answers, token()).await.unwrap();
     assert_eq!(applied.lock().len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "// generated\ntype T struct{}\n");
     let created = h
         .mgr
         .execute_action_command(
@@ -7929,7 +8074,123 @@ async fn gopls_interactive_command_validates_before_execution_and_applies_edits(
         )
         .await
         .unwrap();
-    assert_eq!(created, vec![new_file]);
+    assert_eq!(created, vec![new_file.clone()]);
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "package probe_test\n\nimport \"testing\"\n");
+}
+
+/// gopls asks the remaining interactive input types for its newer refactorings: `enum` (a
+/// static choice, e.g. a struct-tag naming rule), `lazyEnum` (a symbol search the client
+/// queries with `interactive/listEnum`) and `file` (a document URI). The client capability
+/// advertises all of them, their forms parse, and the entries round-trip.
+#[tokio::test(flavor = "multi_thread")]
+async fn gopls_interactive_enum_lazy_enum_and_file_fields_are_supported() {
+    let mut caps = incremental_caps();
+    caps["experimental"] = json!({"interactiveResolveProvider": {"kinds": ["command"]}});
+    caps["executeCommandProvider"] = json!({"commands": ["gopls.modify_tags"]});
+    let h = harness(&[("gopls", caps)]);
+    let (doc, _) = h.open("probe.mk", "type T struct{}\n");
+    h.wait_status("gopls", ServerStatus::Ready).await;
+    let s = h.launcher.state("gopls");
+    let server = h.mgr.servers()[0].id;
+    assert_eq!(
+        s.requested("initialize")[0]["capabilities"]["experimental"]["interactiveResolve"],
+        json!({"inputTypes": ["string", "enum", "lazyEnum", "file"]})
+    );
+    *s.responder.lock() = Some(Arc::new(move |_, method, p| {
+        if method == "command/resolve" {
+            return Some(json!({
+                "command": p["command"], "arguments": p["arguments"],
+                "formFields": [
+                    {"id": "transform", "description": "Naming convention", "required": true,
+                     "type": {"kind": "enum", "entries": [{"value": "snakecase", "description": "snake_case"}, {"value": "camelcase", "description": "camelCase"}]},
+                     "default": "camelcase"},
+                    {"id": "interface", "description": "Interface", "required": true,
+                     "type": {"kind": "lazyEnum", "source": "workspaceSymbol", "config": {"kinds": [11]}}},
+                    {"id": "output", "description": "Output file", "required": false,
+                     "type": {"kind": "file", "existence": 3, "type": 1, "filters": ["go"]}},
+                ],
+            }));
+        }
+        if method == "interactive/listEnum" {
+            assert_eq!(p["source"], json!("workspaceSymbol"));
+            assert_eq!(p["config"], json!({"kinds": [11]}));
+            return Some(json!([{ "value": "io.Reader", "description": "interface io.Reader" }]));
+        }
+        None
+    }));
+    let token = ide_core::CancellationToken::new;
+    let command = Command { title: "Tags".into(), command: "gopls.modify_tags".into(), arguments: vec![] };
+    let form = h.mgr.resolve_command(doc, server, command, vec![], token()).await.unwrap().unwrap();
+    let [transform, interface, output] = &form.form_fields[..] else { panic!("three fields") };
+    assert_eq!(transform.id, "transform");
+    match &transform.field_type {
+        FormFieldType::Enum { entries } => {
+            assert_eq!(entries[0].value, "snakecase");
+            assert_eq!(entries[0].description, "snake_case");
+        }
+        other => panic!("enum field: {other:?}"),
+    }
+    match &interface.field_type {
+        FormFieldType::LazyEnum { source, config } => {
+            assert_eq!(source, "workspaceSymbol");
+            assert_eq!(config.as_ref().unwrap(), &json!({"kinds": [11]}));
+        }
+        other => panic!("lazyEnum field: {other:?}"),
+    }
+    match &output.field_type {
+        FormFieldType::File { existence, file_type, filters } => {
+            assert_eq!(*existence, 3);
+            assert_eq!(*file_type, 1);
+            assert_eq!(filters, &["go"]);
+        }
+        other => panic!("file field: {other:?}"),
+    }
+    // A lazyEnum's entries come from the server as the user types, echoing source and config.
+    let entries = h
+        .mgr
+        .resolve_enum(
+            doc,
+            server,
+            EnumQuery { source: "workspaceSymbol".into(), config: Some(json!({"kinds": [11]})), query: "read".into() },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].value, "io.Reader");
+    assert_eq!(entries[0].description, "interface io.Reader");
+    assert_eq!(s.requested("interactive/listEnum")[0]["query"], json!("read"));
+    // A server without interactive resolution resolves nothing instead of erroring.
+    let plain = harness(&[("plain", incremental_caps())]);
+    let (pdoc, _) = plain.open("probe.mk", "x\n");
+    plain.wait_status("plain", ServerStatus::Ready).await;
+    let pserver = plain.mgr.servers()[0].id;
+    let entries = plain
+        .mgr
+        .resolve_enum(
+            pdoc,
+            pserver,
+            EnumQuery { source: "workspaceSymbol".into(), config: None, query: String::new() },
+            token(),
+        )
+        .await
+        .unwrap();
+    assert!(entries.is_empty());
+    // A kind the client does not render (bool, number, list) still refuses the command.
+    *s.responder.lock() = Some(Arc::new(move |_, method, p| {
+        if method == "command/resolve" {
+            return Some(json!({
+                "command": p["command"], "arguments": p["arguments"],
+                "formFields": [{"id": "count", "description": "Times", "required": false, "type": {"kind": "number"}}],
+            }));
+        }
+        None
+    }));
+    let command = Command { title: "Tags".into(), command: "gopls.modify_tags".into(), arguments: vec![] };
+    let err = h.mgr.resolve_command(doc, server, command, vec![], token()).await.unwrap_err();
+    assert!(err.message.contains("unsupported command input type"), "{err}");
+    h.mgr.shutdown_all().await;
+    plain.mgr.shutdown_all().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9473,6 +9734,41 @@ async fn switch_source_header_asks_clangd_and_only_clangd() {
     h.mgr.shutdown_all().await;
 }
 
+/// A Svelte component's file references come from svelte-language-server's
+/// `$/getComponentReferences` (by-position params: the bare URI); another server is never asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn svelte_component_references_ask_the_svelte_server() {
+    const METHOD: &str = "$/getComponentReferences";
+    let h = harness_for("svelte", "svelte", &[("svelte-language-server", incremental_caps())], &[]);
+    let (doc, path) = h.open("Button.svelte", "<button>a</button>\n");
+    h.wait_status("svelte-language-server", ServerStatus::Ready).await;
+    let s = h.launcher.state("svelte-language-server");
+    let app = h.root.join("App.svelte");
+    std::fs::write(&app, "<script>\n  import Button from './Button.svelte';\n</script>\n<Button />\n").unwrap();
+    let r = |l: u32, c0: u32, c1: u32| json!({"start":{"line":l,"character":c0},"end":{"line":l,"character":c1}});
+    s.respond(
+        METHOD,
+        json!([{ "uri": uri_of(&app), "range": r(1, 9, 15) }, { "uri": uri_of(&app), "range": r(3, 1, 7) }]),
+    );
+    let found = h.mgr.file_references(doc, CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        found.iter().map(|l| (l.path.to_path_buf(), l.range.start)).collect::<Vec<_>>(),
+        [(app.clone(), Pos::new(1, 9)), (app, Pos::new(3, 1))]
+    );
+    assert_eq!(s.requested(METHOD), vec![json!([uri_of(&path)])]);
+    s.respond(METHOD, Value::Null);
+    assert!(h.mgr.file_references(doc, CancellationToken::new()).await.unwrap().is_empty());
+    h.mgr.shutdown_all().await;
+
+    let h = harness_for("svelte", "svelte", &[("mock", incremental_caps())], &[]);
+    let (doc, _) = h.open("Button.svelte", "");
+    h.wait_status("mock", ServerStatus::Ready).await;
+    let e = h.mgr.file_references(doc, CancellationToken::new()).await.unwrap_err();
+    assert_eq!(e.kind, ide_core::error::ErrorKind::Unavailable);
+    assert!(h.launcher.state("mock").requested(METHOD).is_empty());
+    h.mgr.shutdown_all().await;
+}
+
 /// C-family files go to sourcekit-lsp in an Xcode project with a BSP config (`buildServer.json`),
 /// which hands them to clangd with the build's flags; elsewhere, and when sourcekit-lsp is missing,
 /// to plain clangd. Uses the shipped language definitions.
@@ -9519,6 +9815,144 @@ async fn c_family_files_use_sourcekit_lsp_only_with_an_xcode_bsp_config() {
         h.wait_status("clangd", ServerStatus::Ready).await;
         h.mgr.shutdown_all().await;
     }
+}
+
+/// A server that knows a language's documents under another id (a PHP server on a
+/// Blade view) is told that one; the others are told the language's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_told_the_language_id_it_knows_the_documents_by() {
+    let servers = [("known", incremental_caps()), ("own", incremental_caps())];
+    let h = harness_languages(&[("view", "vw", &servers), ("base", "bs", &servers)], |cfg| {
+        if cfg.name == "known" {
+            cfg.language_id = Some("base".into());
+        }
+    });
+    let told = |server: &str, path: &Path| -> Option<Value> {
+        let uri = json!(uri_of(path));
+        let opened = h.launcher.state(server).notified("textDocument/didOpen");
+        opened.iter().find(|o| o["textDocument"]["uri"] == uri).map(|o| o["textDocument"]["languageId"].clone())
+    };
+    // Opened before the servers run, once they do, and as the other language.
+    let (_, first) = h.open("a.vw", "one");
+    h.wait_status("known", ServerStatus::Ready).await;
+    h.wait_status("own", ServerStatus::Ready).await;
+    let (_, second) = h.open("b.vw", "two");
+    let base = h.root.join("c.bs");
+    std::fs::write(&base, "three").unwrap();
+    h.mgr.did_open(DocId::next(), &base, &LanguageId::new("base"), 1, "three");
+    eventually(|| told("known", &base).is_some() && told("own", &base).is_some()).await;
+    for view in [&first, &second] {
+        assert_eq!(told("known", view), Some(json!("base")), "{}", view.display());
+        assert_eq!(told("own", view), Some(json!("view")), "{}", view.display());
+    }
+    assert_eq!((told("known", &base), told("own", &base)), (Some(json!("base")), Some(json!("base"))));
+    // One process each, for both languages.
+    assert_eq!(h.launcher.state("known").requested("initialize").len(), 1);
+    h.mgr.shutdown_all().await;
+}
+
+/// `code` is served by `main`, or by `alt` while `main` is missing; `tpl` by `own`, and by
+/// `alt` wherever `alt` is the server of `code` (`joins`), for the files `files` names.
+fn joining_harness(files: &[&str]) -> Harness {
+    let caps = incremental_caps;
+    let h = harness_languages(
+        &[("tpl", "tp", &[("own", caps()), ("alt", caps())]), ("code", "cd", &[("main", caps()), ("alt", caps())])],
+        |cfg| {
+            if cfg.name == "alt" {
+                cfg.fallback = true;
+                cfg.joins = Some("code".into());
+                cfg.files = files.iter().map(|f| f.to_string()).collect();
+            }
+        },
+    );
+    std::fs::write(h.root.join("mock.toml"), "").unwrap();
+    h
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joining_server_reads_the_files_only_while_it_serves_the_other_language() {
+    let opened =
+        |h: &Harness, server: &str, path: &Path| h.launcher.state(server).docs.lock().contains_key(&uri_of(path));
+
+    // The other language has its preferred server: the template is not sent to the alternative,
+    // which never starts.
+    let h = joining_harness(&[]);
+    let (_, template) = h.open("page.tp", "x");
+    h.wait_status("own", ServerStatus::Ready).await;
+    h.wait_status("main", ServerStatus::Ready).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.statuses("alt").is_empty());
+    assert!(opened(&h, "own", &template) && !opened(&h, "main", &template));
+    h.mgr.shutdown_all().await;
+
+    // The preferred one is missing: the alternative serves the other language, so it reads
+    // the template too, opened before any file of that language.
+    let h = joining_harness(&[]);
+    h.launcher.state("main").missing.store(true, Ordering::SeqCst);
+    let (_, template) = h.open("page.tp", "x");
+    h.wait_status("main", ServerStatus::Missing).await;
+    h.wait_status("alt", ServerStatus::Ready).await;
+    eventually(|| opened(&h, "alt", &template)).await;
+    assert!(opened(&h, "own", &template));
+    let code = h.root.join("a.cd");
+    std::fs::write(&code, "y").unwrap();
+    h.mgr.did_open(DocId::next(), &code, &LanguageId::new("code"), 1, "y");
+    let (_, later) = h.open("later.tp", "z");
+    eventually(|| opened(&h, "alt", &code) && opened(&h, "alt", &later)).await;
+    assert!(!opened(&h, "own", &code));
+    // One process for both languages.
+    assert_eq!(h.launcher.state("alt").requested("initialize").len(), 1);
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_languages_cannot_join_each_others_joined_server() {
+    let h = harness_languages(
+        &[
+            ("tpl", "tp", &[("own", incremental_caps()), ("to-code", incremental_caps())]),
+            ("code", "cd", &[("to-tpl", incremental_caps())]),
+        ],
+        |cfg| {
+            cfg.joins = match cfg.name.as_str() {
+                "to-code" => Some("code".into()),
+                "to-tpl" => Some("tpl".into()),
+                _ => None,
+            };
+        },
+    );
+    std::fs::write(h.root.join("mock.toml"), "").unwrap();
+    h.open("page.tp", "x");
+    h.wait_status("own", ServerStatus::Ready).await;
+    assert!(h.statuses("to-code").is_empty() && h.statuses("to-tpl").is_empty());
+    h.mgr.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joining_server_is_left_alone_outside_its_root_markers_and_files() {
+    // No root marker of the server above the file: the other language's servers are not
+    // started for a template, however they would fare.
+    let h = joining_harness(&[]);
+    std::fs::remove_file(h.root.join("mock.toml")).unwrap();
+    h.launcher.state("main").missing.store(true, Ordering::SeqCst);
+    h.open("page.tp", "x");
+    h.wait_status("own", ServerStatus::Ready).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.statuses("main").is_empty() && h.statuses("alt").is_empty());
+    h.mgr.shutdown_all().await;
+
+    // Only the files its patterns name.
+    let h = joining_harness(&["**/lang/**/*.tp"]);
+    h.launcher.state("main").missing.store(true, Ordering::SeqCst);
+    std::fs::create_dir_all(h.root.join("lang/en")).unwrap();
+    let (_, named) = h.open("lang/en/messages.tp", "x");
+    let (_, other) = h.open("language.tp", "y");
+    h.wait_status("alt", ServerStatus::Ready).await;
+    let alt = h.launcher.state("alt");
+    eventually(|| alt.docs.lock().contains_key(&uri_of(&named))).await;
+    h.wait_status("own", ServerStatus::Ready).await;
+    eventually(|| h.launcher.state("own").docs.lock().contains_key(&uri_of(&other))).await;
+    assert!(!alt.docs.lock().contains_key(&uri_of(&other)));
+    h.mgr.shutdown_all().await;
 }
 
 // ------------------------------------------------------------------ Razor
