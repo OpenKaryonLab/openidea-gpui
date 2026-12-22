@@ -24,6 +24,15 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     .hint("Written to sdk.version in the project's global.json; its other settings are kept. dotnet applies the file's rollForward to it."),
                 Opt::custom("Installed SDKs", &["dotnet --list-sdks"], installed),
             ])),
+        PageSpec::new("languages.unity", groups::LANGUAGES, "Unity")
+            .order(60)
+            .keywords(&["unity editor", "refresh assets", "auto refresh", "save", "play mode"])
+            .project_scope()
+            .section(Section::plain(vec![
+                Opt::toggle("languages.unity.refreshOnSave", "Refresh Unity assets after saving a file").hint(
+                    "The connected Unity Editor imports changes under Assets and Packages and compiles, unless Auto Refresh is off in its preferences.",
+                ),
+            ])),
     ]
 }
 

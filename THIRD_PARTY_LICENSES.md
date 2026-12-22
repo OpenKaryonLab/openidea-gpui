@@ -58,6 +58,11 @@ The read/write usage filter assets (`actions/showReadAccess{,_dark}.svg` and
 [`e992ff4750b4c36afe2caadfa8b191a8f36fb7a2`](https://github.com/JetBrains/intellij-community/tree/e992ff4750b4c36afe2caadfa8b191a8f36fb7a2/platform/icons/src/expui/actions).
 Their original copyright headers and Apache-2.0 licensing are retained.
 
+- [resharper-unity](https://github.com/JetBrains/resharper-unity) (commit `11754076cb09`), the JetBrains Unity
+  plugin: `rider/src/main/resources/expui/unityIcons/actions/step` and
+  `expui/resharper/Toolbar/UnityToolbar{Connected,Disconnected}` → `unity/`. Copyright 2000-2024 JetBrains s.r.o.
+  Apache License 2.0 (below).
+
 - [intellij-rust](https://github.com/intellij-rust/intellij-rust) (MIT):
   `src/main/resources/icons/expui/rustFile{,_dark}.svg` →
   `crates/ide-gpui/assets/ui-icons/expui/fileTypes/rust{,_dark}.svg`;

@@ -30,9 +30,7 @@ pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
             }
             // `(const (_) @constant)` matches before the pattern of the literal inside, wherever it stands.
             "fsharp" | "fsharp_signature" => editor_query(
-                &own.query
-                    .replace("(const\n  [\n   (_) @constant\n", "(const\n  [\n")
-                    .replace("@spell @string", "@string"),
+                &own.query.replace("(const\n  [\n   (_) @constant\n", "(const\n  [\n").replace(" @spell", ""),
                 own.first_wins,
             ),
             _ => editor_query(own.query, own.first_wins),

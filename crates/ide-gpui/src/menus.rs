@@ -518,6 +518,26 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             crate::dotnetdiag::capture_heap(this, target, &name, window, cx)
         }
     });
+    {
+        use crate::unity::{AddUnityPackage, PauseInUnity, PlayInUnity, RefreshUnityAssets, StepInUnity};
+        let bar = ws.unity().read(cx);
+        let (play, pause) = (bar.command(&PlayInUnity).is_ok(), bar.command(&PauseInUnity).is_ok());
+        let (step, refresh) = (bar.command(&StepInUnity).is_ok(), bar.connected());
+        let package = bar.can_add_package();
+        on!(play, PlayInUnity, |this, _, cx| this.unity().clone().update(cx, |u, cx| u.run(&PlayInUnity, cx)));
+        on!(pause, PauseInUnity, |this, _, cx| this.unity().clone().update(cx, |u, cx| u.run(&PauseInUnity, cx)));
+        on!(step, StepInUnity, |this, _, cx| this.unity().clone().update(cx, |u, cx| u.run(&StepInUnity, cx)));
+        on!(refresh, RefreshUnityAssets, |this, _, cx| {
+            this.unity().clone().update(cx, |u, cx| u.run(&RefreshUnityAssets, cx))
+        });
+        on!(bar.can_recompile(), crate::unity::RecompileUnityScripts, |this, _, cx| {
+            this.unity().clone().update(cx, |u, cx| u.recompile(cx))
+        });
+        on!(bar.is_unity(), crate::unitymodel::ShowUnityProjectModel, |this, _, cx| {
+            crate::unitymodel::show(this, cx);
+        });
+        on!(package, AddUnityPackage, |this, _, cx| this.unity().clone().update(cx, |u, cx| u.add_package(cx)));
+    }
     on!(project.is_some(), crate::profiler::OpenProfilerSnapshot, |this, window, cx| {
         crate::profiler::pick_snapshot(this, window, cx)
     });
@@ -1041,6 +1061,23 @@ pub fn menus() -> Vec<Menu> {
                     MenuItem::action(Command::RemoveMigration.title(), dotnet::RemoveMigration),
                     MenuItem::action(Command::ListMigrations.title(), dotnet::ListMigrations),
                     MenuItem::action(Command::UpdateDatabase.title(), dotnet::UpdateDatabase),
+                ]
+            },
+            disabled: false,
+        }),
+        MenuItem::Submenu(Menu {
+            name: "Unity".into(),
+            items: {
+                use crate::unity::{AddUnityPackage, PauseInUnity, PlayInUnity, RefreshUnityAssets, StepInUnity};
+                vec![
+                    MenuItem::action("Play or Stop in Unity", PlayInUnity),
+                    MenuItem::action("Pause or Resume in Unity", PauseInUnity),
+                    MenuItem::action("Step One Frame in Unity", StepInUnity),
+                    MenuItem::action("Refresh Unity Assets", RefreshUnityAssets),
+                    MenuItem::action("Recompile Scripts", crate::unity::RecompileUnityScripts),
+                    MenuItem::separator(),
+                    MenuItem::action("Show Unity Project Model", crate::unitymodel::ShowUnityProjectModel),
+                    MenuItem::action("Add or Update OpenIDEA Package", AddUnityPackage),
                 ]
             },
             disabled: false,

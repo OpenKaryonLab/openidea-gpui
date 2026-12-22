@@ -6910,6 +6910,7 @@ dependencies = [
  "ide-core",
  "ide-text",
  "ide-vfs",
+ "ignore",
  "parking_lot 0.12.5",
  "quick-xml 0.42.0",
  "semver",
