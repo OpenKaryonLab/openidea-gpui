@@ -540,7 +540,7 @@ fn a_style_sheet_shows_its_colours_and_paints_them_behind_the_text_on_request(cx
     // The other file's variable is known once the project is indexed.
     let v = view.clone();
     rig.until("both swatches", |cx| {
-        v.update(cx, |v, cx| ide_gpui::decor::open(v, cx));
+        v.update(cx, ide_gpui::decor::open);
         v.read_with(cx, |v, _| v.decor.marks.nth(1, 0).is_some() && v.decor.marks.nth(2, 0).is_some())
     });
     let mark = |rig: &Rig, row| view.read_with(&rig.cx, |v, _| v.decor.marks.nth(row, 0)).unwrap().kind;
@@ -560,7 +560,7 @@ fn a_style_sheet_shows_its_colours_and_paints_them_behind_the_text_on_request(cx
     .unwrap();
     let v = view.clone();
     rig.until("the painted colours", |cx| {
-        v.update(cx, |v, cx| ide_gpui::decor::open(v, cx));
+        v.update(cx, ide_gpui::decor::open);
         v.read_with(cx, |v, cx| v.decor.swatch_ranges(cx).len() == 2)
     });
 }

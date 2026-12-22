@@ -154,7 +154,7 @@ fn data(t: &str, html: bool) -> Vec<Range<usize>> {
         };
         out.push(text..start);
         let tag = &t[start..end];
-        if tag.starts_with(|c| c == '<') && !tag.starts_with("<!") && !tag.starts_with("<?") {
+        if tag.starts_with('<') && !tag.starts_with("<!") && !tag.starts_with("<?") {
             values(t, &(start..end), &mut out);
         }
         // Scripts and styles run to their closing tag whatever they hold.

@@ -111,12 +111,14 @@ impl Panel {
                     "After".into(),
                     replace.clone(),
                 ));
-            } else if self.mode == Mode::Duplicates {
-                if let Some((a, b)) = self.duplicate_pair() {
-                    content = content
-                        .child(pane("analysis-fragment-a", a.label.clone(), a.content.clone()))
-                        .child(pane("analysis-fragment-b", b.label.clone(), b.content.clone()));
-                }
+            } else if self.mode == Mode::Duplicates
+                && let Some((a, b)) = self.duplicate_pair()
+            {
+                content = content.child(pane("analysis-fragment-a", a.label.clone(), a.content.clone())).child(pane(
+                    "analysis-fragment-b",
+                    b.label.clone(),
+                    b.content.clone(),
+                ));
             }
         }
         content.into_any_element()
