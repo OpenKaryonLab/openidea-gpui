@@ -1553,15 +1553,23 @@ impl Git {
         self.graph_busy = true;
         let epoch = self.graph_epoch;
         let state = self.graph_state.clone();
-        let tail: Vec<(String, Vec<String>, Vec<bool>)> = self.log[self.graph.len()..]
+        let remotes: Vec<String> = self.remotes.iter().map(|r| r.name.clone()).collect();
+        let tail: Vec<(String, Vec<String>, Vec<bool>, Option<String>)> = self.log[self.graph.len()..]
             .iter()
             .map(|c| {
-                (c.id.clone(), c.graph_parents.clone().unwrap_or_else(|| c.parents.clone()), c.graph_dashed.clone())
+                (
+                    c.id.clone(),
+                    c.graph_parents.clone().unwrap_or_else(|| c.parents.clone()),
+                    c.graph_dashed.clone(),
+                    graph::colour_branch(&c.containing_branches, &remotes).map(str::to_owned),
+                )
             })
             .collect();
         let work = cx.background_spawn(async move {
-            let nodes: Vec<graph::Node> =
-                tail.iter().map(|(id, parents, dashed)| graph::Node { id, parents, dashed }).collect();
+            let nodes: Vec<graph::Node> = tail
+                .iter()
+                .map(|(id, parents, dashed, branch)| graph::Node { id, parents, dashed, branch: branch.as_deref() })
+                .collect();
             graph::compute(&nodes, state)
         });
         cx.spawn(async move |this, cx| {
