@@ -266,14 +266,29 @@ fn a_file_of_the_open_project_opens_in_the_new_window_and_a_modified_tab_cannot_
     let mut rig = rig(cx, &all);
     rig.open(&all[0]);
     rig.open(&all[1]);
+    // The session on disk lists both tabs: the new window does not bring them back.
+    rig.ws.update(&mut rig.cx, |w, cx| w.save_session(cx));
     rig.right_click("tab-1");
     rig.click("tab-menu-22");
     rig.until("a second window", |r| r.cx.update(|_, cx| cx.windows().len()) >= 2);
     let other = rig.cx.update(|_, cx| Workspace::last_opened(cx)).expect("the new workspace");
-    rig.until("its tab", |r| {
-        r.cx.update(|_, cx| other.read_with(cx, |w, cx| w.editors().read(cx).tabs().len())).ok() == Some(1)
-    });
+    let paths = |r: &mut Rig| {
+        r.cx.update(|_, cx| other.read_with(cx, |w, cx| w.editors().read(cx).group_paths(cx))).unwrap().concat()
+    };
+    let moved = rig.project.join(&all[1]);
+    rig.until("its tab", |r| paths(r).contains(&moved));
+    // Tabs of a saved session would follow.
+    let settled = Instant::now() + Duration::from_millis(500);
+    rig.until("the window to settle", |_| Instant::now() > settled);
+    assert_eq!(paths(&mut rig), [moved], "only the file it was opened for");
     assert_eq!(rig.tabs(), 1, "the tab did not come back in the first window");
+    let saved = |r: &Rig| {
+        let data = r.ws.read_with(&r.cx, |w, _| w.backend().dirs.data.clone());
+        serde_json::to_string(&ide_gpui::session::load(&data, &r.project).unwrap()).unwrap()
+    };
+    rig.ws.update(&mut rig.cx, |w, cx| w.save_session(cx));
+    rig.cx.update(|_, cx| other.update(cx, |w, cx| w.save_session(cx))).unwrap();
+    assert!(saved(&rig).contains(&all[0]) && !saved(&rig).contains(&all[1]), "the saved tabs are the first window's");
 
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
