@@ -75,6 +75,7 @@ pub mod helm;
 pub mod hierarchy;
 pub mod hints;
 pub mod httpclient;
+pub mod httpjson;
 pub mod icons;
 pub mod importpaste;
 pub mod indent;

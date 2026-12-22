@@ -63,6 +63,13 @@ pub const BUILTINS: &[Builtin] = &[
         "Python",
         Some(InspectionLevel::Warning),
     ),
+    builtin(
+        "builtin:http-json-body",
+        crate::httpjson::PRODUCER,
+        "Invalid JSON request body",
+        "HTTP Client",
+        Some(InspectionLevel::Error),
+    ),
 ];
 
 fn by_producer(producer: &str) -> Option<&'static Builtin> {

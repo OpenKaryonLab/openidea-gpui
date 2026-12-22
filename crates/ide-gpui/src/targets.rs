@@ -1333,6 +1333,7 @@ pub fn has_language(path: &Path) -> bool {
 /// One play icon per request of an `.http` file, on its request line.
 fn http(text: &str) -> Vec<Target> {
     ide_http::parse::requests(text)
+        .unwrap_or_default()
         .into_iter()
         .map(|r| Target {
             row: r.line,

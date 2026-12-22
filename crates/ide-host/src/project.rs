@@ -83,7 +83,8 @@ pub struct Project {
     pub db: Arc<ide_db::DbManager>,
     /// HTTP Client responses (IDEA's `.idea/httpRequests`), in the app data dir.
     pub http_history: Arc<ide_http::History>,
-    pub http_session: ide_http::handler::Session,
+    /// `client.global` of the HTTP Client's scripts, for as long as the project is open.
+    pub http_globals: Arc<Mutex<std::collections::HashMap<String, String>>>,
     /// Coding agent tasks (Agents tool window).
     pub agents: Arc<ide_agent::AgentManager>,
     /// Native notebooks and owned kernels, scoped to this project incarnation.
@@ -911,7 +912,7 @@ impl Host {
             completion_session: Mutex::default(),
             db,
             http_history,
-            http_session: Default::default(),
+            http_globals: Arc::default(),
             agents,
             notebooks,
             kotlin_bridge: Some(kotlin_bridge),
@@ -1302,7 +1303,7 @@ impl Host {
             completion_session: Mutex::default(),
             db,
             http_history,
-            http_session: Default::default(),
+            http_globals: Arc::default(),
             agents,
             notebooks,
             kotlin_bridge: None,

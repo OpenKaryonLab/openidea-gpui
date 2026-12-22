@@ -172,6 +172,14 @@ pub fn with_go_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     v
 }
 
+/// The menu of an `.http` file also copies the request at the caret as a cURL command, after Paste.
+pub fn with_http_items(mut v: Vec<Entry>) -> Vec<Entry> {
+    let at = v.iter().position(|e| e.label() == Some("Paste")).map_or(v.len(), |i| i + 1);
+    let curl = Entry::Item("Convert to cURL and Copy".into(), Box::new(crate::httpclient::ConvertToCurl), false);
+    v.insert(at, Entry::Sub("Copy / Paste Special", vec![curl]));
+    v
+}
+
 /// Run '<name>' and Debug '<name>' for what Run Context Configuration runs here, before Split Right.
 pub fn with_run_items(mut v: Vec<Entry>, name: &str, debug: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Split Right")).unwrap_or(v.len());
@@ -335,6 +343,9 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             }
             if view.language == "go" {
                 list = with_go_items(list, view.read_only);
+            }
+            if view.path.extension().is_some_and(|e| e == "http" || e == "rest") {
+                list = with_http_items(list);
             }
             if let Some(target) = view.context_target(cx) {
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);

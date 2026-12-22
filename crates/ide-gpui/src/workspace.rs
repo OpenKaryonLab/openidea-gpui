@@ -377,17 +377,11 @@ pub struct Workspace {
     quick: Entity<QuickOpen>,
     everywhere: Entity<crate::everywhere::Everywhere>,
     find_popup: Entity<FindPopup>,
-    /// The environment of the HTTP client's requests (`None`: no environment).
-    http_env: Option<String>,
-    /// The response tab whose events this window follows.
-    http_subscribed: Option<EntityId>,
-    /// Run Again / Environment asked for by the response tab, handled on the next render with a window.
-    http_pending: Option<crate::httpclient::Source>,
+    pub(crate) http: crate::httpclient::State,
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
     /// Ids of the script configurations whose start waits for their Node.js version.
     scripts_waiting: HashSet<String>,
-    http_choose_pending: bool,
     /// The pick list of New Scratch File, Run Anything and New from Template.
     chooser: Entity<crate::chooser::Chooser>,
     search_panel: Entity<SearchPanel>,
@@ -1028,7 +1022,7 @@ impl Workspace {
                     AreaEvent::Http { path, text, index } => {
                         let source =
                             crate::httpclient::Source { path: path.clone(), text: text.clone(), index: *index };
-                        this.http_pending = Some(source);
+                        this.http.pending = Some(source);
                     }
                     AreaEvent::Notebook(path) => this.notebook_pending = Some(path.clone()),
                     AreaEvent::Run(config) => {
@@ -1108,12 +1102,9 @@ impl Workspace {
             everywhere,
             find_popup: find_popup.clone(),
             chooser,
-            http_env: None,
-            http_subscribed: None,
-            http_pending: None,
+            http: Default::default(),
             notebook_pending: None,
             scripts_waiting: HashSet::new(),
-            http_choose_pending: false,
             search_panel: search_panel.clone(),
             double_shift: Default::default(),
             double_ctrl: Default::default(),
@@ -4930,222 +4921,6 @@ impl Workspace {
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
     }
 
-    /// The response tab of the HTTP client, opened (and brought to the front) on first use.
-    fn http_view(&mut self, cx: &mut Context<Self>) -> Entity<crate::httpclient::ResponseView> {
-        let env = self.http_env.clone();
-        let view = self.editors.update(cx, |a, cx| {
-            a.open_extra(
-                crate::httpclient::TAB_KEY,
-                "Response",
-                "file-http",
-                |cx| {
-                    cx.new(|_| {
-                        let mut v = crate::httpclient::ResponseView::new();
-                        v.env = env;
-                        v
-                    })
-                    .into()
-                },
-                cx,
-            )
-        });
-        let view: Entity<crate::httpclient::ResponseView> = view.downcast().expect("the response view");
-        if self.http_subscribed.as_ref() != Some(&view.entity_id()) {
-            self.http_subscribed = Some(view.entity_id());
-            cx.subscribe(&view, |this, view, event: &crate::httpclient::ResponseEvent, cx| match event {
-                crate::httpclient::ResponseEvent::ClearGlobals => {
-                    this.backend
-                        .call_trusted(cx, |host, w| async move {
-                            host.project(&w)?.http_session.clear();
-                            Ok(())
-                        })
-                        .detach();
-                }
-                crate::httpclient::ResponseEvent::Rerun => {
-                    if let Some(source) = view.read(cx).source.clone() {
-                        this.http_pending = Some(source);
-                        cx.notify();
-                    }
-                }
-                crate::httpclient::ResponseEvent::ChooseEnvironment => {
-                    this.http_choose_pending = true;
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
-        view
-    }
-
-    /// Sends a request of an `.http` file with the chosen environment and shows the response.
-    pub fn http_send(&mut self, source: crate::httpclient::Source, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.http_view(cx);
-        let env = self.http_env.clone();
-        view.update(cx, |v, cx| {
-            (v.source, v.running, v.error, v.env) = (Some(source.clone()), true, None, env.clone());
-            v.sends += 1;
-            cx.notify();
-        });
-        let sent = view.read(cx).sends;
-        let task = crate::httpclient::send(&self.backend, source, env, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let title = view.update(cx, |v, cx| {
-                if v.sends != sent {
-                    return None;
-                }
-                v.running = false;
-                match result {
-                    Ok(e) => (v.exchange, v.error) = (Some(e), None),
-                    Err(e) => (v.exchange, v.error) = (None, Some(e.message)),
-                }
-                cx.notify();
-                Some(v.title())
-            });
-            let Some(title) = title else { return };
-            this.update(cx, |this, cx| {
-                this.editors.update(cx, |a, cx| a.set_extra_title(crate::httpclient::TAB_KEY, title, cx))
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Select HTTP Environment: the environments of the request file in front (or of the project).
-    pub fn http_choose_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self
-            .editors
-            .read(cx)
-            .active()
-            .map(|v| v.read(cx).path.clone())
-            .filter(|p| p.extension().is_some_and(|e| e == "http" || e == "rest"))
-            .or_else(|| {
-                self.editors.read(cx).extra(crate::httpclient::TAB_KEY).and_then(|v| {
-                    v.downcast::<crate::httpclient::ResponseView>()
-                        .ok()?
-                        .read(cx)
-                        .source
-                        .as_ref()
-                        .map(|s| s.path.clone())
-                })
-            });
-        let task = crate::httpclient::environments(&self.backend, path, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let names = match task.await {
-                Ok(names) => names,
-                Err(e) => {
-                    this.update(cx, |this, cx| {
-                        this.notify(Level::Error, format!("HTTP environments: {}", e.message), cx)
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            this.update_in(cx, |this, window, cx| {
-                let mut items = vec![crate::chooser::Item::new("No Environment")];
-                items.extend(names.iter().map(|n| crate::chooser::Item::new(n.clone()).detail("http-client.env.json")));
-                let me = cx.weak_entity();
-                this.chooser.update(cx, |c, cx| {
-                    c.show(
-                        "HTTP Environment",
-                        "Environment",
-                        items,
-                        false,
-                        move |picked, _, cx| {
-                            if let crate::chooser::Picked::Item(i) = picked {
-                                let env = if i == 0 { None } else { names.get(i - 1).cloned() };
-                                me.update(cx, |this, cx| this.set_http_env(env, cx)).ok();
-                            }
-                        },
-                        window,
-                        cx,
-                    )
-                });
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    pub fn set_http_env(&mut self, env: Option<String>, cx: &mut Context<Self>) {
-        self.http_env = env.clone();
-        if let Some(view) = self.editors.read(cx).extra(crate::httpclient::TAB_KEY)
-            && let Ok(view) = view.downcast::<crate::httpclient::ResponseView>()
-        {
-            view.update(cx, |v, cx| {
-                v.env = env;
-                cx.notify();
-            });
-        }
-        cx.notify();
-    }
-
-    pub fn http_env(&self) -> Option<&str> {
-        self.http_env.as_deref()
-    }
-
-    /// Show HTTP Requests History: a past exchange opens in the response tab.
-    pub fn http_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self.backend.call_trusted(cx, |host, w| async move { ops::http::http_history(&host, &w) });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(entries) = task.await else { return };
-            this.update_in(cx, |this, window, cx| {
-                let items = entries
-                    .iter()
-                    .map(|e| {
-                        let status = e.status.map(|s| s.to_string()).or_else(|| e.error.clone()).unwrap_or_default();
-                        crate::chooser::Item::new(format!("{} {}", e.method, e.url)).detail(status)
-                    })
-                    .collect();
-                let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
-                let me = cx.weak_entity();
-                this.chooser.update(cx, |c, cx| {
-                    c.show(
-                        "HTTP Requests History",
-                        "Request",
-                        items,
-                        false,
-                        move |picked, window, cx| {
-                            if let crate::chooser::Picked::Item(i) = picked {
-                                let id = ids[i].clone();
-                                me.update(cx, |this, cx| this.http_show_history(id, window, cx)).ok();
-                            }
-                        },
-                        window,
-                        cx,
-                    )
-                });
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn http_show_history(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.http_view(cx);
-        let fetch = view.update(cx, |v, _| {
-            v.sends += 1;
-            v.sends
-        });
-        let task =
-            self.backend.call_trusted(cx, move |host, w| async move { ops::http::http_history_get(&host, &w, id) });
-        cx.spawn_in(window, async move |_, cx| {
-            let result = task.await;
-            view.update(cx, |v, cx| {
-                if v.sends != fetch {
-                    return;
-                }
-                match result {
-                    Ok(exchange) => (v.exchange, v.source, v.error) = (Some(exchange), None, None),
-                    Err(e) => v.error = Some(e.message),
-                }
-                v.running = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub fn chooser(&self) -> &Entity<crate::chooser::Chooser> {
         &self.chooser
     }
@@ -5480,14 +5255,8 @@ impl Render for Workspace {
             let me = cx.entity();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_notebook(path, window, cx)));
         }
-        if let Some(source) = self.http_pending.take() {
-            let me = cx.entity();
-            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_send(source, window, cx)));
-        }
-        if std::mem::take(&mut self.http_choose_pending) {
-            let me = cx.entity();
-            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_choose_environment(window, cx)));
-        }
+        self.http_pending(window, cx);
+        self.show_clients(window, cx);
         crate::look::close_splash(window, cx);
         let hidden = *self.slot(ToolId::Project) != Some(ToolId::Project);
         self.editors.update(cx, |a, _| a.project_hidden = hidden);
@@ -5682,6 +5451,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::httpclient::ShowHttpHistory, window, cx| this.http_history(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::httpclient::ConvertToCurl, _, cx| this.http_copy_curl(cx)))
             .on_action(
                 cx.listener(|this, _: &crate::scratch::NewScratchFile, window, cx| this.new_scratch_file(window, cx)),
             )
