@@ -2654,7 +2654,7 @@ impl AgentManager {
                     s.history.turns.clear();
                     match popped {
                         Some(AgentEntry::User { text, images, .. }) => {
-                            (AgentPrompt { text, files: Vec::new(), images }, None, true)
+                            (AgentPrompt { text, images, ..Default::default() }, None, true)
                         }
                         _ => (continuation_prompt_for(interrupted.reason), Some(interrupted.reason), false),
                     }
@@ -2981,7 +2981,7 @@ impl AgentManager {
             None => "Skipped".to_owned(),
             Some(answer) => {
                 let (text, record) = async_questions::reply(&questions, &answer)?;
-                let prompt = AgentPrompt { text, files: Vec::new(), images: Vec::new() };
+                let prompt = AgentPrompt { text, ..Default::default() };
                 if let Err(prompt) = task.steer(prompt).await {
                     if task.state.lock().busy {
                         return Err(IdeError::unavailable("the reply could not join the running turn; try again"));
@@ -6832,6 +6832,14 @@ fn blocks(prompt: &AgentPrompt, contents: &[Option<String>]) -> Vec<Value> {
     if start < prompt.text.len() {
         out.push(json!({ "type": "text", "text": &prompt.text[start..] }));
     }
+    // After the message, so the agent reads the question first and the hint as its setting.
+    if let Some(text) = editor {
+        out.push(json!({
+            "type": "text",
+            "text": format!("<ide-context>\n{text}\n</ide-context>"),
+            "_meta": { "openidea": { "editorContext": true } },
+        }));
+    }
     for (i, f) in prompt.files.iter().enumerate() {
         let uri = file_uri(&f.0);
         out.push(match contents.get(i).cloned().flatten() {
@@ -6843,10 +6851,10 @@ fn blocks(prompt: &AgentPrompt, contents: &[Option<String>]) -> Vec<Value> {
     out
 }
 
-/// The text of a referenced file, when it is a small UTF-8 file.
-fn embeddable(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_EMBED {
+/// Leave slash commands alone. A path such as `/tmp/x.rs` is not a command.
+fn prompt_editor(prompt: &AgentPrompt) -> Option<EditorContext> {
+    let editor = prompt.editor.as_ref()?;
+    if editor.path.0.components().any(|c| c == std::path::Component::ParentDir) {
         return None;
     }
     String::from_utf8(std::fs::read(path).ok()?).ok()
@@ -7013,6 +7021,7 @@ fn continuation_prompt_for(reason: InterruptionReason) -> AgentPrompt {
         ),
         files: Vec::new(),
         images: Vec::new(),
+        editor: None,
     }
 }
 

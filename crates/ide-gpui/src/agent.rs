@@ -14,6 +14,7 @@ mod external;
 pub mod mcp;
 pub mod mcp_catalog;
 pub mod memory;
+mod openfile;
 pub mod organize;
 pub mod plugins;
 pub mod preview;
@@ -345,6 +346,11 @@ pub struct AgentPanel {
     /// Thoughts folded while they stream, when the setting keeps those open.
     folded_live: HashSet<(String, usize)>,
     statusline: view::Statusline,
+    /// The editors whose active file the composer names, the file it last named, and the one the user took off.
+    editors: Option<WeakEntity<crate::editor::EditorArea>>,
+    _editors: Option<Subscription>,
+    shown_file: Option<PathBuf>,
+    removed_file: Option<openfile::Removed>,
     /// The message just copied, shown with a check for a moment.
     copied: Option<usize>,
     _copied: Option<Task<()>>,
@@ -542,6 +548,10 @@ impl AgentPanel {
             view_menu: None,
             folded_live: HashSet::new(),
             statusline: view::Statusline::default(),
+            editors: None,
+            _editors: None,
+            shown_file: None,
+            removed_file: None,
             copied: None,
             _copied: None,
             limits: HashMap::new(),
@@ -1188,7 +1198,9 @@ impl AgentPanel {
             text,
             files: self.files.iter().map(|p| IpcPath(p.clone())).collect(),
             images: self.images.clone(),
+            editor: self.open_file_context(cx),
         };
+        self.open_file_sent();
         self.error = None;
         match self.selected.clone() {
             Some(task) => {
@@ -1332,19 +1344,6 @@ impl AgentPanel {
         let task = task.to_owned();
         let call = self.backend.call(cx, move |host, w| async move { ops::agent::agent_archive(&host, &w, task) });
         self.after(call, |this, _, cx| this.select(None, cx), cx);
-    }
-
-    /// Adds files (as references) and images to the next message.
-    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            match image_of(&path) {
-                Some(Ok(image)) => self.images.push(image),
-                Some(Err(e)) => self.error = Some(format!("Could not read {}: {e}", path.display())),
-                None if !self.files.contains(&path) => self.files.push(path),
-                None => {}
-            }
-        }
-        cx.notify();
     }
 
     fn same_project(&self, expected: &std::sync::Weak<ide_host::Project>) -> bool {

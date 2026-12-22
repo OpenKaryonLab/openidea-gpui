@@ -2865,3 +2865,42 @@ fn a_running_task_forks_up_to_a_finished_turn(cx: &mut TestAppContext) {
     assert_eq!(status, AgentStatus::Running, "the source goes on");
     release();
 }
+
+/// With "Attach Open File" on, the file in the editor is a chip in the composer and its path goes with the message,
+/// unless the chip was removed.
+#[gpui_kit::test]
+fn the_open_file_goes_with_a_message(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("a.txt", b"a\n"), ("b.txt", b"b\n")], false);
+    let open = |a: &mut AgentRig, name: &'static str| {
+        let (ws, file) = (a.rig.ws.clone(), a.rig.project().join(name));
+        a.cx().update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+        let ws = a.rig.ws.clone();
+        until(a.cx(), "the file open", |cx| {
+            ws.read_with(cx, |w, cx| w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with(name)))
+        });
+        a.cx().run_until_parked();
+    };
+    open(&mut a, "a.txt");
+    a.new_task("echo one");
+    let sent = |a: &AgentRig| a.received("session/prompt").last().unwrap()["params"]["prompt"].to_string();
+    assert!(!rig::shown(a.cx(), "agent-open-file"), "off by default");
+    assert!(!sent(&a).contains("ide-context"));
+
+    click(a.cx(), "agent-view-options");
+    click(a.cx(), "agent-view-menu-5");
+    a.wait("the setting", |p| p.display.attach_open_file);
+    assert!(rig::shown(a.cx(), "agent-open-file"));
+    a.turn("echo two");
+    assert!(sent(&a).contains("<ide-context>") && sent(&a).contains("a.txt"), "{}", sent(&a));
+
+    // Removed, it stays off until another file is shown.
+    click(a.cx(), "agent-open-file-remove");
+    a.turn("echo three");
+    assert!(!sent(&a).contains("ide-context"), "{}", sent(&a));
+    assert!(!rig::shown(a.cx(), "agent-open-file"));
+    open(&mut a, "b.txt");
+    assert!(rig::shown(a.cx(), "agent-open-file"));
+    a.turn("echo four");
+    assert!(sent(&a).contains("b.txt"), "{}", sent(&a));
+}
+

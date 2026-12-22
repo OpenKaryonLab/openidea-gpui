@@ -241,7 +241,7 @@ impl AgentPanel {
                 };
                 let panel = cx.entity();
                 let run = move |_: Option<String>, window: &mut Window, cx: &mut App| {
-                    let prompt = AgentPrompt { text, files: vec![], images };
+                    let prompt = AgentPrompt { text, images, ..Default::default() };
                     panel.update(cx, |this, cx| this.rerun(&task, reply.turn, prompt, window, cx))
                 };
                 self.confirm(title, body, ok, run, window, cx);

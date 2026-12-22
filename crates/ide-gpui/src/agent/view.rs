@@ -24,6 +24,7 @@ const WORK_TIME: usize = 1;
 const LIMITS: usize = 2;
 const STATUS_LINE: usize = 3;
 const TOOL_OUTPUT: usize = 4;
+const OPEN_FILE: usize = 5;
 const THINKING: usize = 10;
 
 const THINKING_MODES: [(ThinkingDisplay, &str, &str); 3] = [
@@ -188,6 +189,7 @@ impl AgentPanel {
             WORK_TIME => ("showWorkTime", (!d.show_work_time).into()),
             LIMITS => ("showUsageLimits", (!d.show_usage_limits).into()),
             STATUS_LINE => ("showClaudeStatusLine", (!d.show_claude_status_line).into()),
+            OPEN_FILE => ("attachOpenFile", (!d.attach_open_file).into()),
             TOOL_OUTPUT => ("expandToolOutput", (!d.expand_tool_output).into()),
             _ => match THINKING_MODES.get(item.wrapping_sub(THINKING)) {
                 Some((_, value, _)) => ("thinking", (*value).into()),
@@ -223,6 +225,8 @@ impl AgentPanel {
             ctxpop::Row::Sep,
             ctxpop::Row::item(TOOL_OUTPUT, "Expand Tool Output").active(d.expand_tool_output),
             ctxpop::Row::Sub { label: "Thinking".into(), rows: thinking },
+            ctxpop::Row::Sep,
+            ctxpop::Row::item(OPEN_FILE, "Attach Open File to Messages").active(d.attach_open_file),
         ];
         let (pick, close) = (cx.entity(), cx.entity());
         Some(

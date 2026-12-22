@@ -334,7 +334,6 @@ impl AgentPanel {
 
     /// The next new task starts from the defaults again: the settings were the created task's.
     pub(super) fn new_task_created(&mut self) {
-        self.new_config.clear();
         self.new_skills.clear();
         self.new_memory = Default::default();
         self.new_mcp.clear();
@@ -346,7 +345,7 @@ impl AgentPanel {
             Some(task) => self.shell_in(task, command, cx),
             None => {
                 let Some(provider) = self.provider.clone() else { return };
-                let prompt = AgentPrompt { text: format!("!{command}"), files: Vec::new(), images: Vec::new() };
+                let prompt = AgentPrompt { text: format!("!{command}"), ..Default::default() };
                 let request = self.new_task_request(prompt, provider, true);
                 let create = self
                     .backend

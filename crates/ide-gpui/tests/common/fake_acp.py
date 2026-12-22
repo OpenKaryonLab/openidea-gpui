@@ -397,7 +397,8 @@ def prompt(message):
     session = message["params"]["sessionId"]
     blocks = message["params"].get("prompt") or []
     # The user's message is the last text block; context the client adds (a `!` command's output) comes before it.
-    texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+    context = lambda b: (b.get("_meta") or {}).get("openidea", {}).get("editorContext")
+    texts = [b.get("text", "") for b in blocks if b.get("type") == "text" and not context(b)]
     text = texts[-1].strip() if texts else ""
     files = [b.get("resource", {}).get("uri") or b.get("uri") for b in blocks if b.get("type") in ("resource", "resource_link")]
     word, _, rest = text.partition(" ")

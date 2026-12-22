@@ -569,6 +569,7 @@ impl Workspace {
         let cargo = cx.new(|cx| crate::cargo::CargoPanel::new(backend.clone(), window, cx));
         let npm_scripts = cx.new(|cx| crate::npmscripts::NpmPanel::new(run.clone(), weak.clone(), cx));
         let agent = cx.new(|cx| crate::agent::AgentPanel::new(backend.clone(), overlay.clone(), window, cx));
+        agent.update(cx, |a, cx| a.follow_editors(&editors, cx));
         let askpass = cx.new(|cx| crate::askpass::Askpass::new(backend.clone(), window, cx));
         let panels: Vec<(ToolId, AnyView)> = vec![
             (ToolId::Cargo, cargo.clone().into()),
@@ -3080,6 +3081,8 @@ impl Workspace {
             let (backend, overlay) = (self.backend.clone(), self.overlay.clone());
             let id = task.clone();
             let panel = cx.new(|cx| crate::agent::AgentPanel::pinned(backend, overlay, id, window, cx));
+            let editors = self.editors.clone();
+            panel.update(cx, |a, cx| a.follow_editors(&editors, cx));
             panel.update(cx, |p, cx| p.attach(window, cx));
             let tab_key = key.clone();
             let subscriptions = vec![

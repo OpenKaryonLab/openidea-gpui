@@ -375,7 +375,7 @@ pub async fn generate(
             &host,
             &window,
             NewAgentTask {
-                prompt: AgentPrompt { text, files: Vec::new(), images: Vec::new() },
+                prompt: AgentPrompt { text, ..Default::default() },
                 provider: agent.provider,
                 config: agent.config,
                 isolation: Isolation::Local,
