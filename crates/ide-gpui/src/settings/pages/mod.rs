@@ -56,6 +56,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     let mut builtins = Vec::new();
     builtins.extend(appearance::pages(cx));
     builtins.push(quick_lists::page());
+    builtins.push(super::keymap::page(cx));
     builtins.extend(editor::pages(cx));
     builtins.extend(code_style::pages());
     builtins.extend(files::pages());

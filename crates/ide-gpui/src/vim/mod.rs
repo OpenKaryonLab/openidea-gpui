@@ -268,15 +268,21 @@ fn run_action(id: &str, window: &mut Window, cx: &mut App) {
         "SearchEverywhere" => Box::new(crate::everywhere::SearchEverywhere),
         "GotoAction" => Box::new(crate::everywhere::SearchActions),
         "FindInPath" => Box::new(crate::search::FindInFiles),
-        other => match cx.build_action(other, None) {
-            Ok(action) => action,
-            Err(_) => {
+        other => match idea_action(other).map_or_else(|| cx.build_action(other, None).ok(), Some) {
+            Some(action) => action,
+            None => {
                 tracing::info!("vimrc: unknown action {id}");
                 return;
             }
         },
     };
     window.dispatch_action(action, cx);
+}
+
+/// The action of Settings › Keymap an IDEA action id stands for (`EditorDuplicate`).
+fn idea_action(id: &str) -> Option<Box<dyn Action>> {
+    let id = ide_host::ops::settings_import::action_id(id)?;
+    crate::keymap::keymap_actions().into_iter().find(|a| a.id == id).map(|a| a.action)
 }
 
 /// Draws the block caret of Normal mode over the character at the caret; nothing in other modes or while off.

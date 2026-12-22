@@ -187,3 +187,50 @@ fn reset_ide_zoom_has_the_menu_id_and_keeps_a_shortcut_saved_under_the_old_one(c
     rig.cx.update(|_, cx| ide_gpui::settings::keymap::sync(cx));
     assert_eq!(keys_for(&mut rig, &ide_gpui::viewopts::ZoomIdeReset), ["Ctrl+Alt+9"]);
 }
+
+fn choose(rig: &mut common::Rig, draft: &Entity<Draft>, keymap: &str) {
+    let scope = ide_gpui::settings::PageScope::Global;
+    rig.cx.update(|_, cx| draft.update(cx, |d, cx| d.set("keymap", serde_json::json!(keymap), scope, cx)));
+    apply(rig, draft);
+}
+
+#[gpui_kit::test]
+fn choosing_a_keymap_rebinds_the_actions_and_default_brings_the_own_keys_back(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::GoToDefinition;
+    let (mut rig, draft, view) = setup(cx);
+    let vscode = if cfg!(target_os = "macos") { "vscode-macos" } else { "vscode-windows" };
+    choose(&mut rig, &draft, vscode);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+G"]);
+    assert_eq!(keys_for(&mut rig, &GoToDefinition), ["F12"]);
+    assert_eq!(rig.cx.update(|_, cx| view.read(cx).keys("navigate.gotoLine", cx)), ["Ctrl+G"]);
+
+    // The user's own shortcut goes on top, and removing it returns to the chosen keymap's.
+    rig.cx
+        .update(|window, cx| view.update(cx, |v, cx| v.assign("navigate.gotoLine", "Ctrl+Alt+F9".into(), window, cx)));
+    apply(&mut rig, &draft);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Ctrl+G", "Ctrl+Alt+F9"]);
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.reset("navigate.gotoLine", cx)));
+    choose(&mut rig, &draft, ide_gpui::settings::keymap::PRESETS[0].0);
+    assert_eq!(keys_for(&mut rig, &GoToLine), ["Meta+L"]);
+}
+
+#[gpui_kit::test]
+fn every_offered_keymap_is_bundled(cx: &mut TestAppContext) {
+    let (mut rig, draft, view) = setup(cx);
+    for (id, name) in &ide_gpui::settings::keymap::PRESETS[1..] {
+        let scope = ide_gpui::settings::PageScope::Global;
+        rig.cx.update(|_, cx| draft.update(cx, |d, cx| d.set("keymap", serde_json::json!(id), scope, cx)));
+        let keys = |action: &str, rig: &mut common::Rig| rig.cx.update(|_, cx| view.read(cx).keys(action, cx));
+        assert!(!keys("navigate.declaration", &mut rig).is_empty(), "{name}: the keymap is in the bundled data");
+        assert_ne!(keys("navigate.declaration", &mut rig), keys("navigate.gotoLine", &mut rig), "{name}");
+    }
+}
+
+#[test]
+fn the_editing_and_font_size_ids_of_idea_name_actions_of_the_keymap() {
+    let actions = ide_gpui::keymap::keymap_actions();
+    for idea in ["Duplicate", "JoinLines", "ToggleCase", "IncreaseFontSize", "DecreaseFontSize", "ResetFontSize"] {
+        let id = ide_host::ops::settings_import::action_id(&format!("Editor{idea}"));
+        assert!(actions.iter().any(|a| Some(a.id) == id), "Editor{idea}: {id:?}");
+    }
+}

@@ -641,6 +641,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<tree::ConvertToModule>("Refactor", "project.convertToPythonModule", "Convert to Python Module"),
         a::<crate::viewopts::IncreaseFontSize>("View", "editor.increaseFontSize", "Increase Font Size"),
         a::<crate::viewopts::DecreaseFontSize>("View", "editor.decreaseFontSize", "Decrease Font Size"),
+        a::<crate::viewopts::ResetFontSize>("View", "editor.resetFontSize", "Reset Font Size"),
         a::<crate::viewopts::ZoomIdeIn>("View", "view.zoomIn", "Zoom IDE In"),
         a::<crate::viewopts::ZoomIdeOut>("View", "view.zoomOut", "Zoom IDE Out"),
         a::<crate::viewopts::ZoomIdeReset>("View", "view.resetZoom", "Reset IDE Zoom"),

@@ -86,14 +86,86 @@ pub fn set_defaults(defaults: &[KeyBinding], cx: &mut App) {
     cx.default_global::<State>().defaults = defaults.to_vec();
 }
 
-/// The overrides the settings hold now.
-fn saved_overrides(cx: &App) -> Overrides {
-    crate::backend::Backend::settings(cx)
-        .map(|s| match s.custom_keymaps.get(&s.keymap) {
-            Some(custom) => migrate(custom.overrides.clone()),
-            None => migrate(s.keymap_overrides),
+/// The keymaps to choose from: the settings value, and the name shown. The first is the app's own table.
+#[cfg(not(target_os = "macos"))]
+pub const PRESETS: &[(&str, &str)] = &[
+    ("intellij-windows", "Default"),
+    (IDEA_WINDOWS, "IntelliJ IDEA (Windows and Linux)"),
+    ("vscode-windows", "VS Code"),
+    ("eclipse-windows", "Eclipse"),
+    ("netbeans-windows", "NetBeans"),
+    ("visualstudio-windows", "Visual Studio"),
+    ("resharper-windows", "ReSharper"),
+];
+#[cfg(target_os = "macos")]
+pub const PRESETS: &[(&str, &str)] = &[
+    ("intellij-macos", "Default"),
+    ("intellij-classic-macos", "IntelliJ IDEA Classic"),
+    ("vscode-macos", "VS Code"),
+    ("eclipse-macos", "Eclipse"),
+    ("netbeans-macos", "NetBeans"),
+    ("visualstudio-macos", "Visual Studio"),
+    ("resharper-macos", "ReSharper"),
+];
+
+/// IDEA's Ctrl-based keymap. `intellij-windows`, the settings default off macOS, has always meant the app's own table.
+const IDEA_WINDOWS: &str = "idea-windows";
+
+/// A bundled keymap: the shortcuts by action id, on top of those of `parent`.
+#[derive(serde::Deserialize)]
+struct Preset {
+    #[serde(default)]
+    parent: Option<String>,
+    keys: Overrides,
+}
+
+/// The shortcuts of the bundled keymap `id`; `None` for the app's own table (also for an unknown id).
+fn preset(id: &str) -> Option<Overrides> {
+    static ALL: std::sync::LazyLock<BTreeMap<String, Preset>> =
+        std::sync::LazyLock::new(|| serde_json::from_str(include_str!("../../data/keymaps.json")).unwrap_or_default());
+    fn table(id: &str) -> Option<Overrides> {
+        let preset = ALL.get(id)?;
+        let mut keys = preset.parent.as_deref().and_then(table).unwrap_or_default();
+        keys.extend(preset.keys.clone());
+        Some(keys)
+    }
+    match id {
+        "intellij-macos" | "intellij-windows" => None,
+        IDEA_WINDOWS => table("intellij-windows"),
+        _ => table(id),
+    }
+}
+
+/// What the keymap `id` changes in the app's own table. An action the preset does not know keeps its default
+/// shortcuts, except those the preset gives to another action.
+fn preset_overrides(id: &str, cx: &App) -> Overrides {
+    let Some(table) = preset(id) else { return Overrides::new() };
+    let entries = entries(&[], &[]);
+    let taken: Vec<&String> = entries.iter().filter_map(|e| table.get(&e.id)).flatten().collect();
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let defaults = default_keys(entry, cx);
+            let keys = match table.get(&entry.id) {
+                Some(keys) => keys.clone(),
+                None => defaults.iter().filter(|k| !taken.iter().any(|t| same_keys(t, k))).cloned().collect(),
+            };
+            (keys != defaults).then(|| (entry.id.clone(), keys))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// What the chosen keymap changes in the app's own table, and that with the user's shortcuts on top.
+fn saved_overrides(cx: &App) -> (Overrides, Overrides) {
+    let Some(s) = crate::backend::Backend::settings(cx) else { return Default::default() };
+    let custom = s.custom_keymaps.get(&s.keymap);
+    let base = preset_overrides(custom.map_or(&s.keymap, |c| &c.parent), cx);
+    let mut overrides = base.clone();
+    overrides.extend(migrate(match custom {
+        Some(custom) => custom.overrides.clone(),
+        None => s.keymap_overrides,
+    }));
+    (base, overrides)
 }
 
 /// Action ids an earlier build stored overrides under, and the id they have now.
@@ -150,8 +222,8 @@ pub fn rebase(key: &str, base: &Json, mine: &Json, stored: &Json) -> Json {
 
 /// Brings the live key bindings in line with the saved overrides (after Apply or a hand edit).
 pub fn sync(cx: &mut App) {
-    let overrides = saved_overrides(cx);
-    apply(&overrides, cx);
+    let (base, overrides) = saved_overrides(cx);
+    apply_over(&base, &overrides, cx);
 }
 
 /// The overrides as JSON (`keymapOverrides`).
@@ -163,6 +235,12 @@ fn parse(value: &Json) -> Overrides {
 /// (`Unbind`, which only disables bindings added before it) and the new keys, or the defaults, bound
 /// in the contexts the defaults use.
 pub fn apply(overrides: &Overrides, cx: &mut App) {
+    apply_over(&Overrides::new(), overrides, cx)
+}
+
+/// [`apply`] for the shortcuts of a bundled keymap `base` and the user's: a focused terminal keeps the shell's keys
+/// the bundled keymap takes (Ctrl+C, Ctrl+R), while a shortcut the user chose works there too.
+fn apply_over(base: &Overrides, overrides: &Overrides, cx: &mut App) {
     let macros = crate::recorder::names(cx);
     let lists = quicklists::lists(cx);
     let mut active_overrides = overrides.clone();
@@ -180,6 +258,7 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
     let defaults = state.defaults.clone();
     let os = cx.platform_info().os;
     let mut bindings = Vec::new();
+    let mut shell = std::collections::BTreeSet::new();
     let removed = previous.keys().filter_map(|key| {
         let id = key.strip_prefix(MACRO_PREFIX)?.parse::<u64>().ok()?;
         (!macros.iter().any(|(n, _)| *n == id)).then(|| macro_entry(id, ""))
@@ -217,7 +296,10 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
         }
         match overrides.get(&entry.id) {
             Some(keys) => {
-                for key in keys.iter().filter_map(|k| web_to_gpui(k)) {
+                for key in keys.iter().filter_map(|k| web_to_gpui(k)).flat_map(|k| shifted(&k).into_iter().chain([k])) {
+                    if base.get(&entry.id) == Some(keys) && belongs_to_shell(&key) {
+                        shell.insert(key.clone());
+                    }
                     for context in &contexts {
                         if let Ok(b) =
                             KeyBinding::load(&key, entry.action.boxed_clone(), context.clone(), false, None, cx)
@@ -230,7 +312,40 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
             None => bindings.extend(protos.into_iter().cloned()),
         }
     }
+    let terminal = KeyBindingContextPredicate::parse("Terminal").ok().map(Rc::new);
+    bindings.extend(
+        shell
+            .iter()
+            .filter_map(|key| KeyBinding::load(key, Box::new(NoAction), terminal.clone(), false, None, cx).ok()),
+    );
     cx.bind_keys(bindings);
+}
+
+/// Ctrl or Alt with one key: control characters, word moves and Meta keys of the shell in a focused terminal.
+fn belongs_to_shell(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("ctrl-").or_else(|| key.strip_prefix("alt-")) else { return false };
+    let letter = rest.chars().count() == 1 && !rest.chars().all(|c| c.is_ascii_digit());
+    letter || matches!(rest, "left" | "right" | "up" | "down" | "space" | "backspace" | "delete" | "home" | "end")
+}
+
+/// The other spelling of a shortcut with Shift and a punctuation key: platforms deliver it as the character it types
+/// (`ctrl-shift-/` arrives as `ctrl-?` on a US layout).
+fn shifted(key: &str) -> Option<String> {
+    let (rest, last) = key.rsplit_once("shift-")?;
+    let typed = match last {
+        "/" => "?",
+        "[" => "{",
+        "]" => "}",
+        "\\" => "|",
+        "'" => "\"",
+        "," => "<",
+        "." => ">",
+        "`" => "~",
+        "=" => "+",
+        "-" => "_",
+        _ => return None,
+    };
+    Some(format!("{rest}{typed}"))
 }
 
 fn strokes(binding: &KeyBinding, os: OperatingSystem) -> String {
@@ -252,9 +367,14 @@ fn default_keys(entry: &KeymapAction, cx: &App) -> Vec<String> {
     keys
 }
 
-/// The shortcuts of `entry` under `overrides`.
-fn keys_of(entry: &KeymapAction, overrides: &Overrides, cx: &App) -> Vec<String> {
-    overrides.get(&entry.id).cloned().unwrap_or_else(|| default_keys(entry, cx))
+/// The shortcuts of `entry` in the keymap `base` changes the app's own table by.
+fn base_keys(entry: &KeymapAction, base: &Overrides, cx: &App) -> Vec<String> {
+    base.get(&entry.id).cloned().unwrap_or_else(|| default_keys(entry, cx))
+}
+
+/// The shortcuts of `entry` under `overrides` of the keymap `base`.
+fn keys_of(entry: &KeymapAction, overrides: &Overrides, base: &Overrides, cx: &App) -> Vec<String> {
+    overrides.get(&entry.id).cloned().unwrap_or_else(|| base_keys(entry, base, cx))
 }
 
 /// `cmd-shift-o` → `Meta+Shift+O`.
@@ -360,9 +480,13 @@ pub fn display(web: &str) -> String {
 }
 
 /// The Keymap page.
-pub(super) fn page() -> PageSpec {
+pub(super) fn page(cx: &App) -> PageSpec {
+    let presets = PRESETS.iter().map(|(id, name)| ((*id).into(), (*name).into()));
+    let custom = crate::backend::Backend::settings(cx).map(|s| s.custom_keymaps).unwrap_or_default();
+    let custom = custom.into_iter().map(|(id, keymap)| (id.into(), keymap.name.into()));
     PageSpec::new("keymap", super::groups::KEYMAP, "Keymap")
         .keywords(&["shortcut", "key binding", "hotkey", "keyboard"])
+        .section(Section::plain(vec![Opt::select_owned("keymap", "Keymap", presets.chain(custom).collect())]))
         .section(Section::plain(vec![Opt::custom(
             "Shortcuts",
             &["assign shortcut", "reset to default", "conflict"],
@@ -446,13 +570,26 @@ impl KeymapView {
         custom.is_object().then_some((id, custom))
     }
 
+    /// What the keymap chosen in the dialog changes in the app's own table.
+    fn base(&self, cx: &App) -> Overrides {
+        let chosen = self.draft.read(cx).get("keymap", PageScope::Global);
+        let custom = self.custom(cx);
+        let parent = custom.as_ref().and_then(|(_, c)| c["parent"].as_str());
+        preset_overrides(parent.or(chosen.as_str()).unwrap_or_default(), cx)
+    }
+
+    /// The shortcuts of the action `id` in the keymap the dialog shows.
+    pub fn keys(&self, id: &str, cx: &App) -> Vec<String> {
+        self.entry(id).map(|e| keys_of(e, &self.overrides(cx), &self.base(cx), cx)).unwrap_or_default()
+    }
+
     fn entry(&self, id: &str) -> Option<&KeymapAction> {
         self.actions.iter().find(|a| a.id == id)
     }
 
     fn set_keys(&self, overrides: &mut Overrides, id: &str, keys: Vec<String>, cx: &App) {
         let Some(entry) = self.entry(id) else { return };
-        if keys == default_keys(entry, cx) {
+        if keys == base_keys(entry, &self.base(cx), cx) {
             overrides.remove(id);
         } else {
             overrides.insert(id.to_owned(), keys);
@@ -493,10 +630,11 @@ impl KeymapView {
     /// Adds `key` to `id`, or asks first when other actions use it.
     pub fn assign(&mut self, id: &str, key: String, _: &mut Window, cx: &mut Context<Self>) {
         let overrides = self.overrides(cx);
+        let base = self.base(cx);
         let others: Vec<String> = self
             .actions
             .iter()
-            .filter(|a| a.id != id && keys_of(a, &overrides, cx).iter().any(|k| same_keys(k, &key)))
+            .filter(|a| a.id != id && keys_of(a, &overrides, &base, cx).iter().any(|k| same_keys(k, &key)))
             .map(|a| a.id.clone())
             .collect();
         if others.is_empty() {
@@ -509,14 +647,15 @@ impl KeymapView {
 
     fn add_key(&mut self, id: &str, key: &str, remove_from: &[String], cx: &mut Context<Self>) {
         let mut overrides = self.overrides(cx);
+        let base = self.base(cx);
         for other in remove_from {
             if let Some(entry) = self.entry(other) {
-                let keys = keys_of(entry, &overrides, cx).into_iter().filter(|k| !same_keys(k, key)).collect();
+                let keys = keys_of(entry, &overrides, &base, cx).into_iter().filter(|k| !same_keys(k, key)).collect();
                 self.set_keys(&mut overrides, other, keys, cx);
             }
         }
         if let Some(entry) = self.entry(id) {
-            let mut keys = keys_of(entry, &overrides, cx);
+            let mut keys = keys_of(entry, &overrides, &base, cx);
             if !keys.iter().any(|k| same_keys(k, key)) {
                 keys.push(key.to_owned());
             }
@@ -544,8 +683,9 @@ impl KeymapView {
     /// Removes the shortcut `key` from `id`.
     pub fn remove_key(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
         let mut overrides = self.overrides(cx);
+        let base = self.base(cx);
         if let Some(entry) = self.entry(id) {
-            let keys = keys_of(entry, &overrides, cx).into_iter().filter(|k| k != key).collect();
+            let keys = keys_of(entry, &overrides, &base, cx).into_iter().filter(|k| k != key).collect();
             self.set_keys(&mut overrides, id, keys, cx);
         }
         self.store(overrides, cx);
@@ -709,13 +849,14 @@ impl KeymapView {
 impl Render for KeymapView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let overrides = self.overrides(cx);
+        let base = self.base(cx);
         let query = self.filter.read(cx).value().trim().to_owned();
         let rows: Vec<(usize, Vec<String>, bool)> = self
             .actions
             .iter()
             .enumerate()
             .filter_map(|(i, a)| {
-                let keys = keys_of(a, &overrides, cx);
+                let keys = keys_of(a, &overrides, &base, cx);
                 Self::matches(a, &keys, &query).then(|| (i, keys, overrides.contains_key(&a.id)))
             })
             .collect();
