@@ -2,13 +2,13 @@
 
 mod common;
 use common::*;
-use gpui::TestAppContext;
+use gpui_kit::TestAppContext;
 
 #[gpui_kit::test]
 fn an_invalid_project_setting_is_named_and_its_file_opens(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[(".openidea/settings.toml", b"[editor]\ntabSize = false\nfontSize = 17\n")]);
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
-    let warning = |cx: &mut gpui::VisualTestContext| {
+    let warning = |cx: &mut gpui_kit::VisualTestContext| {
         overlay.read_with(cx, |o, _| {
             o.balloons().iter().find(|e| e.text.contains("settings.toml")).map(|e| (e.id, e.text.clone()))
         })
