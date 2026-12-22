@@ -202,6 +202,7 @@ pub mod trust;
 pub mod tsclient;
 pub mod tsmove;
 pub mod unittests;
+pub mod unity;
 pub mod valgrind;
 pub mod venv;
 pub mod viewopts;

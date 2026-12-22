@@ -372,6 +372,7 @@ pub struct Workspace {
     detached_terminal: Option<AnyWindowHandle>,
     overlay: Entity<Overlay>,
     run_bar: Entity<RunBar>,
+    unity: Entity<crate::unity::UnityBar>,
     /// Widths and heights the user dragged; kept for the session even while a tool window is hidden.
     side_split: Entity<ResizableState>,
     low_split: Entity<ResizableState>,
@@ -517,6 +518,7 @@ impl Workspace {
         let build = cx.new(|cx| crate::build::BuildPanel::new(weak.clone(), backend.clone(), cx));
         let gradle = cx.new(|cx| crate::gradle::GradlePanel::new(weak.clone(), backend.clone(), cx));
         let run_bar = cx.new(|cx| RunBar::new(run.clone(), weak.clone(), debugger.clone(), window, cx));
+        let unity = cx.new(|_| crate::unity::UnityBar::new(backend.clone(), weak.clone()));
         let quick = cx.new(|cx| QuickOpen::new(backend.clone(), intel.clone(), window, cx));
         quick.update(cx, |q, _| {
             let editors = editors.clone();
@@ -1125,6 +1127,7 @@ impl Workspace {
             editors,
             overlay,
             run_bar,
+            unity,
             build,
             gradle,
             term,
@@ -1373,6 +1376,10 @@ impl Workspace {
     /// The side tool window and the bottom one: the split state holds the panel sizes.
     pub fn splits(&self) -> (&Entity<ResizableState>, &Entity<ResizableState>) {
         (&self.side_split, &self.bottom_split)
+    }
+
+    pub fn unity(&self) -> &Entity<crate::unity::UnityBar> {
+        &self.unity
     }
 
     pub fn run_bar(&self) -> &Entity<RunBar> {
@@ -3405,6 +3412,10 @@ impl Workspace {
         Some(match id {
             toolbar::PROJECT => self.project_widget.clone().into_any_element(),
             toolbar::VCS => self.git_bar.clone().into_any_element(),
+            toolbar::RUN if self.unity.read(cx).is_unity() => {
+                let (run, unity) = (self.run_bar.clone(), self.unity.clone());
+                div().flex().flex_row().items_center().gap(px(4.)).child(run).child(unity).into_any_element()
+            }
             toolbar::RUN => self.run_bar.clone().into_any_element(),
             toolbar::BUILD => {
                 let building = self.build.read(cx).is_running();
@@ -3719,11 +3730,15 @@ impl Workspace {
                 if let Some(p) = self.project.as_mut().filter(|p| p.root == **root) {
                     p.trusted = *trusted;
                     crate::mcp::set_ready(&self.backend, *trusted, cx).detach();
+                    self.unity.update(cx, |u, cx| u.trust_changed(*trusted, cx));
                     if *trusted {
                         self.agent_panel().update(cx, |a, cx| a.project_trusted(cx));
                     }
                     cx.notify();
                 }
+            }
+            BackendEvent::Ide(IdeEvent::UnityEditor { state }) => {
+                self.unity.update(cx, |u, cx| u.set_state(*state, cx));
             }
             BackendEvent::Ide(IdeEvent::McpRequest { id, request }) => {
                 self.mcp_request(*id, request.clone(), window, cx)
@@ -4375,6 +4390,8 @@ impl Workspace {
                         }
                         window.set_window_title(&format!("{} \u{2014} OpenIDEA GPUI", info.name));
                         crate::filecolor::invalidate(&this.backend.window, cx);
+                        let unity = info.unity.as_ref().map(|u| (root.clone(), info.trusted, u.package));
+                        this.unity.update(cx, |u, cx| u.set_project(unity, cx));
                         this.project = Some(ProjectState {
                             root: root.clone(),
                             name: info.name,
