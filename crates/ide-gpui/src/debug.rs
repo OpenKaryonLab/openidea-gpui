@@ -4954,6 +4954,19 @@ fn exit_line(code: i32, signal: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_exit_line_names_the_signal_a_stop_sent() {
+        assert_eq!(super::exit_line(0, None), "Process finished with exit code 0\n");
+        assert_eq!(
+            super::exit_line(143, Some(15)),
+            "Process finished with exit code 143 (interrupted by signal 15:SIGTERM)\n"
+        );
+        assert_eq!(
+            super::exit_line(137, Some(9)),
+            "Process finished with exit code 137 (interrupted by signal 9:SIGKILL)\n"
+        );
+    }
+
+    #[test]
     fn sorted_values_go_by_name_and_numbers_by_their_value() {
         let mut nodes: Vec<super::Node> =
             ["b", "A", "[10]", "[2]", "a1", "a10", "a2"].iter().map(|n| super::Node::text(n, String::new())).collect();

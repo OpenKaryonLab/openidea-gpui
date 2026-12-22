@@ -374,6 +374,10 @@ impl Backend {
         // Saved git HTTPS credentials: askpass answers them without asking.
         ide_ssh::git_creds::init(dirs.data.join("git-credentials.json"));
         let askpass = start_askpass(tx.clone());
+        if let Some(server) = &askpass {
+            // An encrypted SSH key's passphrase is asked for in the same dialog as `ssh`'s.
+            host.ssh.set_auth_prompt(server.prompter());
+        }
         let core = Arc::new(Core {
             host,
             plugins,
@@ -578,13 +582,13 @@ impl Backend {
     /// The global appearance settings, or `None` before [`Backend::init`].
     pub fn appearance(cx: &App) -> Option<ide_core::settings::AppearanceSettings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(ide_host::ops::project::settings_get_global(&shared.core.host).appearance)
+        Some(shared.core.host.global_settings.effective().appearance)
     }
 
     /// The user settings in effect (defaults, then the app's `settings.toml`).
     pub fn settings(cx: &App) -> Option<ide_core::settings::Settings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(ide_host::ops::project::settings_get_global(&shared.core.host))
+        Some(shared.core.host.global_settings.effective())
     }
 
     /// The effective settings of the window's project, the user settings without one. Unlike

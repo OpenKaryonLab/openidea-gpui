@@ -226,6 +226,12 @@ pub enum IdeEvent {
         /// A `LineEnding` in its serialized form: `lf`, `crLf` or `cr`.
         line_ending: String,
     },
+    /// An open file was made read-only or writable outside the IDE (`chmod`, a VCS sync), which
+    /// the editor only reads when it opens the file.
+    DocReadOnly {
+        doc: DocId,
+        read_only: bool,
+    },
     /// Full replacement of diagnostics for one file from one producer.
     Diagnostics {
         path: crate::IpcPath,
@@ -262,6 +268,11 @@ pub enum IdeEvent {
         /// Repository roots or file/directory paths of the Paths filter; an empty list clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<crate::IpcPath>>,
+    },
+    /// A mailmap of the repository at `root` changed: the Log shows other authors for the same
+    /// commits and its User filter matches others.
+    MailmapChanged {
+        root: crate::IpcPath,
     },
     LanguageServer {
         server: ServerId,

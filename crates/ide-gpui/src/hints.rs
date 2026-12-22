@@ -1015,7 +1015,7 @@ impl Hints {
             let ask = cx.update(|cx| {
                 provider.ask(&slot, text.len(), cx, move |host, w, _, doc| async move {
                     let hints = ide_host::ops::lsp::lsp_inlay_hints(&host, &w, doc, range).await?;
-                    let editor = ide_host::ops::project::settings_get(&host, &w).editor;
+                    let editor = crate::backend::effective_settings(&host, &w).editor;
                     Ok(hints.into_iter().filter(|h| shown(&editor, h.kind)).collect::<Vec<_>>())
                 })
             });

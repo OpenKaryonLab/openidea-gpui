@@ -118,6 +118,11 @@ fn key_file(prompt: &str) -> Option<&str> {
     (!path.is_empty() && !path.contains('\'') && !path.chars().any(char::is_control)).then_some(path)
 }
 
+/// Whether `prompt` is `ssh` asking for the passphrase of a key file.
+pub(crate) fn is_key_prompt(prompt: &str) -> bool {
+    key_file(prompt.trim_end_matches(' ')).is_some()
+}
+
 /// `ssh` asking again: the passphrase it was just given (possibly the saved one) was wrong.
 fn is_retry(prompt: &str) -> bool {
     prompt.starts_with("Bad passphrase")

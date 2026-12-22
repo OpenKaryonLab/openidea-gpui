@@ -65,6 +65,11 @@ pub struct Askpass {
     restore: Option<FocusHandle>,
 }
 
+/// `Enter passphrase for key '…':` as ssh and the app's own SSH connections ask.
+fn is_key_passphrase(prompt: &str) -> bool {
+    prompt.trim_start().to_ascii_lowercase().starts_with("enter passphrase for")
+}
+
 impl Askpass {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = Self::field(false, window, cx);

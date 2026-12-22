@@ -51,7 +51,7 @@ use ide_run::ProcessManager;
 use ide_terminal::TerminalManager;
 use ide_workspace::SettingsStore;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -137,6 +137,7 @@ pub struct Host {
     pub languages: Arc<LanguageRegistry>,
     pub syntax: Arc<OnceLock<Arc<Syntax>>>,
     pub global_settings: SettingsStore,
+    warned_settings_files: Mutex<HashSet<ide_core::IpcPath>>,
     pub dependency_versions: Arc<ide_workspace::dependencies::VersionCache>,
     pub pypi_names: Arc<ide_workspace::dependencies::pypi::NameCache>,
     pub terminals: TerminalManager,
@@ -341,6 +342,7 @@ impl Host {
             environment: environment::Environment::new(project_environment, local_data_dir.clone()),
             web: ide_web::WebServer::new(),
             global_settings,
+            warned_settings_files: Mutex::default(),
             dependency_versions: Arc::new(ide_workspace::dependencies::VersionCache::new(
                 data_dir.join("cache/dependency-versions"),
             )),
@@ -634,6 +636,8 @@ impl Host {
             // isn't done on the closing caller's thread (the UI thread for a window close).
             let retired = work.retired.map(|project| {
                 std::thread::spawn(move || {
+                    #[cfg(windows)]
+                    project.stop_language_server_watches();
                     project.documents.clear_workspace_edit_history();
                     drop(project);
                 })

@@ -1316,16 +1316,6 @@ pub(crate) fn run_in_terminal(s: &Arc<Session>, args: &Value) -> Result<Value, S
             };
         }
     }
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("failed to start {program}: {e}"))?;
-    // The program joins the session's job, so Stop reaches what it starts (its children),
-    // though only the program itself is the session's child.
-    #[cfg(windows)]
-    if let Some(pid) = child.process_id()
-        && let Some(job) = s.job.lock().as_ref()
-    {
-        job.assign_pid(pid);
-    }
-    drop(pair.slave);
     let reader = pair.master.try_clone_reader().map_err(|e| format!("terminal of {program}: {e}"))?;
     let writer = pair.master.take_writer().map_err(|e| format!("terminal of {program}: {e}"))?;
     let writer = ide_core::input::InputWriter::new(
@@ -1337,13 +1327,18 @@ pub(crate) fn run_in_terminal(s: &Arc<Session>, args: &Value) -> Result<Value, S
             tracing::warn!("debug input: {e}");
         },
     )
-    .inspect_err(|_| {
-        let _ = child.kill();
-        let _ = child.wait();
-    })
     .map_err(|e| format!("terminal input worker: {e}"))?;
     let writer = Arc::new(writer);
-    let pid = child.process_id();
+    // java-analyzer's JVM writes UTF-8, whatever code page the pseudo-console reads.
+    #[cfg(windows)]
+    let (reader, mute) = {
+        let mute = crate::utf8_console::Mute::new();
+        let switch = s.adapter == crate::adapter::JAVA_ANALYZER
+            && ide_core::output_encoding::console_code_page().is_some()
+            && crate::utf8_console::writes_utf8(&argv);
+        let reader: Box<dyn std::io::Read + Send> = if switch { Box::new(mute.reader(reader)) } else { reader };
+        (reader, switch.then_some(mute))
+    };
     forward_terminal_output(
         s,
         reader,
@@ -1351,6 +1346,21 @@ pub(crate) fn run_in_terminal(s: &Arc<Session>, args: &Value) -> Result<Value, S
         #[cfg(unix)]
         wait_readable,
     );
+    #[cfg(windows)]
+    if let Some(mute) = mute {
+        mute.switch_to_utf8(&*pair.slave);
+    }
+    let child = pair.slave.spawn_command(cmd).map_err(|e| format!("failed to start {program}: {e}"))?;
+    // The program joins the session's job, so Stop reaches what it starts (its children),
+    // though only the program itself is the session's child.
+    #[cfg(windows)]
+    if let Some(pid) = child.process_id()
+        && let Some(job) = s.job.lock().as_ref()
+    {
+        job.assign_pid(pid);
+    }
+    drop(pair.slave);
+    let pid = child.process_id();
     let killer = child.clone_killer();
     let exit = ProgramExit::default();
     reap_on_exit(child, exit.clone());

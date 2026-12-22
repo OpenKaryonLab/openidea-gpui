@@ -33,6 +33,25 @@ pub struct Pattern {
     pub icon: String,
 }
 
+/// `source` with `\b` between ASCII word characters only: the search reads it with Unicode letters, which hides a
+/// keyword that touches Chinese or Cyrillic text (`TODO修复`). Beside a letter of another alphabet it stays as it is:
+/// an ASCII `\b` never matches there.
+fn ascii_word_edges(source: &str) -> String {
+    let foreign = |c: Option<char>| c.is_some_and(|c| !c.is_ascii() && c.is_alphanumeric());
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars();
+    let mut before = None;
+    while let Some(c) = chars.next() {
+        match (c == '\\').then(|| chars.next()).flatten() {
+            Some('b') if !foreign(before) && !foreign(chars.clone().next()) => out.push_str(r"(?-u:\b)"),
+            Some(escaped) => out.extend([c, escaped]),
+            None => out.push(c),
+        }
+        before = Some(c);
+    }
+    out
+}
+
 impl Pattern {
     /// The patterns of `settings` with a valid regular expression (case-insensitive ones too: Match Case
     /// is the search's own switch).
@@ -60,7 +79,7 @@ impl Pattern {
             .iter()
             .map(|p| {
                 let s = p.regex.as_str();
-                format!("(?:{})", ascii_edges(&s[4..s.len() - 2]))
+                format!("(?:{})", ascii_word_edges(&s[4..s.len() - 2]))
             })
             .collect();
         (!sources.is_empty()).then(|| sources.join("|"))
@@ -70,19 +89,6 @@ impl Pattern {
     fn of<'a>(patterns: &'a [Pattern], matched: &str) -> Option<&'a Pattern> {
         patterns.iter().find(|p| p.regex.is_match(matched))
     }
-}
-
-/// `source` with the `\b` beside its ASCII word characters at either end as the ASCII `\b`.
-fn ascii_edges(source: &str) -> String {
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-    let mut out = source.to_owned();
-    if let Some(rest) = out.strip_suffix("\\b").filter(|r| word(r.chars().next_back())) {
-        out = format!("{rest}(?-u:\\b)");
-    }
-    if let Some(rest) = out.strip_prefix("\\b").filter(|r| word(r.chars().next())) {
-        out = format!("(?-u:\\b){rest}");
-    }
-    out
 }
 
 /// The lines of `after` with a TODO item that `before` (the committed text) does not have: 0-based line and text.
@@ -1055,7 +1061,10 @@ mod tests {
         };
         let patterns = Pattern::all(&settings);
         assert_eq!(patterns.len(), 2, "an invalid expression is left out");
-        assert_eq!(Pattern::query(&patterns).as_deref(), Some("(?:(?-u:\\b)NOTE(?-u:\\b))|(?:BUG-\\d+)"));
+        assert_eq!(Pattern::query(&patterns).as_deref(), Some(r"(?:(?-u:\b)NOTE(?-u:\b))|(?:BUG-\d+)"));
+        assert_eq!(ascii_word_edges(r"\bИСПРАВИТЬ\b"), r"\bИСПРАВИТЬ\b", "a Cyrillic keyword keeps its edges");
+        assert_eq!(ascii_word_edges(r"\\b\bx"), r"\\b(?-u:\b)x", "an escaped backslash is not an edge");
+        assert_eq!(new_items(None, "// NOTE修复", &patterns).len(), 1, "text of another script may touch the keyword");
         let found = items_of(&[(0, "// note: and BUG-12".to_owned(), vec![(3, 7), (13, 19)], 0)], &patterns);
         assert_eq!((found[0].keyword.as_str(), found[0].icon.as_str()), ("NOTE", "info"));
         assert_eq!((found[1].keyword.as_str(), found[1].icon.as_str()), ("BUG-12", "error"));

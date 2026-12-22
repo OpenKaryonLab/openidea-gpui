@@ -17,6 +17,7 @@ mod message;
 mod mutate;
 mod panel;
 mod patch;
+mod people;
 mod rebaseplan;
 mod remotes;
 mod revtree;
@@ -197,6 +198,10 @@ pub struct Git {
     log_wanted: bool,
     log_gate: LogGate,
     pub busy: Option<String>,
+    /// The commit being made, which [`Self::cancel_commit`] stops with its hooks.
+    committing: Option<RequestId>,
+    /// Per `.gitignore`, the staged files it was last offered to unstage ([`crate::ignoredadd`]).
+    pub(crate) ignored_offered: std::collections::HashMap<PathBuf, std::collections::HashSet<PathBuf>>,
     /// The last line git printed during a remote operation.
     pub progress: String,
     /// What the last failed or blocked operation said, in full.
@@ -301,6 +306,8 @@ impl Git {
             log_wanted: false,
             log_gate: LogGate::default(),
             busy: None,
+            committing: None,
+            ignored_offered: Default::default(),
             progress: String::new(),
             output: String::new(),
             refresh_error: None,
@@ -403,6 +410,18 @@ impl Git {
         self.info.as_ref().is_some_and(|i| i.operation.as_deref() == Some("merge"))
     }
 
+    /// Refresh pressed by the user: also drops the linked worktrees Git removed meanwhile.
+    pub fn refresh_roots(&mut self, cx: &mut Context<Self>) {
+        let task = self.backend.call(cx, |host, w| async move { vcs::vcs_refresh_roots(&host, &w).await });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                tracing::debug!("cannot refresh the repositories: {e}");
+            }
+            this.update(cx, |this, cx| this.refresh(cx)).ok();
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.key.is_none() {
             return;
@@ -501,8 +520,10 @@ impl Git {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.busy = None;
+                this.committing = None;
                 match result {
                     Ok(value) => then(this, value, cx),
+                    Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
                     Err(e) => this.fail(e.message, cx),
                 }
                 this.refresh(cx);
@@ -555,6 +576,14 @@ impl Git {
         paths.extend(old);
         let task =
             self.backend.call_trusted(cx, move |host, w| async move { vcs::vcs_unstage(&host, &w, paths).await });
+        self.exec("Unstaging\u{2026}", task, cx, |_, (), _| {});
+    }
+
+    /// Takes the staged additions among `paths` that `ignore_file` covers out of the index; the files stay.
+    pub(crate) fn unstage_ignored(&mut self, ignore_file: PathBuf, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            vcs::vcs_unstage_ignored_additions(&host, &w, ignore_file, paths).await
+        });
         self.exec("Unstaging\u{2026}", task, cx, |_, (), _| {});
     }
 
@@ -843,15 +872,16 @@ impl Git {
         let include = request.include.clone();
         let roots = self.root_paths();
         let merging = self.merging();
+        let id = RequestId::next();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if roots.len() > 1 {
-                return commit_each(&host, &w, &roots, include, request.message, options, merging).await;
+                return commit_each(&host, &w, &roots, include, request.message, options, merging, id).await;
             }
             if let Some(include) = include {
                 let status = ops::vcs::vcs_status(&host, &w).await?;
                 plan_ticked(&status, &include, &mut options);
             }
-            vcs::vcs_commit(&host, &w, None, request.message, options).await.map(|_| vec![None])
+            vcs::vcs_commit(&host, &w, None, request.message, options, id).await.map(|_| vec![None])
         });
         self.exec("Committing\u{2026}", task, cx, move |this, committed, cx| {
             this.remember(message);
@@ -862,6 +892,20 @@ impl Git {
                 this.push_committed(committed, cx);
             }
         });
+        self.committing = Some(id);
+    }
+
+    /// Whether a commit is being made, which [`Self::cancel_commit`] can stop.
+    pub fn committing(&self) -> bool {
+        self.committing.is_some()
+    }
+
+    /// Stops the commit being made, a hook that never returns included; nothing is committed.
+    pub fn cancel_commit(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.committing.take() {
+            self.backend.host.cancel_request(id);
+            cx.notify();
+        }
     }
 
     /// Commit and Push: pushes every repository a commit went to, submodules before their parents, so the
@@ -1605,6 +1649,11 @@ impl Git {
         let Some((generation, skip)) = self.log_gate.begin(reset, self.log.len() as u32) else { return };
         let mut query = self.filter.query(skip);
         query.limit = limit;
+        query.branch = query.branch.map(|name| branch_ref(&self.branches, name));
+        if let Some(author) = &query.author {
+            query.authors = people::others(author, self.identities().iter().map(String::as_str));
+            query.authors_exact = true;
+        }
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log(&host, &w, None, query).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1694,6 +1743,19 @@ impl Git {
         }
         self.load_log(true, cx);
         cx.notify();
+    }
+
+    /// The author identities known so far, those of the loaded commits first (newest first).
+    fn identities(&self) -> Vec<String> {
+        let mut commits: Vec<&Commit> = self.log.iter().collect();
+        commits.sort_by(|a, b| b.time_ms.total_cmp(&a.time_ms));
+        let loaded = commits.into_iter().map(|c| format!("{} <{}>", c.author, c.email));
+        loaded.chain(self.users.iter().cloned()).collect()
+    }
+
+    /// The people the User filter offers.
+    pub fn people(&self) -> Vec<String> {
+        people::labels(self.identities().iter().map(String::as_str))
     }
 
     /// The authors of the repository, for the User filter.
@@ -1880,6 +1942,15 @@ impl LogFilter {
     }
 }
 
+/// The full ref of the branch `name`, as git reads a bare name that is also a tag as the tag. Anything but a
+/// known branch (`HEAD`) stays as it is.
+fn branch_ref(branches: &[Branch], name: String) -> String {
+    match branches.iter().filter(|b| b.name == name).min_by_key(|b| b.remote) {
+        Some(b) => format!("refs/{}/{name}", if b.remote { "remotes" } else { "heads" }),
+        None => name,
+    }
+}
+
 /// Where a push goes and what goes with it.
 #[derive(Clone)]
 pub struct PushPlan {
@@ -1930,6 +2001,7 @@ fn rollback_hits<'a>(
 }
 
 /// A commit in each repository that has something to commit, submodules before their parents.
+#[allow(clippy::too_many_arguments)]
 async fn commit_each(
     host: &ide_host::Host,
     w: &str,
@@ -1938,6 +2010,7 @@ async fn commit_each(
     message: String,
     options: CommitOptions,
     merging: bool,
+    request: RequestId,
 ) -> IdeResult<Vec<Option<PathBuf>>> {
     let status = ops::vcs::vcs_status(host, w).await?;
     let own = |root: Option<&PathBuf>| -> Vec<FileStatus> {
@@ -1949,7 +2022,7 @@ async fn commit_each(
         if let Some(include) = &include {
             plan_ticked(&own(None), include, &mut options);
         }
-        vcs::vcs_commit(host, w, None, message, options).await?;
+        vcs::vcs_commit(host, w, None, message, options, request).await?;
         return Ok(vec![None]);
     }
     let files: Vec<PathBuf> = match &include {
@@ -1962,7 +2035,7 @@ async fn commit_each(
         if include.is_some() {
             plan_ticked(&own(root.as_ref()), &files, &mut options);
         }
-        vcs::vcs_commit(host, w, root.clone(), message.clone(), options).await?;
+        vcs::vcs_commit(host, w, root.clone(), message.clone(), options, request).await?;
         committed.push(root);
     }
     Ok(committed)

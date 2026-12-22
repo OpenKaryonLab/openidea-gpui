@@ -88,6 +88,7 @@ pub mod hints;
 pub mod httpclient;
 pub mod httpjson;
 pub mod icons;
+pub mod ignoredadd;
 pub mod importpaste;
 pub mod indent;
 pub mod inspect;
@@ -191,6 +192,7 @@ pub mod serial;
 pub mod services;
 pub mod session;
 pub mod settings;
+pub mod settingswarn;
 pub mod settingsync;
 #[cfg(unix)]
 pub mod signals;

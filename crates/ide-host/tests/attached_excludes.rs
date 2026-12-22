@@ -188,6 +188,8 @@ async fn excluding_a_members_directory_symlink_keeps_its_target_visible() {
     assert_eq!(excluded(&host, &member).await, ["alias"]);
     assert!(excluded(&host, &member.join("src")).await.is_empty(), "src/alias is not the excluded link");
     assert_eq!(excluded(&host, &member.join("alias")).await, ["probe.txt"]);
+    let selected = |dir: &str| ide_search::SearchScope::Directory { path: member.join(dir).into() };
+    assert_eq!(scoped(&host, selected("alias"), &[]).await, [member.join("alias/probe.txt")]);
     let target = [member.join("src/alias/probe.txt")];
     assert_eq!(found(&host).await, target);
     assert_eq!(indexed(&host, "probe.txt"), target);

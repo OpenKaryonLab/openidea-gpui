@@ -556,7 +556,7 @@ impl LspManager {
             let mut bytes = 0usize;
             for (path, canonical, text) in rest.by_ref() {
                 bytes = bytes.saturating_add(text.len());
-                batch.push(prepare_transient_open(self, &t.server.name, path, canonical, text));
+                batch.push(prepare_transient_open(self, t, path, canonical, text));
                 if bytes >= TRANSIENT_OPEN_BATCH_BYTES {
                     break;
                 }
@@ -603,14 +603,14 @@ struct PreparedTransientOpen {
 
 fn prepare_transient_open(
     mgr: &LspManager,
-    server: &str,
+    t: &Target,
     path: PathBuf,
     canonical: PathBuf,
     text: String,
 ) -> PreparedTransientOpen {
     let uri = crate::uri::path_to_uri(&path);
     let language = mgr.languages.detect(&path, text.lines().next());
-    let language_id = mgr.languages.server_language_id(&language, server);
+    let language_id = mgr.languages.server_language_id(&language, &t.server.name);
     let params = json!({
         "textDocument": { "uri": uri, "languageId": language_id, "version": 0, "text": text }
     });
@@ -630,9 +630,15 @@ fn send_prepared_did_open(peer: &Peer, server: &str, message: Result<PreparedNot
     }
 }
 
-fn prepare_hold_open(path: &Path, language_id: &str, text: &str) -> Result<PreparedNotify, ide_jsonrpc::RpcError> {
+fn prepare_hold_open(
+    files: &TransientFiles<'_>,
+    path: &Path,
+    language: &LanguageId,
+    text: &str,
+) -> Result<PreparedNotify, ide_jsonrpc::RpcError> {
     let uri = crate::uri::path_to_uri(path);
-    let params = json!({ "textDocument": { "uri": uri, "languageId": language_id, "version": 0, "text": text } });
+    let language = files.mgr.languages.server_language_id(language, &files.server.name);
+    let params = json!({ "textDocument": { "uri": uri, "languageId": language, "version": 0, "text": text } });
     Peer::prepare_notify("textDocument/didOpen", params)
 }
 
@@ -708,8 +714,7 @@ impl TransientFiles<'_> {
         text: &str,
         diagnostics: bool,
     ) -> Option<tokio::sync::watch::Receiver<Vec<lsp::Diagnostic>>> {
-        let prepared =
-            prepare_hold_open(path, &self.mgr.languages.server_language_id(language, &self.server.name), text);
+        let prepared = prepare_hold_open(self, path, language, text);
         let _docs = self.mgr.docs.lock();
         self.hold_locked(path, language, prepared, diagnostics)
     }

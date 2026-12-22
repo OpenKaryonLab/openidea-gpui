@@ -141,6 +141,10 @@ async fn save_as_copies_the_current_buffer_and_leaves_the_source_on_disk() {
     .unwrap();
     let target = f.outside.with_extension("copy.txt");
     std::fs::write(&target, "old\n").unwrap();
+    let error = doc_copy_as(&f.host, "main", original.id, target.clone()).await.unwrap_err();
+    assert_eq!(error.kind, ide_core::error::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old\n");
+    std::fs::remove_file(&target).unwrap();
 
     assert!(doc_copy_as(&f.host, "main", original.id, target.clone()).await.unwrap());
 
@@ -282,7 +286,7 @@ async fn properties_reload_preserves_native_to_ascii_decoding() {
     let f = Fixture::new();
     let path = f.outside.with_extension("properties");
     std::fs::write(&path, "key=\\u4F60\n").unwrap();
-    let mut defaults = f.project.documents.file_defaults();
+    let mut defaults = (*f.project.documents.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.project.documents.set_file_defaults(defaults);
     let original = f.open(&path).await;

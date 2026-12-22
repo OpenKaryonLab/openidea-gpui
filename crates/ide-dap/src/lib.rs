@@ -37,6 +37,9 @@ mod session;
 mod stream_trace;
 pub mod swiftpm;
 pub mod unity;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod utf8_console;
 
 use adapter::{AdapterIo, AdapterLauncher, AdapterSpec, ProcessLauncher};
 use connection::{Connection, DapError};
@@ -1454,6 +1457,11 @@ impl DebugManager {
             && adapter_name == "lldb-dap"
             && request == "attach"
             && arguments.get(RUN_LINK).is_some();
+        // IDE-side (never sent to the adapter): the command line of a JVM the adapter launches, for the console.
+        let launch_echo = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove("__launchEcho"))
+            .and_then(|v| v.as_str().map(str::to_owned));
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
@@ -1522,6 +1530,10 @@ impl DebugManager {
             adapter: session.adapter.clone(),
             parent,
         });
+        if let Some(echo) = launch_echo {
+            session
+                .emit(ide_core::event::DebugEvent::Output { category: "console".into(), output: format!("{echo}\n") });
+        }
         tokio::spawn(session::event_loop(self.me.clone(), session.clone(), incoming));
 
         if debugpy::listens(&session.adapter, &session.request, &arguments) {

@@ -1554,6 +1554,11 @@ pub fn android_display(q: &Params) -> String {
     )
 }
 
+/// The run cache folder. Its plain name when it cannot be made: the compile step reports why.
+fn run_cache() -> std::path::PathBuf {
+    ide_sdk::locate::compile_dir().unwrap_or_else(|_| std::env::temp_dir().join("openidea-run"))
+}
+
 /// A file of the run cache named after `file` and its path's hash, so equal names in two folders do not meet; `salt`
 /// keeps two outputs of one file apart.
 fn compiled(file: &str, salt: &str, ext: &str) -> String {

@@ -1018,7 +1018,6 @@ impl ProcessManager {
                 // On Unix a first Stop only asks the process tree to exit, as IDEA does: it waits for
                 // the shutdown to finish (a Spring Boot app can take seconds) and a second Stop
                 // is what kills. Killing on a timer here cut shutdown logs off with SIGKILL.
-                #[cfg(unix)]
                 while current_group_alive(&entry) {
                     std::thread::sleep(Duration::from_millis(50));
                 }

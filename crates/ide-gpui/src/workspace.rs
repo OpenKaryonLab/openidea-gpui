@@ -1264,6 +1264,7 @@ impl Workspace {
                             this.debugger().update(cx, |d, cx| d.flutter_restart(false, true, cx));
                         }
                     }
+                    AreaEvent::IgnoreSaved(path) => this.offer_unstage_ignored(path.clone(), cx),
                     AreaEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                     AreaEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
                     AreaEvent::SyncRequirements(path) => crate::reqsync::start(this, Some(path.clone()), window, cx),
@@ -1842,8 +1843,9 @@ impl Workspace {
                     return;
                 }
                 self.open_tool(ToolId::Run, window, cx);
-                let terminal =
-                    self.backend.call(cx, |host, w| async move { Ok(ops::project::settings_get(&host, &w).terminal) });
+                let terminal = self
+                    .backend
+                    .call(cx, |host, w| async move { Ok(crate::backend::effective_settings(&host, &w).terminal) });
                 cx.spawn(async move |_, cx| {
                     let terminal = terminal.await.unwrap_or_default();
                     let config = crate::mcp::agent_config(&name, &command, cwd, &env, &target, &terminal);
@@ -2186,7 +2188,7 @@ impl Workspace {
 
     /// The deployment settings in force for this window (the project's over the global ones).
     pub fn deployment_settings(&self) -> ide_core::remote_settings::DeploymentSettings {
-        ops::project::settings_get(&self.backend.host, &self.backend.window).deployment
+        self.backend.effective().deployment
     }
 
     /// The credential prompts of `ssh`, `git` and `svn` waiting for an answer.
@@ -2241,7 +2243,10 @@ impl Workspace {
 
     /// How the SSH configuration (or FTP server) `key` signs in, and the `user@host` it names.
     fn ssh_login(&self, key: &str) -> (ide_core::remote_settings::SshAuth, String) {
-        ops::project::settings_get_global(&self.backend.host)
+        self.backend
+            .host
+            .global_settings
+            .effective()
             .ssh
             .configs
             .into_iter()
@@ -3923,7 +3928,6 @@ impl Workspace {
                     .when(building, |b| b.opacity(0.4).cursor_default())
                     .when(!building, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| {
-                            this.show_tool(ToolId::Build, cx);
                             let cmake = this.selected_cmake_build(cx);
                             this.build().update(cx, |b, cx| b.start(ide_build::compile::BuildKind::Build, cmake, cx));
                         }))
@@ -3974,7 +3978,7 @@ impl Workspace {
     /// Asks whether rust-analyzer's diagnostics come from `cargo check` or `cargo clippy`, with which extra
     /// arguments, and whether the check runs on save.
     pub fn choose_rust_linter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rust = ops::project::settings_get(&self.backend.host, &self.backend.window).languages.rust;
+        let rust = self.backend.effective().languages.rust;
         let clippy = rust.check_command == "clippy";
         let set = |values: Vec<(&'static str, serde_json::Value)>, backend: Backend| {
             move |args: Option<String>, _: &mut Window, cx: &mut App| {
@@ -5222,6 +5226,7 @@ impl Workspace {
                         }
                         this.offer_recovery(window, cx);
                         this.check_npm_install(None, cx);
+                        this.warn_invalid_settings(cx);
                         if !info.trusted {
                             this.ask_trust(root_for_trust.clone(), window, cx);
                         }

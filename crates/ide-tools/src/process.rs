@@ -161,12 +161,26 @@ pub fn run_collect(cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeR
 }
 
 /// What a finished process wrote, its two streams apart.
+#[derive(Default)]
 pub struct Streams {
     pub ok: bool,
     pub stdout: String,
     pub stderr: String,
     merged: String,
     status: String,
+}
+
+impl Streams {
+    fn take(&mut self, (is_err, line): (bool, String), emit: Emit) {
+        let line = strip_ansi(&line);
+        if !line.trim().is_empty() {
+            emit(InstallEvent::Line { text: line.clone() });
+        }
+        for text in [&mut self.merged, if is_err { &mut self.stderr } else { &mut self.stdout }] {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
 }
 
 /// Runs `cmd` to the end, or kills its process tree when `cancel` fires; stdout and stderr stay apart.
@@ -196,17 +210,7 @@ fn run_streams(mut cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeR
         });
     }
     drop(tx);
-    let (mut merged, mut stdout, mut stderr) = (String::new(), String::new(), String::new());
-    let mut take = |(is_err, line): (bool, String)| {
-        let line = strip_ansi(&line);
-        if !line.trim().is_empty() {
-            emit(InstallEvent::Line { text: line.clone() });
-        }
-        for text in [&mut merged, if is_err { &mut stderr } else { &mut stdout }] {
-            text.push_str(&line);
-            text.push('\n');
-        }
-    };
+    let mut out = Streams::default();
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     let status = loop {
         if cancel.is_cancelled() {
@@ -218,18 +222,18 @@ fn run_streams(mut cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeR
         {
             exited = Some((status, Instant::now()));
         }
-        let wait = match exited {
-            Some((status, at)) if at.elapsed() >= OUTPUT_AFTER_EXIT => {
-                while let Ok(line) = rx.try_recv() {
-                    take(line);
-                }
-                break status;
+        if exited.as_ref().is_some_and(|(_, at)| at.elapsed() >= OUTPUT_AFTER_EXIT) {
+            while let Ok(line) = rx.try_recv() {
+                out.take(line, emit);
             }
+            break exited.expect("drain deadline only after exit").0;
+        }
+        let wait = match &exited {
             Some((_, at)) => Duration::from_millis(100).min(OUTPUT_AFTER_EXIT.saturating_sub(at.elapsed())),
             None => Duration::from_millis(100),
         };
         match rx.recv_timeout(wait) {
-            Ok(line) => take(line),
+            Ok(line) => out.take(line, emit),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => match exited {
                 Some((status, _)) => break status,
@@ -240,7 +244,42 @@ fn run_streams(mut cmd: Command, cancel: &CancellationToken, emit: Emit) -> IdeR
             },
         }
     };
-    Ok(Streams { ok: status.success(), stdout, stderr, merged, status: status.to_string() })
+    (out.ok, out.status) = (status.success(), status.to_string());
+    Ok(out)
+}
+
+/// How long output may keep arriving after the child exits before a run stops reading it.
+/// Absolute: a descendant that keeps writing must not hold the call open.
+const OUTPUT_AFTER_EXIT: Duration = Duration::from_secs(1);
+
+type SharedPipe = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
+
+fn read_shared(mut pipe: impl Read + Send + 'static) -> SharedPipe {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let out = buf.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut tmp = [0u8; 8192];
+        loop {
+            match pipe.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&tmp[..n]),
+            }
+        }
+        let _ = tx.send(());
+    });
+    (buf, rx)
+}
+
+fn collect_shared(buf: &Arc<Mutex<Vec<u8>>>, done: &mpsc::Receiver<()>, deadline: Instant) -> String {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        let _ = done.try_recv();
+    } else {
+        let _ = done.recv_timeout(left);
+    }
+    let bytes = buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    decode_tool_output(&bytes)
 }
 
 /// How long output may keep arriving after the child exits before a run stops reading it.

@@ -56,6 +56,7 @@ fn main() {
     // A Finder launch has no shell PATH. Both calls change the environment, so they run before any thread starts.
     #[cfg(unix)]
     ide_gpui::signals::restore_defaults();
+    ide_core::process::raise_open_file_limit();
     ide_gpui::daemons::mark_process();
     let dirs = Dirs::from_env();
     let args = ide_gpui::commands::arguments(std::env::args_os().skip(1).map(PathBuf::from));
