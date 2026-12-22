@@ -269,6 +269,10 @@ impl Host {
             &settings.effective().languages.java.maven,
             trusted.load(Ordering::Acquire),
         ));
+        lsp.set_linked_build_roots(ide_build::maven::internal_pom_dirs(
+            &root,
+            &settings.effective().languages.java.maven.linked_projects,
+        ));
         let settings = Arc::new(settings);
         {
             let settings = settings.clone();
@@ -2099,6 +2103,10 @@ impl Project {
             &self.build_cache_dir(),
             &self.settings.effective().languages.java.maven,
             self.is_trusted(),
+        ));
+        self.lsp.set_linked_build_roots(ide_build::maven::internal_pom_dirs(
+            &self.root,
+            &self.settings.effective().languages.java.maven.linked_projects,
         ));
         let settings = self.settings.effective();
         self.index.set_scope(
