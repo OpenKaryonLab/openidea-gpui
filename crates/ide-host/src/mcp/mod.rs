@@ -50,7 +50,15 @@ fn areas(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
         ("Editors", editors::tools()),
         ("Diagnostics", vec![check::check_files()]),
         ("Debug", debug::tools()),
-        ("Symbols", vec![symbols::get_symbol_info(), symbols::find_references(), symbols::get_call_hierarchy()]),
+        (
+            "Symbols",
+            vec![
+                symbols::get_symbol_info(),
+                symbols::find_references(),
+                symbols::find_implementations(),
+                symbols::get_call_hierarchy(),
+            ],
+        ),
         ("Editing", edit::tools()),
         ("Run", run::tools()),
         ("Version control", vcs::tools()),
