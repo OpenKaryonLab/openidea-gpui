@@ -64,6 +64,10 @@ pub struct Lsp {
     /// OpenIDEA: how long the pointer rests on a symbol before the hover is asked (kit: 150 ms).
     pub hover_delay: instant::Duration,
 
+    /// OpenIDEA: what the host draws above the text of a hover it made itself (`None`: not its own). Such a
+    /// hover loads no images.
+    pub hover_card: Option<Rc<HoverCard>>,
+
     /// Decides which bytes of each completion label the menu paints.
     ///
     /// Defaults to [`highlight_prefix`]. Replace it to paint a contiguous
@@ -83,6 +87,9 @@ pub struct Lsp {
     pub(crate) _semantic_tokens_task: Task<()>,
 }
 
+/// See [`Lsp::hover_card`].
+pub type HoverCard = dyn Fn(&lsp_types::Hover, &mut Window, &mut App) -> Option<gpui::AnyElement>;
+
 impl Default for Lsp {
     fn default() -> Self {
         Self {
@@ -94,6 +101,7 @@ impl Default for Lsp {
             completion_menu: CompletionMenuOptions::default(),
             code_action_menu: CodeActionMenuOptions::default(),
             hover_delay: instant::Duration::from_millis(150),
+            hover_card: None,
             completion_highlighter: Rc::new(highlight_prefix),
             semantic_tokens_provider: None,
             show_document: None,

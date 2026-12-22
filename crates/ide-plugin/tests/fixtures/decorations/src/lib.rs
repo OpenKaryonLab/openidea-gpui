@@ -3,7 +3,7 @@
 //! declared command.
 
 use openidea_plugin::{
-    ActionableDecoration, CardAction, DecorationColors, Error, Invocation, MarkdownDecoration, Plugin, Position, Range,
+    ActionableDecoration, CardAction, DecorationColors, Error, FileDecoration, Invocation, MarkdownDecoration, Plugin, Position, Range,
     StyledDecoration, host, register_plugin,
 };
 
@@ -111,6 +111,36 @@ impl Plugin for Decorations {
                         actions,
                     }],
                 )?;
+                Ok(None)
+            }
+            // A conversation about a line: a card with a reply button, and the reply noted in the project tree.
+            "thread" | "reply" => {
+                let path = arg.ok_or_else(|| Error::Invalid("a project file path is required".into()))?;
+                let replied = id == "reply";
+                host::set_actionable_decorations(
+                    path,
+                    "thread",
+                    &[ActionableDecoration {
+                        range: Range::new(Position::new(0, 4), Position::new(0, 9)),
+                        style: "warning".into(),
+                        hover: None,
+                        after: Some(if replied { "2 comments" } else { "1 comment" }.into()),
+                        markdown_hover: Some(if replied { "**Fixed**" } else { "**Rename this**" }.into()),
+                        colors: None,
+                        actions: vec![CardAction {
+                            icon: None,
+                            label: "Reply".into(),
+                            tooltip: Some("Answer the comment".into()),
+                            command: "reply".into(),
+                            argument: Some(path.into()),
+                        }],
+                    }],
+                )?;
+                if replied {
+                    let badge =
+                        FileDecoration { badge: Some("2".into()), style: "warning".into(), tooltip: Some("2 comments".into()) };
+                    host::set_file_decoration(path, "threads", &badge)?;
+                }
                 Ok(None)
             }
             "continue" => Ok(Some("continued".into())),

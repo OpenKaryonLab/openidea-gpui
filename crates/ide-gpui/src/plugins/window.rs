@@ -131,6 +131,7 @@ impl Workspace {
                     super::console::refresh(&plugins, cx);
                 }
             }
+            PluginEvent::DecorationsChanged { plugin_id, sets } => super::decorations::set(plugin_id, sets.clone(), cx),
             PluginEvent::ThemeChanged { theme } => {
                 crate::plugins::apply_theme(theme.as_ref(), cx);
                 cx.refresh_windows();

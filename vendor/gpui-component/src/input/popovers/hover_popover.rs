@@ -39,7 +39,7 @@ impl HoverPopover {
 }
 
 impl Render for HoverPopover {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let contents = match self.hover.contents.clone() {
             lsp_types::HoverContents::Scalar(scalar) => match scalar {
                 lsp_types::MarkedString::String(s) => s,
@@ -60,7 +60,20 @@ impl Render for HoverPopover {
             "hover-popover",
             self.editor.clone(),
             self.symbol_range.clone(),
-            move |window, cx| render_markdown("message", contents.clone(), window, cx),
+            {
+                let (card, hover) = (self.editor.read(cx).lsp().hover_card.clone(), self.hover.clone());
+                move |window, cx| {
+                    let head = card.as_ref().and_then(|card| card(&hover, window, cx));
+                    let body = render_markdown("message", contents.clone(), window, cx);
+                    match head {
+                        Some(head) => {
+                            let body = body.image_source(|_| gpui::ImageSource::Custom(std::sync::Arc::new(|_, _| None)));
+                            div().child(head).child(body).into_any_element()
+                        }
+                        None => body.into_any_element(),
+                    }
+                }
+            },
         )
         .into_any_element()
     }

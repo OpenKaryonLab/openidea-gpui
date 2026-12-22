@@ -258,6 +258,7 @@ pub struct DocView {
     /// The import block folds once, when the parser has found the folds.
     fold_open: bool,
     pub decor: Decor,
+    pub(crate) plugin_marks: crate::plugins::decorations::Marks,
     pub lens: Lens,
     jumped: bool,
     pub(crate) menu: Option<crate::ctxmenu::Menu>,
@@ -446,6 +447,7 @@ impl DocView {
         let path = info.path.to_path_buf();
         let mut decor = state.update(cx, Decor::new);
         decor.look = crate::rainbow::Look::of(&settings);
+        let plugin_marks = state.update(cx, crate::plugins::decorations::Marks::new);
         let lens = Lens::default();
         if provider.is_some() {
             state.update(cx, |state, cx| lens.install(state, cx));
@@ -506,7 +508,12 @@ impl DocView {
                 this.drop_stale_typed(cx);
                 cx.notify()
             }),
-            cx.observe_global::<gpui_kit::component::Theme>(|this, cx| Self::fold_chip(&this.state, cx)),
+            cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
+                Self::fold_chip(&this.state, cx);
+                this.plugin_marks.paint(cx);
+                this.show_plugin_messages(cx);
+            }),
+            crate::plugins::decorations::observe(cx, |this, cx| this.load_plugin_marks(cx)),
         ];
         if let Some(r) = &requirements {
             subscriptions.push(
@@ -524,6 +531,7 @@ impl DocView {
             cx.new(|cx| crate::blame::Blame::new(info.path.to_path_buf(), info.id, state.clone(), backend.clone(), cx));
         let mut this = Self {
             blame,
+            plugin_marks,
             delimited: delimited::State::load(&info.path, &backend.dirs.data),
             path: info.path.to_path_buf(),
             root: None,
@@ -641,6 +649,7 @@ impl DocView {
             _subscriptions: subscriptions,
         };
         this.refresh_diags(cx);
+        this.load_plugin_marks(cx);
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
         crate::pydantic::schedule(&mut this, true, cx);
@@ -738,9 +747,27 @@ impl DocView {
                 .map(|(row, version)| gpui_kit::component::input::InlayHint {
                     offset: text.line_end_offset(row as usize),
                     label: format!(" {version}").into(),
+                    color: None,
                 })
                 .collect();
         self.hints_mut().set_values(values, &state, cx);
+    }
+
+    fn load_plugin_marks(&mut self, cx: &mut Context<Self>) {
+        let (path, state) = (self.path.clone(), self.state.clone());
+        self.plugin_marks.load(&path, &state, cx);
+        self.show_plugin_messages(cx);
+    }
+
+    /// The byte ranges plugins marked.
+    pub fn plugin_marked(&self) -> Vec<std::ops::Range<usize>> {
+        self.plugin_marks.ranges()
+    }
+
+    fn show_plugin_messages(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let messages = self.plugin_marks.messages(state.read(cx).text(), cx);
+        self.hints.set_plugins(messages, &state, cx);
     }
 
     pub fn hints(&self) -> &Hints {
@@ -766,7 +793,9 @@ impl DocView {
         }
         let hints = values
             .into_iter()
-            .filter_map(|(line, label)| Some(InlayHint { offset: *ends.get(line as usize)?, label: label.into() }))
+            .filter_map(|(line, label)| {
+                Some(InlayHint { offset: *ends.get(line as usize)?, label: label.into(), color: None })
+            })
             .collect();
         self.hints.set_values(hints, &state, cx);
     }
@@ -2366,6 +2395,8 @@ impl DocView {
             let path = self.path.clone();
             crate::rename::edited(self, edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             decor::shifted(self, row_edit);
+            self.hints.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
+            self.plugin_marks.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             self.blame.update(cx, |b, cx| b.edited(row_edit.start.0, row_edit.old_end.0, row_edit.new_end.0, cx));
             breakpoints.update(cx, |b, cx| b.shift(&path, row_edit, cx));
             bookmarks.update(cx, |b, cx| b.shift(&path, row_edit, cx));
@@ -2479,6 +2510,10 @@ impl DocView {
             p.menu_is_open(self.state.read(cx).completion_menu_state().open);
         }
         decor::edited(self, cx);
+        if !self.plugin_marks.is_empty() || self.hints.has_plugins() {
+            self.plugin_marks.paint(cx);
+            self.show_plugin_messages(cx);
+        }
         self.recovery_touch(cx);
         if typed_here && !std::mem::take(&mut self.idle_skip) {
             self.schedule_idle_save(cx);

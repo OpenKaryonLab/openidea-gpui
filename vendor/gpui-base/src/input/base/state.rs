@@ -158,6 +158,8 @@ pub enum InputEvent {
 pub struct InlayHint {
     pub offset: usize,
     pub label: SharedString,
+    /// The text colour, drawn without the chip; none: the comment colour on a chip.
+    pub color: Option<gpui::Hsla>,
 }
 
 /// An immutable batch of text edits emitted for one input change.

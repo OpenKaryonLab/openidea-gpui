@@ -188,6 +188,16 @@ impl InputBaseState<EditorMode> {
         }
     }
 
+    /// OpenIDEA: gives the open popover another text in its place, or closes it.
+    pub fn replace_hover(&mut self, hover: Option<lsp_types::Hover>, cx: &mut Context<Self>) {
+        match (hover, self.extras.hover_popover.as_mut()) {
+            (Some(hover), Some(popover)) => popover.hover = hover,
+            (None, Some(_)) => return self.clear_hover_state(cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
     pub fn clear_hover_state(&mut self, cx: &mut Context<Self>) {
         let changed =
             !self.extras.hover_definition.is_empty() || self.extras.hover_popover.is_some();

@@ -126,7 +126,7 @@ pub use line_decorations::{LineDecoration, LineDecorationCollection, LineDecorat
 pub use lsp::{
     CodeActionItem, CodeActionMenuOptions, CodeActionMenuState, CodeActionProvider, CompletionHighlighter,
     CompletionMenuOptions, CompletionMenuState, CompletionProvider, DefinitionProvider,
-    DocumentColorProvider, DocumentRangeSemanticTokensProvider, HoverPopoverState, HoverProvider,
+    DocumentColorProvider, DocumentRangeSemanticTokensProvider, HoverCard, HoverPopoverState, HoverProvider,
     InputOverlayKind, Lsp, ShowDocumentHandler, highlight_characters, highlight_contains,
     highlight_prefix,
 };

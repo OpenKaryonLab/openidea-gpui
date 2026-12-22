@@ -50,7 +50,7 @@ impl CodeActionMenuState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HoverPopoverState {
     pub symbol_range: Range<usize>,
     pub hover: Hover,

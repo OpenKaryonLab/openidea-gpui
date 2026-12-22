@@ -533,6 +533,8 @@ pub struct Hints {
     /// The last answer of the language server and the values of a stopped debug session; both share the kit's one slot.
     lsp: Vec<InlayHint>,
     values: Vec<InlayHint>,
+    /// What plugins wrote after line ends.
+    plugins: Vec<InlayHint>,
     shown: Option<Shown>,
 }
 
@@ -586,6 +588,7 @@ impl Hints {
             answer: Rc::default(),
             lsp: Vec::new(),
             values: Vec::new(),
+            plugins: Vec::new(),
             shown: None,
         }
     }
@@ -739,7 +742,11 @@ impl Hints {
             };
             let hints: Vec<InlayHint> = found
                 .iter()
-                .map(|h| InlayHint { offset: offset_of(&text, h.position), label: shorten(&h.label).into() })
+                .map(|h| InlayHint {
+                    offset: offset_of(&text, h.position),
+                    label: shorten(&h.label).into(),
+                    color: None,
+                })
                 .collect();
             this.update(cx, |this, cx| {
                 if *state.read(cx).text() == text {
@@ -781,9 +788,32 @@ impl Hints {
         self.push(state, cx);
     }
 
+    pub fn has_plugins(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
+    pub fn set_plugins(&mut self, messages: Vec<InlayHint>, state: &Entity<EditorState>, cx: &mut App) {
+        if self.plugins.is_empty() && messages.is_empty() {
+            return;
+        }
+        self.plugins = messages;
+        self.push(state, cx);
+    }
+
+    /// Moves the hints through an edit the way the kit moves the ones on screen.
+    pub fn edited(&mut self, start: usize, old_end: usize, new_end: usize) {
+        for list in [&mut self.lsp, &mut self.values] {
+            list.retain(|h| h.offset <= start || h.offset >= old_end);
+            for h in list.iter_mut().filter(|h| h.offset >= old_end && h.offset > start) {
+                h.offset = h.offset - old_end + new_end;
+            }
+        }
+    }
+
     fn push(&self, state: &Entity<EditorState>, cx: &mut App) {
         let mut all = self.lsp.clone();
         all.extend(self.values.iter().cloned());
+        all.extend(self.plugins.iter().cloned());
         all.sort_by_key(|h| h.offset);
         state.update(cx, |s, cx| s.set_inlay_hints(all, cx));
     }

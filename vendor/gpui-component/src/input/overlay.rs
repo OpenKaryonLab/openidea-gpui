@@ -9,7 +9,7 @@ use super::{
     popovers::{CodeActionMenu, CompletionMenu, DiagnosticPopover, HoverPopover},
     search::SearchPanel,
 };
-use gpui_base::input::CompletionHighlighter;
+use gpui_base::input::{CompletionHighlighter, HoverPopoverState};
 
 struct InputOverlayRegistry<M: OverlayMode> {
     hosts: HashMap<EntityId, (WeakEntity<InputBaseState<M>>, InputOverlayHost<M>)>,
@@ -71,7 +71,7 @@ pub(crate) struct LspOverlays {
     diagnostic: Option<Entity<DiagnosticPopover>>,
     completion_signature: OverlaySignature,
     code_action_signature: OverlaySignature,
-    hover_signature: Option<std::ops::Range<usize>>,
+    hover_signature: Option<HoverPopoverState>,
     diagnostic_signature: Option<std::rc::Rc<gpui_base::input::DiagnosticEntry>>,
     /// Highlighter last copied onto the completion menu.
     ///
@@ -89,7 +89,7 @@ pub(crate) struct LspSnapshot {
     completion: OverlaySignature,
     completion_start: Option<usize>,
     code_action: OverlaySignature,
-    hover: Option<std::ops::Range<usize>>,
+    hover: Option<HoverPopoverState>,
     diagnostic: Option<std::rc::Rc<gpui_base::input::DiagnosticEntry>>,
     cursor: usize,
 }
@@ -179,9 +179,7 @@ impl OverlayMode for crate::input::EditorMode {
                 open: code_actions.open,
                 revision: code_actions.revision(),
             },
-            hover: state
-                .hover_popover()
-                .map(|popover| popover.symbol_range.clone()),
+            hover: state.hover_popover().cloned(),
             diagnostic: state.diagnostic_popover(),
             cursor: state.cursor(),
         })
@@ -263,8 +261,8 @@ impl OverlayMode for crate::input::EditorMode {
             });
         }
 
-        // A hover popover is anchored to one symbol, so a new range means new
-        // content and the same range means the same content.
+        // A hover popover is anchored to one symbol, so a new range or a new
+        // text (OpenIDEA: a host replaces its own) means new content.
         if snapshot.hover != lsp.hover_signature {
             lsp.hover_signature = snapshot.hover.clone();
             let popover = state

@@ -3,6 +3,7 @@
 
 pub mod console;
 pub mod content;
+pub mod decorations;
 pub mod events;
 pub mod prompts;
 pub mod requests;
@@ -148,6 +149,7 @@ pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     cx.default_global::<Commands>().list = list;
     ui::set(&snapshot, cx);
     console::refresh(plugins, cx);
+    decorations::refresh(plugins, cx);
     apply_theme(snapshot.active_theme.as_ref(), cx);
 }
 

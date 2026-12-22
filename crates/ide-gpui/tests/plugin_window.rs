@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext};
+use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, px};
 use ide_gpui::plugins::ui::RunCommand;
 use ide_gpui::prompt::Level;
 use ide_gpui::workspace::ToolId;
@@ -717,4 +717,88 @@ fn grouped_views_are_tabs_with_a_badge_a_form_and_a_table(cx: &mut TestAppContex
     rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.refresh_plugins(cx)));
     rig.settle(std::time::Duration::from_millis(100));
     assert!(!ws.read_with(&rig.cx, |w, _| w.pinned(tool)));
+}
+
+#[gpui_kit::test]
+fn a_plugin_marks_text_and_its_card_has_buttons(cx: &mut TestAppContext) {
+    let mut rig = with_plugin(cx, &[("a.txt", b"let value = 1;\nnext\n")], "decorations");
+    let ws = rig.ws.clone();
+    let path = rig.project().join("a.txt");
+    let command = |rig: &mut Rig, command: &str| {
+        let run = RunCommand {
+            plugin: "decorations".into(),
+            command: command.into(),
+            arg: Some(path.to_string_lossy().into_owned()),
+            ..RunCommand::default()
+        };
+        rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.run_plugin(run, cx)));
+    };
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+    rig.until("the editor", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let messages = |cx: &gpui_kit::VisualTestContext| {
+        state.read_with(cx, |s, _| {
+            s.inlay_hints().iter().map(|h| (h.offset, h.label.to_string(), h.color.is_some())).collect::<Vec<_>>()
+        })
+    };
+    command(&mut rig, "thread");
+    rig.until("the message", |cx| messages(cx) == [(14, "1 comment".to_owned(), true)]);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [4..9]);
+
+    // The mark follows the text; what is typed at the end of the line goes before the message, a new line under it.
+    let caret = |rig: &mut Rig, column| {
+        rig.cx.update(|window, cx| {
+            state.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_cursor_position(gpui_kit::component::input::Position::new(0, column), window, cx);
+            })
+        });
+    };
+    caret(&mut rig, 0);
+    rig.cx.simulate_input("  ");
+    caret(&mut rig, 16);
+    rig.cx.simulate_input("x\n");
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.plugin_marked()), [6..11]);
+    assert_eq!(messages(&rig.cx), [(17, "1 comment".to_owned(), true)]);
+
+    let card = |cx: &gpui_kit::VisualTestContext| {
+        state.read_with(cx, |s, _| {
+            s.hover_popover().map(|h| match &h.hover.contents {
+                lsp_types::HoverContents::Markup(m) => m.value.clone(),
+                _ => String::new(),
+            })
+        })
+    };
+    let point_at = |rig: &mut Rig, at: gpui_kit::Point<gpui_kit::Pixels>| {
+        rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+        rig.cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        rig.cx.run_until_parked();
+    };
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let bounds = |rig: &Rig, r: std::ops::Range<usize>| state.read_with(&rig.cx, |s, _| s.range_to_bounds(&r).unwrap());
+    // Beside the message there is no card, on it there is.
+    let end = bounds(&rig, 17..17);
+    let row = end.top() + px(8.);
+    point_at(&mut rig, gpui_kit::point(end.right() + px(60.), row));
+    assert_eq!(card(&rig.cx), None);
+    point_at(&mut rig, gpui_kit::point(end.right() - px(12.), row));
+    assert_eq!(card(&rig.cx).as_deref(), Some("**Rename this**"));
+    // The card holds while the pointer rests, and shows what the plugin publishes meanwhile.
+    command(&mut rig, "reply");
+    rig.until("the new text", |cx| card(cx).as_deref() == Some("**Fixed**"));
+    command(&mut rig, "thread");
+    rig.until("the old text", |cx| card(cx).as_deref() == Some("**Rename this**"));
+
+    let word = bounds(&rig, 4..9).center();
+    point_at(&mut rig, word);
+    assert_eq!(card(&rig.cx).as_deref(), Some("**Rename this**"));
+    click(&mut rig, "plugin-card-action-0");
+    assert_eq!(card(&rig.cx), None, "a button closes the card");
+    rig.until("the reply", |cx| messages(cx).iter().any(|m| m.1 == "2 comments"));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("tree-badge-0").is_some(), "the file has the plugin's badge");
 }
