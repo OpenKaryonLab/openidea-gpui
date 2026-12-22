@@ -56,6 +56,26 @@ jobs:
             </mirrors>
           </settings>
           XML
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/central-mirror.gradle <<'GRADLE'
+          def mirror = { repositories ->
+              repositories.withType(MavenArtifactRepository).configureEach {
+                  if (it.url.toString().startsWith('https://repo.maven.apache.org/maven2')) {
+                      it.url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+                  }
+              }
+          }
+          beforeSettings {
+              mirror(it.pluginManagement.repositories)
+              mirror(it.dependencyResolutionManagement.repositories)
+          }
+          // Isolated Projects does not allow `allprojects`; `lifecycle` came with Gradle 8.8.
+          if (gradle.hasProperty('lifecycle')) {
+              gradle.lifecycle.beforeProject { mirror(it.repositories) }
+          } else {
+              allprojects { mirror(it.repositories) }
+          }
+          GRADLE
       # Main keeps the repository for the next runs.
       - name: Restore the Maven repository
         id: maven-cache
@@ -69,6 +89,8 @@ jobs:
         run: cargo test --locked --no-fail-fast --workspace --exclude ide-gpui --exclude ide-host --exclude ide-lsp
       # One test binary at a time: all of them at once do not fit on the runner's disk.
       - name: Test ide-host and ide-lsp
+        # Also after a failure above, so one run shows every failure.
+        if: ${{ !cancelled() }}
         run: .github/scripts/cargo-test-each.sh ide-host ide-lsp
       # Only from a run whose tests passed: a key is saved once, and later runs hit it and save nothing, so a
       # repository saved part-filled by a failed run would stay so. Without the markers of failed downloads, which
