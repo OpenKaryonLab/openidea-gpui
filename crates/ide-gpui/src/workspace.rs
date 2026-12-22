@@ -940,6 +940,7 @@ impl Workspace {
                 this.schedule_mcp_report(window, cx);
                 let files = this.files_settings();
                 if window.is_window_active() {
+                    crate::filelinks::front(this.project.as_ref().map(|p| p.root.as_path()), cx);
                     this.sync_mode_menus(cx);
                     if files.sync_on_focus {
                         this.sync_from_disk(cx);
@@ -3703,6 +3704,7 @@ impl Workspace {
     /// Applies the re-read settings; while an appearance write runs, again once it has ended.
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(all) = Backend::settings(cx) else { return };
+        crate::filelinks::apply(cx);
         if crate::locale::set(&all.appearance.locale) {
             cx.set_menus(crate::menus::menus());
         }

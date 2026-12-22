@@ -2,8 +2,8 @@
 
 mod common;
 
-use gpui_kit::component::input::{GoToDefinition, Position};
 use gpui_kit::TestAppContext;
+use gpui_kit::component::input::{GoToDefinition, Position};
 
 const BEANS: &str = "<beans>\n  <bean class=\"com.acme.Outer$Inner\"/>\n</beans>\n";
 const OUTER: &str = "package com.acme;\n\npublic class Outer {\n    public static class Inner {}\n}\n";

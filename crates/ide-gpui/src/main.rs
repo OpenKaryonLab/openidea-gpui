@@ -116,6 +116,7 @@ fn main() {
         .detach();
         ide_gpui::commands::open_arguments(args, cx);
         ide_gpui::mcp::startup(&Backend::core(cx).host());
+        ide_gpui::filelinks::startup(cx);
         if ide_gpui::whatsnew::check_after_update(&Backend::core(cx).host()) {
             Workspace::show_whats_new_in_first(cx);
         }
