@@ -62,3 +62,70 @@ pub fn java_adapter(refuse_breakpoints: bool) -> (u16, std::sync::mpsc::Receiver
     });
     (port, rx)
 }
+
+/// Starts a debug session named "Scripted" against an adapter whose answers `answer(command, arguments)` gives; it
+/// stops at a breakpoint of thread 1 once it is configured. Every request goes to the returned channel.
+pub fn scripted(
+    rig: &mut super::Rig,
+    answer: fn(&str, &serde_json::Value) -> serde_json::Value,
+) -> std::sync::mpsc::Receiver<(String, serde_json::Value)> {
+    use ide_dap::{SessionOwner, adapter::AdapterIo};
+    use ide_jsonrpc::framing;
+    use serde_json::{Value, json};
+
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = rig.cx.update(|_, cx| {
+        backend.call_trusted(cx, move |host, w| async move {
+            let (client, server) = tokio::io::duplex(16384);
+            let (reader, writer) = tokio::io::split(client);
+            let io = AdapterIo {
+                launch_after_configuration: false,
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+                child: None,
+                port: None,
+                stderr: Default::default(),
+                program_output: None,
+            };
+            tokio::spawn(async move {
+                let (reader, mut writer) = tokio::io::split(server);
+                let mut reader = tokio::io::BufReader::new(reader);
+                let mut seq = 1;
+                while let Ok(Some(bytes)) = framing::read_message(&mut reader).await {
+                    let msg: Value = serde_json::from_slice(&bytes).unwrap();
+                    let command = msg["command"].as_str().unwrap();
+                    tx.send((command.to_owned(), msg["arguments"].clone())).ok();
+                    let mut body = answer(command, &msg["arguments"]);
+                    if command == "initialize" && body.is_null() {
+                        body = json!({"supportsConfigurationDoneRequest": true});
+                    } else if command == "threads" && body.is_null() {
+                        body = json!({"threads": [{"id": 1, "name": "main"}]});
+                    }
+                    let reply = json!({"seq": seq, "type": "response", "command": command, "request_seq": msg["seq"],
+                        "body": body, "success": true});
+                    framing::write_message(&mut writer, reply.to_string().as_bytes()).await.unwrap();
+                    seq += 1;
+                    let event = match command {
+                        "attach" => json!({"seq": seq, "type": "event", "event": "initialized"}),
+                        "configurationDone" => json!({"seq": seq, "type": "event", "event": "stopped",
+                            "body": {"threadId": 1, "reason": "breakpoint", "allThreadsStopped": true}}),
+                        "disconnect" => break,
+                        _ => continue,
+                    };
+                    framing::write_message(&mut writer, event.to_string().as_bytes()).await.unwrap();
+                    seq += 1;
+                }
+            });
+            let owner = SessionOwner::new(w.to_string(), host.project(&w)?.sink.clone());
+            host.debugger.start_over(io, "Scripted".into(), "fixture".into(), json!({}), owner, None).await
+        })
+    });
+    rig.cx.update(|_, cx| {
+        cx.spawn(async move |_| {
+            task.await.unwrap();
+        })
+        .detach()
+    });
+    rx
+}

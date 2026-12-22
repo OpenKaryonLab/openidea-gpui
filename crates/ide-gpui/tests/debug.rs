@@ -1140,7 +1140,7 @@ fn a_lone_session_has_a_tab_with_a_state_icon_and_a_close_that_removes_it(cx: &m
 }
 
 #[gpui_kit::test]
-fn the_breakpoints_dialog_lists_line_breakpoints_and_hints_at_exception_breakpoints(cx: &mut TestAppContext) {
+fn the_breakpoints_dialog_lists_line_breakpoints_above_the_exception_filters(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     let file = write_project(&rig);
@@ -1160,8 +1160,7 @@ fn the_breakpoints_dialog_lists_line_breakpoints_and_hints_at_exception_breakpoi
         heading.origin.y < at(&mut rig, "bpd-line-0").origin.y
             && at(&mut rig, "bpd-line-1").origin.y < exceptions.origin.y
     );
-    assert!(exceptions.origin.y < at(&mut rig, "bpd-exceptions-hint").origin.y, "no session: only the hint");
-    assert!(rig.cx.debug_bounds("bpd-filter-0").is_none());
+    assert!(exceptions.origin.y < at(&mut rig, "bpd-filter-0").origin.y, "the known filters need no session");
     let remove = at(&mut rig, "bpd-rm-0").center();
     rig.cx.simulate_click(remove, Modifiers::default());
     rig.cx.run_until_parked();
@@ -1269,7 +1268,6 @@ fn a_live_adapter_offers_exception_filters_and_accepts_a_choice(cx: &mut TestApp
     }
     rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
     rig.until("the filters of the adapter", |cx| cx.debug_bounds("bpd-filter-0").is_some());
-    assert!(rig.cx.debug_bounds("bpd-exceptions-hint").is_none());
     let filter = rig.cx.debug_bounds("bpd-filter-0").unwrap().center();
     rig.cx.simulate_click(filter, Modifiers::default());
     rig.cx.run_until_parked();
@@ -2557,4 +2555,65 @@ fn a_test_that_skips_itself_fails_where_skips_are_refused() {
     };
     assert!(passes(false), "a skip passes");
     assert!(!passes(true), "a refused skip fails");
+}
+
+/// A frame whose Locals hold the object `order` with an expression of its own and the number `x`.
+fn order_frame(command: &str, _: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    match command {
+        "stackTrace" => json!({"stackFrames": [{"id": 12, "name": "main", "line": 1, "column": 1}], "totalFrames": 1}),
+        "scopes" => json!({"scopes": [{"name": "Locals", "variablesReference": 88, "expensive": false}]}),
+        "variables" => json!({"variables": [
+            {"name": "order", "value": "Order@1", "type": "com.shop.Order", "evaluateName": "this.order", "variablesReference": 90},
+            {"name": "x", "value": "2", "type": "int", "variablesReference": 0}]}),
+        "evaluate" => json!({"result": "7", "variablesReference": 0}),
+        _ => serde_json::Value::Null,
+    }
+}
+
+#[gpui_kit::test]
+fn exception_filters_are_offered_before_a_session_and_kept_for_the_project(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let dbg = debugger(&mut rig);
+    rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
+    rig.cx.run_until_parked();
+    for filter in ["java-debug:caught", "debugpy:raised", "js-debug:all", "codelldb:rust_panic"] {
+        assert!(rig.cx.debug_bounds(leak(format!("bpd-filter-{filter}"))).is_some(), "{filter}");
+    }
+    dbg.update(&mut rig.cx, |d, cx| d.set_exception_choice("js-debug:all", true, cx));
+    rig.cx.run_until_parked();
+    let root = rig.project().to_path_buf();
+    let store = rig.dir.path().join("config/debugger.json");
+    let kept = ide_gpui::dbgdata::load(&store, &root).exceptions;
+    assert_eq!(kept, [("js-debug:all".to_owned(), true)].into());
+}
+
+/// An adapter with two exception filters, `odd` on by default.
+fn filtering_adapter(command: &str, args: &serde_json::Value) -> serde_json::Value {
+    if command != "initialize" {
+        return order_frame(command, args);
+    }
+    serde_json::json!({"supportsConfigurationDoneRequest": true, "exceptionBreakpointFilters": [
+        {"filter": "odd", "label": "Odd", "default": true}, {"filter": "even", "label": "Even", "default": false}]})
+}
+
+#[gpui_kit::test]
+fn a_session_starts_with_the_exception_filters_chosen_before_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let dbg = debugger(&mut rig);
+    dbg.update(&mut rig.cx, |d, cx| {
+        d.set_exception_choice("fixture:odd", false, cx);
+        d.set_exception_choice("fixture:even", true, cx);
+    });
+    rig.settle(std::time::Duration::from_millis(200));
+    let asked = common::dap::scripted(&mut rig, filtering_adapter);
+    rig.until("the stop", |cx| dbg.read_with(cx, |d, _| row(d, "x").is_some()));
+    let sent: Vec<_> = asked.try_iter().filter(|(command, _)| command == "setExceptionBreakpoints").collect();
+    assert_eq!(sent[0].1["filters"], serde_json::json!(["even"]));
+    rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
+    rig.until("the adapter's filters", |cx| cx.debug_bounds("bpd-filter-fixture:even").is_some());
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
 }

@@ -388,8 +388,6 @@ pub struct Debugger {
     breakpoints: Entity<Breakpoints>,
     intel: Entity<Intel>,
     sessions: Vec<Session>,
-    /// Exception filter choices (filter id to enabled), sent whole: the host replaces its map.
-    exception_choices: BTreeMap<String, bool>,
     exception_error: Option<String>,
     exception_task: Option<Task<()>>,
     /// Sessions that ended, newest last: a late result or output of one must not bring it back.
@@ -579,7 +577,6 @@ impl Debugger {
             breakpoints,
             intel,
             sessions: Vec::new(),
-            exception_choices: BTreeMap::new(),
             exception_error: None,
             exception_task: None,
             ended: Vec::new(),
@@ -640,6 +637,9 @@ impl Debugger {
             self.saved = self.key.as_ref().map(|k| dbgdata::load(&self.store, &k.0)).unwrap_or_default();
         }
         let (root, trusted) = key.map_or((None, false), |(r, t)| (Some(r), t));
+        if trusted {
+            self.send_exception_choices(cx);
+        }
         self.breakpoints.update(cx, |b, cx| b.set_project(root, trusted, cx));
     }
 
@@ -671,7 +671,7 @@ impl Debugger {
     }
 
     pub fn exception_choices(&self) -> &BTreeMap<String, bool> {
-        &self.exception_choices
+        &self.saved.exceptions
     }
 
     pub fn exception_error(&self) -> Option<&str> {
@@ -680,8 +680,14 @@ impl Debugger {
 
     /// Records one filter choice and sends every choice to the host; sends follow each other in order.
     pub fn set_exception_choice(&mut self, filter: &str, on: bool, cx: &mut Context<Self>) {
-        self.exception_choices.insert(filter.to_owned(), on);
-        let choices = self.exception_choices.clone();
+        self.saved.exceptions.insert(filter.to_owned(), on);
+        self.persist();
+        self.send_exception_choices(cx);
+        cx.notify();
+    }
+
+    fn send_exception_choices(&mut self, cx: &mut Context<Self>) {
+        let choices = self.saved.exceptions.clone();
         let before = self.exception_task.take();
         self.exception_task = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
@@ -701,7 +707,6 @@ impl Debugger {
             })
             .ok();
         }));
-        cx.notify();
     }
 
     pub fn sessions(&self) -> Vec<(DebugSessionId, String)> {
