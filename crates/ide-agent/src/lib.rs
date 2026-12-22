@@ -305,6 +305,8 @@ struct Shared {
     change_reads: Arc<tokio::sync::Semaphore>,
     known: Arc<Mutex<HashMap<String, Known>>>,
     providers: RwLock<Vec<provider::ProviderSpec>>,
+    /// Counts the reads of the agent files started, and the latest one `providers` came from.
+    provider_reads: (AtomicU64, Mutex<u64>),
     /// Last probe of each provider.
     probes: Mutex<HashMap<String, AgentProbe>>,
     /// `type: "terminal"` login arguments reported during `initialize`, by provider id.
@@ -359,6 +361,24 @@ impl Shared {
 
     fn spec(&self, id: &str) -> Option<provider::ProviderSpec> {
         self.providers.read().iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Reads the agent files. The number orders this read for [`Self::keep_specs`].
+    fn read_specs(&self) -> (u64, Vec<provider::ProviderSpec>) {
+        let read = self.provider_reads.0.fetch_add(1, Ordering::AcqRel) + 1;
+        (read, provider::load(self.paths.custom_agents_dir.as_deref(), self.env_secrets()))
+    }
+
+    /// Makes `specs` the known agents, unless a read started later is known already: a slow read must not
+    /// bring back the agents from before one was added.
+    fn keep_specs(&self, (read, specs): (u64, Vec<provider::ProviderSpec>)) -> bool {
+        let mut kept = self.provider_reads.1.lock();
+        if read < *kept {
+            return false;
+        }
+        *kept = read;
+        *self.providers.write() = specs;
+        true
     }
 
     fn env_secrets(&self) -> Option<&dyn EnvSecrets> {
@@ -1092,6 +1112,7 @@ impl AgentManager {
             change_reads: Arc::new(tokio::sync::Semaphore::new(MAX_CHANGE_READS)),
             known,
             providers,
+            provider_reads: Default::default(),
             probes: Mutex::new(HashMap::new()),
             terminal_auth_args: RwLock::new(HashMap::new()),
             copilot_acp_fallback: Mutex::new(HashSet::new()),
@@ -1234,7 +1255,7 @@ impl AgentManager {
 
     /// The agents (custom ones re-read), whether each is installed, and what they offered last time.
     pub fn providers(&self) -> Vec<AgentProvider> {
-        let specs = provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets());
+        let (read, specs) = self.shared.read_specs();
         let in_use: std::collections::HashSet<String> =
             self.tasks.read().values().map(|t| t.state.lock().task.provider.clone()).collect();
         let terminal_auth = self.shared.terminal_auth_args.read();
@@ -1253,16 +1274,14 @@ impl AgentManager {
             })
             .collect();
         drop(terminal_auth);
-        let mut prev = self.shared.providers.write();
-        let mut probes = self.shared.probes.lock();
-        probes.retain(|id, _| {
-            let old = prev.iter().find(|p| &p.id == id);
-            let new = specs.iter().find(|p| &p.id == id);
-            matches!((old, new), (Some(a), Some(b)) if a.command == b.command && a.args == b.args && a.env == b.env)
-        });
-        *prev = specs.clone();
-        drop(probes);
-        drop(prev);
+        let prev = self.shared.providers.read().clone();
+        if self.shared.keep_specs((read, specs.clone())) {
+            self.shared.probes.lock().retain(|id, _| {
+                let old = prev.iter().find(|p| &p.id == id);
+                let new = specs.iter().find(|p| &p.id == id);
+                matches!((old, new), (Some(a), Some(b)) if a.command == b.command && a.args == b.args && a.env == b.env)
+            });
+        }
         list
     }
 
@@ -1348,8 +1367,7 @@ impl AgentManager {
 
     /// Re-reads configured/installed agents, drops cached probes, and notifies subscribers.
     pub fn reload_providers(&self) {
-        let specs = provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets());
-        *self.shared.providers.write() = specs;
+        self.shared.keep_specs(self.shared.read_specs());
         self.shared.probes.lock().clear();
         self.shared.copilot_acp_fallback.lock().clear();
         self.shared.emit(AgentEvent::Providers);

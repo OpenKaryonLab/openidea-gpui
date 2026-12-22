@@ -4681,6 +4681,13 @@ async fn reload_providers_updates_registry_install_clears_stale_probes_and_notif
 
     let probe = mgr.probe("copilot", false).await.unwrap();
     assert!(probe.error.is_none());
+
+    // A list read before an agent was added and finished after it does not take the agent away again.
+    let before = mgr.shared.read_specs();
+    std::fs::write(agents_dir.join("added.toml"), "name = \"Added\"\ncommand = \"added\"\n").unwrap();
+    mgr.reload_providers();
+    mgr.shared.keep_specs(before);
+    assert!(mgr.shared.spec("added").is_some());
 }
 
 /// A probe that fails is not remembered, so the next new-task page tries the agent again
