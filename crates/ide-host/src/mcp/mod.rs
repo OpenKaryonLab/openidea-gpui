@@ -43,6 +43,9 @@ impl Registry {
     }
 }
 
+const HTTP: &str = "HTTP";
+const DEV_CONTAINERS: &str = "Dev containers";
+
 fn areas(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
     let mut areas = vec![
         ("Files", files::tools()),
@@ -63,11 +66,11 @@ fn areas(local_desktop: bool) -> Vec<(&'static str, Vec<tool::Tool>)> {
         ("Editing", edit::tools()),
         ("Run", run::tools()),
         ("Version control", vcs::tools()),
-        ("HTTP", http::tools()),
+        (HTTP, http::tools()),
         ("Automations", automations::tools()),
     ];
     if local_desktop {
-        areas.push(("Dev containers", devcontainer::tools()));
+        areas.push((DEV_CONTAINERS, devcontainer::tools()));
     }
     areas
 }
@@ -90,13 +93,72 @@ fn allowed(tool: &ide_mcp::Tool, trusted: bool) -> bool {
     trusted || tool.read_only
 }
 
+/// Built-in IDE tools that duplicate native agent CLI file, text-search, shell, and Git tools.
+/// Omitted from `tools/list` when `mcpServer.toolProfile == "ideOnly"`.
+const CLI_OVERLAPPING_TOOLS: &[&str] = &[
+    "read_file",
+    "list_directory_tree",
+    "search_text",
+    "search_regex",
+    "search_file",
+    "create_new_file",
+    "apply_patch",
+    "run_command",
+    "wait_for_run",
+    "send_run_input",
+    "stop_run",
+    "get_run_status",
+    "read_run_output",
+    "list_runs",
+    "get_repositories",
+    "git_status",
+    "git_diff",
+];
+
+/// The areas `mcpServer.contextualTools` leaves out because `root` has nothing for them to work
+/// on. Opens no project.
+fn unused_areas(host: &Host, root: &Path) -> Vec<&'static str> {
+    if root.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let mut unused = Vec::new();
+    if devcontainer::config_files(root).is_empty() {
+        unused.push(DEV_CONTAINERS);
+    }
+    let window = {
+        let projects = host.projects.read();
+        projects
+            .iter()
+            .find(|(w, p)| !p.light && !BackgroundProjects::is_key(w) && p.root == root)
+            .map(|(_, p)| p.clone())
+    };
+    // Only an index that finished its scan can tell that there are no requests.
+    if window.or_else(|| host.mcp_background.project(host, root)).is_some_and(|project| {
+        let status = project.index.status();
+        !status.indexing
+            && status.files > 0
+            && project.index.files_with_extensions(&["http".into(), "rest".into()], 1).is_empty()
+    }) {
+        unused.push(HTTP);
+    }
+    unused
+}
+
 fn tools_for(host: &Host, root: &Path, trusted: bool) -> Vec<ide_mcp::Tool> {
-    let mut all: Vec<_> = tools(host.local_desktop).into_iter().map(|t| t.metadata).collect();
+    let settings = host.global_settings.effective().mcp_server;
+    let ide_only = settings.tool_profile == ide_core::settings::McpToolProfile::IdeOnly;
+    let unused = if settings.contextual_tools { unused_areas(host, root) } else { Vec::new() };
+    let mut all: Vec<_> = areas(host.local_desktop)
+        .into_iter()
+        .filter(|(area, _)| !unused.contains(area))
+        .flat_map(|(_, tools)| tools)
+        .map(|t| t.metadata)
+        .filter(|t| !ide_only || !CLI_OVERLAPPING_TOOLS.contains(&t.name.as_str()))
+        .collect();
     if let Some(plugins) = host.plugin_host() {
         all.extend(plugins.mcp_tools(root).into_iter().map(|(_, _, tool)| with_project_path(tool)));
     }
-    let disabled = host.global_settings.effective().mcp_server.disabled_tools;
-    all.into_iter().filter(|t| allowed(t, trusted) && !disabled.contains(&t.name)).collect()
+    all.into_iter().filter(|t| allowed(t, trusted) && !settings.disabled_tools.contains(&t.name)).collect()
 }
 
 /// A plugin's tool as clients see it: it takes `projectPath` like every other tool, which the

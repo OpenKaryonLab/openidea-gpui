@@ -622,6 +622,19 @@ pub enum ResumeInterruptedPolicy {
     Off,
 }
 
+/// Which built-in IDE tools the MCP server exposes before per-tool `disabled_tools` overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum McpToolProfile {
+    /// Expose all built-in IDE tools (default).
+    #[default]
+    All,
+    /// Expose IDE-exclusive tools (code insight, diagnostics, refactoring, editors, run/debug,
+    /// dev containers, HTTP client, automations, plugins) and omit tools that duplicate
+    /// an agent's built-in file, text-search, shell, and Git CLI tools.
+    IdeOnly,
+}
+
 /// Which folders without an open window the MCP server still serves tools for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -642,6 +655,15 @@ pub enum McpBackgroundProjects {
 pub struct McpServerSettings {
     /// Tool names hidden from all clients and refused on invocation. IDE-wide only.
     pub disabled_tools: Vec<String>,
+    /// Preset controlling whether built-in IDE tools that overlap with CLI agent tools are exposed.
+    /// Read from the IDE's own settings only, never a project's.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = McpToolProfile)]
+    pub tool_profile: McpToolProfile,
+    /// Omit tool groups whose backing features are absent from the project (Dev Containers without
+    /// a `devcontainer.json`, HTTP Client without `.http`/`.rest` files). Read from the IDE's own
+    /// settings only.
+    pub contextual_tools: bool,
     /// Serve the tools on [`Self::address`] while the IDE runs.
     pub enabled: bool,
     /// Run the tools that change the project or start processes without asking first
@@ -690,6 +712,8 @@ impl Default for McpServerSettings {
             enabled: false,
             run_without_confirmation: false,
             disabled_tools: Vec::new(),
+            tool_profile: McpToolProfile::All,
+            contextual_tools: false,
             agent_tab_limit: 1,
             agent_archive_limit: 999,
             address: DEFAULT_MCP_ADDRESS.to_owned(),

@@ -4039,3 +4039,90 @@ async fn workspace_roots_hint_is_softened_for_single_root_and_reports_attachment
     ide_host::ops::project::attach_workspace(&h.host, "main", &attached).unwrap();
     assert!(registry.has_attached_projects(&h.root));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_profile_ide_only_omits_cli_overlapping_tools_and_keeps_code_insight() {
+    let h = Harness::new();
+    h.trust().await;
+    let registry = Registry::new(h.host.clone());
+
+    let all_names: Vec<String> = registry.tools(&h.root).unwrap().into_iter().map(|t| t.name).collect();
+    assert!(all_names.iter().any(|n| n == "read_file"));
+    assert!(all_names.iter().any(|n| n == "search_text"));
+    assert!(all_names.iter().any(|n| n == "run_command"));
+
+    h.set("toolProfile", json!("ideOnly"));
+    let ide_only_names: Vec<String> = registry.tools(&h.root).unwrap().into_iter().map(|t| t.name).collect();
+    assert!(ide_only_names.len() < all_names.len());
+    for omitted in [
+        "read_file",
+        "list_directory_tree",
+        "search_text",
+        "search_regex",
+        "search_file",
+        "create_new_file",
+        "apply_patch",
+        "run_command",
+        "wait_for_run",
+        "send_run_input",
+        "stop_run",
+        "get_run_status",
+        "read_run_output",
+        "list_runs",
+        "get_repositories",
+        "git_status",
+        "git_diff",
+    ] {
+        assert!(!ide_only_names.iter().any(|n| n == omitted), "ideOnly must omit {omitted}");
+    }
+    for kept in [
+        "get_workspace_roots",
+        "search_symbol",
+        "check_files",
+        "get_symbol_info",
+        "find_references",
+        "find_implementations",
+        "get_call_hierarchy",
+        "get_type_hierarchy",
+        "rename_refactoring",
+        "reformat_file",
+        "optimize_imports",
+        "get_current_file",
+        "open_file_in_editor",
+        "build_project",
+        "set_git_log_filter",
+    ] {
+        assert!(ide_only_names.iter().any(|n| n == kept), "ideOnly must keep {kept}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contextual_tools_leaves_out_areas_the_project_has_nothing_for() {
+    let h = Harness::new();
+    h.trust().await;
+    let index = |h: &Harness| h.host.project("main").unwrap().index.clone();
+    assert!(index(&h).wait_idle(std::time::Duration::from_secs(10)));
+    let registry = Registry::new(h.host.clone());
+    let listed = |name: &str| registry.tools(&h.root).unwrap().iter().any(|t| t.name == name);
+    assert!(listed("devcontainer_status") && listed("http_list_requests"));
+
+    h.set("contextualTools", json!(true));
+    assert!(!listed("devcontainer_status") && !listed("http_list_requests"));
+    assert!(listed("find_references") && listed("check_files"));
+
+    std::fs::create_dir_all(h.root.join(".devcontainer")).unwrap();
+    std::fs::write(h.root.join(".devcontainer/devcontainer.json"), "{}").unwrap();
+    assert!(listed("devcontainer_status") && !listed("http_list_requests"));
+
+    std::fs::write(h.root.join("api.http"), "GET https://example.com\n").unwrap();
+    index(&h).update(&[h.root.join("api.http")], &[]);
+    assert!(index(&h).wait_idle(std::time::Duration::from_secs(10)));
+    assert!(listed("http_list_requests"));
+
+    // Listing the tools of a background project that is not loaded opens nothing.
+    let inventory = h.serve_inventory();
+    h.host.trust.decide(&inventory, true, false).unwrap();
+    let names: Vec<String> = registry.tools(&inventory).unwrap().into_iter().map(|t| t.name).collect();
+    assert!(h.background().is_empty());
+    assert!(!names.iter().any(|n| n == "devcontainer_status"));
+}
