@@ -341,7 +341,7 @@ where
     let connection = Arc::new(OnceLock::new());
     let handler =
         Arc::new(ServerHandler { host, dispatcher, peer: connection.clone(), daemon: Some((shutdown, idle_policy)) });
-    let p = Peer::connect(reader, writer, handler);
+    let p = Peer::connect_bounded(reader, writer, handler, std::time::Duration::from_secs(10));
     let _ = connection.set(p.clone());
     let (_, previous) = peer.install(p.clone());
     debug_assert!(previous.is_none());
