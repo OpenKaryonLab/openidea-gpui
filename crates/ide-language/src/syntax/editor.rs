@@ -14,13 +14,19 @@ pub struct EditorGrammar {
     pub name: &'static str,
     pub language: Language,
     pub highlights: String,
+    /// Which parts are other languages (`injections.scm`), empty for most.
+    pub injections: &'static str,
 }
 
 /// Every bundled grammar with a highlight query.
 pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
     SPECS.iter().filter_map(|spec| {
         let highlights = editor_query(spec.highlights.as_ref()?);
-        Some(EditorGrammar { name: spec.name, language: Language::new(spec.language), highlights })
+        let injections = match spec.name {
+            "cfml" => include_str!("../../queries/cfml/injections.scm"),
+            _ => "",
+        };
+        Some(EditorGrammar { name: spec.name, language: Language::new(spec.language), highlights, injections })
     })
 }
 
@@ -231,6 +237,9 @@ mod tests {
         for grammar in editor_grammars() {
             if let Err(e) = tree_sitter::Query::new(&grammar.language, &grammar.highlights) {
                 panic!("{}: {e}", grammar.name);
+            }
+            if let Err(e) = tree_sitter::Query::new(&grammar.language, grammar.injections) {
+                panic!("{} injections: {e}", grammar.name);
             }
         }
     }

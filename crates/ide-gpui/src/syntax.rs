@@ -16,7 +16,10 @@ pub fn register_grammars() {
         let registry = LanguageRegistry::singleton();
         for g in ide_language::editor_grammars() {
             if registry.language(g.name).is_none() {
-                registry.register(g.name, &GrammarConfig::new(g.name, g.language, Vec::new(), &g.highlights, "", ""));
+                registry.register(
+                    g.name,
+                    &GrammarConfig::new(g.name, g.language, Vec::new(), &g.highlights, g.injections, ""),
+                );
             }
         }
     });
@@ -26,7 +29,8 @@ pub fn register_grammars() {
 fn relative(ui_mode: &str) -> Option<&'static str> {
     Some(match ui_mode {
         "HTML" | "Vue" | "JSP" => "html",
-        "C" => "c",
+        "C" | "ShaderLab" => "c",
+        "HLSL" => "cpp",
         "LESS" => "css",
         _ => return None,
     })
@@ -109,6 +113,24 @@ mod tests {
             ("objc", "@interface Foo\n- (int)size;\n@end\nint x = 3;\n", &[("@interface", "keyword"), ("3", "number")]),
             ("ocaml", "let add x = x + 1 (* c *)\n", &[("let", "keyword"), ("add", "function"), ("1", "number")]),
             ("prisma", "model User {\n  id Int\n}\n", &[("model", "keyword"), ("User", "type")]),
+            (
+                "odin",
+                "main :: proc() {\n\tx := 1 // c\n}\n",
+                &[("proc", "keyword"), ("1", "number"), ("// c", "comment")],
+            ),
+            ("gleam", "pub fn add(a: Int) { a + 1 }\n", &[("fn", "keyword"), ("add", "function"), ("1", "number")]),
+            (
+                "wgsl",
+                "struct Out { pos: f32, }\nfn main() -> Out { return helper(1.0); }\n",
+                &[("struct", "keyword"), ("pos", "property"), ("main", "function"), ("helper", "function.call")],
+            ),
+            ("asm", "start:\n\tmov eax, 4\n", &[("start", "label"), ("4", "number")]),
+            (
+                "cfml",
+                "<!--- c ---><cfset n = 1><p>text</p>\n",
+                &[("<!--- c --->", "comment"), ("p", "tag"), ("1", "number")],
+            ),
+            ("cfscript", "function go() { return 1; }\n", &[("function", "keyword"), ("go", "function")]),
             ("gdscript", "func go():\n\tvar x = 1\n", &[("func", "keyword"), ("1", "number")]),
         ];
         for (lang, text, words) in cases {

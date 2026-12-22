@@ -4,8 +4,8 @@ extensions = ["wgsl", "wesl"]
 line-comment = "//"
 block-comment = ["/*", "*/"]
 indent = { tab-size = 4, insert-spaces = true }
-# No bundled tree-sitter grammar yet: plain-text highlighting via the C-like mode.
 ui-mode = "C"
+tree-sitter = "wgsl"
 
 [[language-servers]]
 name = "wgsl-analyzer"
