@@ -274,6 +274,35 @@ fn select_filters_the_log_by_several_users(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn several_users_of_the_log_filter_each_stand_for_all_their_identities(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _, _) = log(&mut rig, |dir| {
+        for (name, email) in [
+            ("Ann Lee", "ann@old.example"),
+            ("Ann Lee", "ann@new.example"),
+            ("Bob", "bob@example.com"),
+            ("Cid Roe", "cid@old.example"),
+            ("Cid Roe", "cid@new.example"),
+        ] {
+            git_cli(dir, &["config", "user.name", name]);
+            git_cli(dir, &["config", "user.email", email]);
+            commit(dir, "a.txt", email);
+        }
+    });
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.want_users(cx)));
+    wait(&mut rig, &git, "the users", |g| g.users.len() == 5);
+    rig.cx.update(|_, cx| {
+        git.update(cx, |g, cx| {
+            let mut filter = g.filter.clone();
+            filter.set_authors(g.people().into_iter().filter(|p| !p.starts_with("Bob")).collect());
+            assert_eq!(filter.authors().len(), 2);
+            g.set_filter(filter, cx)
+        })
+    });
+    wait(&mut rig, &git, "every commit of both", |g| g.log.len() == 4 && g.log.iter().all(|c| c.author != "Bob"));
+}
+
+#[gpui_kit::test]
 fn copy_in_the_changed_files_takes_the_names_of_the_selected_rows(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
