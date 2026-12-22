@@ -63,6 +63,7 @@ pub(crate) fn ignored_files(r: &Repo) -> IdeResult<Vec<FileStatus>> {
             staged: None,
             unstaged: Some(ChangeKind::Ignored),
             renamed_from: None,
+            dir: rel.ends_with('/'),
         })
         .collect())
 }
@@ -116,6 +117,7 @@ fn collect(
                 staged: e.staged,
                 unstaged: e.unstaged,
                 renamed_from: e.renamed_from,
+                dir: false,
             }
         })
         .collect()
