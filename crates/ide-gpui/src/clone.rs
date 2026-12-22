@@ -38,6 +38,30 @@ pub fn dir_name(url: &str) -> String {
     name.trim_start_matches(['.', '-']).to_owned()
 }
 
+/// The HTTPS address of an SSH `url` on a hosting service that serves both.
+pub fn https_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (host, path) = match url.split_at_checked(6) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("ssh://") => {
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            (host.split_once(':').map_or(host, |(h, _)| h), path)
+        }
+        _ => url.split_once('@')?.1.split_once(':')?,
+    };
+    let (host, path) = (host.to_ascii_lowercase(), path.trim_start_matches('/'));
+    let known = ["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"].contains(&host.as_str());
+    (known && !path.is_empty()).then(|| format!("https://{host}/{path}"))
+}
+
+/// Whether git's `message` says the SSH key it used was refused or cannot see the repository.
+pub fn is_ssh_access_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    ["repository not found", "permission denied (publickey", "could not read from remote repository"]
+        .iter()
+        .any(|part| m.contains(part))
+}
+
 /// Why the form cannot be submitted, if it cannot.
 pub fn clone_problem(url: &str, dir: &str, depth: Option<&str>) -> Option<&'static str> {
     let u = url.trim();
@@ -124,6 +148,8 @@ pub struct CloneDialog {
     request: Option<RequestId>,
     progress: String,
     error: Option<String>,
+    /// The SSH address whose clone failed because its key was refused.
+    ssh_refused: Option<String>,
     cloned: Option<PathBuf>,
     task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -210,6 +236,7 @@ impl CloneDialog {
             request: None,
             progress: String::new(),
             error: None,
+            ssh_refused: None,
             cloned: None,
             task: None,
             _subscriptions: subscriptions,
@@ -395,10 +422,21 @@ impl CloneDialog {
 
     /// Clones; [`CloneEvent::Cloned`] when done.
     pub fn start(&mut self, cx: &mut Context<Self>) {
+        let url = self.url(cx).trim().to_owned();
+        self.start_from(url, cx);
+    }
+
+    /// The address Clone with HTTPS offers after the SSH key could not reach the repository of the URL field.
+    pub fn https_retry(&self, cx: &App) -> Option<String> {
+        self.ssh_refused.as_ref().filter(|u| **u == self.url(cx).trim()).and_then(|u| https_url(u))
+    }
+
+    fn start_from(&mut self, url: String, cx: &mut Context<Self>) {
         if self.running() || self.problem(cx).is_some() {
             return;
         }
-        let url = self.url(cx).trim().to_owned();
+        self.ssh_refused = None;
+        let asked = url.clone();
         let dest = PathBuf::from(self.dir(cx).trim());
         let branch = self.branch.read(cx).value().trim().to_owned();
         let options = ide_vcs::CloneOptions {
@@ -453,7 +491,10 @@ impl CloneDialog {
                     Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {
                         this.error = Some("Clone cancelled".into())
                     }
-                    Err(e) => this.error = Some(e.message),
+                    Err(e) => {
+                        this.ssh_refused = is_ssh_access_error(&e.message).then_some(asked);
+                        this.error = Some(e.message);
+                    }
                 }
                 cx.notify();
             })
@@ -614,6 +655,7 @@ impl Render for CloneDialog {
         let p = *theme::palette(cx);
         let busy = self.running();
         let problem = self.problem(cx);
+        let retry = if busy { None } else { self.https_retry(cx) };
         let tabs = std::iter::once(crate::locale::text("Repository URL").to_string())
             .chain(self.sources.iter().map(|s| s.forge.name().to_owned()));
         let sidebar =
@@ -701,6 +743,23 @@ impl Render for CloneDialog {
                         _ => d,
                     }),
             )
+            .children(retry.map(|url| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(crate::locale::text(
+                        "The SSH key may belong to another account. HTTPS uses the credentials of your Git credential helper, such as GitHub CLI.",
+                    )))
+                    .child(
+                        Button::new("clone-https")
+                            .debug_selector(|| "clone-https".to_owned())
+                            .small()
+                            .label(crate::locale::text("Clone with HTTPS"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.start_from(url.clone(), cx))),
+                    )
+            }))
             .child(
                 row()
                     .justify_end()
@@ -728,7 +787,23 @@ impl Render for CloneDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{clone_problem, dir_name, fuzzy};
+    use super::{clone_problem, dir_name, fuzzy, https_url, is_ssh_access_error};
+
+    #[test]
+    fn https_addresses_of_ssh_urls_on_hosting_services() {
+        let url = |u| https_url(u);
+        assert_eq!(url("git@github.com:12345/repo.git").as_deref(), Some("https://github.com/12345/repo.git"));
+        assert_eq!(url("ssh://git@gitlab.com/g/sub/a.git").as_deref(), Some("https://gitlab.com/g/sub/a.git"));
+        assert_eq!(url("ssh://git@github.com:22/1/r.git").as_deref(), Some("https://github.com/1/r.git"));
+        for other in
+            ["https://github.com/o/r.git", "git@git.example.com:o/r.git", "git@github.com/o/r", "git@github.com:"]
+        {
+            assert_eq!(url(other), None, "{other}");
+        }
+        assert!(is_ssh_access_error("git@github.com: Permission denied (publickey)."));
+        assert!(is_ssh_access_error("ERROR: Repository not found.\nfatal: Could not read from remote repository."));
+        assert!(!is_ssh_access_error("fatal: destination path 'x' already exists"));
+    }
 
     #[test]
     fn folder_names_of_urls() {

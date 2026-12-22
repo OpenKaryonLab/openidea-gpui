@@ -1,4 +1,5 @@
 {
+  "Clone with HTTPS": "Клонировать по HTTPS",
   "Credentials the IDE answers git's HTTPS prompts and SSH key passphrase prompts with. A rejected one is forgotten automatically.": "Данные, которыми IDE отвечает на запросы git о пароле HTTPS и о парольной фразе SSH-ключа. Отклонённые забываются автоматически.",
   "Forget": "Забыть",
   "\"{name}\" is running": "«{name}» уже выполняется",
@@ -1577,6 +1578,7 @@
   "The shortcut {shortcut} is already assigned to {actions}. Assign it to {action} as well, or remove it from the other actions?": "Сочетание {shortcut} уже назначено: {actions}. Назначить его и для «{action}» или убрать у остальных действий?",
   "The Sign-off option of the Commit window starts checked.": "Флажок Sign-off в окне коммита изначально установлен.",
   "The SQL typed in them is lost when another project opens.": "SQL, введённый в них, будет потерян при открытии другого проекта.",
+  "The SSH key may belong to another account. HTTPS uses the credentials of your Git credential helper, such as GitHub CLI.": "SSH-ключ может принадлежать другой учётной записи. По HTTPS используются данные вашего помощника учётных данных Git, например GitHub CLI.",
   "The toolchain manager did not report an installed SDK path.": "Менеджер наборов инструментов не сообщил путь к установленному SDK.",
   "The URL must not contain spaces": "URL не должен содержать пробелов",
   "The values of the locals after the lines of the suspended frame.": "Значения локальных переменных после строк остановленного кадра.",
