@@ -146,7 +146,6 @@ mod tests {
             path: ide_core::IpcPath(PathBuf::from(path)),
             rel_path: String::new(),
             range: Range { start: Pos::new(line, 0), end: Pos::new(line, 1) },
-            definition: true,
             score: 0,
             indices: Default::default(),
         }
