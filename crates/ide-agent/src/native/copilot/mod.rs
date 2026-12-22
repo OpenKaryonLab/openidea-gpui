@@ -148,10 +148,14 @@ pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discove
     })?
 }
 
+fn resolve_launch(spec: ProviderSpec, cwd: &Path, strip_ambient: bool) -> Result<ProviderSpec, String> {
+    spec.resolve_for_launch_with_copilot_env(cwd, strip_ambient)?.prepare_node(cwd).map_err(|error| error.message)
+}
+
 async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) -> Result<Discovered, DiscoverError> {
     let launch = tokio::task::spawn_blocking({
         let cwd = cwd.clone();
-        move || spec.resolve_for_launch_with_copilot_env(&cwd, strip_ambient)
+        move || resolve_launch(spec, &cwd, strip_ambient)
     })
     .await
     .map_err(|e| DiscoverError { message: e.to_string(), allow_acp_fallback: false })?
@@ -231,7 +235,7 @@ pub(crate) async fn probe_auth_status(mut spec: ProviderSpec, cwd: PathBuf) -> O
 async fn probe_auth_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) -> Option<CliAuthStatus> {
     let launch = tokio::task::spawn_blocking({
         let cwd = cwd.clone();
-        move || spec.resolve_for_launch_with_copilot_env(&cwd, strip_ambient)
+        move || resolve_launch(spec, &cwd, strip_ambient)
     })
     .await
     .ok()?
