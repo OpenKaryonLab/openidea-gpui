@@ -582,7 +582,7 @@ FAILURE: Build failed with an exception.\n* What went wrong:\n> Could not resolv
         assert!(!kept.contains("> Task") && !kept.contains("> Configure project"), "{kept}");
         assert_eq!(
             error_summary(&Output { success: false, text: kept, truncated: false }),
-            "FAILURE: Build failed with an exception.\n* What went wrong:\n> Could not resolve com.example:lib:1.0."
+            "> Could not resolve com.example:lib:1.0."
         );
     }
 
