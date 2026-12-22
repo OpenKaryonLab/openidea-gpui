@@ -1039,3 +1039,28 @@ fn the_tab_menu_copies_the_directory_the_shell_is_in(cx: &mut TestAppContext) {
         assert!(std::time::Instant::now() < end, "copied {copied:?}");
     }
 }
+
+#[gpui_kit::test]
+fn a_url_wrapped_onto_the_next_rows_is_one_link(cx: &mut TestAppContext) {
+    let mut s = standalone(cx);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let sink = opened.clone();
+    s.cx.update(|_, cx| {
+        s.view.update(cx, |v, _| {
+            v.on_link(Rc::new(move |link, _| {
+                if let ide_gpui::links::Link::Url { url, .. } = link {
+                    sink.borrow_mut().push(url);
+                }
+            }))
+        })
+    });
+    let (cols, rows) = s.view.read_with(&s.cx, |v, _| v.size());
+    let url = format!("https://example.com/{}/end", "x".repeat(cols.into()));
+    s.feed(&format!("{url}\r\nhttps://a.b/\r\n"));
+    let row = s.cx.update(|window, _| window.viewport_size().height) / f32::from(rows);
+    for n in 0..3 {
+        let at = gpui_kit::point(gpui_kit::px(12.), row * (n as f32 + 0.5));
+        s.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    }
+    assert_eq!(*opened.borrow(), [url.as_str(), &url, "https://a.b/"]);
+}

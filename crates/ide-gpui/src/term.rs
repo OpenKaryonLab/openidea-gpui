@@ -143,6 +143,9 @@ impl Dimensions for Dims {
 
 pub type Send_ = Box<dyn Fn(String, &mut App)>;
 pub type Resized = Box<dyn Fn(u16, u16, &mut App)>;
+/// How many rows above and below the pointer a wrapped line is followed for a link.
+const MAX_LINK_ROWS: i32 = 50;
+
 pub type LinkOpened = Rc<dyn Fn(Link, &mut App)>;
 
 /// Columns of a grid that does not wrap: longer lines are scrolled sideways.
@@ -179,7 +182,8 @@ pub struct TermView {
     marked: Option<String>,
     task: Option<Task<()>>,
     opened: Option<LinkOpened>,
-    /// The link under the pointer: viewport row and column range.
+    /// The link under the pointer: the viewport row of its line and its column range, counted on over the rows the
+    /// line wraps to.
     hover: Option<(i32, usize, usize)>,
     down_at: Option<Point<Pixels>>,
     no_wrap: bool,
@@ -703,15 +707,38 @@ impl TermView {
         (0..self.term.columns()).map(|c| grid[GridPoint::new(line, Column(c))].c).collect()
     }
 
-    /// The link under `position`: its viewport row, its column range and the link itself.
+    /// The link under `position`, as `hover` has it, and the link itself. A long one goes on over the rows the terminal
+    /// wrapped it to.
     fn link_at(&self, position: Point<Pixels>) -> Option<(i32, usize, usize, Link)> {
         self.opened.as_ref()?;
         let (point, _) = self.cell_at(position);
-        let text = self.line_text(point.line);
-        let col = point.column.0;
-        let row = point.line.0 + self.display_offset() as i32;
+        let grid = self.term.grid();
+        let (columns, last) = (self.term.columns(), Column(self.term.columns() - 1));
+        let wraps = |line: Line| grid[GridPoint::new(line, last)].flags.contains(Flags::WRAPLINE);
+        let (mut first, mut end) = (point.line, point.line);
+        while first > self.term.topmost_line() && point.line.0 - first.0 < MAX_LINK_ROWS && wraps(first - 1) {
+            first -= 1;
+        }
+        while end < self.term.bottommost_line() && end.0 - point.line.0 < MAX_LINK_ROWS && wraps(end) {
+            end += 1;
+        }
+        // A wide character takes two cells: the second one is no part of the text.
+        let (mut text, mut cells) = (String::new(), Vec::new());
+        for (n, line) in (first.0..=end.0).enumerate() {
+            for c in 0..columns {
+                let cell = &grid[GridPoint::new(Line(line), Column(c))];
+                if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    text.push(cell.c);
+                    cells.push(n * columns + c);
+                }
+            }
+        }
+        cells.push((end.0 - first.0 + 1) as usize * columns);
+        let col = (point.line.0 - first.0) as usize * columns + point.column.0;
+        let row = first.0 + self.display_offset() as i32;
         links::find_links(&text).into_iter().find_map(|l| {
             let (s, e) = l.range();
+            let (s, e) = (cells[s], cells[e]);
             (s <= col && col < e).then_some((row, s, e, l))
         })
     }
@@ -1125,10 +1152,17 @@ impl TermView {
         }
         run.paint_all(origin, (&family, size, ch, cw), window, cx);
         if let Some((row, start, end)) = self.hover {
-            let (s, e) = (start.max(self.hscroll) - self.hscroll, end.saturating_sub(self.hscroll));
-            if e > s {
-                let at = origin(row, s) + point(px(0.), ch - px(1.));
-                window.paint_quad(fill(Bounds { origin: at, size: size_of(cw * (e - s) as f32, px(1.)) }, foreground));
+            let columns = self.term.columns();
+            for part in start / columns..end.div_ceil(columns) {
+                let row = row + part as i32;
+                let from = start.max(part * columns) - part * columns;
+                let to = end.min((part + 1) * columns) - part * columns;
+                let (s, e) = (from.max(self.hscroll) - self.hscroll, to.saturating_sub(self.hscroll));
+                if e > s && (0..self.term.screen_lines() as i32).contains(&row) {
+                    let at = origin(row, s) + point(px(0.), ch - px(1.));
+                    let line = Bounds { origin: at, size: size_of(cw * (e - s) as f32, px(1.)) };
+                    window.paint_quad(fill(line, foreground));
+                }
             }
         }
 
