@@ -1557,6 +1557,7 @@ impl Git {
         let Some((generation, skip)) = self.log_gate.begin(reset, self.log.len() as u32) else { return };
         let mut query = self.filter.query(skip);
         query.limit = limit;
+        query.branch = query.branch.map(|name| branch_ref(&self.branches, name));
         let task = self.backend.call(cx, move |host, w| async move { vcs::vcs_log(&host, &w, None, query).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1723,6 +1724,15 @@ impl LogFilter {
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// The full ref of the branch `name`, as git reads a bare name that is also a tag as the tag. Anything but a
+/// known branch (`HEAD`) stays as it is.
+fn branch_ref(branches: &[Branch], name: String) -> String {
+    match branches.iter().filter(|b| b.name == name).min_by_key(|b| b.remote) {
+        Some(b) => format!("refs/{}/{name}", if b.remote { "remotes" } else { "heads" }),
+        None => name,
     }
 }
 
