@@ -6,7 +6,7 @@ use common::{Rig, git_cli, rig};
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::git::{Git, RepoState};
 use ide_gpui::workspace::Workspace;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
     let git = git.clone();
