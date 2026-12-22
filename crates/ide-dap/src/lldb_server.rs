@@ -381,7 +381,6 @@ mod tests {
         let (pid, _) = server_of(held).await;
         assert!(alive(pid), "a connected session keeps the server");
 
-        tokio::time::sleep(idle / 4).await;
         assert_eq!(server_of(connect_to(slot, &spec(dir.path()), &binary, idle).await.unwrap().unwrap()).await.0, pid);
         assert_eq!(starts(dir.path()), 1, "a session within the timeout reuses the server");
 
