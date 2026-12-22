@@ -1115,7 +1115,7 @@ async fn daemon_log_rotates_while_the_daemon_stays_up() {
     let tmp = tempfile::tempdir_in("../..").unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let base = home.join("s");
-    let paths = ide_host::daemon::host_paths(&base).unwrap();
+    let paths = ide_host::daemon::paths_for(&base, &home, "~").unwrap();
     let _guard = DaemonGuard(paths.socket.clone());
 
     let (peer, _) =

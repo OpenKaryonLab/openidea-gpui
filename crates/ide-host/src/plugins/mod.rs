@@ -1889,6 +1889,8 @@ impl PluginHost {
         let fallback = ide_core::CancellationToken::new();
         let plugin = self.get(id)?;
         let client = invocation.client.clone();
+        let scope_project =
+            invocation.workspace_root.clone().or_else(|| client.as_deref().and_then(|c| self.shared.project_of(c)));
         {
             let meta = plugin.meta.lock();
             let reason = match meta.status {

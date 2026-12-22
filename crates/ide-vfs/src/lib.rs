@@ -154,7 +154,7 @@ pub(crate) fn read_dir_with(
         Some(shared) => shared,
         None => {
             // Nested repositories have their own ignore rules, not their own project exclusion roots.
-            fresh = rules::GitignoreStack::cached(exclude_base.unwrap_or(dir));
+            fresh = rules::GitignoreStack::cached(root.unwrap_or(dir));
             &fresh
         }
     };

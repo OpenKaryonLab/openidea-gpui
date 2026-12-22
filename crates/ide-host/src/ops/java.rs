@@ -521,7 +521,7 @@ async fn resolve_launch_without_jdtls(
                     before.as_ref().and_then(|current| cache::unchanged_build(root, cache_dir, &module, test, current))
             {
                 tracing::info!(module = %module.display(), "Maven launch build is up to date");
-                let built = compile::LaunchBuild { class_dirs, failure: None, written_classes: Vec::new() };
+                let built = compile::LaunchBuild { class_dirs, failure: None };
                 return (model, Some(Ok(built)), false);
             }
             let built = match compile::build_for_launch(root, &model, &module, test, kind, &cancel, &on_event) {

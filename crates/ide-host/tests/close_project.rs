@@ -170,4 +170,3 @@ fn detached_close_returns_while_workspace_edit_holds_operations() {
     }
     assert!(documents_ref.upgrade().is_none(), "documents are freed after the held workspace edit finishes");
 }
-

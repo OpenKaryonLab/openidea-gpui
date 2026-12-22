@@ -1337,5 +1337,4 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(15), done).await.unwrap().unwrap();
         assert!(host.debugger.sessions(None).is_empty(), "exit must stop debug sessions of every window");
     }
-
 }

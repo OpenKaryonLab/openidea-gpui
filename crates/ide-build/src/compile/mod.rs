@@ -1045,7 +1045,10 @@ pub fn has_non_java_sources(module: &Path) -> bool {
     walk(&module.join("src"), 12)
 }
 
-fn reactor_projects<'a>(m: &'a maven::MavenModel, top: &'a maven::MavenProject) -> Vec<&'a maven::MavenProject> {
+pub(crate) fn reactor_projects<'a>(
+    m: &'a maven::MavenModel,
+    top: &'a maven::MavenProject,
+) -> Vec<&'a maven::MavenProject> {
     let mut projects = Vec::new();
     let mut pending = vec![top];
     let mut seen = HashSet::new();

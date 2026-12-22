@@ -1135,7 +1135,6 @@ async fn a_remote_command_reads_the_clipboard_of_the_desktop_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_sync_recovers_pending_uninstall_without_desktop_secret_access() {
-    let _providers = common::editor_providers_guard();
     let tmp = tempfile::tempdir().unwrap();
     let desktop =
         PluginHost::new(tmp.path().join("desktop/plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default())

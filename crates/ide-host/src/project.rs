@@ -722,7 +722,12 @@ impl Host {
                                     &effective,
                                     &members,
                                 ),
-                                exclude_globs(&root, &effective, &with_external(&fresh, &external_roots.read()), &members),
+                                exclude_globs(
+                                    &root,
+                                    &effective,
+                                    &with_external(&fresh, &external_roots.read()),
+                                    &members,
+                                ),
                             );
                             *detected_roots.write() = fresh;
                             sink.emit(IdeEvent::ProjectRootsChanged { root: root.clone().into() });
@@ -2378,6 +2383,18 @@ impl Project {
             self.documents.redetect_languages();
             self.index.languages_changed(before);
         }
+    }
+
+    /// Re-detects project roots (build files, environments) and refreshes the index and watcher
+    /// scopes when they changed.
+    pub fn refresh_detected_roots(&self) {
+        let fresh = ide_workspace::roots::detect(&self.root);
+        if *self.detected_roots.read() == fresh {
+            return;
+        }
+        *self.detected_roots.write() = fresh;
+        self.refresh_index_scope();
+        self.sink.emit(IdeEvent::ProjectRootsChanged { root: self.root.clone().into() });
     }
 
     /// Applies changed content roots and exclude settings to the index (which
@@ -4122,7 +4139,6 @@ mod external_git_metadata_tests {
         assert!(watch.watched_dirs().contains(&b_git_dir));
         host.close_project("main");
     }
-
 }
 
 #[cfg(test)]

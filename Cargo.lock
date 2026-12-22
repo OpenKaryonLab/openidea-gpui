@@ -6434,6 +6434,7 @@ dependencies = [
  "ide-sdk",
  "ide-text",
  "ide-vfs",
+ "ide-workspace",
  "ignore",
  "lsp-types",
  "parking_lot 0.12.5",
@@ -6497,6 +6498,7 @@ name = "ide-plugin"
 version = "0.1.56"
 dependencies = [
  "blake3",
+ "bytes",
  "dunce",
  "ide-core",
  "ide-extension",

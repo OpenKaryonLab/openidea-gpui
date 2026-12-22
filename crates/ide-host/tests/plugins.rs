@@ -4214,7 +4214,14 @@ path = "templates/new.draw"
     assert!(f.host.web_page("web-demo", "draw").is_err());
 }
 
-#[test]
+/// Links the plugin folders the way `openidea-plugin link` does.
+fn set_links(host: &PluginHost, paths: &[&Path]) {
+    let paths: Vec<_> = paths.iter().map(|path| dunce::canonicalize(path).unwrap()).collect();
+    let links = serde_json::json!({ "paths": paths });
+    std::fs::write(host.plugins_dir().join("links.json"), links.to_string()).unwrap();
+    host.sync_links();
+}
+
 #[test]
 fn reloading_a_plugin_advances_its_web_revision() {
     let f = fixture(Limits::default());
@@ -4304,6 +4311,7 @@ web = "web/index.html"
     assert!(if2.immutable);
 }
 
+#[test]
 fn web_pages_embed_only_declared_and_granted_frames() {
     let f = fixture(Limits::default());
     let tmp = tempfile::tempdir().unwrap();
@@ -6006,7 +6014,6 @@ fn view_message_follows_the_invoking_window() {
         editor: None,
         selected_paths: Vec::new(),
         global_settings: false,
-        git_action: None,
     };
     f.host.view_event("jobs", "jobs", ide_plugin::ViewEvent::Message { text: "tick".into() }, background).unwrap();
     let events = f.take_events();

@@ -2,7 +2,7 @@
 //! web content folder, so a JSP include (`<jsp:include page="/jsp/a.jsp"/>`), a `page`/`url`
 //! attribute or an `href` reaches the file under `WebRoot/` (#8975).
 
-use crate::common;
+mod common;
 
 use ide_core::IpcPath;
 use ide_host::{Host, ops};

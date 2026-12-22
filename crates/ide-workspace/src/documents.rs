@@ -780,7 +780,8 @@ impl Documents {
             for k in &keys {
                 reg.by_key.insert(k.clone(), id);
             }
-            reg.docs.insert(id, RegEntry { slot: slot.clone(), refs: 1, keys });
+            reg.docs
+                .insert(id, RegEntry { slot: slot.clone(), refs: 1, keys, syncable_path: Some(path.to_path_buf()) });
             id
         };
         let info = Self::info(id, &st);

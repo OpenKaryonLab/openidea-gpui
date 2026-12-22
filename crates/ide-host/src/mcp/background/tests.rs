@@ -831,4 +831,3 @@ async fn replacing_a_workspace_waits_for_the_open_of_it_under_way() {
         assert_eq!(found, [kept.join("notes.txt")], "in a window: {in_window}");
     }
 }
-

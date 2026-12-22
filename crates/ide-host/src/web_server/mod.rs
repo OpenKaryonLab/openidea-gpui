@@ -541,6 +541,12 @@ fn check_auth(req: &Request<Incoming>, expected: Option<&str>) -> AuthStatus {
     {
         return AuthStatus::Authorized;
     }
+    // Before the cookie: the redirect also takes the token out of the address bar.
+    if let Some(qtok) = query_param(req.uri().query(), "token")
+        && constant_time_eq(&qtok, expected)
+    {
+        return AuthStatus::QueryTokenValid;
+    }
     if let Some(cookie) = cookie_value(req, AUTH_COOKIE_NAME)
         && constant_time_eq(&cookie, expected)
     {
@@ -1798,7 +1804,6 @@ mod tests {
                 project: None,
                 trust_project: true,
                 auth_token: Some("token-run-1".into()),
-                credentials: None,
             },
             home_dir.clone(),
         )
@@ -1849,7 +1854,6 @@ mod tests {
                 project: None,
                 trust_project: true,
                 auth_token: Some("token-run-2".into()),
-                credentials: None,
             },
             home_dir,
         )

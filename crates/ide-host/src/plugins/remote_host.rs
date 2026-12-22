@@ -483,6 +483,9 @@ impl RemotePlugins {
     }
 }
 
+/// Starts the plugins that activate at startup, then delivers events and supervises. On its own
+/// thread: a plugin's host calls block on the runtime, which a runtime thread must not do, and a
+/// slow one must not keep the server from getting ready.
 fn spawn_supervision(host: Weak<PluginHost>) -> IdeResult<()> {
     std::thread::Builder::new().name("remote-plugins".into()).spawn(move || {
         if let Some(host) = host.upgrade() {
@@ -490,9 +493,6 @@ fn spawn_supervision(host: Weak<PluginHost>) -> IdeResult<()> {
         }
         for n in 1u32.. {
             std::thread::sleep(EVENT_FLUSH);
-/// Starts the plugins that activate at startup, then delivers events and supervises. On its own
-/// thread: a plugin's host calls block on the runtime, which a runtime thread must not do, and a
-/// slow one must not keep the server from getting ready.
             let Some(host) = host.upgrade() else { return };
             host.flush_events();
             if n % TICKS_PER_SUPERVISION == 0 {

@@ -467,6 +467,35 @@ fn add_java_source_paths(mut config: LaunchConfig, roots: &[PathBuf]) -> LaunchC
     config
 }
 
+/// `roots` with those of the module the session runs first: the debuggers take the first source
+/// path that has a frame's file, and a sibling project opened in the same folder may have one at
+/// the same package path (#8786). A root's module is the folder above its `src`; it runs when
+/// the launch's class path, output folders or working directory lie inside it.
+fn own_roots_first(
+    roots: &[PathBuf],
+    extra: &serde_json::Map<String, serde_json::Value>,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let strings = |key: &str| {
+        extra.get(key).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()).map(PathBuf::from)
+    };
+    let anchors: Vec<PathBuf> =
+        strings("classPaths").chain(strings("outputDirs")).chain(cwd.map(Path::to_path_buf)).collect();
+    let module = |root: &Path| -> PathBuf {
+        root.ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n == "src"))
+            .and_then(Path::parent)
+            .unwrap_or(root)
+            .to_path_buf()
+    };
+    let (mut own, others): (Vec<PathBuf>, Vec<PathBuf>) = roots.iter().cloned().partition(|root| {
+        let module = module(root);
+        anchors.iter().any(|a| a.starts_with(&module))
+    });
+    own.extend(others);
+    own
+}
+
 /// java-debug in a module with Kotlin sources steps over the JDK and the Kotlin runtime, and
 /// over the synthetic bridges Kotlin compiles; the user's own `stepFilters` win.
 fn add_kotlin_step_filters(mut config: LaunchConfig, roots: &[PathBuf]) -> LaunchConfig {

@@ -138,7 +138,7 @@ pub(super) fn junit_report_modules(scope: &workspace::Scope, cwd: &Path, tool: B
             ide_build::maven::reactor_member_dirs(&cwd, &profiles)
         }
         BuildTool::Gradle => {
-            let model = load_synced(&scope.root, &scope.cache, &scope.settings);
+            let model = load(&scope.root, &scope.cache, &scope.settings);
             model
                 .gradle_for_module(&scope.root, &cwd)
                 .into_iter()
@@ -1250,7 +1250,6 @@ pub(crate) fn structure_inputs(
     (ps, roots, jdk)
 }
 
-fn cmake_plan(root: &Path, kind: BuildKind, configs: &[ide_run::RunConfig], id: &str) -> IdeResult<compile::BuildPlan> {
 /// A launch build of a Java project without a build tool: the IDE's Java build compiles its
 /// Project Structure, as Build Project does, and the launch runs from the module's outputs.
 /// `None` when the project has no Java sources or no JDK to compile them.
@@ -1276,7 +1275,6 @@ pub(crate) fn structure_launch_build(
         roots: &roots,
         jdk: &jdk,
         language_level: &settings.languages.java.language_level,
-        javac_heap_mb: settings.build.javac_heap_mb,
         cache,
         jar: &jar,
         service,
@@ -1288,12 +1286,7 @@ pub(crate) fn structure_launch_build(
     };
     let (main, tests) = compile::structure_outputs(root, &ps);
     let class_dirs = if test { vec![tests, main] } else { vec![main] };
-    // HotSwap scans these outputs for the classes that changed.
-    Some(Ok(compile::LaunchBuild {
-        class_dirs,
-        failure: compile::launch_failure(&result),
-        written_classes: Vec::new(),
-    }))
+    Some(Ok(compile::LaunchBuild { class_dirs, failure: compile::launch_failure(&result) }))
 }
 
 /// javac's one `-encoding` for the module, as IntelliJ's JPS picks it: the first Settings ›
@@ -1322,6 +1315,7 @@ fn structure_javac_encoding<'a>(
     }
 }
 
+fn cmake_plan(root: &Path, kind: BuildKind, configs: &[ide_run::RunConfig], id: &str) -> IdeResult<compile::BuildPlan> {
     let commands = ide_run::cmake_build_configs(configs, id)?;
     let title = commands.last().map(|c| c.name.clone()).unwrap_or_default();
     let system = if commands.iter().any(|c| c.kind == "meson") {

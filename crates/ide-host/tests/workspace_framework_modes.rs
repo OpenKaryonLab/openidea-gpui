@@ -1,5 +1,5 @@
 //! A template of a workspace project gets its framework's mode, as its language server does.
-use crate::common;
+mod common;
 
 use ide_host::{Host, HostConfig};
 use std::path::Path;

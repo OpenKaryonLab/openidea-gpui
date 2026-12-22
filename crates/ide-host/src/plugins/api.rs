@@ -4472,14 +4472,11 @@ impl PluginWorkspace for HostWorkspace {
         // whatever window opened it — not just the ones its UI reported.
         let host = self.0.upgrade().ok_or(HostError::Cancelled)?;
         host.project(client).map_err(failed)?;
-        let mut out = Vec::new();
-        for (file, source, diagnostics) in host.diagnostics.problems() {
-            if path.is_some_and(|p| p != file) {
-                continue;
-            }
-            out.push(ide_plugin::FileProblems { path: to_ipc(&file), source, diagnostics });
-        }
-        Ok(out)
+        let problems = path.map_or_else(|| host.diagnostics.problems(), |p| host.diagnostics.problems_for(p));
+        Ok(problems
+            .into_iter()
+            .map(|(file, source, diagnostics)| ide_plugin::FileProblems { path: to_ipc(&file), source, diagnostics })
+            .collect())
     }
 
     fn projects(&self) -> Vec<PathBuf> {

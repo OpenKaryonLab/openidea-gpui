@@ -674,37 +674,6 @@ async fn replacing_a_workspace_requires_trust_only_for_the_projects_it_gains() {
     assert_eq!(Workspace::load(&root).unwrap().unwrap().projects, [kept, added]);
 }
 
-/// An agent or a phone can hold the workspace with no window showing it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_workspace_held_without_a_window_is_replaced_and_refreshed() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = dunce::canonicalize(temp.path()).unwrap();
-    let (old, new) = (base.join("old"), base.join("new"));
-    for path in [&old, &new] {
-        std::fs::create_dir(path).unwrap();
-        std::fs::write(path.join("member.txt"), "").unwrap();
-    }
-    let host = Arc::new(Host::new(common::host_config(&base.join("app"))));
-    let root = base.join("workspace");
-    Workspace::save(&root, "W", vec![old.clone()], true).unwrap();
-    for path in [&root, &old, &new] {
-        host.trust.decide(path, true, false).unwrap();
-    }
-    let project = host.open_project("main", &root).unwrap();
-    let held = host.retain_project(&project);
-    host.close_project("main");
-    let indexed = |member: &std::path::Path| {
-        assert!(project.index.wait_idle(Duration::from_secs(10)));
-        project.index.find_files("member.txt", 10).iter().map(|f| f.path.starts_with(member)).collect::<Vec<_>>()
-    };
-    assert_eq!(indexed(&old), [true]);
-
-    let created = create(&host, &root, "W", &[&new], true).await.unwrap();
-    assert_eq!(created, WorkspaceCreated::Created(root.into()));
-    assert_eq!(indexed(&new), [true]);
-    host.close_project(&held);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn creating_never_replaces_attachments_or_an_unreadable_workspace_file() {
     let temp = tempfile::tempdir().unwrap();

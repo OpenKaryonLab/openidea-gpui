@@ -220,7 +220,7 @@ async fn staging_hunks_reads_the_working_file_with_a_pinned_conversion() {
     )
     .await
     .unwrap();
-    let mut defaults = (*project.documents.file_defaults()).clone();
+    let mut defaults = project.documents.file_defaults();
     defaults.native_to_ascii = true;
     project.documents.set_file_defaults(defaults);
     project.documents.reload_properties();

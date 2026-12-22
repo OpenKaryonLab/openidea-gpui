@@ -1,10 +1,11 @@
 //! Java project queries and class-file navigation for servers other than jdtls.
 
 use crate::jdtls::{JavaClasspath, SERVER as JDTLS};
-use crate::server::Server;
+use crate::server::{Running, Server};
 use crate::{ErrorKind, LspManager, Target, uri};
 use ide_core::{CancellationToken, IdeError, IdeResult, LanguageId};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
