@@ -540,6 +540,7 @@
   "Enable postfix completion": "Включить постфиксное автодополнение",
   "Enable staging area": "Индекс Git",
   "Enabled": "Включено",
+  "Encode XML/HTML Special Characters": "Кодировать спецсимволы XML/HTML",
   "Ensure every saved file ends with a line break": "Завершать каждый сохраняемый файл переводом строки",
   "Enter a branch name": "Введите имя ветки",
   "Enter a commit message": "Введите сообщение коммита",

@@ -196,6 +196,20 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             }
         });
     }
+    let markup = ws.active_editor(cx).is_some_and(|v| {
+        let v = v.read(cx);
+        crate::entities::supported(&v.language) && !v.read_only
+    });
+    on!(markup, EscapeEntities, |this, window, cx| this.forward_to_editor(&EscapeEntities, window, cx));
+    macro_rules! tabs {
+        ($($action:ident $at:expr),*) => {$(
+            on!(true, crate::workspace::$action, |this, _, cx| this.editors().update(cx, |a, cx| a.go_to_tab($at, cx)));
+        )*};
+    }
+    tabs!(
+        GoToTab1 Some(0), GoToTab2 Some(1), GoToTab3 Some(2), GoToTab4 Some(3), GoToTab5 Some(4), GoToTab6 Some(5),
+        GoToTab7 Some(6), GoToTab8 Some(7), GoToTab9 Some(8), GoToLastTab None
+    );
     let project = ws.project().map(|p| p.trusted);
     let (run, configured, running) = ws.run_state(cx);
     let in_repo = ws.in_repo(cx);
@@ -953,6 +967,17 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Join Lines", JoinLines),
                 MenuItem::action("Toggle Case", ToggleCase),
                 MenuItem::action("Start New Line", StartNewLine),
+                MenuItem::action("Encode XML/HTML Special Characters", EscapeEntities),
+                MenuItem::Submenu(Menu {
+                    name: "Move Caret".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("Move Caret to Text Start", TextStart),
+                        MenuItem::action("Move Caret to Text End", TextEnd),
+                        MenuItem::action("Move Caret to Text Start with Selection", TextStartWithSelection),
+                        MenuItem::action("Move Caret to Text End with Selection", TextEndWithSelection),
+                    ],
+                }),
                 MenuItem::separator(),
                 MenuItem::action("Find\u{2026}", FindInFile),
                 MenuItem::action("Replace\u{2026}", ReplaceInFile),
