@@ -277,7 +277,7 @@ impl ProjectIndex {
                     continue;
                 }
                 out.push(ClassDecl {
-                    path: entry.path.clone(),
+                    path: entry.path.to_path_buf(),
                     name: data.syms.name(i).to_owned(),
                     range: data.syms.range(i),
                     bases: data.syms.bases(i).split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
@@ -300,7 +300,7 @@ impl ProjectIndex {
             .filter(|f| !f.ignored)
             .filter(|f| f.path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|x| x == e)))
             .take(limit)
-            .map(|f| f.path.clone())
+            .map(|f| f.path.to_path_buf())
             .collect()
     }
 
@@ -319,7 +319,7 @@ impl ProjectIndex {
         let mut files: Vec<_> =
             data.slots_named(name).iter().filter_map(|&slot| data.files[slot as usize].as_ref()).collect();
         files.sort_by(|a, b| a.rel.len().cmp(&b.rel.len()).then_with(|| a.rel.cmp(&b.rel)));
-        files.into_iter().map(|file| file.path.clone()).collect()
+        files.into_iter().map(|file| file.path.to_path_buf()).collect()
     }
 
     /// Find exact basenames across the indexed workspace in O(matches) via the basename index.
@@ -336,14 +336,14 @@ impl ProjectIndex {
                     .iter()
                     .flatten()
                     .filter(|file| !file.ignored && file.path.file_name().is_some_and(|n| names.contains(n)))
-                    .map(|file| file.path.clone())
+                    .map(|file| file.path.to_path_buf())
                     .collect();
             };
             for &slot in data.slots_named(name_str) {
                 if let Some(file) = data.files[slot as usize].as_ref()
                     && !file.ignored
                 {
-                    out.push(file.path.clone());
+                    out.push(file.path.to_path_buf());
                 }
             }
         }
@@ -414,7 +414,7 @@ impl ProjectIndex {
             if let Ok(rel) = file.path.strip_prefix(dir)
                 && matches(rel)
             {
-                out.push(file.path.clone());
+                out.push(file.path.to_path_buf());
                 if out.len() >= limit {
                     break;
                 }
@@ -585,10 +585,11 @@ impl ProjectIndex {
     /// Blocking; call off the UI thread.
     pub fn compact(&self) {
         self.shared.data.write().shrink();
-        if let Some(store) = &self.shared.store
-            && let Err(e) = store.compact()
-        {
-            tracing::debug!("index compact: {e}");
+        if let Some(store) = &self.shared.store {
+            if let Err(e) = store.compact() {
+                tracing::debug!("index compact: {e}");
+            }
+            store.release_db();
         }
     }
 
@@ -696,7 +697,7 @@ pub mod bench_support {
                 let (entry, symbols) = FileEntry::new(PathBuf::from("/bench").join(&rel), rel, record);
                 data.insert(entry, symbols);
             }
-            let recent = data.paths().take(MAX_RECENT).cloned().collect();
+            let recent = data.paths().take(MAX_RECENT).map(Path::to_path_buf).collect();
             Self { data, recent }
         }
 
