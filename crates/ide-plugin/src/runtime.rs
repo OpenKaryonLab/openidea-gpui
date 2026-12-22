@@ -2824,6 +2824,7 @@ impl Runtime {
     }
     pub fn language_format(
         &mut self,
+        project: Option<&Path>,
         doc: &ProviderDocument,
         range: Option<ide_core::Range>,
         options: crate::language_features::FormatOptions,
@@ -2835,7 +2836,7 @@ impl Runtime {
             version: doc.version,
             text: doc.text.clone(),
         };
-        let result = self.language_feature_call(timeout, |p, s| {
+        let result = self.language_feature_call_in(project, timeout, |p, s| {
             p.call_format(
                 s,
                 &d,
