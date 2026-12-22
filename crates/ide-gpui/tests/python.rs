@@ -63,7 +63,8 @@ fn unresolved(rig: &Rig, file: &Path) -> bool {
 
 fn settle(rig: &mut Rig, python: &Entity<Interpreters>) {
     let p = python.clone();
-    rig.until("the interpreter status", move |cx| p.read_with(cx, |p, _| !p.busy() && p.status().is_some()));
+    // A file event puts the request off by a timer, which fires only while the test clock runs.
+    rig.until_clocked("the interpreter status", move |cx| p.read_with(cx, |p, _| !p.busy() && p.status().is_some()));
 }
 
 #[gpui_kit::test]
