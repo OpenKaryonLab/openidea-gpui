@@ -437,7 +437,7 @@ impl Syntax {
     /// Comments, string literals and declared names (byte ranges, document
     /// order) for the Typo inspection; `None` like [`Self::literals`].
     pub fn spelling_regions(&self, lang: &LanguageId, text: &str) -> Option<Vec<SpellingRegion>> {
-        self.analyze(lang, text, |_, tree, text| Some(literals::spelling_regions(tree, text)))
+        self.analyze(lang, text, |g, tree, text| literals::spelling_regions(g.spec.name, tree, text, &|| false).ok())
     }
 
     /// Syntax-aware selection ranges for IDEA "Extend Selection" (⌥↑), innermost first.

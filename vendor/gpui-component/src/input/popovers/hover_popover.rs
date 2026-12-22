@@ -1,9 +1,9 @@
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    AnyElement, App, AppContext as _, AvailableSpace, Bounds, Element, ElementId, Entity,
-    InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels,
-    Render, StyleRefinement, Styled, Window, deferred, div, point, px,
+    AnyElement, App, AppContext as _, AvailableSpace, Bounds, Element, ElementId, Entity, InteractiveElement,
+    IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Render, StyleRefinement, Styled, Window,
+    deferred, div, point, px,
 };
 
 use gpui_base::TestSupportExt as _;
@@ -30,16 +30,12 @@ impl HoverPopover {
     ) -> Entity<Self> {
         let hover = Rc::new(hover.clone());
 
-        cx.new(|_| Self {
-            editor,
-            symbol_range,
-            hover,
-        })
+        cx.new(|_| Self { editor, symbol_range, hover })
     }
 }
 
 impl Render for HoverPopover {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let contents = match self.hover.contents.clone() {
             lsp_types::HoverContents::Scalar(scalar) => match scalar {
                 lsp_types::MarkedString::String(s) => s,
@@ -56,12 +52,20 @@ impl Render for HoverPopover {
             lsp_types::HoverContents::Markup(markup) => markup.value,
         };
 
-        Popover::new(
-            "hover-popover",
-            self.editor.clone(),
-            self.symbol_range.clone(),
-            move |window, cx| render_markdown("message", contents.clone(), window, cx),
-        )
+        Popover::new("hover-popover", self.editor.clone(), self.symbol_range.clone(), {
+            let (card, hover) = (self.editor.read(cx).lsp().hover_card.clone(), self.hover.clone());
+            move |window, cx| {
+                let head = card.as_ref().and_then(|card| card(&hover, window, cx));
+                let body = render_markdown("message", contents.clone(), window, cx);
+                match head {
+                    Some(head) => {
+                        let body = body.image_source(|_| gpui::ImageSource::Custom(std::sync::Arc::new(|_, _| None)));
+                        div().child(head).child(body).into_any_element()
+                    }
+                    None => body.into_any_element(),
+                }
+            }
+        })
         .into_any_element()
     }
 }
@@ -81,12 +85,7 @@ impl Styled for Popover {
 }
 
 impl Popover {
-    pub fn new<F, E>(
-        id: impl Into<ElementId>,
-        editor: Entity<EditorState>,
-        range: Range<usize>,
-        f: F,
-    ) -> Self
+    pub fn new<F, E>(id: impl Into<ElementId>, editor: Entity<EditorState>, range: Range<usize>, f: F) -> Self
     where
         F: Fn(&mut Window, &mut App) -> E + 'static,
         E: IntoElement,
@@ -136,10 +135,7 @@ impl Element for Popover {
             None => {
                 return (
                     div().into_any_element().request_layout(window, cx),
-                    PopoverLayoutState {
-                        bounds: Bounds::default(),
-                        element: None,
-                    },
+                    PopoverLayoutState { bounds: Bounds::default(), element: None },
                 );
             }
         };
@@ -191,26 +187,13 @@ impl Element for Popover {
             trigger_bounds.bottom()
         };
         let pos = point(
-            trigger_bounds
-                .left()
-                .min(viewport.width - inset - popover_size.width)
-                .max(inset),
-            y.min(viewport.height - inset - popover_size.height)
-                .max(inset),
+            trigger_bounds.left().min(viewport.width - inset - popover_size.width).max(inset),
+            y.min(viewport.height - inset - popover_size.height).max(inset),
         );
 
         let mut empty = div().into_any_element();
         let layout_id = empty.request_layout(window, cx);
-        (
-            layout_id,
-            PopoverLayoutState {
-                bounds: Bounds {
-                    origin: pos,
-                    size: popover_size,
-                },
-                element: Some(popover),
-            },
-        )
+        (layout_id, PopoverLayoutState { bounds: Bounds { origin: pos, size: popover_size }, element: Some(popover) })
     }
 
     fn prepaint(

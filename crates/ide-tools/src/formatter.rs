@@ -220,10 +220,19 @@ pub fn arguments(
         return vec!["format".into(), path];
     }
     if tool == "prettier" {
+        // Prettier infers the `angular` parser from a `*.component.html` stdin
+        // filename. Pinning `--parser html` overrides that inference and mangles
+        // Angular control-flow blocks (`@if`/`@for`) inside component templates,
+        // so only pin the parser when the filename cannot infer Angular.
+        let angular_template = config.parser == "html"
+            && file
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(".component.html"));
+        if !angular_template {
+            args.extend(["--parser", config.parser.as_str()].map(OsString::from));
+        }
         args.extend(
             [
-                "--parser",
-                config.parser.as_str(),
                 "--config-precedence",
                 "file-override",
                 "--tab-width",
@@ -580,10 +589,42 @@ mod tests {
     #[test]
     fn stderr_is_preserved_verbatim_even_when_longer_than_four_thousand_characters() {
         let mut command = Command::new("sh");
-        command.args(["-c", "i=0; while [ $i -lt 1000 ]; do printf 'error\\n' >&2; i=$((i+1)); done; exit 1"]);
+        command.args(["-c", "i=0; while [ $i -lt 1000 ]; do printf '错误\\n' >&2; i=$((i+1)); done; exit 1"]);
         let failure = run("prettier", command, "", &Default::default()).unwrap_err();
-        assert_eq!(failure.message, "error\n".repeat(1000));
+        assert_eq!(failure.message, "错误\n".repeat(1000));
         assert_eq!(failure.data, Some(ide_core::error::ErrorData::Tool { tool: "prettier".into(), missing: false }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn formatter_failure_decodes_windows_launcher_stderr() {
+        use ide_core::output_encoding::console_code_page;
+        use std::os::windows::process::CommandExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetACP() -> u32;
+        }
+        let Some(page @ (437 | 850)) = console_code_page() else {
+            return;
+        };
+        // SAFETY: GetACP reads the system ANSI code page and has no preconditions.
+        if page == unsafe { GetACP() } {
+            return;
+        }
+        // Give cmd its own console so chcp only changes this launcher's output.
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let mut command = Command::new("cmd.exe");
+        command
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .args(["/d", "/c"])
+            .raw_arg(format!("chcp {page} >nul && 1>&2 echo café& exit /b 1"));
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"caf\x82\r\n");
+
+        let failure = run("prettier", command, "", &Default::default()).unwrap_err();
+        assert_eq!(failure.message, "café\r\n");
     }
 
     #[test]
@@ -631,6 +672,26 @@ mod tests {
             assert!(args.windows(2).any(|a| a == ["--use-tabs", "true"]));
             assert_eq!(args.contains(&"--range-start".into()), supports_range);
             assert!(!args.contains(&"--write".into()));
+        }
+    }
+
+    #[test]
+    fn prettier_omits_the_html_parser_for_angular_component_templates() {
+        let config = FormatterConfig { tool: "prettier".into(), parser: "html".into(), range: false };
+        for file in ["/project/src/app/list.component.html", "/project/src/app/List.COMPONENT.HTML"] {
+            let args: Vec<_> = arguments("prettier", &config, Path::new(file), 2, true, None, None)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            // Prettier infers the `angular` parser from `*.component.html`; don't override it.
+            assert!(!args.contains(&"--parser".into()), "{file}: {args:?}");
+        }
+        for file in ["/project/src/index.html", "/project/src/page.shtml", "/project/src/page.html.tmpl"] {
+            let args: Vec<_> = arguments("prettier", &config, Path::new(file), 2, true, None, None)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.windows(2).any(|a| a == ["--parser", "html"]), "{file}: {args:?}");
         }
     }
 

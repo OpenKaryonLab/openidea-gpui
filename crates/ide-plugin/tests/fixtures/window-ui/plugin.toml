@@ -168,3 +168,41 @@ title = "Colour the Consoles"
 [[contributes.commands]]
 id = "compare"
 title = "Compare Revisions"
+
+[[contributes.commands]]
+id = "reveal"
+title = "Reveal View"
+
+[[contributes.commands]]
+id = "badge"
+title = "Badge View"
+
+[[contributes.views]]
+id = "outline"
+title = "Outline"
+icon = "file-json"
+location = "right"
+
+[[contributes.views]]
+id = "form"
+title = "Form"
+location = "bottom"
+group = "data"
+
+[[contributes.views]]
+id = "numbers"
+title = "Numbers"
+location = "bottom"
+group = "data"
+
+[[contributes.views]]
+id = "rust-only"
+title = "Rust"
+location = "left"
+when = "editorLangId == rust"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "outline"
+command = "about"
+when = "viewItemKind == leaf"

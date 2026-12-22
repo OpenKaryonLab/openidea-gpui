@@ -99,9 +99,17 @@ fn maven_source_encoding_configures_the_modules_sources() {
         // A file the window restores before the build model is read is decoded again afterwards.
         let early = opened(&host, "main", project.join("legacy/src/main/java/A.java")).await;
         pom_encodings_loaded(&host, "main").await;
-        let doc =
-            host.project("main").unwrap().documents.by_path(&project.join("legacy/src/main/java/A.java")).unwrap();
-        let now = host.project("main").unwrap().documents.snapshot(doc).unwrap().encoding;
+        let documents = host.project("main").unwrap().documents.clone();
+        let doc = documents.by_path(&project.join("legacy/src/main/java/A.java")).unwrap();
+        // The open files are decoded again right after the encodings are set.
+        let mut now = String::new();
+        for _ in 0..400 {
+            now = documents.snapshot(doc).unwrap().encoding;
+            if now == "iso-8859-15" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         assert_eq!(now, "iso-8859-15", "opened as {early}");
         assert_eq!(opened(&host, "main", project.join("windows/src/main/java/A.java")).await, "windows-1252");
         for unchanged in ["modern", "unknown", "plain"] {

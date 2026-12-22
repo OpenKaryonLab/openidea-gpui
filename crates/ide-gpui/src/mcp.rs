@@ -163,6 +163,7 @@ pub fn focused_editor(path: &std::path::Path, text: &str, sel: std::ops::Range<u
         path: path.to_path_buf().into(),
         selection: ide_core::text::Range::new(at(sel.start), at(sel.end)),
         selected_text: selected,
+        agent_fallback: false,
     }
 }
 

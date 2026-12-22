@@ -179,7 +179,10 @@ async fn events_reach_the_window_and_a_dropped_connection_is_reported_once() {
     assert_eq!(err.kind, ErrorKind::Unavailable);
 
     // The same project, document and id again.
+    let instance = rig.link.instance();
     rig.connect().await;
+    assert!(!instance.is_empty());
+    assert_eq!(rig.link.instance(), instance, "the server went on");
     ops::project::open_project(&rig.here, "w7", rig.root.clone()).await.unwrap();
     assert_eq!(ops::doc::doc_snapshot(&rig.here, "w7", doc.id).await.unwrap().text, "changed over there\n");
     rig.link.disconnect();

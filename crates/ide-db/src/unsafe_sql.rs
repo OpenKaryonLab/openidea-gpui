@@ -7,6 +7,8 @@
 //! counts as not constant, so the check never warns about a statement it cannot prove unsafe. The one exception is
 //! a column compared with itself (`id = id`): true on every row but those where it is NULL, which a key never is.
 
+use crate::source::DbDriver;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Word,
@@ -23,53 +25,105 @@ struct Token {
     upper: String,
 }
 
-/// Words, numbers, `'strings'`, quoted identifiers and punctuation; comments are dropped.
-fn lex(text: &str) -> Vec<Token> {
+/// Words, numbers, `'strings'`, quoted identifiers and punctuation; comments are dropped. Literals and comments end
+/// where [`crate::split`] ends them for `driver`: the check reads the statements it cuts.
+fn lex(text: &str, driver: DbDriver) -> Vec<Token> {
+    let mysql = driver == DbDriver::Mysql;
+    let clickhouse = driver == DbDriver::Clickhouse;
+    let snowflake = driver == DbDriver::Snowflake;
+    let postgres = driver == DbDriver::Postgres;
+    let sqlite = driver == DbDriver::Sqlite;
+    let sql_server = driver == DbDriver::SqlServer;
     let chars: Vec<char> = text.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
     let token = |kind, s: String| Token { kind, upper: s.to_uppercase(), text: s };
+    // The end of the literal whose quote opens at `from`; `''` stands for one quote, as does `\'` with `escapes`.
+    let quoted = |from: usize, quote: char, escapes: bool| {
+        let mut i = from + 1;
+        while i < chars.len() {
+            if escapes && chars[i] == '\\' {
+                i += 2;
+            } else if chars[i] != quote {
+                i += 1;
+            } else if chars.get(i + 1) == Some(&quote) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        }
+        chars.len()
+    };
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
         if c.is_whitespace() || c == ';' {
             i += 1;
-        } else if (c == '-' && next == Some('-')) || c == '#' {
+        } else if (c == '-'
+            && next == Some('-')
+            && (!mysql || chars.get(i + 2).is_none_or(|c| *c == ' ' || c.is_ascii_control())))
+            || (c == '#' && (mysql || clickhouse))
+            || (c == '/' && next == Some('/') && snowflake)
+        {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
         } else if c == '/' && next == Some('*') {
+            let nested = postgres || sql_server;
+            let mut depth = 1;
             i += 2;
-            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                i += 1;
-            }
-            i += 2;
-        } else if c == '\'' || c == '"' || c == '`' || c == '[' {
-            let close = if c == '[' { ']' } else { c };
-            let start = i;
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == close {
-                    if chars.get(i + 1) == Some(&close) && close != ']' {
-                        i += 2;
-                        continue;
-                    }
-                    break;
+            while i < chars.len() && depth > 0 {
+                let after = chars.get(i + 1);
+                if chars[i] == '*' && after == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else if nested && chars[i] == '/' && after == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
-            i = (i + 1).min(chars.len());
-            let kind = if c == '\'' { Kind::Str } else { Kind::Quoted };
-            tokens.push(token(kind, chars[start..i].iter().collect()));
+        } else if postgres && matches!(c, 'E' | 'e') && next == Some('\'') {
+            let end = quoted(i + 1, '\'', true);
+            let literal: String = chars[i + 1..end].iter().collect();
+            // Escapes are not evaluated: with one, the literal keeps its prefix and has no constant value.
+            let text = if literal.contains('\\') { chars[i..end].iter().collect() } else { literal };
+            tokens.push(token(Kind::Str, text));
+            i = end;
+        } else if c == '\'' {
+            let end = quoted(i, c, mysql || clickhouse || snowflake);
+            tokens.push(token(Kind::Str, chars[i..end].iter().collect()));
+            i = end;
+        } else if c == '"' || c == '`' {
+            let end = quoted(i, c, clickhouse || (mysql && c == '"'));
+            let kind = if mysql && c == '"' { Kind::Str } else { Kind::Quoted };
+            tokens.push(token(kind, chars[i..end].iter().collect()));
+            i = end;
+        } else if c == '[' && (sqlite || sql_server) && chars[i..].contains(&']') {
+            let end = if sql_server {
+                quoted(i, ']', false)
+            } else {
+                chars[i..].iter().position(|c| *c == ']').map_or(chars.len(), |n| i + n + 1)
+            };
+            tokens.push(token(Kind::Quoted, chars[i..end].iter().collect()));
+            i = end;
+        } else if let Some(end) = (c == '$' && (postgres || snowflake)).then(|| dollar_quoted(&chars, i)).flatten() {
+            tokens.push(token(Kind::Str, chars[i..end].iter().collect()));
+            i = end;
         } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|n| n.is_ascii_digit())) {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '.') {
                 i += 1;
             }
             tokens.push(token(Kind::Number, chars[start..i].iter().collect()));
-        } else if c.is_alphanumeric() || c == '_' || c == '$' || c == '@' {
+        } else if c.is_alphanumeric() || matches!(c, '_' | '$' | '@') || (c == '#' && sql_server) {
             let start = i;
-            while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '$' | '@')) {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || matches!(chars[i], '_' | '$' | '@')
+                    || (chars[i] == '#' && sql_server))
+            {
                 i += 1;
             }
             tokens.push(token(Kind::Word, chars[start..i].iter().collect()));
@@ -82,6 +136,18 @@ fn lex(text: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+/// The end of the `$$…$$` or `$tag$…$tag$` string at `from`; `None` when no such string starts there.
+fn dollar_quoted(chars: &[char], from: usize) -> Option<usize> {
+    let name = chars[from + 1..].iter().take_while(|c| c.is_alphanumeric() || **c == '_').count();
+    let tag = chars.get(from..from + name + 2)?;
+    if tag[name + 1] != '$' || tag[1].is_numeric() {
+        return None;
+    }
+    let body = from + tag.len();
+    let close = chars[body..].windows(tag.len()).position(|w| w == tag);
+    Some(close.map_or(chars.len(), |n| body + n + tag.len()))
 }
 
 fn is_word(t: Option<&Token>, word: &str) -> bool {
@@ -130,9 +196,10 @@ fn wrapped(tokens: &[Token]) -> bool {
         && depths(tokens)[1..tokens.len() - 1].iter().all(|d| *d > 0)
 }
 
-/// Why `text` (one statement) needs a confirmation before it runs, as the console says it; `None` when it is safe.
-pub fn unsafe_statement(text: &str) -> Option<String> {
-    check(&lex(text))
+/// Why `text` (one statement of `driver`'s SQL) needs a confirmation before it runs, as the console says it; `None`
+/// when it is safe.
+pub fn unsafe_statement(text: &str, driver: DbDriver) -> Option<String> {
+    check(&lex(text, driver))
 }
 
 const STATEMENT: [&str; 7] = ["DELETE", "UPDATE", "SELECT", "INSERT", "MERGE", "VALUES", "TABLE"];
@@ -327,7 +394,9 @@ fn value(tokens: &[Token]) -> Option<Value> {
             Kind::Number => {
                 t.text.parse::<f64>().ok().filter(|n| n.is_finite() && t.text.len() <= 15).map(Value::Number)
             }
-            Kind::Str if t.text.len() > 1 && t.text.ends_with('\'') => {
+            Kind::Str
+                if t.text.len() > 1 && t.text.starts_with('\'') && t.text.ends_with('\'') && !t.text.contains('\\') =>
+            {
                 Some(Value::Str(t.text[1..t.text.len() - 1].replace("''", "'")))
             }
             Kind::Word => match t.upper.as_str() {
@@ -440,16 +509,41 @@ fn term(tokens: &[Token]) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::unsafe_statement;
+    use super::{DbDriver, unsafe_statement};
 
     fn flagged(sql: &str) -> bool {
-        unsafe_statement(sql).is_some()
+        unsafe_statement(sql, DbDriver::Postgres).is_some()
+    }
+
+    #[test]
+    fn literals_and_comments_are_read_as_the_statement_splitter_reads_them() {
+        for (driver, sql) in [
+            (DbDriver::Postgres, r"UPDATE t SET a = E'it\'s WHERE x'"),
+            (DbDriver::Postgres, r"UPDATE t SET a = E'\' WHERE id = 1 --'"),
+            (DbDriver::Postgres, "UPDATE t SET a = $x$ WHERE id = 1 $x$"),
+            (DbDriver::Mysql, r#"UPDATE t SET a = "say \"hi\" WHERE x""#),
+            (DbDriver::Mysql, r"UPDATE t SET a = 'it\'s WHERE x'"),
+            (DbDriver::SqlServer, "UPDATE t SET [where] = 1"),
+            (DbDriver::SqlServer, "/* a /* b */ c */ DELETE FROM t"),
+            (DbDriver::Sqlite, "UPDATE [it's] SET [where] = 1"),
+            (DbDriver::Sqlite, "UPDATE t SET `where` = 1"),
+        ] {
+            assert!(unsafe_statement(sql, driver).is_some(), "{driver:?}: {sql}");
+        }
+        for (driver, sql) in [
+            (DbDriver::Mysql, "UPDATE t SET a = 5--1 WHERE id = 3"),
+            (DbDriver::SqlServer, "DELETE FROM #temp WHERE id = 3"),
+            (DbDriver::Postgres, "UPDATE t SET a = a # 1 WHERE id = 3"),
+            (DbDriver::Postgres, r"DELETE FROM t WHERE E'\x41' = 'A'"),
+        ] {
+            assert_eq!(unsafe_statement(sql, driver), None, "{driver:?}: {sql}");
+        }
     }
 
     #[test]
     fn table_wide_changes_are_flagged() {
         assert_eq!(
-            unsafe_statement("DELETE FROM users").as_deref(),
+            unsafe_statement("DELETE FROM users", DbDriver::Postgres).as_deref(),
             Some("Unsafe query: 'Delete' statement without 'where' clears all data in the table")
         );
         assert!(flagged("update users set name = 'x'"));

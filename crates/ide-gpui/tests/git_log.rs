@@ -46,19 +46,26 @@ fn log(rig: &mut Rig, fill: impl FnOnce(&Path)) -> (Entity<Git>, PathBuf, Entity
     (git, dir, panel)
 }
 
-fn click(rig: &mut Rig, selector: &'static str, modifiers: Modifiers) {
+/// Draws what the last events changed: `debug_bounds` reads the last frame drawn.
+fn redraw(rig: &mut Rig) {
     rig.cx.run_until_parked();
-    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen")).center();
-    rig.cx.simulate_click(at, modifiers);
+    rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
 }
 
+fn click(rig: &mut Rig, selector: &'static str, modifiers: Modifiers) {
+    redraw(rig);
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen")).center();
+    rig.cx.simulate_click(at, modifiers);
+    redraw(rig);
+}
+
 fn right_click(rig: &mut Rig, selector: &'static str) {
-    rig.cx.run_until_parked();
+    redraw(rig);
     let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not on screen")).center();
     rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    rig.cx.run_until_parked();
+    redraw(rig);
 }
 
 fn copied(rig: &mut Rig) -> Option<String> {

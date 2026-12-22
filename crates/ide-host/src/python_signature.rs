@@ -11,7 +11,7 @@ use ide_lsp::types::{MethodSignature, ProblemSeverity, RefactoringProblem, Serve
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -65,13 +65,23 @@ struct Changed {
     unresolved_total: usize,
 }
 
-struct Context {
-    root: PathBuf,
-    file: PathBuf,
-    pos: Pos,
-    overlay: BTreeMap<PathBuf, String>,
+pub(crate) struct Context {
+    pub(crate) root: PathBuf,
+    pub(crate) file: PathBuf,
+    pub(crate) pos: Pos,
+    pub(crate) overlay: BTreeMap<PathBuf, String>,
     /// The project's configured interpreter, tried before the pylsp-rope environment's.
-    python: Option<PathBuf>,
+    pub(crate) python: Option<PathBuf>,
+}
+
+/// The interpreter the project uses for `file`.
+pub(crate) async fn interpreter(
+    host: &Host,
+    project: &std::sync::Arc<crate::Project>,
+    file: &Path,
+) -> IdeResult<Option<PathBuf>> {
+    let (config_dir, project, near) = (host.config_dir.clone(), project.clone(), file.parent().map(PathBuf::from));
+    crate::ops::blocking(move || Ok(crate::ops::sdk::effective_python(&config_dir, &project, near.as_deref()))).await
 }
 
 async fn context(
@@ -97,24 +107,26 @@ async fn context(
         }
     }
     let file = snap.path.0.clone();
-    let python = {
-        let (config_dir, project, near) = (host.config_dir.clone(), project.clone(), file.parent().map(PathBuf::from));
-        crate::ops::blocking(move || Ok(crate::ops::sdk::effective_python(&config_dir, &project, near.as_deref())))
-            .await?
-    };
+    let python = interpreter(host, &project, &file).await?;
     Ok((project.clone(), Context { root: project.root.to_path_buf(), file, pos, overlay, python }))
 }
 
-/// Runs the helper with `request` on the project's interpreter, else on the pylsp-rope
+/// Runs `helper` with `request` on the project's interpreter, else on the pylsp-rope
 /// environment's when rope is not importable there. The answer is the `result`, a refusal is an
 /// invalid-input error.
-async fn run(host: &Host, mut request: Value, cx: &Context, cancel: &CancellationToken) -> IdeResult<Value> {
+pub(crate) async fn run(
+    host: &Host,
+    helper: &str,
+    mut request: Value,
+    cx: &Context,
+    cancel: &CancellationToken,
+) -> IdeResult<Value> {
     request["root"] = json!(cx.root);
     request["file"] = json!(cx.file);
     request["line"] = json!(cx.pos.line);
     request["col"] = json!(cx.pos.col);
     request["overlay"] = json!(cx.overlay);
-    let payload = format!("{}\n{HELPER}{request}", HELPER.len());
+    let payload = format!("{}\n{helper}{request}", helper.len());
     let tools = ide_tools::Tools::new(&host.local_data_dir);
     let mut commands = Vec::new();
     if let Some(python) = &cx.python {
@@ -208,7 +220,7 @@ pub async fn signature_info(
     cancel: CancellationToken,
 ) -> IdeResult<MethodSignature> {
     let (_, cx) = context(host, window, doc, pos).await?;
-    let info: Info = serde_json::from_value(run(host, json!({ "op": "info" }), &cx, &cancel).await?)
+    let info: Info = serde_json::from_value(run(host, HELPER, json!({ "op": "info" }), &cx, &cancel).await?)
         .map_err(|e| IdeError::new(ErrorKind::Protocol, e.to_string()))?;
     Ok(MethodSignature {
         method_identifier: "python".into(),
@@ -243,7 +255,7 @@ pub async fn change_signature(
     let (project, cx) = context(host, window, doc, pos).await?;
     // Calls a type-aware server resolves and rope can't (`def f(o: Base): o.run()`). They are asked
     // for at the function's own name: the caret may be on something else in its header.
-    let info: Info = serde_json::from_value(run(host, json!({ "op": "info" }), &cx, &cancel).await?)
+    let info: Info = serde_json::from_value(run(host, HELPER, json!({ "op": "info" }), &cx, &cancel).await?)
         .map_err(|e| IdeError::new(ErrorKind::Protocol, e.to_string()))?;
     let at = if info.file == cx.file { Pos::new(info.line, info.col) } else { pos };
     let sites = match project.lsp.references_streaming(doc, at, false, true, false, cancel.clone(), None).await {
@@ -271,7 +283,7 @@ pub async fn change_signature(
         "sites": sites,
         "change": { "name": signature.method_name, "params": rows, "hierarchy": true },
     });
-    let changed: Changed = serde_json::from_value(run(host, request, &cx, &cancel).await?)
+    let changed: Changed = serde_json::from_value(run(host, HELPER, request, &cx, &cancel).await?)
         .map_err(|e| IdeError::new(ErrorKind::Protocol, e.to_string()))?;
     let mut problems = problems(&changed.warnings, &changed.unresolved);
     if let Some(more) = changed.unresolved_total.checked_sub(changed.unresolved.len()).filter(|m| *m > 0) {
@@ -322,7 +334,7 @@ fn line_edits(before: &str, after: &str) -> Vec<TextEdit> {
     edits
 }
 
-fn to_edit(
+pub(crate) fn to_edit(
     project: &crate::Project,
     files: BTreeMap<PathBuf, String>,
     computed_from: &BTreeMap<PathBuf, String>,

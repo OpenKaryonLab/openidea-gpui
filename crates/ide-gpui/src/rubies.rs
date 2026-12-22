@@ -255,7 +255,7 @@ impl Rubies {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            let settings = ops::project::settings_get(&host, &w);
+            let settings = crate::backend::effective_settings(&host, &w);
             let configured = settings.languages.ruby.interpreter.clone();
             let visible = is_ruby_project(&root);
             if !visible && configured.trim().is_empty() {

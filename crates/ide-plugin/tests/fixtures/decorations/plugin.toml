@@ -34,3 +34,11 @@ title = "Decorations: Continue"
 [[contributes.commands]]
 id = "clear"
 title = "Decorations: Clear"
+
+[[contributes.commands]]
+id = "thread"
+title = "Decorations: Comment"
+
+[[contributes.commands]]
+id = "reply"
+title = "Decorations: Reply"

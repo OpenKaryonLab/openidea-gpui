@@ -33,32 +33,51 @@ impl Git {
             body: "Items are moved to the Trash.".into(),
             input: None,
             choices: vec![
-                Choice::new("Delete", move |_, window, cx| git.update(cx, |g, cx| g.delete_files(paths, window, cx)))
-                    .danger(),
+                Choice::new("Delete", move |_, window, cx| {
+                    git.update(cx, |g, cx| g.delete_files(paths, false, window, cx))
+                })
+                .danger(),
                 Choice::cancel(),
             ],
         };
         self.ask(prompt, window, cx);
     }
 
-    fn delete_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_files(&mut self, paths: Vec<PathBuf>, permanently: bool, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let (mut gone, mut failures) = (Vec::new(), Vec::new());
             for path in paths {
-                match ide_host::ops::fs::fs_delete(&host, &w, path.clone()).await {
+                match ide_host::ops::fs::fs_delete(&host, &w, path.clone(), Some(permanently)).await {
                     Ok(()) => gone.push(path),
-                    Err(e) => failures.push(e.message),
+                    Err(e) => failures.push((path, e)),
                 }
             }
             Ok((gone, failures))
         });
         let (window, git) = (window.window_handle(), cx.entity());
         self.exec("Deleting\u{2026}", task, cx, move |this, (gone, failures), cx| {
-            for failure in failures {
-                this.fail(failure, cx);
+            let (refused, failures): (Vec<_>, Vec<_>) =
+                failures.into_iter().partition(|(_, e)| crate::tree::no_trash(e));
+            for (_, e) in failures {
+                this.fail(e.message, cx);
             }
             cx.defer(move |cx| {
-                window.update(cx, |_, window, cx| git.update(cx, |g, cx| g.deleted(gone, window, cx))).ok();
+                window
+                    .update(cx, |_, window, cx| {
+                        git.update(cx, |g, cx| {
+                            g.deleted(gone, window, cx);
+                            let Some((_, e)) = refused.first() else { return };
+                            let reason = e.message.clone();
+                            let paths = refused.into_iter().map(|(path, _)| path).collect();
+                            let git = cx.entity();
+                            let prompt =
+                                crate::tree::delete_permanently_prompt(paths, &reason, move |paths, window, cx| {
+                                    git.update(cx, |g, cx| g.delete_files(paths, true, window, cx))
+                                });
+                            g.ask(prompt, window, cx);
+                        })
+                    })
+                    .ok();
             });
         });
     }
@@ -296,13 +315,24 @@ impl Git {
     }
 
     pub fn ask_new_branch(&mut self, start: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_new_branch_named(start, String::new(), window, cx);
+    }
+
+    /// [`Self::ask_new_branch`] with `name` in the field.
+    pub fn ask_new_branch_named(
+        &mut self,
+        start: Option<String>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let git = cx.entity();
         let prompt = Prompt {
             title: start
                 .as_ref()
                 .map_or_else(|| "New branch".into(), |s| crate::locale::message("New branch from {start}", "start", s)),
             body: "Name of the new branch; it is checked out.".into(),
-            input: Some(String::new()),
+            input: Some(name),
             choices: vec![
                 Choice::new("Create", move |name, _, cx| {
                     let name = name.unwrap_or_default();
@@ -508,10 +538,14 @@ async fn write_document(
     let changes = ide_core::ChangeSet {
         changes: vec![ide_core::TextChange { from: 0, to: info.text.encode_utf16().count() as u32, insert }],
     };
-    // The user resolves this file on purpose: a library lock (not a file permission) gives way.
-    let documents = host.project(window)?.documents.clone();
     let (doc, base, edited) = (info.id, info.version, changes.clone());
-    let version = host.blocking(move || documents.edit_library(doc, base, edited)).await?;
+    let version = if host.remote_link().is_some() {
+        doc::doc_edit(host, window, doc, base, edited).await?
+    } else {
+        // The user resolves this file on purpose: a library lock (not a file permission) gives way.
+        let documents = host.project(window)?.documents.clone();
+        host.blocking(move || documents.edit_library(doc, base, edited)).await?
+    };
     // A plain edit raises no event: tell the tabs that show the file, before a save that may fail.
     events.emit(ide_core::IdeEvent::DocPatched {
         doc: info.id,

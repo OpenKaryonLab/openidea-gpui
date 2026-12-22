@@ -570,9 +570,9 @@ pub struct BuildSettings {
 
 impl Default for BuildSettings {
     fn default() -> Self {
-        // Builds open the tool window without taking focus.
+        // Focus stays where it is.
         Self {
-            open_tool_window: "always".into(),
+            open_tool_window: "onError".into(),
             focus_tool_window: "never".into(),
             javac_heap_mb: None,
             javac_options: String::new(),
@@ -962,6 +962,18 @@ impl Default for AgentSecuritySettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_window_defaults_to_errors_and_keeps_saved_preferences() {
+        let old: BuildSettings = serde_json::from_str(r#"{"xcodeIndexBuild":false}"#).unwrap();
+        assert_eq!(old.open_tool_window, "onError");
+        assert_eq!(old.focus_tool_window, "never");
+        assert!(!old.xcode_index_build);
+        for when in ["always", "never", "onError"] {
+            let saved: BuildSettings = serde_json::from_value(serde_json::json!({"openToolWindow": when})).unwrap();
+            assert_eq!(saved.open_tool_window, when);
+        }
+    }
 
     #[test]
     fn ruff_safe_fixes_on_commit_default_off_and_round_trip() {

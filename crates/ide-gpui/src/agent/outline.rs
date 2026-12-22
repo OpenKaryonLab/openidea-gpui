@@ -20,7 +20,7 @@ pub fn turns(entries: &[AgentEntry]) -> Vec<(usize, String)> {
 }
 
 impl AgentPanel {
-    fn turns(&self) -> Vec<(usize, String)> {
+    pub(super) fn turns(&self) -> Vec<(usize, String)> {
         self.selected.as_ref().and_then(|id| self.entries.get(id)).map(|e| turns(e)).unwrap_or_default()
     }
 
@@ -42,12 +42,5 @@ impl AgentPanel {
             s.scroll_to_item(index, cx);
         });
         cx.notify();
-    }
-
-    pub(super) fn turns_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        (self.turns().len() > 1).then(|| {
-            super::icon_button("agent-turns", "toolwindow-structure", "Go to Turn\u{2026}", cx)
-                .on_click(cx.listener(|this, _, _, cx| this.pick_turn(cx)))
-        })
     }
 }

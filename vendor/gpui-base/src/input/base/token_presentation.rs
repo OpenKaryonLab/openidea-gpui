@@ -128,9 +128,7 @@ impl InlineTokenPresentation {
         mut self,
         render: impl Fn(&InlineTokenContext, &mut Window, &mut App) -> R + 'static,
     ) -> Self {
-        self.renderer = Some(Rc::new(move |token, window, cx| {
-            render(token, window, cx).into_any_element()
-        }));
+        self.renderer = Some(Rc::new(move |token, window, cx| render(token, window, cx).into_any_element()));
         self
     }
     pub(crate) fn on_token_click(
@@ -153,18 +151,11 @@ impl InlineTokenPresentation {
     pub(super) fn has_listener(&self) -> bool {
         self.listener.is_some()
     }
-    pub(super) fn render(
-        &self,
-        token: &InlineTokenContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    pub(super) fn render(&self, token: &InlineTokenContext, window: &mut Window, cx: &mut App) -> AnyElement {
         if let Some(render) = &self.renderer {
             render(token, window, cx)
         } else {
-            gpui::div()
-                .child(token.token().label().clone())
-                .into_any_element()
+            gpui::div().child(token.token().label().clone()).into_any_element()
         }
     }
 }
@@ -204,17 +195,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// notifying the document. Kept separate so the original installer keeps
     /// compiling for existing consumers. Not part of the supported API.
     #[doc(hidden)]
-    pub fn install_token_hover_presentation(
-        &mut self,
-        hover_listener: Option<InlineTokenHoverListener>,
-    ) {
+    pub fn install_token_hover_presentation(&mut self, hover_listener: Option<InlineTokenHoverListener>) {
         self.token_presentation.hover_listener = hover_listener;
     }
     pub(super) fn tokens_visible(&self) -> bool {
-        !self.masked
-            && !self.token_presentation.secret
-            && self.mask_pattern.is_none()
-            && !self.token_spans().is_empty()
+        !self.masked && !self.token_presentation.secret && self.mask_pattern.is_none() && !self.token_spans().is_empty()
     }
     pub(super) fn token_context(
         &self,
@@ -243,19 +228,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         if self.disabled || !self.tokens_visible() {
             return None;
         }
-        let span = self
-            .token_spans()
-            .iter()
-            .find(|span| span.range().start == start)?
-            .clone();
-        Some((
-            self.token_presentation.listener.clone()?,
-            InlineTokenClickEvent {
-                span,
-                bounds,
-                event,
-            },
-        ))
+        let span = self.token_spans().iter().find(|span| span.range().start == start)?.clone();
+        Some((self.token_presentation.listener.clone()?, InlineTokenClickEvent { span, bounds, event }))
     }
     /// The token starting at `start`, paired with the hover listener.
     /// Disabled tokens never enter; existing hover still receives its exit.
@@ -274,8 +248,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) -> Option<(InlineTokenHoverListener, InlineTokenHoverEvent)> {
         let listener = self.token_presentation.hover_listener.clone()?;
         let matches = |snapshot: &HoverSnapshot| {
-            snapshot.span.range().start == start
-                && expected_token.is_none_or(|token| snapshot.span.token() == token)
+            snapshot.span.range().start == start && expected_token.is_none_or(|token| snapshot.span.token() == token)
         };
         let snapshot = if hovered {
             if self.disabled || !self.tokens_visible() {
@@ -284,16 +257,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             let span = self
                 .token_spans()
                 .iter()
-                .find(|span| {
-                    span.range().start == start
-                        && expected_token.is_none_or(|token| span.token() == token)
-                })?
+                .find(|span| span.range().start == start && expected_token.is_none_or(|token| span.token() == token))?
                 .clone();
-            if self
-                .hovered_token
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.span == span)
-            {
+            if self.hovered_token.as_ref().is_some_and(|snapshot| snapshot.span == span) {
                 return None;
             }
             let range = span.range();
@@ -327,9 +293,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
     /// Deliver exits from entry snapshots, even after edits or callback reentry
     /// remove the token. Keep predecessors until their mouse exit is dispatched.
-    pub(super) fn reconcile_token_hover(
-        &mut self,
-    ) -> Option<(InlineTokenHoverListener, InlineTokenHoverEvent)> {
+    pub(super) fn reconcile_token_hover(&mut self) -> Option<(InlineTokenHoverListener, InlineTokenHoverEvent)> {
         let is_placed = |snapshot: &HoverSnapshot| {
             !self.disabled
                 && self.tokens_visible()
@@ -337,21 +301,14 @@ impl<M: InputModeKind> InputBaseState<M> {
                 && self.token_bounds.contains_key(&snapshot.span.range().start)
                 && self.token_spans().contains(&snapshot.span)
         };
-        let snapshot = if let Some(index) = self
-            .pending_token_hover_exits
-            .iter()
-            .position(|snapshot| !is_placed(snapshot))
-        {
-            self.pending_token_hover_exits.remove(index)
-        } else if self
-            .hovered_token
-            .as_ref()
-            .is_some_and(|snapshot| !is_placed(snapshot))
-        {
-            self.hovered_token.take()?
-        } else {
-            return None;
-        };
+        let snapshot =
+            if let Some(index) = self.pending_token_hover_exits.iter().position(|snapshot| !is_placed(snapshot)) {
+                self.pending_token_hover_exits.remove(index)
+            } else if self.hovered_token.as_ref().is_some_and(|snapshot| !is_placed(snapshot)) {
+                self.hovered_token.take()?
+            } else {
+                return None;
+            };
         Some((
             self.token_presentation.hover_listener.clone()?,
             InlineTokenHoverEvent {

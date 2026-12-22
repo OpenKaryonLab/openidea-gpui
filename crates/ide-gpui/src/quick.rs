@@ -210,7 +210,8 @@ impl QuickOpen {
     /// The tool windows Recent Files lists for the typed text, in stripe order.
     pub fn tools(&self, cx: &App) -> Vec<ToolId> {
         let q = self.input.read(cx).value().trim().to_lowercase();
-        ToolId::ALL.into_iter().filter(|t| t.label().to_lowercase().contains(&q)).collect()
+        let plugins = crate::plugins::ui::tools(&self.backend.window, cx);
+        ToolId::ALL.into_iter().chain(plugins).filter(|t| t.label().to_lowercase().contains(&q)).collect()
     }
 
     pub fn items(&self) -> &[Item] {

@@ -11,6 +11,7 @@ use ide_workspace::file_moves::{moved_path, read_text};
 use ide_workspace::roots::{PYTHON_FILES, ProjectRoots, RootKind, SourceFolder};
 use ide_workspace::{FileMove, FolderCleanup, UndoOutcome};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,14 +24,53 @@ fn pairs(moves: &[FileMove]) -> Vec<(PathBuf, PathBuf)> {
     moves.iter().map(|m| (m.from.to_path_buf(), m.to.to_path_buf())).collect()
 }
 
-/// Tells the version control backend of each destination about the moves, as `fs_rename` does:
-/// a checkout (Subversion) records them so history follows the files; Git's hook does nothing.
-fn record_moves(project: &crate::Project, moves: &[(PathBuf, PathBuf)]) {
-    for (from, to) in moves {
-        if let Err(e) = project.with_backend_of(to, |r| r.file_moved(from, to)) {
-            tracing::debug!("vcs file_moved {} → {}: {e}", from.display(), to.display());
+/// Tells the version control backend of each destination about the moves: a checkout
+/// (Subversion) records them so history follows the files, Git moves their index entries when
+/// both ends are in the same repository (a nested one owns its files, not the enclosing one).
+/// `companions` (a Unity asset's `.meta`) reach Git only. With `only`, Git moves just the entries
+/// at those paths. Returns where Git's entries went.
+pub(crate) fn record_moves(
+    project: &crate::Project,
+    moves: &[(PathBuf, PathBuf)],
+    companions: &[(PathBuf, PathBuf)],
+    only: Option<&HashSet<PathBuf>>,
+) -> HashSet<PathBuf> {
+    let mut moved = HashSet::new();
+    let all = moves.iter().map(|m| (m, false)).chain(companions.iter().map(|m| (m, true)));
+    for ((from, to), companion) in all {
+        let source = project.with_backend_of(from, |r| Ok(r.root().to_path_buf())).ok();
+        let Ok(recorded) = project.with_backend_of(to, |r| {
+            Ok(match r.as_git() {
+                Some(git) if project.is_trusted() && source.as_deref() == Some(r.root()) => {
+                    git.move_index_entries(from, to, only)
+                }
+                Some(_) => Ok(Vec::new()),
+                None if companion => Ok(Vec::new()),
+                None => r.file_moved(from, to).map(|()| Vec::new()),
+            })
+        }) else {
+            continue;
+        };
+        match recorded {
+            Ok(paths) => moved.extend(paths),
+            Err(e) => {
+                tracing::warn!("vcs file_moved {} → {}: {e}", from.display(), to.display());
+                project.sink.emit(ide_core::IdeEvent::Notify {
+                    level: ide_core::event::NotifyLevel::Error,
+                    title: "Could not update version control for the moved files".into(),
+                    body: Some(e.message),
+                });
+            }
         }
     }
+    moved
+}
+
+/// The files that go along with `moves` (a Unity asset's `.meta`), read before the move.
+pub(crate) fn companions(moves: &[FileMove]) -> Vec<(PathBuf, PathBuf)> {
+    let expanded = ide_workspace::file_ops::expand_moves(moves).unwrap_or_default();
+    let primary = pairs(moves);
+    pairs(&expanded).into_iter().filter(|m| !primary.iter().any(|o| o.0 == m.0)).collect()
 }
 
 /// `workspace/willRenameFiles` on every interested server (before the move), plus the
@@ -120,7 +160,7 @@ fn keep_inside(edit: &mut WorkspaceEdit, roots: &[PathBuf]) -> Vec<PathBuf> {
     outside
 }
 
-fn is_python(path: &Path) -> bool {
+pub(crate) fn is_python(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "py" || e == "pyi")
 }
 
@@ -141,7 +181,7 @@ fn rel_path(root: &Path, path: &Path) -> Option<String> {
 
 /// The dotted name of a Python module file or package folder and the root it is imported from
 /// (`src/a/b.py` → `a.b` from `src` in a `src` layout).
-fn python_module(root: &Path, roots: &ProjectRoots, path: &Path, is_dir: bool) -> Option<(String, String)> {
+pub(crate) fn python_module(root: &Path, roots: &ProjectRoots, path: &Path, is_dir: bool) -> Option<(String, String)> {
     let rel = rel_path(root, path)?;
     let base = python_root(roots, &rel);
     let inner = if base.is_empty() { rel.as_str() } else { rel.strip_prefix(base)?.trim_start_matches('/') };
@@ -154,7 +194,7 @@ fn python_module(root: &Path, roots: &ProjectRoots, path: &Path, is_dir: bool) -
 }
 
 /// The package relative imports in `file` start from.
-fn python_package(root: &Path, roots: &ProjectRoots, file: &Path) -> String {
+pub(crate) fn python_package(root: &Path, roots: &ProjectRoots, file: &Path) -> String {
     let Some((module, _)) = python_module(root, roots, file, false) else { return String::new() };
     if file.file_stem().is_some_and(|s| s == "__init__") {
         module
@@ -310,17 +350,21 @@ async fn move_with(
     let p = project.clone();
     let moved = moves.clone();
     let tidy = cleanup.clone();
+    let primary = pairs(&moves);
+    let companions = companions(&moves);
     let id = blocking(move || {
         let apply = |e: &WorkspaceEdit| p.documents.apply_file_move_edits(e);
         p.moves.perform_with(&p.documents, Some(&p.history), &moved, &edit, &label, &apply, &cleanup)
     })
     .await?;
     let p = project.clone();
-    let done = pairs(&moves);
     blocking(move || {
-        record_moves(&p, &done);
+        let moved = record_moves(&p, &primary, &companions, None);
         // A version control backend may have recreated the folder the move emptied.
         tidy.finish();
+        let mut index_moves = p.index_moves.lock();
+        index_moves.insert(id, moved);
+        index_moves.retain(|id, _| p.moves.can_undo(*id));
         Ok(())
     })
     .await?;
@@ -362,8 +406,10 @@ pub async fn refactor_undo_file_move(host: &Arc<Host>, window: &str, id: u32) ->
     let p = project.clone();
     let outcome = blocking(move || {
         let outcome = p.moves.undo(&p.documents, id)?;
-        // The moves made to take them back (`from` is where the refactoring put the file).
-        record_moves(&p, &pairs(&outcome.moves));
+        // The moves made to take them back (`from` is where the refactoring put the file). Only
+        // the index entries the refactoring carried go back: one already at `from` stays.
+        let carried = p.index_moves.lock().remove(&id).unwrap_or_default();
+        record_moves(&p, &pairs(&outcome.moves), &[], Some(&carried));
         FolderCleanup { remove_after: outcome.removed_folders.clone(), ..Default::default() }.finish();
         Ok(outcome)
     })

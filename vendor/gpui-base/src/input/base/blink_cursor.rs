@@ -19,18 +19,12 @@ pub struct CursorBlink {
 impl CursorBlink {
     /// Keep the focused caret visible without a timer.
     pub const fn steady() -> Self {
-        Self {
-            interval: Duration::ZERO,
-            idle_timeout: None,
-        }
+        Self { interval: Duration::ZERO, idle_timeout: None }
     }
 
     /// Alternate visible and hidden phases of `interval` each; zero means steady.
     pub const fn blinking(interval: Duration) -> Self {
-        Self {
-            interval,
-            idle_timeout: None,
-        }
+        Self { interval, idle_timeout: None }
     }
 
     /// Stop blinking, with the caret visible, once `timeout` has passed since
@@ -58,11 +52,7 @@ impl CursorBlink {
     /// Collapse every steady spelling to one value, so a change between them
     /// is not mistaken for a policy change.
     fn normalized(self) -> Self {
-        if self.is_steady() {
-            Self::steady()
-        } else {
-            self
-        }
+        if self.is_steady() { Self::steady() } else { self }
     }
 }
 
@@ -73,10 +63,7 @@ impl Default for CursorBlink {
 }
 
 fn cursor_blink(cx: &App) -> CursorBlink {
-    cx.try_global::<crate::Theme>()
-        .map(|theme| theme.cursor_blink)
-        .unwrap_or_default()
-        .normalized()
+    cx.try_global::<crate::Theme>().map(|theme| theme.cursor_blink).unwrap_or_default().normalized()
 }
 
 pub(crate) struct BlinkCursor {
@@ -157,11 +144,7 @@ impl BlinkCursor {
         let interval = self.policy.interval()?;
 
         let elapsed = cx.background_executor().now() - last_activity;
-        let delay = if self.paused && elapsed < PAUSE_DELAY {
-            PAUSE_DELAY - elapsed
-        } else {
-            interval
-        };
+        let delay = if self.paused && elapsed < PAUSE_DELAY { PAUSE_DELAY - elapsed } else { interval };
 
         match self.policy.idle_timeout() {
             Some(timeout) if elapsed >= timeout => None,
@@ -276,8 +259,7 @@ mod tests {
 
         // The restart drops the first cycle's timer, so the cursor stays
         // visible for a full interval before it blinks off.
-        cx.executor()
-            .advance_clock(INTERVAL - Duration::from_millis(1));
+        cx.executor().advance_clock(INTERVAL - Duration::from_millis(1));
         cx.run_until_parked();
         assert!(cursor.read_with(cx, |cursor, _| cursor.visible()));
         cx.executor().advance_clock(Duration::from_millis(1));
@@ -299,18 +281,13 @@ mod tests {
 
         let notifies = Rc::new(Cell::new(0usize));
         let counter = notifies.clone();
-        let _observer =
-            cx.update(|cx| cx.observe(&cursor, move |_, _| counter.set(counter.get() + 1)));
+        let _observer = cx.update(|cx| cx.observe(&cursor, move |_, _| counter.set(counter.get() + 1)));
         cx.run_until_parked();
 
         cx.executor().advance_clock(INTERVAL * 6);
         cx.run_until_parked();
 
-        assert_eq!(
-            notifies.get(),
-            0,
-            "a cursor that was never started is blinking, and every blink repaints the view"
-        );
+        assert_eq!(notifies.get(), 0, "a cursor that was never started is blinking, and every blink repaints the view");
     }
 
     #[gpui::test]
@@ -386,10 +363,7 @@ mod tests {
     #[gpui::test]
     fn idle_timeout_stops_between_blinks_and_activity_restarts_it(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            set_cursor_blink(
-                CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(750)),
-                cx,
-            )
+            set_cursor_blink(CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(750)), cx)
         });
         let cursor = cx.new(BlinkCursor::new);
         cursor.update(cx, |cursor, cx| cursor.start(cx));
@@ -415,10 +389,7 @@ mod tests {
     #[gpui::test]
     fn idle_timeout_includes_the_typing_pause(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            set_cursor_blink(
-                CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(200)),
-                cx,
-            )
+            set_cursor_blink(CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(200)), cx)
         });
         let cursor = cx.new(BlinkCursor::new);
         cursor.update(cx, |cursor, cx| cursor.start(cx));
@@ -460,8 +431,7 @@ mod tests {
 
         cx.update(|cx| {
             set_cursor_blink(
-                CursorBlink::blinking(Duration::from_millis(100))
-                    .with_idle_timeout(Duration::from_secs(1)),
+                CursorBlink::blinking(Duration::from_millis(100)).with_idle_timeout(Duration::from_secs(1)),
                 cx,
             )
         });
@@ -469,8 +439,7 @@ mod tests {
 
         cx.update(|cx| {
             set_cursor_blink(
-                CursorBlink::blinking(Duration::from_millis(100))
-                    .with_idle_timeout(Duration::from_secs(2)),
+                CursorBlink::blinking(Duration::from_millis(100)).with_idle_timeout(Duration::from_secs(2)),
                 cx,
             )
         });
@@ -486,9 +455,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn changing_the_interval_restarts_the_visible_phase_and_cancels_old_blinks(
-        cx: &mut TestAppContext,
-    ) {
+    fn changing_the_interval_restarts_the_visible_phase_and_cancels_old_blinks(cx: &mut TestAppContext) {
         let cursor = cx.new(BlinkCursor::new);
         cursor.update(cx, |cursor, cx| cursor.start(cx));
         advance(cx, Duration::from_millis(250));
@@ -525,10 +492,7 @@ mod tests {
     #[gpui::test]
     fn unrelated_theme_changes_preserve_the_blink_phase_and_idle_deadline(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            set_cursor_blink(
-                CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(750)),
-                cx,
-            );
+            set_cursor_blink(CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(750)), cx);
         });
         let cursor = cx.new(BlinkCursor::new);
         cursor.update(cx, |cursor, cx| cursor.start(cx));
@@ -552,8 +516,7 @@ mod tests {
 
         cx.update(|cx| {
             set_cursor_blink(
-                CursorBlink::blinking(Duration::from_millis(200))
-                    .with_idle_timeout(Duration::from_millis(400)),
+                CursorBlink::blinking(Duration::from_millis(200)).with_idle_timeout(Duration::from_millis(400)),
                 cx,
             )
         });
@@ -602,10 +565,7 @@ mod tests {
         assert!(!cursor.read_with(cx, |cursor, _| cursor.visible()));
 
         cx.update(|cx| {
-            set_cursor_blink(
-                CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(400)),
-                cx,
-            )
+            set_cursor_blink(CursorBlink::blinking(INTERVAL).with_idle_timeout(Duration::from_millis(400)), cx)
         });
         assert_idle(&cursor, true, cx);
     }

@@ -344,6 +344,9 @@ fn with_repo_paths(items: &mut [ide_vcs::UpdatedItem], root: &Path, root_path: &
     }
 }
 
+/// The items an `svn update` changed: its lines of four status columns (contents,
+/// properties, lock, tree conflict) and a path, as `U    a.txt`, ` U   dir`, `   C b.txt`.
+/// A broken lock alone (`  B  a.txt`) changes nothing in the working copy.
 pub(crate) fn updated_items(output: &str) -> usize {
     output
         .lines()

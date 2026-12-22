@@ -1627,9 +1627,14 @@ impl vcs::Host for StoreData {
             return Ok(Err(e));
         }
         let root = self.table.get(&project)?.root.clone();
-        Ok(self
-            .host
-            .vcs_status(&root)
+        // A full working-tree status takes seconds in a large repository, and the plugin can't
+        // make it cheaper: that time doesn't count against the call's wall-clock budget.
+        let started = Instant::now();
+        let status = self.host.vcs_status(&root);
+        let waited = started.elapsed();
+        self.deadline += waited;
+        self.call_started += waited;
+        Ok(status
             .map(|s| {
                 s.map(|s| vcs::RepositoryStatus {
                     root: s.root,
@@ -1976,6 +1981,8 @@ impl events::Host for StoreData {
         for path in &paths {
             let real = match self.granted_file(path) {
                 Ok(real) => real,
+                // A path that cannot be watched is `invalid`, as in the SDK's `MockHost`.
+                Err(wit::Error::NotFound(m)) => return Ok(Err(wit::Error::Invalid(m))),
                 Err(e) => return Ok(Err(e)),
             };
             if real.starts_with(&real_project) {
@@ -2360,6 +2367,9 @@ impl StoreData {
         for (name, value) in &cmd.env {
             if name.is_empty() || name.len() > MAX_ENV_NAME || name.contains(['=', '\0']) {
                 return Err(wit::Error::Invalid(format!("{name:?} is not an environment variable name")));
+            }
+            if ide_extension::is_code_injection_env(name) {
+                return Err(wit::Error::Invalid(format!("{name:?} cannot be set by a plugin")));
             }
             if value.len() > MAX_ENV_VALUE || value.contains('\0') {
                 return Err(wit::Error::Invalid(format!("the value of {name:?} is too long or holds a NUL")));
@@ -2847,6 +2857,7 @@ impl From<sandbox::Refusal> for wit::Error {
         match refusal {
             sandbox::Refusal::Denied(cap) => Self::Denied(cap),
             sandbox::Refusal::Invalid(message) => Self::Invalid(message),
+            sandbox::Refusal::NotFound(message) => Self::NotFound(message),
         }
     }
 }
@@ -3130,13 +3141,19 @@ impl From<bindings::openidea::plugin::views::ContentTab> for crate::ContentTab {
 
 impl From<bindings::openidea::plugin::views::ContentDiff> for crate::ContentDiff {
     fn from(v: bindings::openidea::plugin::views::ContentDiff) -> Self {
-        Self { left: v.left, right: v.right, left_label: v.left_label, right_label: v.right_label, title: v.title }
+        let mut diff =
+            Self { left: v.left, right: v.right, left_label: v.left_label, right_label: v.right_label, title: v.title };
+        diff.clip_labels();
+        diff
     }
 }
 
 impl From<bindings::openidea::plugin::views::FileDiff> for crate::FileDiff {
     fn from(v: bindings::openidea::plugin::views::FileDiff) -> Self {
-        Self { left: v.left, right: v.right, left_label: v.left_label, right_label: v.right_label, title: v.title }
+        let mut diff =
+            Self { left: v.left, right: v.right, left_label: v.left_label, right_label: v.right_label, title: v.title };
+        diff.clip_labels();
+        diff
     }
 }
 

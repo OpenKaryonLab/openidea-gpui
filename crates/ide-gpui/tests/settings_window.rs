@@ -284,8 +284,8 @@ fn the_php_page_shows_the_interpreter_and_writes_the_formatter(cx: &mut TestAppC
     view.update_in(&mut rig.cx, |v, window, cx| v.search("Laravel Pint", window, cx));
     rig.cx.run_until_parked();
     assert_eq!(view.read_with(&rig.cx, |v, cx| v.selected(cx)).as_deref(), Some("languages.php"));
-    // The search shows its matches only; a keyword of the page finds every row.
-    view.update_in(&mut rig.cx, |v, window, cx| v.search("phpunit", window, cx));
+    // The section is below the visible part of the page: the search shows it alone.
+    view.update_in(&mut rig.cx, |v, window, cx| v.search("CLI Interpreter", window, cx));
     rig.cx.run_until_parked();
     let draft = draft(&rig, &view);
     for key in ["languageLevel", "formatter", "includePaths", "stubs", "composerJson", "phpstanConfig", "pintConfig"] {

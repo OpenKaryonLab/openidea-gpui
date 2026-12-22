@@ -33,7 +33,12 @@ pub fn reopen_container(folder: std::path::PathBuf, cx: &mut App) {
 }
 
 fn open_window(start: Option<Target>, cx: &mut App) {
-    if let Err(e) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    let height = px(if start.is_some() { 220. } else { 500. });
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(560.), height), cx))),
+        ..Default::default()
+    };
+    if let Err(e) = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| {
             let mut this = ConnectWindow::new(window, cx);
             if let Some(target) = start {
@@ -85,7 +90,7 @@ impl ConnectWindow {
         }
         window.set_window_title(&locale::text("Remote Development"));
         cx.on_release(|this, cx| this.local.close_window(cx)).detach();
-        let host = cx.new(|cx| InputState::new(window, cx).placeholder("user@host or SSH alias"));
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder(locale::text("user@host or SSH alias")));
         cx.subscribe_in(&host, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
             if matches!(event, gpui_kit::component::input::InputEvent::Change) {
                 this.secret.update(cx, |s, cx| s.set_value("", window, cx));
@@ -94,11 +99,23 @@ impl ConnectWindow {
             }
         })
         .detach();
+        let path = cx.new(|cx| InputState::new(window, cx).default_value("~"));
+        let secret = cx.new(|cx| InputState::new(window, cx).masked(true));
+        for input in [&host, &path, &secret] {
+            cx.subscribe_in(input, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
+                let asked = this.pending_key.is_some() || this.pending_trust.is_some();
+                if matches!(event, gpui_kit::component::input::InputEvent::PressEnter { .. }) && !asked {
+                    this.begin(Action::Connect, window, cx);
+                }
+            })
+            .detach();
+        }
+        host.update(cx, |s, cx| s.focus(window, cx));
         Self {
             local,
             host,
-            path: cx.new(|cx| InputState::new(window, cx).default_value("~")),
-            secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            path,
+            secret,
             hosts,
             password: false,
             folders: Vec::new(),

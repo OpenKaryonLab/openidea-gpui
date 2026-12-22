@@ -217,8 +217,7 @@ impl Blame {
     }
 
     fn read_settings(&mut self) {
-        self.inline =
-            ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).vcs.git.inline_blame;
+        self.inline = self.backend.effective().vcs.git.inline_blame;
     }
 
     pub fn inline(&self) -> bool {
@@ -270,11 +269,7 @@ impl Blame {
     }
 
     fn ignore_whitespace(&self) -> bool {
-        ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window)
-            .vcs
-            .git
-            .annotate
-            .ignore_whitespace
+        self.backend.effective().vcs.git.annotate.ignore_whitespace
     }
 
     /// Runs the gutter menu item `id` for `row`.

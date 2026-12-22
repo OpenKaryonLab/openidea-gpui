@@ -69,10 +69,7 @@ impl DisplayMap {
 
         // Wrap → Fold → Display
         if let Some(fold_row) = self.fold_map.wrap_row_to_display_row(wrap_pos.row) {
-            DisplayPoint::new(
-                self.spacer_map.fold_row_to_display_row(fold_row),
-                wrap_pos.col,
-            )
+            DisplayPoint::new(self.spacer_map.fold_row_to_display_row(fold_row), wrap_pos.col)
         } else {
             // Cursor is in a folded region, find nearest visible row
             let display_row = self.nearest_visible_display_row(wrap_pos.row);
@@ -85,10 +82,7 @@ impl DisplayMap {
     /// A spacer row is read as the nearest row of the line it stands beside.
     pub fn display_pos_to_buffer_pos(&self, pos: DisplayPoint) -> BufferPoint {
         // Display → Fold → Wrap
-        let wrap_row = self
-            .fold_map
-            .display_row_to_wrap_row(self.text_fold_row(pos.row))
-            .unwrap_or(0);
+        let wrap_row = self.fold_map.display_row_to_wrap_row(self.text_fold_row(pos.row)).unwrap_or(0);
 
         // Wrap → Buffer
         let wrap_pos = WrapPoint::new(wrap_row, pos.col);
@@ -112,10 +106,7 @@ impl DisplayMap {
     /// placed by and asked for again at, so that an answer does not ask anew.
     #[inline]
     pub(crate) fn rows_version(&self) -> usize {
-        self.wrap_map
-            .wrapper()
-            .version()
-            .wrapping_add(self.fold_map.version())
+        self.wrap_map.wrapper().version().wrapping_add(self.fold_map.version())
     }
 
     /// Get total number of visible display rows, spacer rows included
@@ -218,10 +209,7 @@ impl DisplayMap {
     /// Whether a display row is a spacer row: a blank row that holds no text,
     /// standing above or below a line. See [`Spacer`].
     pub fn is_spacer_row(&self, display_row: usize) -> bool {
-        matches!(
-            self.spacer_map.display_row(display_row),
-            DisplayRow::Spacer(_)
-        )
+        matches!(self.spacer_map.display_row(display_row), DisplayRow::Spacer(_))
     }
 
     /// How many spacer rows stand above and below a buffer line.
@@ -235,9 +223,7 @@ impl DisplayMap {
         &self,
         lines: Range<usize>,
     ) -> impl Iterator<Item = (Range<usize>, gpui::Hsla)> + '_ {
-        self.spacer_map
-            .runs_beside(lines)
-            .filter_map(|(start, run)| Some((start..start + run.rows, run.background?)))
+        self.spacer_map.runs_beside(lines).filter_map(|(start, run)| Some((start..start + run.rows, run.background?)))
     }
 
     /// The display row of text nearest a display row: the row itself when it
@@ -249,11 +235,8 @@ impl DisplayMap {
             return row;
         };
         let before = self.spacer_map.run(index).before;
-        let fold_row = if forward && before < self.fold_map.display_row_count() {
-            before
-        } else {
-            before.saturating_sub(1)
-        };
+        let fold_row =
+            if forward && before < self.fold_map.display_row_count() { before } else { before.saturating_sub(1) };
         self.spacer_map.fold_row_to_display_row(fold_row)
     }
 
@@ -264,11 +247,7 @@ impl DisplayMap {
             DisplayRow::Text(fold_row) => fold_row,
             DisplayRow::Spacer(index) => {
                 let run = self.spacer_map.run(index);
-                if run.above {
-                    run.before
-                } else {
-                    run.before.saturating_sub(1)
-                }
+                if run.above { run.before } else { run.before.saturating_sub(1) }
             }
         }
     }
@@ -285,11 +264,7 @@ impl DisplayMap {
         self.spacers_projected = Some(version);
         let line_count = self.buffer_line_count();
         let mut map = std::mem::take(&mut self.spacer_map);
-        map.rebuild(&self.spacers, |line| {
-            (line < line_count)
-                .then(|| self.fold_row_range(line))
-                .flatten()
-        });
+        map.rebuild(&self.spacers, |line| (line < line_count).then(|| self.fold_row_range(line)).flatten());
         self.spacer_map = map;
     }
 
@@ -370,8 +345,7 @@ impl DisplayMap {
         let new_lines_in_range = new_text.chars().filter(|c| *c == '\n').count();
         let line_delta = new_lines_in_range as isize - old_lines_in_range as isize;
 
-        self.fold_map
-            .adjust_folds_for_edit(edit_start_line, edit_end_line, line_delta);
+        self.fold_map.adjust_folds_for_edit(edit_start_line, edit_end_line, line_delta);
     }
 
     /// Incrementally update fold candidates after a text edit.
@@ -385,25 +359,15 @@ impl DisplayMap {
         new_text: &Rope,
     ) {
         let new_start_line = new_text.offset_to_point(edit_byte_range.start).row;
-        let new_end_line = new_text
-            .offset_to_point(edit_byte_range.end.min(new_text.len()))
-            .row;
+        let new_end_line = new_text.offset_to_point(edit_byte_range.end.min(new_text.len())).row;
 
         let new_candidates = extract_fold_ranges(edit_byte_range, new_text);
-        self.fold_map
-            .merge_candidates_for_edit(new_start_line, new_end_line, new_candidates);
+        self.fold_map.merge_candidates_for_edit(new_start_line, new_end_line, new_candidates);
     }
 
     /// Update text (incremental or full)
-    pub fn on_text_changed(
-        &mut self,
-        changed_text: &Rope,
-        range: &Range<usize>,
-        new_text: &Rope,
-        cx: &mut App,
-    ) {
-        self.wrap_map
-            .on_text_changed(changed_text, range, new_text, cx);
+    pub fn on_text_changed(&mut self, changed_text: &Rope, range: &Range<usize>, new_text: &Rope, cx: &mut App) {
+        self.wrap_map.on_text_changed(changed_text, range, new_text, cx);
         self.rebuild_fold_projection();
     }
 
@@ -417,11 +381,7 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
-    pub(crate) fn set_inlay_metrics(
-        &mut self,
-        metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>,
-        cx: &mut App,
-    ) {
+    pub(crate) fn set_inlay_metrics(&mut self, metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>, cx: &mut App) {
         self.wrap_map.set_inlay_metrics(metrics, cx);
         self.rebuild_fold_projection();
     }
@@ -497,8 +457,7 @@ impl DisplayMap {
         } else {
             // No active folds: identity mapping (wrap_row == display_row).
             // Just update cached count so query methods work without Vec allocation.
-            self.fold_map
-                .mark_dirty_with_wrap_count(self.wrap_map.wrap_row_count());
+            self.fold_map.mark_dirty_with_wrap_count(self.wrap_map.wrap_row_count());
         }
         self.project_spacers();
     }
@@ -519,16 +478,13 @@ impl DisplayMap {
         offset: usize,
         line_end_affinity: bool,
     ) -> WrapDisplayPoint {
-        self.wrap_map
-            .wrapper()
-            .offset_to_display_point_with_affinity(offset, line_end_affinity)
+        self.wrap_map.wrapper().offset_to_display_point_with_affinity(offset, line_end_affinity)
     }
 
     /// Resolve the caret's visual row through both wrapping and folded regions.
     pub(crate) fn offset_to_display_row(&self, offset: usize, line_end_affinity: bool) -> usize {
         let point = self.offset_to_wrap_display_point_with_affinity(offset, line_end_affinity);
-        self.wrap_row_to_display_row(point.row)
-            .unwrap_or_else(|| self.nearest_visible_display_row(point.row))
+        self.wrap_row_to_display_row(point.row).unwrap_or_else(|| self.nearest_visible_display_row(point.row))
     }
 
     /// Convert wrap display point to byte offset.
@@ -555,8 +511,7 @@ impl DisplayMap {
     /// Find the nearest visible display row for a given wrap row.
     #[inline]
     pub fn nearest_visible_display_row(&self, wrap_row: usize) -> usize {
-        self.spacer_map
-            .fold_row_to_display_row(self.fold_map.nearest_visible_display_row(wrap_row))
+        self.spacer_map.fold_row_to_display_row(self.fold_map.nearest_visible_display_row(wrap_row))
     }
 
     /// Convert a display row to a wrap row.
@@ -570,13 +525,8 @@ impl DisplayMap {
     }
 
     pub(crate) fn display_row_column_to_offset(&self, display_row: usize, column: usize) -> usize {
-        let wrap_row = self
-            .fold_map
-            .display_row_to_wrap_row(self.text_fold_row(display_row))
-            .unwrap_or(0);
-        self.wrap_map
-            .wrapper()
-            .display_point_to_offset(WrapDisplayPoint::new(wrap_row, 0, column))
+        let wrap_row = self.fold_map.display_row_to_wrap_row(self.text_fold_row(display_row)).unwrap_or(0);
+        self.wrap_map.wrapper().display_point_to_offset(WrapDisplayPoint::new(wrap_row, 0, column))
     }
 
     /// Get the longest row index (by byte length).
@@ -602,8 +552,7 @@ impl DisplayMap {
     /// Calculate how many wrap rows of a buffer line are visible (not folded)
     #[inline]
     pub fn visible_wrap_row_count_for_buffer_line(&self, line: usize) -> usize {
-        self.wrap_map
-            .visible_wrap_row_count_for_line(line, &self.fold_map)
+        self.wrap_map.visible_wrap_row_count_for_line(line, &self.fold_map)
     }
 
     /// Get the wrap row count (before folding)

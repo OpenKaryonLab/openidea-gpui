@@ -122,8 +122,8 @@ pub fn resolver(backend: &Backend, cx: &mut App) -> Rc<Resolver> {
     }
     let settings = backend.effective();
     let project = backend.host.project(&backend.window).ok();
-    let resolver =
-        Rc::new(Resolver::new(&settings, project.as_ref().map(|p| p.root.clone()), project.map(|p| p.roots())));
+    let root = backend.host.project_root(&backend.window).ok();
+    let resolver = Rc::new(Resolver::new(&settings, root, project.map(|p| p.roots())));
     cx.default_global::<Cache>().0.insert(backend.window.clone(), resolver.clone());
     resolver
 }
