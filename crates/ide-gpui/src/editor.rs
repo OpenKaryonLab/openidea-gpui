@@ -4193,7 +4193,7 @@ const MAX_TOUCHED_PARTS: usize = 256;
 
 /// `edits` (UTF-16 positions in the current text) as one undo step; the carets keep their place in the text, and
 /// follow the lines of `moves` (Rearrange Code) they sit in.
-fn apply_text_edits(
+pub(crate) fn apply_text_edits(
     state: &mut EditorState,
     edits: &[ide_core::TextEdit],
     moves: &[ide_core::LineMove],

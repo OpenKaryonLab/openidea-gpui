@@ -2698,3 +2698,51 @@ fn two_quick_list_edits_both_survive_a_refresh(cx: &mut TestAppContext) {
     let names: Vec<String> = lists_of(&git, &rig).into_iter().map(|l| l.0).collect();
     assert_eq!(names, ["Changes", "one", "two"]);
 }
+
+/// A merge that conflicts in the imports of `C.java`.
+#[gpui_kit::test]
+fn conflicts_of_java_imports_resolve_to_both_sides_when_asked(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let write = |imports: &str| {
+        std::fs::write(dir.join("C.java"), format!("package p;\n\n{imports}\nclass C {{\n}}\n")).unwrap();
+        git_cli(&dir, &["add", "-A"]);
+        git_cli(&dir, &["commit", "-qm", "imports"]);
+    };
+    let base = git.read_with(&rig.cx, |g, _| g.branch_name().unwrap().to_owned());
+    write("import a.A;\n");
+    git_cli(&dir, &["checkout", "-q", "-b", "side"]);
+    write("import a.A;\nimport a.Side;\n");
+    git_cli(&dir, &["checkout", "-q", &base]);
+    write("import a.A;\nimport a.Main;\n");
+    let merged = Command::new("git").args(["merge", "side"]).current_dir(&dir).output().unwrap();
+    assert!(!merged.status.success());
+    refresh(&mut rig, &git);
+    wait(&mut rig, &git, "the conflict", |g| !ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.show(window, cx)));
+    rig.until("the panes", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
+    let text = |rig: &Rig| dialog.read_with(&rig.cx, |d, cx| d.result().unwrap().read(cx).value().to_string());
+    assert!(text(&rig).contains("<<<<<<<"), "off until asked");
+    let result = dialog.read_with(&rig.cx, |d, _| d.result().unwrap().clone());
+    let brace = text(&rig).find("{").unwrap();
+    result.update_in(&mut rig.cx, |s, _, cx| s.set_selected_range(brace..brace, cx));
+    rig.cx.run_until_parked();
+    assert_eq!(dialog.read_with(&rig.cx, |d, cx| d.brace_ranges(cx))[1], [brace..brace + 1, brace + 2..brace + 3]);
+
+    let at = rig.cx.debug_bounds("conflict-imports").expect("the option of a Java file").center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+    let want = "package p;\n\nimport a.A;\nimport a.Main;\nimport a.Side;\n\nclass C {\n}\n";
+    assert_eq!(text(&rig), want);
+
+    let path = dialog.read_with(&rig.cx, |d, _| d.selected().unwrap().clone());
+    rig.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            result.update(cx, |r, cx| r.set_value("", window, cx));
+            d.select(path, window, cx)
+        })
+    });
+    rig.until("the file again", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
+    assert!(dialog.read_with(&rig.cx, |d, _| d.resolves_imports()));
+}

@@ -10,6 +10,7 @@ mod commit;
 pub mod commitmsg;
 mod graph;
 mod history;
+mod javaimports;
 mod log;
 mod merge;
 mod mutate;
