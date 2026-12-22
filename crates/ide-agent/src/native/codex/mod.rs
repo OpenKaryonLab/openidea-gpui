@@ -565,6 +565,9 @@ impl CodexShim {
             request["model"] = json!(s.model_slug(&models));
             request["approvalPolicy"] = json!(s.mode.approval_policy());
             request["sandbox"] = json!(s.mode.sandbox_mode());
+            if let Some(reviewer) = s.approvals_reviewer() {
+                request["approvalsReviewer"] = json!(reviewer);
+            }
         }
         let result = self.call("thread/fork", request).await?;
         let (id, options) = self.open_thread(&result, &models, settings);
@@ -636,6 +639,9 @@ impl CodexShim {
                     request["model"] = json!(s.model_slug(&models));
                     request["approvalPolicy"] = json!(s.mode.approval_policy());
                     request["sandboxPolicy"] = s.mode.sandbox_policy();
+                    if let Some(reviewer) = s.approvals_reviewer() {
+                        request["approvalsReviewer"] = json!(reviewer);
+                    }
                     // Omit the default so older app-server versions keep accepting normal
                     // turns; selecting Plan opts into this newer request field.
                     if s.collaboration_mode == translate::PLAN_COLLABORATION_MODE
@@ -997,7 +1003,7 @@ impl CodexShim {
                 }
                 self.warning(message);
             }
-            "warning" => {
+            "warning" | "guardianWarning" => {
                 if let Some(message) = params.get("message").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
                     self.warning(message);
                 }
@@ -1588,6 +1594,9 @@ fn status_text(
         lines.push(format!("**Collaboration:** {}", settings.collaboration_mode));
         lines.push(format!("**Approval:** {}", settings.mode.approval_policy()));
         lines.push(format!("**Sandbox:** {}", settings.mode.sandbox_mode()));
+        if let Some(reviewer) = settings.approvals_reviewer() {
+            lines.push(format!("**Reviewer:** {reviewer}"));
+        }
     }
     if let Some(cwd) = cwd {
         lines.push(format!("**Directory:** {cwd}"));
