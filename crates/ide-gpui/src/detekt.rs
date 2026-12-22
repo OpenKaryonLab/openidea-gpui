@@ -996,7 +996,8 @@ mod tests {
         assert_eq!(found[0].diag.range, Range::new(Pos::new(2, 4), Pos::new(2, 7)));
         assert_eq!(found[0].diag.code.as_deref(), Some("MagicNumber"));
         assert_eq!(found[0].diag.severity, Severity::Warning);
-        assert_eq!(found[1].path, base().join("/abs/B.kt"), "absolute, on Windows on the drive of the project");
+        let absolute = Path::new("/abs/B.kt");
+        assert_eq!(found[1].path, base().join(absolute), "on Windows on the drive of the project");
         assert_eq!(found[1].diag.range, Range::new(Pos::new(9, 0), Pos::new(9, 0)), "a missing end is the start");
         assert_eq!(found[1].diag.severity, Severity::Error);
         assert!(parse_sarif("nope", &base()).is_err());

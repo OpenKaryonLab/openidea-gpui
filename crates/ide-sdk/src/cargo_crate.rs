@@ -616,7 +616,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(!meta.status.success(), "the layout the refusal is for really breaks cargo");
-        assert!(String::from_utf8_lossy(&meta.stderr).contains("crates/foo/src"));
+        assert!(String::from_utf8_lossy(&meta.stderr).replace('\\', "/").contains("crates/foo/src"));
     }
 
     #[test]
