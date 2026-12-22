@@ -3127,7 +3127,7 @@
   "No limit": "Без ограничения",
   "no limit": "без ограничения",
   "{value} is not a number above 0": "{value} — не число больше 0",
-  "Reading the container…": "Чтение контейнера…",
+  "Reading the container": "Чтение контейнера",
   "Used now: CPU {cpu}, memory {memory}": "Сейчас занято: ЦП {cpu}, память {memory}",
   "In the project's configuration: {cpu}, {memory}": "В конфигурации проекта: {cpu}, {memory}",
   "The removed limit stays until the container is built again.": "Снятое ограничение действует, пока контейнер не собран заново.",
@@ -3135,5 +3135,5 @@
   "Memory (GB)": "Память (ГБ)",
   "Remove Limits": "Снять ограничения",
   "Limits of {name}": "Ограничения {name}",
-  "Change Limits…": "Изменить ограничения…"
+  "Change Limits": "Изменить ограничения"
 }
