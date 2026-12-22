@@ -244,6 +244,7 @@ impl SshManager {
         config.auth == SshAuth::Password && self.secret(config).is_none()
     }
 }
+
 #[cfg(test)]
 impl SshManager {
     fn with_saved(saved: SecretFile) -> Self {
@@ -252,7 +253,6 @@ impl SshManager {
             saved: Arc::new(saved),
             startup_migration: std::sync::Once::new(),
             entered: Mutex::default(),
-            prompt: RwLock::default(),
             configs: RwLock::default(),
             sessions: Mutex::default(),
             opening: Mutex::default(),
@@ -261,8 +261,10 @@ impl SshManager {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
     use crate::secrets::Vault;
-    use ide_core::remote_settings::SshAuth;
     use keyring_core::{Error as StoreError, Result as StoreResult};
     use std::collections::BTreeMap;
 
@@ -312,7 +314,6 @@ impl SshManager {
             auth: SshAuth::Password,
             key_file: String::new(),
             save_secret: true,
-            start_directory: String::new(),
         };
 
         let worker_id = std::thread::current().id();
@@ -321,3 +322,4 @@ impl SshManager {
         let store_thread = vault.thread_on_get.lock().take().expect("vault should be read");
         assert_ne!(store_thread, worker_id, "credential store read on the tokio worker");
     }
+}
