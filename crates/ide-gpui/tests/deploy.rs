@@ -187,7 +187,7 @@ fn upload_sync_and_a_wrong_password_against_a_real_sftp_server(cx: &mut TestAppC
     let ssh = rig.ws.read_with(&rig.cx, |w, _| w.deployment_settings().servers[0].ssh_config.clone());
     let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
     ide_host::ops::ssh::ssh_disconnect(&host, ssh.clone());
-    ide_host::ops::ssh::ssh_set_secret(&host, "main", ssh, Some("wrong".into()), false);
+    host.ssh.set_secret(&ssh, Some("wrong".into()), false).unwrap();
     std::fs::write(rig.project().join("new.txt"), "new\n").unwrap();
     open(&mut rig, "new.txt");
     rig.cx.dispatch_action(ide_gpui::deploy::UploadToDefaultServer);
@@ -201,4 +201,30 @@ fn upload_sync_and_a_wrong_password_against_a_real_sftp_server(cx: &mut TestAppC
         ws.read_with(cx, |w, cx| w.overlay().read(cx).log().iter().any(|e| e.text.starts_with("Upload to web failed")))
     });
     assert_eq!(remote("/config/site/new.txt"), None, "nothing was uploaded");
+}
+
+/// The password of an added server is known by the time the server is listed, so connecting does not ask for it.
+#[gpui_kit::test]
+fn an_added_server_keeps_the_password_of_its_form(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("index.html", b"<h1>hi</h1>\n")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.deployment_configuration(window, cx)));
+    let config: Entity<ConfigDialog> = rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog()).expect("the dialog");
+    let form = ServerForm {
+        name: "web".into(),
+        host: "127.0.0.1".into(),
+        port: Some(9),
+        user: "deploy".into(),
+        password: "secret".into(),
+        save_password: false,
+        root: "/site".into(),
+    };
+    rig.cx.update(|window, cx| config.update(cx, |c, cx| c.fill(&form, window, cx)));
+    click(&mut rig, "deploy-add");
+    rig.until("the server", |cx| config.read_with(cx, |c, _| c.servers.len() == 1));
+    let ssh = rig.ws.read_with(&rig.cx, |w, _| w.deployment_settings().servers[0].ssh_config.clone());
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    let known = host.ssh.config(&ssh).unwrap();
+    assert!(!host.ssh.needs_secret(&known));
 }
