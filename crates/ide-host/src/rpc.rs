@@ -383,6 +383,7 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::Task { .. }
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
+        | IdeEvent::MailmapChanged { .. }
         | IdeEvent::LanguageServer { .. }
         | IdeEvent::LanguageServerWarning { .. }
         | IdeEvent::LanguageServerRemoved { .. }
