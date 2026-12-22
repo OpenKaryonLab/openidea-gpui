@@ -169,7 +169,10 @@ impl ProviderSpec {
         for (_, value) in &mut self.env {
             *value = expand_home(value);
         }
-        if self.driver != Driver::Acp {
+        if self.driver == Driver::Codex && self.command == "codex" {
+            let dirs = codex_install_dirs(&self.env, cwd);
+            self.command = crate::native::newest_install_in(&self.command, dirs);
+        } else if self.driver != Driver::Acp {
             self.command = crate::native::newest_install(&self.command);
         }
         if is_copilot_provider(&self.id) {
@@ -541,6 +544,39 @@ fn render_login_hint(spec: &ProviderSpec, program: &Path, on_path: Option<&Path>
     }
 }
 
+/// The directories a bare agent command is looked up in: the agent's own `PATH` (from its
+/// environment), then the IDE's search path.
+fn provider_search_dirs(env: &[(String, String)]) -> Vec<PathBuf> {
+    let own =
+        env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| std::ffi::OsString::from(expand_home(v)));
+    let search = ide_core::tool_path::search_path();
+    own.iter().chain(std::iter::once(&search)).flat_map(std::env::split_paths).collect()
+}
+
+fn codex_install_dirs(env: &[(String, String)], cwd: &Path) -> Vec<PathBuf> {
+    let home = env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("CODEX_HOME"))
+        .map(|(_, value)| expand_home(value).into())
+        .or_else(|| ide_core::process::host_var_os_in(cwd, "CODEX_HOME"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::home_dir().map(|home| home.join(".codex")));
+    let mut dirs: Vec<_> = provider_search_dirs(env)
+        .into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| cwd.join(dir))
+        .collect();
+    // Codex updates this selection independently of the CLI on PATH.
+    let executable = if cfg!(windows) { "codex.exe" } else { "codex" };
+    if let Some(bin) = home.map(|home| cwd.join(home).join("packages/app-server-daemon/current/bin"))
+        && is_executable(&bin.join(executable))
+    {
+        dirs.push(bin);
+    }
+    dirs
+}
+
 fn render_login_command<'a>(program: &Path, args: impl IntoIterator<Item = &'a str>, windows: bool) -> String {
     let quote = |word: &str| {
         if windows { format!("'{}'", word.replace('\'', "''")) } else { format!("'{}'", word.replace('\'', "'\\''")) }
@@ -633,7 +669,11 @@ pub(crate) fn describe_with_login(
         command_overridden: builtin.as_ref().is_some_and(|b| b.command != spec.command),
         command_editable: reason.is_none(),
         command_read_only_reason: reason,
-        installed: installed_with_env(&spec.command, &spec.env),
+        installed: if spec.driver == Driver::Codex && spec.executable() == "codex" {
+            crate::native::first_install_in("codex", codex_install_dirs(&spec.env, cwd)).is_some()
+        } else {
+            installed_with_env(spec.executable(), &spec.env)
+        },
         can_sign_in: spec.can_sign_in(cwd, terminal_auth_args),
         can_check_cli_update: spec.source == AgentSource::Builtin && crate::cli_update::package(&spec.id).is_some(),
         env: spec.env.iter().cloned().collect(),
@@ -1319,6 +1359,33 @@ mod tests {
             describe(&spec).login_hint.as_deref(),
             Some("Run `'/registry path/dist-package/cursor-agent' login` in a terminal.")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_auto_launch_compares_daemon_and_path_installations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli/codex");
+        let home = "codex:home";
+        let daemon = dir.path().join(home).join("packages/app-server-daemon/current/bin/codex");
+        for (program, version) in [(&cli, "1000.0.0"), (&daemon, "1000.1.0")] {
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(program, format!("#!/bin/sh\necho codex-cli {version}\n")).unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut spec = builtin_spec("codex").unwrap();
+        spec.env = vec![("CODEX_HOME".into(), home.into()), ("PATH".into(), "cli".into())];
+        let launch = spec.clone().resolve_for_launch(dir.path());
+        assert_eq!(Path::new(&launch.command), daemon);
+        assert_eq!(launch.args, ["app-server"]);
+        let mut pinned = spec.clone();
+        pinned.command = cli.to_string_lossy().into_owned();
+        assert_eq!(Path::new(&pinned.resolve_for_launch(dir.path()).command), cli);
+
+        std::fs::remove_file(daemon).unwrap();
+        assert_eq!(Path::new(&spec.resolve_for_launch(dir.path()).command), cli);
     }
 
     #[test]
