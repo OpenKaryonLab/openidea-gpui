@@ -1031,6 +1031,8 @@ struct Task {
     next_permission: AtomicU32,
     /// Set while `session/load` replays the session's history.
     replaying: AtomicBool,
+    /// During replay the new peer hasn't been published to `live` yet.
+    loading_session: Mutex<Option<String>>,
     /// The task has a session but none of its history (an imported session): the next load's
     /// replay becomes the task's history instead of being dropped.
     adopting_replay: AtomicBool,
@@ -4184,6 +4186,7 @@ impl Task {
             permissions: Mutex::new(HashMap::new()),
             next_permission: AtomicU32::new(1),
             replaying: AtomicBool::new(false),
+            loading_session: Mutex::new(None),
             adopting_replay: AtomicBool::new(adopt),
             recorded_load_started: AtomicBool::new(false),
             start_fresh: AtomicBool::new(false),
@@ -6338,6 +6341,7 @@ impl Task {
             if let (Some(id), true, false) = (saved, can_load, start_fresh) {
                 // The replay goes before what this turn already showed (the user's message).
                 let shown = self.adopts_replay().then(|| self.take_entries());
+                *self.loading_session.lock() = Some(id.clone());
                 self.replaying.store(true, Ordering::Release);
                 let mut params = opening_params.clone();
                 params["sessionId"] = json!(&id);
@@ -6355,6 +6359,7 @@ impl Task {
                     .await;
                 tokio::time::sleep(REPLAY_GRACE).await;
                 self.replaying.store(false, Ordering::Release);
+                *self.loading_session.lock() = None;
                 if let Some(shown) = shown {
                     if loaded.is_ok() {
                         self.adopting_replay.store(false, Ordering::Release);
@@ -6813,12 +6818,40 @@ impl Task {
     }
 
     fn on_update_for_epoch(self: &Arc<Self>, session: Option<&str>, update: &Value, epoch: u64) {
+    fn is_foreign_session(&self, session: &str) -> bool {
+        if let Some(loading) = self.loading_session.lock().as_deref() {
+            return session != loading;
+        }
+        // Before new/fork replies, neither a saved id nor a disconnected peer identifies the parent.
+        self.live.lock().as_ref().is_some_and(|live| !live.peer.is_closed() && live.session != session)
+    }
+
         if self.shared.shut_down_since(epoch) {
             return;
         }
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
+        let (provider, is_child) = {
+            let s = self.state.lock();
+            (s.task.provider.clone(), s.history.conversation.owner(session).is_some())
+        };
+        let base = self.shared.base_id(&provider);
+        if base == "cursor" {
+            if !is_child && session.is_some_and(|id| self.is_foreign_session(id)) {
+                return;
+            }
+            if is_child && matches!(kind, "replay_complete" | "notice") {
+                return;
+            }
+            // AIR terminal events can only update a child already announced by its parent.
+            if kind == "subagent_update" && !timeline::is_announcement(update) {
+                let child = update.get("sessionId").and_then(Value::as_str);
+                if self.state.lock().history.conversation.owner(child).is_none() {
+                    return;
+                }
+            }
+        }
         // A subagent's title, settings and usage are its own, not the task's.
-        if self.state.lock().history.conversation.owner(session).is_some() {
+        if is_child {
             if !SESSION_STATE.contains(&kind) && (!self.replaying.load(Ordering::Acquire) || self.adopts_replay()) {
                 self.apply(session, kind, update, epoch);
             }
@@ -6832,7 +6865,6 @@ impl Task {
         }
         if kind == LIMITS_UPDATE {
             if !self.replaying.load(Ordering::Acquire) {
-                let provider = self.state.lock().task.provider.clone();
                 self.shared.emit(AgentEvent::Limits { provider, limits: config::limits_of(update) });
             }
             return;
@@ -8500,6 +8532,9 @@ fn entry_event(
         _ => None,
     };
     let Some(text) = text else {
+        if matches!(entry, AgentEntry::Subagent { .. }) {
+            streamed.tools.remove(&(subagent.clone(), i));
+        }
         if streamed.messages.get(&subagent).is_some_and(|sent| sent.index == i) {
             streamed.messages.remove(&subagent);
         }
