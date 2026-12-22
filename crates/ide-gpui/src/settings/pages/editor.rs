@@ -178,6 +178,8 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                     Opt::toggle("editor.rainbowBracketKinds.square", "Square brackets [ ]"),
                     Opt::toggle("editor.rainbowBracketKinds.curly", "Curly braces { }"),
                     Opt::int("editor.rainbowBracketColors", "Number of colors", 2, 5),
+                    Opt::toggle("editor.dimInactiveCode", "Dim inactive preprocessor code")
+                        .hint("Grey out the #if/#ifdef branches clangd reports as inactive (C and C++)."),
                 ],
             )),
         PageSpec::new("editor.inlayHints", groups::EDITOR, "Inlay Hints")

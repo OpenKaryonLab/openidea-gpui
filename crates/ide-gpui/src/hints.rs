@@ -152,6 +152,11 @@ pub fn delta_tokens(
     out
 }
 
+/// `types` without the one clangd reports inactive code as: that code keeps its syntax colours.
+fn without_comments(types: &[String]) -> Vec<String> {
+    types.iter().map(|t| if t == "comment" { String::new() } else { t.clone() }).collect()
+}
+
 pub struct Semantic {
     provider: Rc<Provider>,
     slot: Slot,
@@ -176,6 +181,7 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
         let (provider, slot, text) = (self.provider.clone(), self.slot.clone(), text.clone());
         let answer = self.answer.clone();
         let c_family = provider.is_c_family(cx);
+        let dim = provider.dims_inactive();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(SEMANTIC_DELAY).await;
             let len = text.len();
@@ -217,7 +223,9 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                         text.slice(text.line_start_offset(row)..text.line_end_offset(row)).to_string()
                     };
                     let data = tokens.as_ref().map_or_else(Vec::new, |t| {
-                        delta_tokens(&t.data, &t.token_types, &t.token_modifiers, c_family, line)
+                        let types =
+                            if c_family && !dim { without_comments(&t.token_types) } else { t.token_types.clone() };
+                        delta_tokens(&t.data, &types, &t.token_modifiers, c_family, line)
                     });
                     (data, tokens, text)
                 })
@@ -1077,6 +1085,8 @@ mod tests {
             TOKEN_TYPES[delta_tokens(&[0, 0, 1, 0, 0], &types, &[], c_family, lines("x"))[0].token_type as usize]
         };
         assert_eq!((kind(true), kind(false)), ("comment.inactive", "comment"));
+        // Without the dimming they give no token at all.
+        assert!(delta_tokens(&[0, 0, 1, 0, 0], &without_comments(&types), &[], true, lines("x")).is_empty());
     }
 
     #[test]

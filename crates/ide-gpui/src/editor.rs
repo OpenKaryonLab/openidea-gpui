@@ -3143,6 +3143,9 @@ impl DocView {
             });
             self.margin_column = Backend::hard_wrap_of(&settings, &self.language);
             crate::viewopts::reapply(&self.state, &self.path, self.provider.is_none(), &settings, window, cx);
+            if lsp::is_c_family(&self.path) {
+                self.state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
+            }
             if let Some(provider) = self.provider.clone() {
                 // Hints already on screen follow the inlay options at once, not at the next edit.
                 let state = self.state.clone();

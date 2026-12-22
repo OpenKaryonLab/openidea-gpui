@@ -355,6 +355,11 @@ impl Provider {
         self.view.upgrade().is_some_and(|v| is_c_family(&v.read(cx).path))
     }
 
+    /// Whether inactive preprocessor branches are greyed out (`editor.dimInactiveCode`).
+    pub fn dims_inactive(&self) -> bool {
+        ide_host::ops::project::settings_get(&self.backend.host, &self.backend.window).editor.dim_inactive_code
+    }
+
     /// The end of the range Tab replaces for the listed item `item`, when the server gave one (`replaceRangeTab`).
     pub fn tab_end(&self, item: &lsp_types::CompletionItem, caret: usize) -> Option<usize> {
         let listed = self.listed.borrow();
