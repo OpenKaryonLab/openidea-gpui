@@ -147,6 +147,7 @@ pub mod pypackages;
 pub mod python;
 pub mod quick;
 pub mod quickdoc;
+pub mod quicklists;
 pub mod rails;
 pub mod rainbow;
 pub mod recorder;

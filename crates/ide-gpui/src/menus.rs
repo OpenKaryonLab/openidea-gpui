@@ -269,7 +269,10 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(editing, crate::recorder::PlayLastMacro, |this, window, cx| this.play_macro(None, window, cx));
     on!(true, crate::recorder::NameLastMacro, |this, window, cx| this.name_macro(window, cx));
     root = root
-        .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)));
+        .on_action(cx.listener(|this, a: &crate::recorder::NamedMacro, window, cx| this.named_macro(a, window, cx)))
+        .on_action(cx.listener(|this, a: &crate::quicklists::ShowQuickList, window, cx| {
+            this.show_quick_list(&a.id, window, cx)
+        }));
     on!(true, CompareFiles, |this, window, cx| this.choose_comparison(window, cx));
     on!(editing, CompareWithClipboard, |this, window, cx| this.compare_clipboard(window, cx));
     on!(editing, crate::bookmarks::ToggleBookmark, |this, _, cx| {

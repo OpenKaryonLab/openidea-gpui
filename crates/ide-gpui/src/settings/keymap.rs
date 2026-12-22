@@ -5,6 +5,7 @@
 
 use super::{Draft, Opt, PageScope, PageSpec, Section};
 use crate::keymap::keymap_actions;
+use crate::quicklists;
 use crate::theme::{self, metrics};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,6 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use ide_core::settings::QuickList;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -32,6 +34,9 @@ struct KeymapAction {
 }
 
 fn translated_label(entry: &KeymapAction) -> SharedString {
+    if entry.id.starts_with(quicklists::PREFIX) {
+        return entry.label.clone().into();
+    }
     if entry.id.starts_with(MACRO_PREFIX)
         && let Some(name) = entry.label.strip_prefix("Play Macro · ")
     {
@@ -49,11 +54,21 @@ fn macro_entry(id: u64, title: &str) -> KeymapAction {
     }
 }
 
-fn entries(macros: &[(u64, String)]) -> Vec<KeymapAction> {
+fn quick_list_entry(id: &str, name: &str) -> KeymapAction {
+    KeymapAction {
+        id: format!("{}{id}", quicklists::PREFIX),
+        label: name.to_owned(),
+        group: "Quick Lists",
+        action: Box::new(quicklists::ShowQuickList { id: id.to_owned() }),
+    }
+}
+
+fn entries(macros: &[(u64, String)], lists: &[QuickList]) -> Vec<KeymapAction> {
     keymap_actions()
         .into_iter()
         .map(|a| KeymapAction { id: a.id.into(), label: a.label.into(), group: a.group, action: a.action })
         .chain(macros.iter().map(|(id, title)| macro_entry(*id, title)))
+        .chain(lists.iter().map(|l| quick_list_entry(&l.id, &l.name)))
         .collect()
 }
 
@@ -149,10 +164,12 @@ fn parse(value: &Json) -> Overrides {
 /// in the contexts the defaults use.
 pub fn apply(overrides: &Overrides, cx: &mut App) {
     let macros = crate::recorder::names(cx);
+    let lists = quicklists::lists(cx);
     let mut active_overrides = overrides.clone();
     // A deleted macro must immediately stop consuming its key. Its ID is never reused.
     active_overrides.retain(|name, _| {
         name.strip_prefix(MACRO_PREFIX).is_none_or(|key| macros.iter().any(|(id, _)| id.to_string() == key))
+            && name.strip_prefix(quicklists::PREFIX).is_none_or(|key| lists.iter().any(|l| l.id == key))
     });
     let overrides = &active_overrides;
     let state = cx.default_global::<State>();
@@ -167,7 +184,11 @@ pub fn apply(overrides: &Overrides, cx: &mut App) {
         let id = key.strip_prefix(MACRO_PREFIX)?.parse::<u64>().ok()?;
         (!macros.iter().any(|(n, _)| *n == id)).then(|| macro_entry(id, ""))
     });
-    for entry in entries(&macros).into_iter().chain(removed) {
+    let dropped = previous.keys().filter_map(|key| {
+        let id = key.strip_prefix(quicklists::PREFIX)?;
+        lists.iter().all(|l| l.id != id).then(|| quick_list_entry(id, ""))
+    });
+    for entry in entries(&macros, &lists).into_iter().chain(removed).chain(dropped) {
         if previous.get(&entry.id) == overrides.get(&entry.id) {
             continue;
         }
@@ -400,7 +421,7 @@ impl KeymapView {
         Self {
             draft,
             filter,
-            actions: entries(&crate::recorder::names(cx)),
+            actions: entries(&crate::recorder::names(cx), &quicklists::lists(cx)),
             recording: None,
             conflict: None,
             recorder: cx.focus_handle(),

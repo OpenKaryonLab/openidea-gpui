@@ -356,6 +356,8 @@ pub struct Workspace {
     hidden: windowing::Hidden,
     /// The window title as last set.
     title: String,
+    /// The quick list on screen.
+    pub(crate) quick_list: Option<crate::quicklists::Popup>,
     backend: Backend,
     intel: Entity<Intel>,
     tool_prompts: Entity<crate::toolprompt::ToolPrompts>,
@@ -1093,6 +1095,7 @@ impl Workspace {
             tool_focus: ToolId::ALL.into_iter().map(|t| (t, cx.focus_handle())).collect(),
             hidden: Default::default(),
             title: String::new(),
+            quick_list: None,
             backend,
             intel,
             tool_prompts,
@@ -6206,6 +6209,7 @@ impl Render for Workspace {
                         ),
                 )
                 .children(crate::look::background(cx.global::<theme::Setting>(), window.viewport_size()))
+                .children(self.quick_list_popup(window, cx))
                 .child(self.quick.clone())
                 .child(self.everywhere.clone())
                 .child(self.find_popup.clone())
@@ -6265,6 +6269,7 @@ impl Render for Workspace {
             .children(recent_menu)
             .children(options_menu)
             .children(stripe_menu)
+            .children(self.quick_list_popup(window, cx))
             .child(self.quick.clone())
             .child(self.everywhere.clone())
             .child(self.find_popup.clone())

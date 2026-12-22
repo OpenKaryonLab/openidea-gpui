@@ -91,6 +91,8 @@ const USER_ONLY: &[&[&str]] = &[
     &["remoteDevelopment"],
     &["settingsSync"],
     &["editor", "customSchemes"],
+    // Appearance & Behavior › Quick Lists (global only).
+    &["quickLists"],
     &["agentSecurity", "allowedCommands"],
     &["agents", "defaults"],
     &["agents", "newTaskApprovals"],
