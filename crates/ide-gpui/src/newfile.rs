@@ -157,6 +157,22 @@ pub const TEMPLATES: &[Template] = &[
         kinds: &[k("Component", "export function $NAME$() {\n  return <div>$END$</div>;\n}\n")],
     },
     Template {
+        name: "Vue Component",
+        extension: "vue",
+        style: Style::Pascal,
+        needs: Needs::Node,
+        kinds: &[
+            k(
+                "Composition API",
+                "<script setup lang=\"ts\">\n$END$\n</script>\n\n<template>\n  <div></div>\n</template>\n\n<style scoped>\n\n</style>\n",
+            ),
+            k(
+                "Options API",
+                "<script lang=\"ts\">\nimport { defineComponent } from \"vue\";\n\nexport default defineComponent({\n  name: \"$NAME$\",\n});\n</script>\n\n<template>\n  <div>$END$</div>\n</template>\n\n<style scoped>\n\n</style>\n",
+            ),
+        ],
+    },
+    Template {
         name: "tsconfig.json",
         extension: "json",
         style: Style::AsIs,
