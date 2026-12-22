@@ -485,6 +485,8 @@ pub enum Framework {
     Go,
     Pytest,
     Jvm,
+    /// ScalaTest, MUnit and JUnit tests run through sbt.
+    Sbt,
     Js,
     /// `node --test`, Mocha and Jasmine: read from the records of the IDE's reporter (`jsrecords`).
     NodeTest,
@@ -502,6 +504,8 @@ static GO_TEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgo\s+test\b").
 static JS_TOOL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(jest|vitest|npm|pnpm|yarn|bun|npx|deno)\b").unwrap());
 static JVM_TOOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(gradlew?|mvnw?)\b").unwrap());
+static SBT_TOOL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[/\\\s])sbtx?(\.cmd|\.bat|\.sh)?(\s|$)").unwrap());
 static PYTEST_TOOL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bpytest\b").unwrap());
 static NODE_TEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|[\s/\\])(node|tsx)(\.exe)?(\s+-\S*)*\s+--test(\s|$)").unwrap());
@@ -544,6 +548,7 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         "pytest" => return Some(Framework::Pytest),
         "go" => return Some(Framework::Go),
         "gradle" | "maven" | "junit" => return Some(Framework::Jvm),
+        "sbt" => return Some(Framework::Sbt),
         "unittest" | "doctest" => return Some(Framework::Records),
         "python" if crate::python::reports_records(config) => return Some(Framework::Records),
         "ruby" | "rake" | "rspec" => return Some(Framework::Ruby),
@@ -562,6 +567,8 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         Some(Framework::Pytest)
     } else if GO_TEST.is_match(&cmd) {
         Some(Framework::Go)
+    } else if SBT_TOOL.is_match(&cmd) {
+        Some(Framework::Sbt)
     } else if JVM_TOOL.is_match(&cmd) {
         Some(Framework::Jvm)
     } else {
@@ -750,6 +757,7 @@ pub fn parser_in(config: &RunConfig, dir: Option<PathBuf>) -> Box<dyn LineParser
         Some(Framework::Go) => Box::<GoParser>::default(),
         Some(Framework::Pytest) => Box::<PytestParser>::default(),
         Some(Framework::Jvm) => Box::<JvmParser>::default(),
+        Some(Framework::Sbt) => Box::<crate::sbttest::SbtParser>::default(),
         Some(Framework::Js) if js_report(config).is_some() => {
             let flag = config.args.iter().rposition(|a| a == "-t" || a == "--testNamePattern");
             let inline = config.args.iter().rev().find_map(|a| a.strip_prefix("--testNamePattern="));
@@ -1091,11 +1099,11 @@ static SUREFIRE_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\[\w+\]\s+)?Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)\s*$").unwrap()
 });
 static LIBRARY_FRAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*at\s+(?:\S*/)?(?:org\.junit|junit\.|org\.opentest4j|org\.testng|kotlin\.|jdk\.internal|java\.|javax\.|sun\.|org\.gradle)").unwrap()
+    Regex::new(r"^\s*at\s+(?:\S*/)?(?:org\.junit|junit\.|org\.opentest4j|org\.testng|org\.scalatest|munit\.|scala\.|kotlin\.|jdk\.internal|java\.|javax\.|sun\.|org\.gradle)").unwrap()
 });
 
 /// The source place of a frame in the project's code; a frame with a class resolves to its package directory.
-fn frame_target(line: &str) -> Option<FileTarget> {
+pub(crate) fn frame_target(line: &str) -> Option<FileTarget> {
     let f = FRAME.captures(line).filter(|_| !LIBRARY_FRAME.is_match(line))?;
     Some(match f.get(2) {
         Some(file) => {
@@ -1831,6 +1839,7 @@ fn rerun_failed_once(
             let (args, env) = jvm_args(config, &failed, kotest)?;
             return Some(RunConfig { args, env, ..config.clone() });
         }
+        Framework::Sbt => crate::sbttest::rerun_args(&config.args, &failed)?,
         Framework::Js => js_args(config, &failed)?,
         Framework::NodeTest => return rerun_node_test(config, &failed),
         Framework::Mocha => mocha_args(config, &failed)?,
