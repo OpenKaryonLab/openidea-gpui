@@ -4893,7 +4893,12 @@ impl Workspace {
         let history = crate::runany::read_history(&file);
         let run = self.run_bar.read(cx).run().clone();
         let configs = run.read(cx).configs().to_vec();
-        let (items, targets) = crate::runany::rows(&history, &configs);
+        let (mut items, mut targets) = crate::runany::rows(&history, &configs);
+        let recent = self.backend.recent.list_live().into_iter().filter(|r| !r.missing);
+        let recent: Vec<_> = recent.map(|r| (r.name, r.path.to_path_buf(), r.branch)).collect();
+        let (projects, open) = crate::runany::project_rows(&recent);
+        items.extend(projects);
+        targets.extend(open);
         let me = cx.weak_entity();
         self.chooser.update(cx, |c, cx| {
             c.show(
@@ -4901,12 +4906,16 @@ impl Workspace {
                 "Command or run configuration",
                 items,
                 true,
-                move |picked, _, cx| {
+                move |picked, window, cx| {
                     let target = match picked {
                         crate::chooser::Picked::Item(i) => targets[i].clone(),
                         crate::chooser::Picked::Text(line) => crate::runany::Target::Line(line),
                     };
-                    me.update(cx, |this, cx| this.run_target(target, cx)).ok();
+                    me.update(cx, |this, cx| match target {
+                        crate::runany::Target::Project(path) => this.open_project(path, None, window, cx),
+                        target => this.run_target(target, cx),
+                    })
+                    .ok();
                 },
                 window,
                 cx,
@@ -4919,6 +4928,7 @@ impl Workspace {
         let Some((root, trusted)) = self.project.as_ref().map(|p| (p.root.clone(), p.trusted)) else { return };
         let run = self.run_bar.read(cx).run().clone();
         let config = match target {
+            crate::runany::Target::Project(_) => None,
             crate::runany::Target::Config(id) => run.read(cx).configs().iter().find(|c| c.id == id).cloned(),
             crate::runany::Target::Line(line) => {
                 // A line Restricted Mode refuses to run is not remembered either.
