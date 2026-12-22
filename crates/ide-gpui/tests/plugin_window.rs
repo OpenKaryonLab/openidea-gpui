@@ -920,12 +920,14 @@ fn a_plugin_page_shows_the_controls_its_settings_ask_for(cx: &mut TestAppContext
 
     apply_settings(&mut rig, &view);
     let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
-    rig.until("the write", |_| !host.global_settings.effective().plugins.is_empty());
+    // The settings are written one after the other.
+    let want =
+        serde_json::json!({ "density": "custom", "folders": "none", "packs": ["react", "rust"], "rowHeight": 16 });
+    rig.until("the write", |_| {
+        serde_json::json!(host.global_settings.effective().plugins.get("settings-controls")) == want
+    });
     rig.settle(std::time::Duration::from_millis(200));
-    assert_eq!(
-        stored(&rig, "settings-controls"),
-        serde_json::json!({ "density": "custom", "folders": "none", "packs": ["react", "rust"], "rowHeight": 16 })
-    );
+    assert_eq!(stored(&rig, "settings-controls"), want);
     // Back to the default is a choice too, and is kept.
     choose(&mut rig, "plugin-setting-density-comfortable");
     apply_settings(&mut rig, &view);

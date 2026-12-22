@@ -104,6 +104,27 @@ fn recent_changes_open_a_file_history_whose_selected_revisions_diff_each_other(c
     save_as(&mut rig, "a.txt", "x cmd-s", "xone\n");
     save_as(&mut rig, "a.txt", "y cmd-s", "yxone\n");
     save_as(&mut rig, "b.txt", "z cmd-s", "ztwo\n");
+    // The save is on disk before it is in the history.
+    let root = dunce::canonicalize(rig.project()).unwrap();
+    let git = rig.ws.read_with(&rig.cx, |w, cx| w.git(cx));
+    let latest = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut asked = None;
+    rig.until("b.txt in the history", |cx| {
+        if asked.is_none() {
+            let list = cx.update(|_, cx| git.read(cx).read_history(root.clone(), cx));
+            let latest = latest.clone();
+            asked = Some(cx.update(|_, cx| {
+                cx.spawn(async move |_| *latest.borrow_mut() = list.await.map(|h| h.entries).unwrap_or_default())
+            }));
+        }
+        cx.run_until_parked();
+        let entries = std::mem::take(&mut *latest.borrow_mut());
+        if entries.is_empty() {
+            return false;
+        }
+        asked = None;
+        ide_gpui::difftab::recent_changes(entries).first().is_some_and(|e| e.path.0.ends_with("b.txt"))
+    });
 
     rig.cx.simulate_keystrokes("alt-shift-c");
     let mut shown = false;

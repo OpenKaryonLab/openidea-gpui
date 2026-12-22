@@ -1211,7 +1211,7 @@ impl CommitPanel {
             }
             cmd::ASSOCIATED_APP => {
                 for path in self.selected_files(menu.staging) {
-                    if let Err(e) = crate::tree::open_with_system(&path) {
+                    if let Err(e) = crate::tree::open_with_system(&path, cx) {
                         let text = crate::locale::messages(
                             "Cannot open {file} with its application: {error}",
                             &[("file", &path.display().to_string()), ("error", &e.to_string())],

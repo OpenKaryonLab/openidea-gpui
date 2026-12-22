@@ -1020,7 +1020,12 @@ fn the_tab_menu_copies_the_directory_the_shell_is_in(cx: &mut TestAppContext) {
     let panel = shown_panel(&mut rig);
     let shell = view(&rig, &panel);
     // The report shell integration adds to the prompt.
-    type_line(&mut rig, &shell, r#"cd sub && printf '\033]7;file://h%s\007' "$PWD" && echo in-$((40+2))"#);
+    let line = if cfg!(windows) {
+        r#"cd sub; Write-Host -NoNewline "$([char]27)]7;file://h/$($PWD.Path -replace '\\','/')$([char]7)"; echo "in-$(40+2)""#
+    } else {
+        r#"cd sub && printf '\033]7;file://h%s\007' "$PWD" && echo in-$((40+2))"#
+    };
+    type_line(&mut rig, &shell, line);
     wait_text(&mut rig, &shell, "in-42");
     let sub = rig.project().join("sub").canonicalize().unwrap();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);

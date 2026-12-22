@@ -240,7 +240,12 @@ fn file_details_in(size: u64, mtime_ms: f64, zone: &jiff::tz::TimeZone) -> Strin
     format!("{}, {size}", stamp.to_zoned(zone.clone()).strftime("%Y/%m/%d %H:%M"))
 }
 
-pub(crate) fn open_with_system(path: &Path) -> std::io::Result<()> {
+pub(crate) fn open_with_system(path: &Path, cx: &App) -> std::io::Result<()> {
+    if cfg!(windows) {
+        // No program to start there: the shell itself knows the file's application.
+        cx.open_with_system(path);
+        return Ok(());
+    }
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     std::process::Command::new(opener).arg(path).spawn().map(drop)
 }
@@ -2465,6 +2470,8 @@ impl Tree {
         else {
             return;
         };
+        // Asked now: the watcher may close the tab of the file that goes before the undo reports back.
+        let open = self.editors.read(cx).tabs().iter().any(|v| v.read(cx).path == to);
         self.editors.update(cx, |a, cx| a.pause_for(id, true, cx));
         let task = self
             .backend
@@ -2475,7 +2482,6 @@ impl Tree {
             this.update_in(cx, |this, window, cx| {
                 match &result {
                     Ok(outcome) => {
-                        let open = editors.read(cx).tabs().iter().any(|v| v.read(cx).path == to);
                         editors.update(cx, |a, cx| a.forget_under(&to, window, cx));
                         if open && this.backend.is_file(&from) {
                             editors.update(cx, |a, cx| a.open(from.clone(), None, window, cx));
@@ -3268,7 +3274,7 @@ impl Tree {
             }
             ASSOCIATED_APP => {
                 for path in paths.iter().filter(|p| self.rows.iter().any(|r| &r.path == *p && !r.dir)) {
-                    if let Err(e) = open_with_system(path) {
+                    if let Err(e) = open_with_system(path, cx) {
                         let message = format!("Cannot open {} with its application: {e}", path.display());
                         self.overlay.update(cx, |o, cx| o.notify(Level::Error, message, cx));
                         break;

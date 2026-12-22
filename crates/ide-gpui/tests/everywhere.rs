@@ -167,7 +167,8 @@ fn the_endpoints_tab_lists_the_routes_of_the_project_and_enter_opens_the_handler
     rig.cx.run_until_parked();
     rig.cx.executor().advance_clock(std::time::Duration::from_millis(200));
     let probe = e.clone();
-    rig.until("the endpoint", |cx| probe.read_with(cx, |e, _| !e.entries(Sec::Endpoints).is_empty()));
+    // The query starts over when the project's index changes, after another pause.
+    rig.until_clocked("the endpoint", |cx| probe.read_with(cx, |e, _| !e.entries(Sec::Endpoints).is_empty()));
     e.read_with(&rig.cx, |e, _| {
         assert_eq!(e.tab(), Tab::Endpoints);
         assert_eq!(e.entries(Sec::Endpoints)[0].label, "GET /api/menu/{id}");

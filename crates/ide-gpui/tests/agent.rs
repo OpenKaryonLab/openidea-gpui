@@ -513,6 +513,8 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     let set = a.received("session/set_config_option");
     assert_eq!(set.last().unwrap()["params"]["value"], "smart", "{set:?}");
     assert!(rig::shown(a.cx(), "agent-config-model"));
+    // The settings that depend on the model come back with the agent's answer.
+    a.wait("the model's settings", |p| p.config_options().iter().any(|o| o.id == "ultracode"));
     // A switch flips in place.
     click(a.cx(), "agent-config-ultracode");
     a.wait("the switch", |p| {
