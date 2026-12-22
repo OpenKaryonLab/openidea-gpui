@@ -1193,6 +1193,7 @@ impl Documents {
             }
             self.write(doc, st)
         })
+        .map(|_| ())
     }
 
     /// An automatic save (switching tabs, the window losing focus): `false` when the file changed
@@ -1203,7 +1204,7 @@ impl Documents {
             if st.dirty && st.disk_conflict {
                 return Ok(false);
             }
-            self.write(doc, st).map(|()| true)
+            self.write(doc, st).map(|_| true)
         })
     }
 
@@ -1237,10 +1238,11 @@ impl Documents {
         });
     }
 
-    fn write(&self, doc: DocId, st: &mut DocState) -> IdeResult<()> {
+    /// The bytes written, `None` when the document needed no save.
+    fn write(&self, doc: DocId, st: &mut DocState) -> IdeResult<Option<Vec<u8>>> {
         {
             if !st.dirty || st.uri.is_some() {
-                return Ok(());
+                return Ok(None);
             }
             // A buffer kept over a deleted folder (or recovered after one was deleted) writes the folder again.
             if let Some(parent) = st.path.parent().filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
@@ -1262,7 +1264,7 @@ impl Documents {
                     o.saved(doc, &st.path, &text, &bytes);
                 }
             }
-            Ok(())
+            Ok(Some(bytes))
         }
     }
 
