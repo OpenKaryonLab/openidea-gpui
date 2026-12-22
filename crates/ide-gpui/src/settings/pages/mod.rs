@@ -19,6 +19,7 @@ mod profiles;
 mod python;
 pub mod quick_lists;
 mod ruby;
+pub mod run_targets;
 mod rust;
 pub mod servers;
 mod swift;
@@ -68,6 +69,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(vcs::pages());
     builtins.extend(build::pages());
     builtins.extend(cmake::pages());
+    builtins.push(run_targets::page());
     builtins.extend(java::pages());
     builtins.extend(rust::pages());
     builtins.push(swift::page());

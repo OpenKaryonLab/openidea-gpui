@@ -10,7 +10,52 @@ use ide_run::xcode::{MAC, SIMULATOR_PARAM};
 pub(super) struct Destinations {
     list: Option<Vec<IosSimulator>>,
     preferred: Option<String>,
+    /// The destinations listed first, in the order they were pinned.
+    pinned: Vec<Pin>,
     revision: usize,
+}
+
+/// A pinned destination: its name outlives the device missing from the list.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Pin {
+    udid: String,
+    name: String,
+    runtime: String,
+}
+
+impl Pin {
+    fn of(device: &IosSimulator) -> Self {
+        Self { udid: device.udid.clone(), name: device.name.clone(), runtime: device.runtime.clone() }
+    }
+
+    fn label(&self) -> String {
+        format!("{} ({})", self.name, self.runtime)
+    }
+}
+
+/// A destination as the chooser lists it.
+#[derive(Debug, PartialEq)]
+struct DestinationRow {
+    pin: Pin,
+    usable: bool,
+    /// Why it cannot be chosen.
+    state: String,
+}
+
+impl DestinationRow {
+    fn label(&self) -> String {
+        if self.usable { self.pin.label() } else { format!("{} \u{2014} {}", self.pin.label(), self.state) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Boot,
+    Reboot,
+    ShutDown,
+    CopyUdid,
+    /// Pins the destination, or unpins it.
+    Pin,
 }
 
 fn usable(device: &IosSimulator) -> bool {
@@ -31,6 +76,56 @@ impl Destinations {
             .or_else(|| devices.iter().find(|d| !d.physical && d.name.starts_with("iPhone")))
             .or_else(|| devices.iter().find(|d| !d.physical))
             .map(|d| d.udid.as_str())
+    }
+
+    /// The chooser's groups that have rows: the pinned destinations, then the others by what they are.
+    fn groups(&self) -> Vec<(&'static str, Vec<DestinationRow>)> {
+        let list = self.list.as_deref().unwrap_or_default();
+        let row = |d: &IosSimulator| DestinationRow { pin: Pin::of(d), usable: usable(d), state: d.state.clone() };
+        let pinned = self.pinned.iter().map(|pin| match list.iter().find(|d| d.udid == pin.udid) {
+            Some(device) => row(device),
+            None => DestinationRow {
+                pin: pin.clone(),
+                usable: false,
+                state: crate::locale::text("Not connected").to_string(),
+            },
+        });
+        let others = |of: fn(&IosSimulator) -> bool| {
+            list.iter().filter(|d| of(d) && !self.pinned.iter().any(|p| p.udid == d.udid)).map(row).collect()
+        };
+        let mut groups = vec![
+            ("Pinned", pinned.collect()),
+            ("Booted", others(|d| !d.physical && d.state == "Booted")),
+            ("Available", others(|d| !d.physical && d.state != "Booted")),
+            ("Devices", others(|d| d.physical)),
+        ];
+        groups.retain(|(_, rows): &(_, Vec<_>)| !rows.is_empty());
+        groups
+    }
+
+    /// The actions on single destinations and the ones each applies to.
+    fn actions(&self) -> Vec<(&'static str, Act, Vec<Pin>)> {
+        let list = self.list.as_deref().unwrap_or_default();
+        let of = |state: &str| list.iter().filter(|d| !d.physical && d.state == state).map(Pin::of).collect();
+        let unpinned = list.iter().map(Pin::of).filter(|p| !self.pinned.iter().any(|q| q.udid == p.udid));
+        let mut actions = vec![
+            ("Boot", Act::Boot, of("Shutdown")),
+            ("Reboot", Act::Reboot, of("Booted")),
+            ("Shut Down", Act::ShutDown, of("Booted")),
+            ("Copy UDID", Act::CopyUdid, list.iter().map(Pin::of).collect()),
+            ("Pin", Act::Pin, unpinned.collect()),
+            ("Unpin", Act::Pin, self.pinned.clone()),
+        ];
+        actions.retain(|(_, _, pins): &(_, _, Vec<_>)| !pins.is_empty());
+        actions
+    }
+
+    fn toggle(&mut self, pin: Pin) {
+        let count = self.pinned.len();
+        self.pinned.retain(|p| p.udid != pin.udid);
+        if self.pinned.len() == count {
+            self.pinned.push(pin);
+        }
     }
 
     pub(super) fn apply(&self, config: &mut RunConfig) {
@@ -83,12 +178,35 @@ impl Run {
         (path, pins)
     }
 
+    fn pins_file(&self) -> (PathBuf, BTreeMap<PathBuf, Vec<Pin>>) {
+        let path = self.backend.dirs.config.join("xcode-pins.json");
+        let pins = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        (path, pins)
+    }
+
+    fn toggle_pin(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        self.ios.toggle(pin);
+        let Some((root, _)) = &self.key else { return };
+        let (path, mut pins) = self.pins_file();
+        match self.ios.pinned.as_slice() {
+            [] => pins.remove(root),
+            pinned => pins.insert(root.clone(), pinned.to_vec()),
+        };
+        if let Ok(json) = serde_json::to_vec(&pins)
+            && let Err(e) = ide_vfs::write_atomic(&path, &json)
+        {
+            self.tell(format!("Could not save the run destination: {e}"), cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn reset_ios(&mut self, cx: &mut Context<Self>) {
         self.ios = Destinations { revision: self.ios.revision + 1, ..Default::default() };
         if let Some((root, true)) = &self.key
             && cfg!(target_os = "macos")
         {
             self.ios.preferred = self.destinations_file().1.remove(root);
+            self.ios.pinned = self.pins_file().1.remove(root).unwrap_or_default();
             self.load_ios(cx);
         }
     }
@@ -142,15 +260,19 @@ impl Run {
         .detach();
     }
 
-    fn simulator(&mut self, change: Option<(String, bool)>, cx: &mut Context<Self>) {
+    fn simulator(&mut self, change: Option<(String, Act)>, cx: &mut Context<Self>) {
         if !self.has_xcode() {
             return;
         }
         let key = self.key.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             match change {
-                Some((id, true)) => ops::ios::ios_simulator_boot(&host, id).await,
-                Some((id, false)) => ops::ios::ios_simulator_shutdown(&host, id).await,
+                Some((id, Act::Reboot)) => {
+                    ops::ios::ios_simulator_shutdown(&host, id.clone()).await?;
+                    ops::ios::ios_simulator_boot(&host, id).await
+                }
+                Some((id, Act::ShutDown)) => ops::ios::ios_simulator_shutdown(&host, id).await,
+                Some((id, _)) => ops::ios::ios_simulator_boot(&host, id).await,
                 None => ops::ios::ios_simulator_open_app(&host, &w).await,
             }
         });
@@ -193,7 +315,6 @@ impl RunBar {
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, window, cx| {
                     let state = run.read(cx);
-                    let list = state.ios.list.clone().unwrap_or_default();
                     let active = state.ios.active().map(str::to_owned);
                     let mac = run.clone();
                     menu = menu.item(PopupMenuItem::new("My Mac").checked(active.as_deref() == Some(MAC)).on_click(
@@ -201,30 +322,14 @@ impl RunBar {
                             mac.update(cx, |r, cx| r.select_ios(MAC.to_owned(), cx));
                         },
                     ));
-                    for (index, title) in ["Booted", "Available", "Devices"].into_iter().enumerate() {
-                        let group = |d: &IosSimulator| {
-                            if d.physical {
-                                2
-                            } else if d.state == "Booted" {
-                                0
-                            } else {
-                                1
-                            }
-                        };
-                        if list.iter().any(|d| group(d) == index) {
-                            menu = menu.separator().label(title);
-                        }
-                        for d in list.iter().filter(|d| group(d) == index) {
-                            let run = run.clone();
-                            let id = d.udid.clone();
-                            let mut label = format!("{} ({})", d.name, d.runtime);
-                            if !usable(d) {
-                                label.push_str(&format!(" — {}", d.state));
-                            }
+                    for (title, rows) in state.ios.groups() {
+                        menu = menu.separator().label(crate::locale::text(title));
+                        for row in rows {
+                            let (run, id) = (run.clone(), row.pin.udid.clone());
                             menu = menu.item(
-                                PopupMenuItem::new(label)
+                                PopupMenuItem::new(row.label())
                                     .checked(active.as_ref() == Some(&id))
-                                    .disabled(!usable(d))
+                                    .disabled(!row.usable)
                                     .on_click(move |_, _, cx| {
                                         run.update(cx, |r, cx| r.select_ios(id.clone(), cx));
                                     }),
@@ -232,22 +337,20 @@ impl RunBar {
                         }
                     }
                     menu = menu.separator();
-                    for (boot, title, status) in [(true, "Boot", "Shutdown"), (false, "Shut Down", "Booted")] {
-                        let devices: Vec<_> =
-                            list.iter().filter(|d| !d.physical && d.state == status).cloned().collect();
-                        if devices.is_empty() {
-                            continue;
-                        }
+                    for (title, act, pins) in state.ios.actions() {
                         let run = run.clone();
-                        menu = menu.submenu(title, window, cx, move |mut sub, _, _| {
-                            for d in &devices {
-                                let id = d.udid.clone();
-                                let run = run.clone();
-                                sub = sub.item(PopupMenuItem::new(format!("{} ({})", d.name, d.runtime)).on_click(
-                                    move |_, _, cx| {
-                                        run.update(cx, |r, cx| r.simulator(Some((id.clone(), boot)), cx));
-                                    },
-                                ));
+                        menu = menu.submenu(crate::locale::text(title), window, cx, move |mut sub, _, _| {
+                            for pin in &pins {
+                                let (run, chosen) = (run.clone(), pin.clone());
+                                sub = sub.item(PopupMenuItem::new(pin.label()).on_click(move |_, _, cx| {
+                                    run.update(cx, |r, cx| match act {
+                                        Act::Pin => r.toggle_pin(chosen.clone(), cx),
+                                        Act::CopyUdid => {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(chosen.udid.clone()))
+                                        }
+                                        act => r.simulator(Some((chosen.udid.clone(), act)), cx),
+                                    });
+                                }));
                             }
                             sub
                         });
@@ -654,6 +757,43 @@ mod tests {
         choices.apply(&mut test);
         assert_eq!(test.extras.params[SIMULATOR_PARAM], "iPad Pro");
         assert!(test.args.is_empty(), "the host resolves where the scheme runs: {:?}", test.args);
+    }
+
+    #[test]
+    fn pinned_destinations_come_first_and_stay_while_they_are_not_connected() {
+        let mut phone_device = phone("My Phone", AVAILABLE);
+        phone_device.physical = true;
+        let list = vec![phone("iPad", "Booted"), phone("iPhone 17", "Shutdown"), phone_device.clone()];
+        let mut ios = Destinations { list: Some(list), ..Default::default() };
+        let shown = |ios: &Destinations| {
+            let rows = |rows: Vec<DestinationRow>| rows.iter().map(DestinationRow::label).collect::<Vec<_>>();
+            ios.groups().into_iter().map(|(title, r)| (title, rows(r))).collect::<Vec<_>>()
+        };
+        ios.toggle(Pin::of(&phone_device));
+        ios.toggle(Pin::of(&phone("iPhone 17", "")));
+        let pinned = vec!["My Phone (iOS 26)".to_owned(), "iPhone 17 (iOS 26)".to_owned()];
+        assert_eq!(shown(&ios), [("Pinned", pinned), ("Booted", vec!["iPad (iOS 26)".into()])]);
+        let actions = |ios: &Destinations| {
+            let names = |pins: Vec<Pin>| pins.into_iter().map(|p| p.name).collect::<Vec<_>>().join(", ");
+            ios.actions().into_iter().map(|(title, _, pins)| format!("{title}: {}", names(pins))).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            actions(&ios),
+            [
+                "Boot: iPhone 17",
+                "Reboot: iPad",
+                "Shut Down: iPad",
+                "Copy UDID: iPad, iPhone 17, My Phone",
+                "Pin: iPad",
+                "Unpin: My Phone, iPhone 17",
+            ]
+        );
+
+        ios.list.as_mut().unwrap().pop();
+        assert_eq!(shown(&ios)[0].1[0], "My Phone (iOS 26) \u{2014} Not connected");
+        assert!(!ios.groups()[0].1[0].usable, "it is only listed so it can be unpinned");
+        ios.toggle(Pin::of(&phone_device));
+        assert_eq!(shown(&ios)[0].1, ["iPhone 17 (iOS 26)"]);
     }
 
     #[test]

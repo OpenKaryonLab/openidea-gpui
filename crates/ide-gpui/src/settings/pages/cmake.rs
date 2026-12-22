@@ -57,12 +57,12 @@ pub(super) fn pages() -> Vec<PageSpec> {
 }
 
 /// A page's state, shared by the parts its sections show.
-trait PageView: Render + Sized + 'static {
+pub(super) trait PageView: Render + Sized + 'static {
     const KEY: &'static str;
     fn new(draft: Entity<Draft>, window: &mut Window, cx: &mut Context<Self>) -> Self;
 }
 
-type PartRender<V> = fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement;
+pub(super) type PartRender<V> = fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement;
 
 /// One section of a page: renders a part of the page's shared view, and follows it.
 struct Part<V: PageView> {
@@ -78,7 +78,7 @@ impl<V: PageView> Render for Part<V> {
     }
 }
 
-fn part<V: PageView>(label: &'static str, render: PartRender<V>) -> Opt {
+pub(super) fn part<V: PageView>(label: &'static str, render: PartRender<V>) -> Opt {
     Opt::custom(label, &[], move |draft, _, window, cx| {
         let draft = draft.clone();
         let view = window.use_keyed_state(SharedString::from(V::KEY), cx, |window, cx| V::new(draft, window, cx));
@@ -144,11 +144,11 @@ fn default_toolchain() -> Json {
     })
 }
 
-fn text(v: &Json, key: &str) -> String {
+pub(super) fn text(v: &Json, key: &str) -> String {
     v.get(key).and_then(Json::as_str).unwrap_or_default().to_owned()
 }
 
-fn args(v: &Json, key: &str) -> Vec<String> {
+pub(super) fn args(v: &Json, key: &str) -> Vec<String> {
     v.get(key).and_then(Json::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect()
 }
 
@@ -183,7 +183,7 @@ pub fn copy_of(profile: &Json, taken: &[String]) -> Json {
 }
 
 /// `base`, else `base 2`, `base 3`, … whichever is not taken.
-fn free_name(base: &str, taken: &[String]) -> String {
+pub(super) fn free_name(base: &str, taken: &[String]) -> String {
     let mut name = base.to_owned();
     let mut n = 2;
     while taken.contains(&name) {
@@ -199,12 +199,12 @@ fn join_env(v: &Json) -> String {
     pairs.collect::<Vec<_>>().join("; ")
 }
 
-fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+pub(super) fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     let p = theme::palette(cx);
     div().text_size(metrics::fs_small()).text_color(p.fg_secondary).child(text.into())
 }
 
-fn row(label: &'static str, field: impl IntoElement) -> Div {
+pub(super) fn row(label: &'static str, field: impl IntoElement) -> Div {
     div()
         .flex()
         .items_center()
@@ -214,14 +214,14 @@ fn row(label: &'static str, field: impl IntoElement) -> Div {
 }
 
 /// Add, Remove, Copy, Move Up and Move Down over a list.
-struct Toolbar {
-    remove: bool,
-    copy: bool,
-    up: bool,
-    down: bool,
+pub(super) struct Toolbar {
+    pub(super) remove: bool,
+    pub(super) copy: bool,
+    pub(super) up: bool,
+    pub(super) down: bool,
 }
 
-fn toolbar<V: 'static>(
+pub(super) fn toolbar<V: 'static>(
     id: &'static str,
     can: Toolbar,
     cx: &mut Context<V>,
@@ -256,7 +256,7 @@ pub enum Edit {
 }
 
 /// The rows of a list: the name, a badge, dimmed when disabled; the selected one highlighted.
-fn list_rows<V: 'static>(
+pub(super) fn list_rows<V: 'static>(
     id: &'static str,
     rows: Vec<(String, Option<&'static str>, bool)>,
     selected: usize,
@@ -292,7 +292,7 @@ fn list_rows<V: 'static>(
     list
 }
 
-fn new_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
+pub(super) fn new_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
     cx.new(|cx| InputState::new(window, cx))
 }
 

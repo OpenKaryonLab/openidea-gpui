@@ -1252,7 +1252,9 @@ impl Render for RemoteHostPanel {
         let deployments: Vec<DeploymentServer> =
             self.targets.iter().filter_map(HostTarget::deployment).cloned().collect();
         let grouped = !self.groups.is_empty();
-        let mut sections: Vec<(Option<SharedString>, Vec<(String, String)>)> = Vec::new();
+        /// A heading, and the id and label of each target under it.
+        type Section = (Option<SharedString>, Vec<(String, String)>);
+        let mut sections: Vec<Section> = Vec::new();
         if grouped {
             for (group, servers) in by_group(&deployments, &self.groups) {
                 let heading = group.map_or_else(|| crate::locale::text("Other servers"), |g| g.name.clone().into());

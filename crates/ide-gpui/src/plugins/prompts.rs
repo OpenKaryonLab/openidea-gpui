@@ -10,7 +10,7 @@ use ide_host::plugins::PluginHost;
 use ide_plugin::Prompt;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -253,7 +253,7 @@ impl Workspace {
     }
 }
 
-fn has_extension(path: &PathBuf, wanted: &[String]) -> bool {
+fn has_extension(path: &Path, wanted: &[String]) -> bool {
     let Some(ext) = path.extension() else { return wanted.is_empty() };
     wanted.is_empty() || wanted.iter().any(|w| w == "*" || ext.eq_ignore_ascii_case(w.trim_start_matches('.')))
 }
