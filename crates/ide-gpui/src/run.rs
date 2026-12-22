@@ -1355,7 +1355,14 @@ impl Run {
             .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
         cx.spawn(async move |this, cx| {
             task.await?;
-            this.update(cx, |this, cx| this.reload(cx)).ok();
+            this.update(cx, |this, cx| {
+                // A reload asked before the save answers without this configuration and selects another one.
+                if this.key == asked {
+                    this.selected = Some(id);
+                }
+                this.reload(cx)
+            })
+            .ok();
             Ok(())
         })
     }
@@ -1371,13 +1378,7 @@ impl Run {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    // A reload asked before the save answers without this configuration and selects another one.
-                    if this.key == asked {
-                        this.selected = Some(id);
-                    }
-                    this.reload(cx)
-                }
+                Ok(()) => this.reload(cx),
                 Err(e) => this.tell(format!("Cannot save the configuration: {}", e.message), cx),
             })
             .ok();
