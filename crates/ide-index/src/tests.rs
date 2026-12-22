@@ -1498,3 +1498,24 @@ fn project_close_interrupts_a_paused_scan() {
     });
     rx.recv_timeout(Duration::from_secs(5)).expect("index worker stopped without Resume");
 }
+
+#[test]
+fn an_asterisk_stands_for_any_characters_when_no_name_holds_one() {
+    let f = Fixture::new(&[
+        ("src/UserAccountService.java", "class UserAccountService { void loadAccount() {} }"),
+        ("src/Other.java", "class Other {}"),
+    ]);
+    let idx = f.open();
+    for q in ["User*Service", "*Account*", "src/*Account*", "User*Service:12"] {
+        assert_eq!(files(&idx, q), ["src/UserAccountService.java"], "{q}");
+    }
+    assert_eq!(idx.find_symbols("User*Service", SymbolFilter::Types, 5)[0].name, "UserAccountService");
+    assert_eq!(idx.find_symbols("load*nt", SymbolFilter::All, 5)[0].name, "loadAccount");
+    assert!(files(&idx, "*").is_empty() && files(&idx, "**/").is_empty(), "nothing is left to look for");
+    #[cfg(unix)]
+    {
+        f.write("src/User*Service.txt", "");
+        let idx = f.open();
+        assert_eq!(files(&idx, "User*Service"), ["src/User*Service.txt"], "a real one comes first");
+    }
+}

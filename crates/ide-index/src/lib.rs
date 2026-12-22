@@ -284,7 +284,10 @@ impl ProjectIndex {
     pub fn find_files(&self, query: &str, limit: usize) -> Vec<FileMatch> {
         let recent = self.shared.recent.lock().clone();
         let d = self.shared.data.read();
-        matching::find_files(&d, &matching::Recents::new(&recent), query, Some(&self.root), limit)
+        let recents = matching::Recents::new(&recent);
+        matching::with_wildcards(query, Some(&self.root), |q| {
+            matching::find_files(&d, &recents, q, Some(&self.root), limit)
+        })
     }
 
     /// All indexed files with this exact basename, for resolving printed source locations.
@@ -342,14 +345,16 @@ impl ProjectIndex {
 
     /// Fuzzy search for folders that hold indexed files; `rel_path` ends in `/`.
     pub fn find_dirs(&self, query: &str, limit: usize) -> Vec<FileMatch> {
-        matching::find_dirs(&self.shared.data.read(), query, Some(&self.root), limit)
+        let d = self.shared.data.read();
+        matching::with_wildcards(query, Some(&self.root), |q| matching::find_dirs(&d, q, Some(&self.root), limit))
     }
 
     /// Fuzzy symbol search; CamelHump aware (`OCo` → `OrderController`).
     pub fn find_symbols(&self, query: &str, filter: SymbolFilter, limit: usize) -> Vec<SymbolMatch> {
         let recent = self.shared.recent.lock().clone();
         let d = self.shared.data.read();
-        matching::find_symbols(&d, &matching::Recents::new(&recent), query, filter, limit)
+        let recents = matching::Recents::new(&recent);
+        matching::with_wildcards(query, None, |q| matching::find_symbols(&d, &recents, q, filter, limit))
     }
 
     /// Scoped symbol search with cooperative interruption, including lock waits.
