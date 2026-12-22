@@ -208,12 +208,30 @@ fn stand_in_for_adb() {
 }
 
 /// Runs git in `dir`, as a user would in a terminal next to the IDE, and returns its output; panics if it fails.
-///
+pub fn git_cli(dir: &Path, args: &[&str]) -> String {
+    git_cli_env(dir, args, &[])
+}
+
+/// `git_cli` with `env` set for the command.
+pub fn git_cli_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = git_output(dir, args, env);
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Runs a merge, rebase or the like that has to stop at conflicts.
+pub fn git_conflict(dir: &Path, args: &[&str]) {
+    let out = git_output(dir, args, &[]);
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success() && said.contains("CONFLICT"), "git {args:?} did not stop at a conflict: {said}");
+}
+
 /// The IDE writes the stat data its status refreshed back to the index, as `git status` does, and holds
 /// `index.lock` meanwhile. git refuses to start then; the commands run here take the lock before they change
 /// anything, so the command runs again once the lock is gone. The IDE holds it for moments: a lock held longer
-/// than the IDE's own index writes wait for it (2 s) fails the test, and a wait is reported with its length.
-pub fn git_cli(dir: &Path, args: &[&str]) -> String {
+/// than the IDE's own index writes wait for it (2 s) is an error like any other, and a wait is reported with its
+/// length.
+fn git_output(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
     let (start, mut retried) = (Instant::now(), false);
     loop {
         let out = std::process::Command::new("git")
@@ -222,6 +240,7 @@ pub fn git_cli(dir: &Path, args: &[&str]) -> String {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("LC_ALL", "C")
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -230,11 +249,10 @@ pub fn git_cli(dir: &Path, args: &[&str]) -> String {
         });
         let waited = start.elapsed();
         if out.status.success() || !locked || waited >= Duration::from_secs(2) {
-            assert!(out.status.success(), "git {args:?} after waiting {waited:?} for the index lock: {stderr}");
             if retried {
                 eprintln!("git {args:?} waited {waited:?} for the index lock");
             }
-            return String::from_utf8_lossy(&out.stdout).into_owned();
+            return out;
         }
         retried = true;
         std::thread::sleep(Duration::from_millis(20));

@@ -2,24 +2,13 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, git_cli, rig_with};
 use gpui_kit::component::input::Position;
 use gpui_kit::{Entity, TestAppContext};
 use ide_gpui::editor::DocView;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-
-fn git_cli(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
 
 fn wait(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
     let executor = rig.cx.executor();

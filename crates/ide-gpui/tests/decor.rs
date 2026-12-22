@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, git_cli, rig_with};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Position, RopeExt as _};
 use gpui_kit::{Entity, EntityInputHandler as _, TestAppContext};
@@ -13,18 +13,6 @@ use ide_gpui::decor;
 use ide_gpui::editor::DocView;
 use ide_gpui::theme::Palette;
 use std::path::Path;
-use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-}
 
 fn open(rig: &mut Rig, name: &str) -> Entity<DocView> {
     let file = rig.project().join(name);

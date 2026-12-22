@@ -2,11 +2,10 @@
 
 mod common;
 
-use common::{Rig, git_cli, rig};
+use common::{Rig, git_cli, git_cli_env, git_conflict, rig};
 use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext};
 use ide_gpui::git::{Git, RepoState};
 use std::path::Path;
-use std::process::Command;
 
 fn model(rig: &Rig) -> Entity<Git> {
     rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone())
@@ -451,14 +450,7 @@ fn conflicted_repo_at(rig: &mut Rig, file: &str) -> (Entity<Git>, std::path::Pat
     git_cli(&dir, &["checkout", "-q", &base]);
     edit("from main");
     git_cli(&dir, &["commit", "-qam", "main edit"]);
-    let merged = Command::new("git")
-        .args(["merge", "side"])
-        .current_dir(&dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(!merged.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     refresh(rig, &git);
     wait(rig, &git, "the conflict", |g| !ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
     (git, dir)
@@ -513,8 +505,7 @@ fn a_resolution_is_not_reused_when_the_file_conflicts_again(cx: &mut TestAppCont
     edit("a.txt", "from main");
     edit("b.txt", "b main");
     git_cli(&dir, &["commit", "-qam", "main edit"]);
-    let merged = Command::new("git").args(["merge", "side"]).current_dir(&dir).output().unwrap();
-    assert!(!merged.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "two conflicts", |g| ide_gpui::git::ConflictsDialog::conflicted(g).len() == 2);
     let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
@@ -570,14 +561,7 @@ fn applying_a_merge_keeps_the_encoding_and_line_endings_and_updates_the_open_tab
     git_cli(&dir, &["checkout", "-q", &base]);
     std::fs::write(dir.join("a.txt"), file("main \u{e9}")).unwrap();
     git_cli(&dir, &["commit", "-qam", "main edit"]);
-    let merged = Command::new("git")
-        .args(["merge", "side"])
-        .current_dir(&dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(!merged.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "the conflict", |g| !ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
     let path = dir.join("a.txt");
@@ -668,14 +652,7 @@ fn during_a_rebase_yours_keeps_the_users_own_lines(cx: &mut TestAppContext) {
     edit("upstream");
     git_cli(&dir, &["commit", "-qam", "upstream"]);
     git_cli(&dir, &["checkout", "-q", "mine"]);
-    let rebased = Command::new("git")
-        .args(["rebase", &base])
-        .current_dir(&dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(!rebased.status.success());
+    git_conflict(&dir, &["rebase", &base]);
     refresh(&mut rig, &git);
     wait(&mut rig, &git, "the conflict", |g| !ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
     let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
@@ -902,20 +879,15 @@ fn commit_on(dir: &Path, file: &str, message: &str, day: &str) {
     std::fs::write(dir.join(file), format!("{message}\n")).unwrap();
     git_cli(dir, &["add", file]);
     let date = format!("{day}T12:00:00Z");
-    let out = Command::new("git")
-        .args(["commit", "-qm", message])
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env("GIT_AUTHOR_DATE", &date)
-        .env("GIT_COMMITTER_DATE", &date)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let env = [
+        ("GIT_AUTHOR_NAME", "Tester"),
+        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+        ("GIT_COMMITTER_NAME", "Tester"),
+        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+        ("GIT_AUTHOR_DATE", &date),
+        ("GIT_COMMITTER_DATE", &date),
+    ];
+    git_cli_env(dir, &["commit", "-qm", message], &env);
 }
 
 #[gpui_kit::test]
@@ -1045,8 +1017,7 @@ fn a_rewrite_is_refused_during_a_merge(cx: &mut TestAppContext) {
     git_cli(&dir, &["checkout", "-q", &base]);
     std::fs::write(dir.join("a.txt"), "main\n").unwrap();
     git_cli(&dir, &["commit", "-qam", "main"]);
-    let merge = Command::new("git").args(["merge", "side"]).current_dir(&dir).output().unwrap();
-    assert!(!merge.status.success());
+    git_conflict(&dir, &["merge", "side"]);
     assert!(dir.join(".git/MERGE_HEAD").exists());
     refresh(&mut rig, &git);
     show_log(&mut rig, &git, false);

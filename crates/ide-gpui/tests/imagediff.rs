@@ -2,12 +2,11 @@
 
 mod common;
 
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext};
 use ide_gpui::difftab::{ChainFile, DiffTab, ImageDiff, ImageMode};
 use ide_gpui::git::{Git, RepoState};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// A PNG of one colour, `w` × `h`, written with uncompressed deflate blocks.
 fn png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
@@ -64,18 +63,6 @@ fn red() -> Vec<u8> {
 
 fn blue() -> Vec<u8> {
     png(300, 200, [0, 0, 255])
-}
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
