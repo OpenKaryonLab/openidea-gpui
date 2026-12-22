@@ -1348,11 +1348,11 @@ impl Backend for WorkingCopy {
         })
     }
 
-    /// Update Project: `svn update` of the whole working copy. Conflicts stay for the merge editor.
+    /// Update Project: `svn update` of the whole working copy, its output (the files it changed,
+    /// the revision reached) sent to `output`.
+    /// Conflicts stay for the merge editor.
     fn update(&self, cancel: &CancellationToken, output: &dyn Fn(String)) -> IdeResult<usize> {
-        let (revision, changed) = WorkingCopy::update_counted(self, &[], None, cancel)?;
-        output(format!("Updated to revision {revision}."));
-        Ok(changed)
+        WorkingCopy::update_reporting(self, &[], None, cancel, output).map(|(_, changed)| changed)
     }
 
     fn branches(&self) -> IdeResult<Vec<Branch>> {
