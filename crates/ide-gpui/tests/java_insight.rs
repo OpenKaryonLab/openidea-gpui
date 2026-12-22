@@ -161,3 +161,29 @@ fn the_sql_of_a_mybatis_annotation_is_coloured_as_sql(cx: &mut TestAppContext) {
         assert_eq!(colour(line, word), keyword, "{word} on line {line}");
     }
 }
+
+#[gpui_kit::test]
+fn hovering_a_catalog_accessor_shows_its_coordinates(cx: &mut TestAppContext) {
+    let toml = "[versions]\nktor = \"2.3.4\"\n\n[libraries]\nktor-client = { module = \"io.ktor:client\", version.ref = \"ktor\" }\n";
+    let script = "dependencies {\n  implementation(libs.ktor.client)\n}\n";
+    let mut rig = rig_java(
+        cx,
+        &[("gradle/libs.versions.toml", toml.as_bytes()), ("build.gradle", script.as_bytes()), ("A.java", b"")],
+    );
+    let view = open_at(&mut rig, "build.gradle", "libs.kt");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let provider = state.read_with(&rig.cx, |s, _| s.lsp().hover_provider.clone()).expect("a hover provider");
+    let text = state.read_with(&rig.cx, |s, _| s.text().clone());
+    let hover = |rig: &mut Rig, at: usize| {
+        let task = rig.cx.update(|window, cx| provider.hover(&text, at, window, cx));
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let to = answer.clone();
+        rig.cx.update(|_, cx| cx.spawn(async move |_| *to.borrow_mut() = Some(task.await)).detach());
+        rig.until("the hover", |_| answer.borrow().is_some());
+        format!("{:?}", answer.borrow_mut().take())
+    };
+    let on = hover(&mut rig, script.find("ktor").unwrap() + 1);
+    assert!(on.contains("io.ktor:client:2.3.4") && on.contains("libs.versions.toml"), "{on}");
+    let off = hover(&mut rig, script.find("implementation").unwrap() + 1);
+    assert!(!off.contains("io.ktor"), "{off}");
+}
