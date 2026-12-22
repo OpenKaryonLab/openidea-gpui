@@ -769,6 +769,7 @@ impl DocView {
                 .map(|(row, version)| gpui_kit::component::input::InlayHint {
                     offset: text.line_end_offset(row as usize),
                     label: format!(" {version}").into(),
+                    color: None,
                 })
                 .collect();
         self.hints_mut().set_values(values, &state, cx);
@@ -797,7 +798,9 @@ impl DocView {
         }
         let hints = values
             .into_iter()
-            .filter_map(|(line, label)| Some(InlayHint { offset: *ends.get(line as usize)?, label: label.into() }))
+            .filter_map(|(line, label)| {
+                Some(InlayHint { offset: *ends.get(line as usize)?, label: label.into(), color: None })
+            })
             .collect();
         self.hints.set_values(hints, &state, cx);
     }

@@ -119,6 +119,7 @@ def handle(req):
         reply(req, {"capabilities": {
             "textDocumentSync": {"openClose": True, "change": 1, "save": True} if os.environ.get("FAKE_LS_SAVE") else 1,
             "inlayHintProvider": True,
+            "colorProvider": True,
             "codeLensProvider": {"resolveProvider": True},
             "completionProvider": {"resolveProvider": True, "triggerCharacters": ["."]},
             "semanticTokensProvider": {"legend": {"tokenTypes": os.environ.get("FAKE_LS_LEGEND", "keyword").split(","), "tokenModifiers": []}, "full": True},
@@ -142,6 +143,9 @@ def handle(req):
             ]}}},
             "executeCommandProvider": {"commands": ["fake.apply"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
         }})
+    elif method == "textDocument/documentColor":
+        reply(req, [{"range": r, "color": {"red": 1, "green": 0, "blue": 0, "alpha": 1}}
+                    for r in occurrences(params["textDocument"]["uri"], "tw_red")])
     elif method == "workspace/willRenameFiles":
         if not log or not os.path.isfile(log.name + ".ready"):
             send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32603, "message": "Index unavailable"}})

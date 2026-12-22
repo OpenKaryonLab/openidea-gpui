@@ -548,6 +548,8 @@ pub struct Hints {
     /// The last answer of the language server and the values of a stopped debug session; both share the kit's one slot.
     lsp: Vec<InlayHint>,
     values: Vec<InlayHint>,
+    /// The colours of Tailwind classes, before the class.
+    swatches: Vec<InlayHint>,
     shown: Option<Shown>,
 }
 
@@ -601,6 +603,7 @@ impl Hints {
             answer: Rc::default(),
             lsp: Vec::new(),
             values: Vec::new(),
+            swatches: Vec::new(),
             shown: None,
         }
     }
@@ -754,7 +757,11 @@ impl Hints {
             };
             let hints: Vec<InlayHint> = found
                 .iter()
-                .map(|h| InlayHint { offset: offset_of(&text, h.position), label: shorten(&h.label).into() })
+                .map(|h| InlayHint {
+                    offset: offset_of(&text, h.position),
+                    label: shorten(&h.label).into(),
+                    color: None,
+                })
                 .collect();
             this.update(cx, |this, cx| {
                 if *state.read(cx).text() == text {
@@ -796,8 +803,16 @@ impl Hints {
         self.push(state, cx);
     }
 
+    pub fn set_swatches(&mut self, swatches: Vec<InlayHint>, state: &Entity<EditorState>, cx: &mut App) {
+        if self.swatches != swatches {
+            self.swatches = swatches;
+            self.push(state, cx);
+        }
+    }
+
     fn push(&self, state: &Entity<EditorState>, cx: &mut App) {
         let mut all = self.lsp.clone();
+        all.extend(self.swatches.iter().cloned());
         all.extend(self.values.iter().cloned());
         all.sort_by_key(|h| h.offset);
         state.update(cx, |s, cx| s.set_inlay_hints(all, cx));

@@ -599,3 +599,22 @@ fn a_fold_that_hides_a_usage_takes_the_usage_colour(cx: &mut TestAppContext) {
     assert_eq!(folded.into_iter().collect::<Vec<_>>(), [(1, colour)], "only the block that hides `abc`");
     assert!(tints(&mut rig, false).is_empty());
 }
+
+#[gpui_kit::test]
+fn a_colour_of_the_language_server_is_a_swatch_before_its_class(cx: &mut TestAppContext) {
+    let (mut rig, _) = common::rig_fake(cx, &[("a.fk", b"class tw_red x\nplain\ntw_red\n")]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let swatches = move |cx: &mut gpui_kit::VisualTestContext| {
+        let red = gpui_kit::rgb(0xff0000).into();
+        let of = |s: &gpui_kit::component::input::EditorState| {
+            s.inlay_hints().iter().filter(|h| h.color == Some(red)).map(|h| h.offset).collect::<Vec<_>>()
+        };
+        state.read_with(cx, |s, _| of(s))
+    };
+    wait(&mut rig, "the swatches", |cx| swatches(cx) == [6, 21]);
+}

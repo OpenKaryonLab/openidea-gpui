@@ -158,6 +158,8 @@ pub enum InputEvent {
 pub struct InlayHint {
     pub offset: usize,
     pub label: SharedString,
+    /// The label is drawn in this colour and without a background: a swatch.
+    pub color: Option<Hsla>,
 }
 
 /// An immutable batch of text edits emitted for one input change.

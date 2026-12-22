@@ -10,7 +10,7 @@ use crate::outline::{self, Outline};
 use crate::targets::{self, Target};
 use crate::theme;
 use gpui_kit::component::input::{
-    EditorState, GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
+    EditorState, GutterDecoration, GutterDecorationCollection, InlayHint, OverviewRulerDecoration,
     OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle, RopeExt as _, TextDecoration, TextDecorationCollection,
 };
@@ -216,7 +216,7 @@ pub struct Decor {
     pub outline: Outline,
     pub indent: (u8, bool),
     pub sticky_rows: usize,
-    tasks: [Option<Task<()>>; 9],
+    tasks: [Option<Task<()>>; 10],
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +230,7 @@ enum Slot {
     Paired,
     Stubs,
     Colors,
+    ServerColors,
 }
 
 impl Decor {
@@ -423,7 +424,10 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
         BackendEvent::Ide(IdeEvent::LspRefresh { kind: ide_core::event::LspRefreshKind::CodeLens, .. }) => {
             crate::lens::recount(view, cx)
         }
-        BackendEvent::Ide(IdeEvent::LanguageServer { .. }) => crate::cppcode::server_changed(view, cx),
+        BackendEvent::Ide(IdeEvent::LanguageServer { .. }) => {
+            crate::cppcode::server_changed(view, cx);
+            server_colors_later(view, RUN_AFTER_EDIT, cx);
+        }
         BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
             // The margin follows the project's effective Code Style in `DocView::on_backend`.
             crate::lens::reconfigured(view, cx);
@@ -885,8 +889,38 @@ impl Decor {
 
 // --- change bars and their marks on the error stripe ---
 
+/// The colours a language server finds on text that is no colour itself (Tailwind classes): swatches before that text.
+fn server_colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    let language = view.language.clone();
+    let task = fetch(
+        cx,
+        delay,
+        false,
+        |_, _| (),
+        |host, w, doc, ()| async move { ide_host::ops::lsp::lsp_document_colors(&host, &w, doc).await },
+        move |v, served, cx| {
+            let (state, text) = (v.state.clone(), v.state.read(cx).text().clone());
+            let served = served.unwrap_or_default();
+            let own = match served.is_empty() || !crate::colors::supported(&language) {
+                true => Vec::new(),
+                false => crate::colors::find(&text.to_string(), &language, &|_| Some("#000".into())),
+            };
+            let inline = served.iter().filter_map(|c| {
+                let range = lsp::offset_of(&text, c.range.start)..lsp::offset_of(&text, c.range.end);
+                let shown = own.iter().any(|o| o.range.start < range.end && range.start < o.range.end);
+                let color = gpui::Rgba { r: c.red, g: c.green, b: c.blue, a: c.alpha };
+                (!shown).then(|| InlayHint { offset: range.start, label: "\u{25a0}".into(), color: Some(color.into()) })
+            });
+            let inline = inline.collect();
+            v.hints_mut().set_swatches(inline, &state, cx);
+        },
+    );
+    view.decor.put(Slot::ServerColors, task);
+}
+
 /// Finds the colours of a style sheet; `var()` usages resolve through the project's custom properties.
 fn colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    server_colors_later(view, delay, cx);
     if !crate::colors::supported(&view.language) {
         return;
     }

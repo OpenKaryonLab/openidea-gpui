@@ -3415,8 +3415,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         let run = TextRun {
                             len: label.len(),
                             font: window.text_style().font(),
-                            color,
-                            background_color: Some(color.opacity(0.12)),
+                            color: hint.color.unwrap_or(color),
+                            background_color: hint.color.is_none().then(|| color.opacity(0.12)),
                             underline: None,
                             strikethrough: None,
                         };
