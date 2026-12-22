@@ -3057,5 +3057,6 @@
   "Using global settings or defaults for these values.": "Для этих настроек используются глобальные значения или значения по умолчанию.",
   "When Build opens, whether it takes keyboard focus from the editor.": "Передавать ли фокус ввода из редактора при открытии окна «Сборка».",
   "{title} failed: {errors} errors, {warnings} warnings in {seconds} s": "{title}: ошибка сборки, ошибок: {errors}, предупреждений: {warnings}, {seconds} с",
-  "{title} finished: {errors} errors, {warnings} warnings in {seconds} s": "{title}: сборка завершена, ошибок: {errors}, предупреждений: {warnings}, {seconds} с"
+  "{title} finished: {errors} errors, {warnings} warnings in {seconds} s": "{title}: сборка завершена, ошибок: {errors}, предупреждений: {warnings}, {seconds} с",
+  "Maven": "Maven"
 }
