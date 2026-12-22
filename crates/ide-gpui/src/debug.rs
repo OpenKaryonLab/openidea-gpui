@@ -481,6 +481,8 @@ const CLEAR_FILTER: usize = 20;
 const OPEN_HEAP: usize = 21;
 const CAPTURE_HEAP: usize = 22;
 const TRACE_CHAIN: usize = 23;
+const DOTNET_COUNTERS: usize = 24;
+const DOTNET_HEAP: usize = 25;
 const TARGET: usize = 100;
 
 /// How many of the first scopes hold the frame's own variables, opened at a stop and shown at the line ends: the
@@ -714,6 +716,13 @@ impl Debugger {
 
     pub fn active(&self) -> Option<DebugSessionId> {
         self.active
+    }
+
+    /// The active session when it debugs a .NET program on this machine, and its name.
+    pub fn dotnet_session(&self) -> Option<(DebugSessionId, String)> {
+        let s = self.current().filter(|s| s.adapter == "netcoredbg" && s.exit.is_none())?;
+        self.backend.host.debugger.debuggee_pid(s.id).ok().flatten()?;
+        Some((s.id, s.name.clone()))
     }
 
     fn current(&self) -> Option<&Session> {
@@ -3924,15 +3933,34 @@ impl Render for DebugPanel {
             {
                 rows.extend([Row::Sep, Row::item(RAW_VIEW, "Show Raw Rust Values").active(raw)]);
             }
+            let dotnet = matches!(which, DbgMenu::More).then(|| d.dotnet_session()).flatten();
+            if dotnet.is_some() {
+                rows.extend([
+                    Row::Sep,
+                    Row::item(DOTNET_COUNTERS, "Show .NET Counters"),
+                    Row::item(DOTNET_HEAP, "Capture .NET Heap Snapshot"),
+                ]);
+            }
+            let workspace = d.workspace.clone();
             let (pick, close) = (self.debugger.clone(), self.debugger.clone());
             ctxpop::menu(
                 "dbg-menu",
                 at,
                 &rows,
                 move |id| {
-                    let debugger = pick.clone();
+                    let (debugger, workspace, dotnet) = (pick.clone(), workspace.clone(), dotnet.clone());
                     Box::new(move |_, window, cx| {
-                        if id == EVALUATE {
+                        if let Some((session, name)) =
+                            dotnet.as_ref().filter(|_| matches!(id, DOTNET_COUNTERS | DOTNET_HEAP))
+                        {
+                            debugger.update(cx, |d, cx| d.close_menu(cx));
+                            let target = ide_profiler::dotnet_diag::DotnetTarget::Debug { session: *session };
+                            let show = |w: &mut Workspace, cx: &mut Context<Workspace>| match id {
+                                DOTNET_COUNTERS => crate::dotnetdiag::show_counters(w, target, name, cx),
+                                _ => crate::dotnetdiag::capture_heap(w, target, name, window, cx),
+                            };
+                            workspace.as_ref().map(|w| w.update(cx, show));
+                        } else if id == EVALUATE {
                             debugger.update(cx, |d, _| d.menu = None);
                             open_evaluate(debugger.clone(), window, cx);
                         } else {

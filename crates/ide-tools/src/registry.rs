@@ -1499,6 +1499,30 @@ pub static TOOLS: &[ToolSpec] = &[
         homepage: "https://github.com/dotnet/diagnostics",
         needs: &[],
     },
+    // .NET Counters of a running .NET program.
+    ToolSpec {
+        name: "dotnet-counters",
+        display: "dotnet-counters",
+        kind: Cli,
+        commands: &["dotnet-counters"],
+        method: Method::DotnetTool { package: "dotnet-counters", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
+    // Heap snapshots of a running .NET program.
+    ToolSpec {
+        name: "dotnet-gcdump",
+        display: "dotnet-gcdump",
+        kind: Cli,
+        commands: &["dotnet-gcdump"],
+        method: Method::DotnetTool { package: "dotnet-gcdump", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
     ToolSpec {
         name: "fsautocomplete",
         display: "FsAutoComplete (F#)",
@@ -1516,13 +1540,15 @@ pub static TOOLS: &[ToolSpec] = &[
 pub const PLUGIN_HOSTS: &[(&str, &str)] =
     &[("lombok", "jdtls"), ("css-modules-kit", "vtsls"), ("typescript-styled-plugin", "vtsls")];
 
-/// Command-line tools the IDE runs on one language's files or programs (dotnet-trace profiles a
-/// .NET program), listed with that language.
+/// Command-line tools the IDE runs on one language's files or programs (dotnet-trace,
+/// dotnet-counters and dotnet-gcdump inspect a .NET program), listed with that language.
 pub const LANGUAGE_CLIS: &[(&str, &str)] = &[
     ("swiftlint", "Swift"),
     ("csharpier", "C#"),
     ("ilspycmd", "C#"),
     ("dotnet-trace", "C#"),
+    ("dotnet-counters", "C#"),
+    ("dotnet-gcdump", "C#"),
     ("t4", "T4 Template"),
 ];
 

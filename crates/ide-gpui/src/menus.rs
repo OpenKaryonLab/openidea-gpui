@@ -442,6 +442,17 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(configured, crate::profiler::ProfileAllocations, |this, _, cx| {
         crate::profiler::run_selected(this, ide_profiler::ProfileMode::Allocations, cx)
     });
+    let dotnet = crate::dotnetdiag::target(ws, cx).is_some();
+    on!(dotnet, crate::dotnetdiag::ShowDotnetCounters, |this, _, cx| {
+        if let Some((target, name)) = crate::dotnetdiag::target(this, cx) {
+            crate::dotnetdiag::show_counters(this, target, &name, cx)
+        }
+    });
+    on!(dotnet, crate::dotnetdiag::CaptureDotnetHeapSnapshot, |this, window, cx| {
+        if let Some((target, name)) = crate::dotnetdiag::target(this, cx) {
+            crate::dotnetdiag::capture_heap(this, target, &name, window, cx)
+        }
+    });
     on!(project.is_some(), crate::profiler::OpenProfilerSnapshot, |this, window, cx| {
         crate::profiler::pick_snapshot(this, window, cx)
     });
@@ -858,6 +869,8 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Run with Coverage", crate::coverage::RunWithCoverage),
         MenuItem::action("Profile", crate::profiler::RunWithProfiler),
         MenuItem::action("Profile Allocations", crate::profiler::ProfileAllocations),
+        MenuItem::action("Show .NET Counters", crate::dotnetdiag::ShowDotnetCounters),
+        MenuItem::action("Capture .NET Heap Snapshot", crate::dotnetdiag::CaptureDotnetHeapSnapshot),
         MenuItem::action("Stop", StopSelected),
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Rebuild Project", RebuildProject),

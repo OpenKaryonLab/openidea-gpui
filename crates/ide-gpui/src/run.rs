@@ -724,6 +724,12 @@ impl Run {
         self.serial
     }
 
+    /// The active tab's run while it is a running .NET program, and its name.
+    pub fn dotnet_running(&self) -> Option<(RunId, String)> {
+        let t = self.tabs.get(self.active).filter(|t| t.exit.is_none() && crate::dotnetdiag::supports(&t.config))?;
+        Some((t.id.get()?, t.config.name.clone()))
+    }
+
     pub fn run_id(&self, tab: usize) -> Option<RunId> {
         self.tabs.get(tab).and_then(|t| t.id.get())
     }
@@ -2971,6 +2977,19 @@ impl Render for Run {
                 self.tool("run-stop", "stop", "Stop", false, running, running.then_some(p.danger), cx)
                     .when(running, |d| d.on_click(cx.listener(|this, _, _, cx| this.stop(this.active, cx)))),
             )
+            .when(self.dotnet_running().is_some(), |d| {
+                let (counters, heap) = ("Show .NET Counters", "Capture .NET Heap Snapshot");
+                d.child(self.tool("run-dotnet-counters", "counters", counters, false, true, None, cx).on_click(
+                    |_, window, cx| window.dispatch_action(crate::dotnetdiag::ShowDotnetCounters.boxed_clone(), cx),
+                ))
+                .child(
+                    self.tool("run-dotnet-heap", "heap-snapshot", heap, false, true, None, cx).on_click(
+                        |_, window, cx| {
+                            window.dispatch_action(crate::dotnetdiag::CaptureDotnetHeapSnapshot.boxed_clone(), cx)
+                        },
+                    ),
+                )
+            })
             .child(div().w(px(16.)).h(px(1.)).my(px(3.)).bg(p.border))
             .child(
                 self.tool("run-trace-up", "arrow-up", "Up the Stack Trace", false, has, None, cx)

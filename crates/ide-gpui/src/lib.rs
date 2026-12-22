@@ -44,6 +44,7 @@ pub mod dircompare;
 pub mod doccomment;
 pub mod docsync;
 pub mod dotnetcmds;
+pub mod dotnetdiag;
 pub mod dotnettests;
 pub mod editor;
 pub mod editpreview;

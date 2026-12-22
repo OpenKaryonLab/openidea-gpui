@@ -385,3 +385,46 @@ fn a_project_is_built_and_profiled(cx: &mut TestAppContext) {
         ws.read_with(cx, |w, cx| w.editors().read(cx).view_tabs().iter().any(|t| t.title.contains("Primes")))
     });
 }
+
+/// Show .NET Counters and Capture .NET Heap Snapshot watch the program the Run tool window runs.
+#[gpui_kit::test]
+#[ignore = "needs dotnet-counters and dotnet-gcdump on PATH"]
+fn a_running_program_shows_its_counters_and_heap(cx: &mut TestAppContext) {
+    use ide_gpui::dotnetdiag::{self, CountersView, HeapView, Watch};
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/dotnet-memory");
+    let texts = ["Shop.csproj", "Program.cs"].map(|n| (n, std::fs::read(fixture.join(n)).unwrap()));
+    let files: Vec<(&str, &[u8])> = texts.iter().map(|(n, t)| (*n, t.as_slice())).collect();
+    let mut rig = rig_with(cx, &files);
+    rig.trust();
+    let ws = rig.ws.clone();
+    let run = ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    let r = run.clone();
+    rig.until("the configuration", |cx| r.read_with(cx, |r, _| r.configs().iter().any(|c| c.kind == "dotnet")));
+    let config = run.read_with(&rig.cx, |r, _| r.configs().iter().find(|c| c.kind == "dotnet").unwrap().clone());
+    let target = |cx: &gpui_kit::VisualTestContext| ws.read_with(cx, |w, cx| dotnetdiag::target(w, cx));
+    assert!(target(&rig.cx).is_none(), "nothing runs yet");
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.start(config, cx)));
+    rig.until("the program", |cx| target(cx).is_some());
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(dotnetdiag::ShowDotnetCounters), cx));
+    let view = |cx: &gpui_kit::VisualTestContext, title: &str| {
+        let tabs = ws.read_with(cx, |w, cx| w.editors().read(cx).view_tabs());
+        tabs.into_iter().find(|t| t.title.starts_with(title)).map(|t| t.view)
+    };
+    rig.until("the counters", |cx| {
+        let Some(tab) = view(cx, "Counters") else { return false };
+        tab.downcast::<CountersView>().unwrap().read_with(cx, |c, _| {
+            assert!(!matches!(c.watch, Watch::Failed(_)), "{:?}", c.watch);
+            c.watch == Watch::Running && c.values.working_set_mb.is_some_and(|mb| mb > 0.)
+        })
+    });
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(dotnetdiag::CaptureDotnetHeapSnapshot), cx));
+    rig.until("the heap", |cx| {
+        let Some(tab) = view(cx, "Heap") else { return false };
+        tab.downcast::<HeapView>().unwrap().read_with(cx, |h, _| {
+            assert_eq!(h.error, None);
+            h.heap.as_ref().is_some_and(|h| h.types.iter().any(|t| t.name.contains("Order")))
+        })
+    });
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(r.active_tab(), cx)));
+    rig.until("the program to end", |cx| target(cx).is_none());
+}
