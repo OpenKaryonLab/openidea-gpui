@@ -2483,7 +2483,7 @@ fn provider_history_pages_keep_the_oldest_selection_across_a_failed_import(cx: &
 fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
     let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
     let log = a.rig.dir.path().join("alternate.log");
-    ide_host::ops::agent::save_custom_agent(
+    let save = ide_host::ops::agent::agent_custom_save(
         &backend.host,
         &backend.window,
         ide_agent::CustomAgentInput {
@@ -2493,8 +2493,8 @@ fn another_scripted_provider(a: &mut AgentRig) -> std::path::PathBuf {
             args: vec![rig::script("fake_acp.py"), log.display().to_string()],
             env: [("FAKE_ACP_NAME".into(), "second-script".into())].into_iter().collect(),
         },
-    )
-    .unwrap();
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(save).unwrap();
     a.update(|p, _, cx| p.load_providers(cx));
     a.wait("the alternate agent", |p| p.providers.iter().any(|p| p.id == "alternate" && p.installed));
     log
