@@ -141,7 +141,7 @@ pub struct StartOptions {
     pub python_paths: Vec<PathBuf>,
     /// Where the Ruby test reporter is installed (see [`crate::ruby_reporter`]); Ruby test runs load it.
     pub ruby_reporter: Option<PathBuf>,
-    /// The Plots tool window's matplotlib backend (see [`crate::plots`]); Python runs use it.
+    /// Python and R hooks for the Plots tool window (see [`crate::plots`]).
     pub plots: Option<crate::plots::Plots>,
     /// Capture the existing JUnit XML before this build-tool test run starts.
     pub capture_junit_reports: bool,
@@ -459,8 +459,13 @@ impl ProcessManager {
                 let user_set = |key: &str| config.env.contains_key(key);
                 crate::python_path::activate_conda(&mut env.vars, prefix, !env.clear, user_set)?;
             }
-            if let Some(plots) = &options.plots {
-                crate::plots::add(&mut env.vars, plots, (!env.clear).then_some(cwd.as_path()))?;
+        }
+        if let Some(plots) = &options.plots {
+            let inherit_in = (!env.clear).then_some(cwd.as_path());
+            if crate::is_python_kind(&config.kind) {
+                crate::plots::add(&mut env.vars, plots, inherit_in)?;
+            } else if config.kind == "r" {
+                crate::plots::add_r(&mut env.vars, plots, inherit_in);
             }
         }
         if let Some(dir) = options.ruby_reporter.as_deref().filter(|_| crate::ruby_reporter::applies(config)) {
