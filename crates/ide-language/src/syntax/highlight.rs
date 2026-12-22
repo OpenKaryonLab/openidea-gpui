@@ -115,7 +115,7 @@ impl SyntaxHighlights {
 
 /// What a capture paints over its node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Paint {
+pub(super) enum Paint {
     Kind(SyntaxHighlightKind),
     /// `@embedded`: code inside a string, uncoloured unless captured itself.
     Clear,
@@ -182,7 +182,7 @@ const CAPTURES: &[(&str, Paint)] = {
 
 /// The paint for a capture name: its longest prefix (on `.` boundaries) in
 /// [`CAPTURES`]. Private captures (`@__name__`) and unknown names paint nothing.
-fn paint_for(name: &str) -> Option<Paint> {
+pub(super) fn paint_for(name: &str) -> Option<Paint> {
     if name.starts_with('_') {
         return None;
     }
@@ -255,7 +255,7 @@ impl HighlightQuery {
 }
 
 /// Translates the Lua patterns used by nvim queries (`^[A-Z][A-Z_0-9]+$`, `^//!`) to regex syntax.
-fn lua_pattern_to_regex(pat: &str) -> String {
+pub(super) fn lua_pattern_to_regex(pat: &str) -> String {
     let class = |c: char| match c {
         'a' => Some("A-Za-z"),
         'd' => Some("0-9"),

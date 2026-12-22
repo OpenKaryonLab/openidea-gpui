@@ -160,7 +160,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "objc",
         language: tree_sitter_objc::LANGUAGE,
         outline: outline!("objc"),
-        highlights: None,
+        highlights: Some(Highlights { query: highlights!("objc"), first_wins: false }),
         // `@interface` / `@implementation` / `@protocol` ... `@end` have no brackets.
         fold_nodes: &[
             "class_interface",
@@ -263,7 +263,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "dart",
         language: tree_sitter_dart::LANGUAGE,
         outline: outline!("dart"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_dart::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: NONE,
         fold_bodies: NONE,
         imports: &["import_or_export", "library_name", "part_directive", "part_of_directive"],
@@ -293,7 +293,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "haskell",
         language: tree_sitter_haskell::LANGUAGE,
         outline: outline!("haskell"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_haskell::HIGHLIGHTS_QUERY, first_wins: false }),
         // `bind`: equations without arguments (`main = do …`).
         fold_nodes: &["function", "bind", "data_type", "newtype", "class", "instance", "signature"],
         fold_bodies: NONE,
@@ -304,7 +304,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "ocaml",
         language: tree_sitter_ocaml::LANGUAGE_OCAML,
         outline: outline!("ocaml"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_ocaml::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &[
             "value_definition",
             "type_definition",
@@ -322,7 +322,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "ocaml_interface",
         language: tree_sitter_ocaml::LANGUAGE_OCAML_INTERFACE,
         outline: outline!("ocaml_interface"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_ocaml::HIGHLIGHTS_QUERY, first_wins: false }),
         fold_nodes: &["module_definition", "module_type_definition", "signature", "type_definition"],
         fold_bodies: NONE,
         imports: &["open_module"],
@@ -352,7 +352,7 @@ pub(crate) static SPECS: &[Spec] = &[
         name: "xml",
         language: tree_sitter_xml::LANGUAGE_XML,
         outline: outline!("xml"),
-        highlights: None,
+        highlights: Some(Highlights { query: tree_sitter_xml::XML_HIGHLIGHT_QUERY, first_wins: false }),
         fold_nodes: &["element", "CDSect"],
         fold_bodies: NONE,
         imports: NONE,

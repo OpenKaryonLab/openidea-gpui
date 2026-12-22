@@ -3,6 +3,7 @@
 mod bundler_aliases;
 mod cache;
 mod configuration;
+mod editor;
 mod external;
 mod folding;
 mod grammars;
@@ -38,6 +39,7 @@ use crate::{FoldRange, LanguageConfig, LanguageRegistry, ScriptRegion, SymbolTag
 pub use bundler_aliases::bundler_aliases;
 pub use cache::{MAX_CACHED_TREES, SyntaxCache, SyntaxCacheStats};
 pub use configuration::ConfigurationKey;
+pub use editor::{EditorGrammar, editor_grammars};
 pub use external::{ExternalFold, ExternalSymbol, ExternalSyntax, ExternalToken, set_external_syntax};
 use grammars::{SPECS, Spec};
 pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};

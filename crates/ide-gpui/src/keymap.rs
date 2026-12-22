@@ -38,6 +38,7 @@ const WS: &str = "Workspace";
 pub fn bind(cx: &mut App) {
     crate::exprfield::bind_keys(cx);
     crate::pyconsole::bind_keys(cx);
+    crate::syntax::register_grammars();
     crate::indent::install_rules(cx);
     let (ws, ed) = (Some(WS), Some(EDITOR));
     let defaults = vec![
