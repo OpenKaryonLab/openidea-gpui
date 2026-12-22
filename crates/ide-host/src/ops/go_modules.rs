@@ -310,8 +310,8 @@ fn search(
     let q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let url = format!("{}/v1/search?q={q}&limit=30", base.as_deref().unwrap_or(SEARCH_URL));
     let mut http = ide_tools::Http::new(&std::env::var_os("PATH").unwrap_or_default())?;
-    if base.is_none() {
-        http = http.https_only();
+    if base.is_some() {
+        http = http.allow_insecure();
     }
     let text = http.get_text_limited(&url, Some(4 * 1024 * 1024), cancel)?;
     Ok(GoModuleSearch { hits: hits(&text)?, refused: None })
