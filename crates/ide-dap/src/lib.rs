@@ -3051,6 +3051,12 @@ impl DebugManager {
     }
 }
 
+/// The variables on top of the environment, which the tests of this process share.
+#[cfg(all(test, unix))]
+pub(crate) fn test_overlay() {
+    ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+}
+
 #[cfg(test)]
 mod tests;
 

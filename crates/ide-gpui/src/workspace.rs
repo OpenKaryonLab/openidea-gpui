@@ -6326,11 +6326,12 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
                 let m = ev.modifiers;
                 let others = m.control || m.alt || m.platform || m.function;
-                if this.double_shift.modifiers(m.shift, others, std::time::Instant::now()) {
+                let now = cx.background_executor().now();
+                if this.double_shift.modifiers(m.shift, others, now) {
                     this.search_everywhere(crate::everywhere::Tab::All, window, cx);
                 }
                 let not_ctrl = m.shift || m.alt || m.platform || m.function;
-                if this.double_ctrl.modifiers(m.control, not_ctrl, std::time::Instant::now()) {
+                if this.double_ctrl.modifiers(m.control, not_ctrl, now) {
                     this.run_anything(window, cx);
                 }
             }))

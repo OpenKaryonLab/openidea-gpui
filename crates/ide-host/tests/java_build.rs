@@ -180,9 +180,11 @@ async fn maven_launch_compiles_with_the_ides_java_build() {
             _ => None,
         })
         .collect();
-    assert!(steps.iter().any(|s| s.starts_with("javac lib")), "{steps:?}");
-    assert!(steps.iter().any(|s| s.starts_with("javac app")), "{steps:?}");
-    assert!(!steps.iter().any(|s| s.contains("-am")), "{steps:?}");
+    // What Maven said tells why the build went back to it.
+    let said = events.lock().unwrap();
+    assert!(steps.iter().any(|s| s.starts_with("javac lib")), "{said:?}");
+    assert!(steps.iter().any(|s| s.starts_with("javac app")), "{said:?}");
+    assert!(!steps.iter().any(|s| s.contains("-am")), "{said:?}");
     let first = Path::new(&info.class_paths[0]);
     assert!(first.ends_with("out/t.app/classes"), "{:?}", info.class_paths);
     assert!(first.join("a/A.class").is_file());
