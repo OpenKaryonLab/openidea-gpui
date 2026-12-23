@@ -8000,7 +8000,12 @@ fn api14_oauth_wait_excludes_the_call_budget_and_closes_after_redirect() {
     stream.read_to_string(&mut response).unwrap();
     assert!(response.contains("You can close this tab"));
     assert_eq!(worker.join().unwrap().unwrap().as_deref(), Some("code=a%2Bb&state=test"));
-    assert!(std::net::TcpStream::connect(authority).is_err());
+    // A program that another test is starting holds a copy of the listener until its exec.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpStream::connect(authority).is_ok() {
+        assert!(Instant::now() < deadline, "the loopback is still open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     f.run("api14", "global-status", Some("still running")).unwrap();
 }
 
