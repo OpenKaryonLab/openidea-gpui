@@ -53,14 +53,14 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// Status bar text: `OpenIDEA 560M`.
+    /// Status bar text: `KaryoForge 560M`.
     pub fn label(&self) -> String {
-        format!("OpenIDEA {}", format_bytes(self.app))
+        format!("KaryoForge {}", format_bytes(self.app))
     }
 
-    /// Tooltip: `OpenIDEA 560 MB · processes 80 MB`.
+    /// Tooltip: `KaryoForge 560 MB · processes 80 MB`.
     pub fn tooltip(&self) -> String {
-        let mut text = format!("OpenIDEA {}", format_size(self.app));
+        let mut text = format!("KaryoForge {}", format_size(self.app));
         if self.processes > 0 {
             text.push_str(&format!(" \u{b7} processes {}", format_size(self.processes)));
         }
@@ -157,8 +157,8 @@ mod tests {
         assert_eq!(format_size(560 * 1024 * 1024), "560 MB");
         assert_eq!(format_size((1.1 * GB) as u64), "1.1 GB");
         let s = Sample { app: 560 << 20, processes: 80 << 20 };
-        assert_eq!(s.label(), "OpenIDEA 560M");
-        assert!(s.tooltip().starts_with("OpenIDEA 560 MB \u{b7} processes 80 MB"));
+        assert_eq!(s.label(), "KaryoForge 560M");
+        assert!(s.tooltip().starts_with("KaryoForge 560 MB \u{b7} processes 80 MB"));
         let after = Sample { app: 500 << 20, processes: 80 << 20 };
         assert_eq!(released(s, after), "Released 60 MB of memory");
         assert_eq!(released(after, s), "Released 0 B of memory", "a footprint that grew released nothing");

@@ -313,7 +313,7 @@ fn the_memory_indicator_is_shown_from_the_status_bar_menu_and_a_click_frees_memo
     rig.cx.run_until_parked();
     let first = bar.read_with(&rig.cx, |b, _| b.memory()).unwrap();
     assert!(first.app > 1 << 20, "{first:?}");
-    assert!(first.label().starts_with("OpenIDEA "));
+    assert!(first.label().starts_with("KaryoForge "));
     rig.until("the stored widget", |cx| {
         cx.read(|cx| {
             ide_gpui::backend::Backend::appearance(cx)
