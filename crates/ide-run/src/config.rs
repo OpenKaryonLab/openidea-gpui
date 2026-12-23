@@ -160,7 +160,11 @@ fn read_doc(path: &Path) -> IdeResult<Option<FileDoc>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    toml::from_str(&text).map(Some).map_err(|e| IdeError::invalid(format!("{}: {}", path.display(), e.message())))
+    parse_doc(path, &text).map(Some)
+}
+
+fn parse_doc(path: &Path, text: &str) -> IdeResult<FileDoc> {
+    toml::from_str(text).map_err(|e| IdeError::invalid(format!("{}: {}", path.display(), e.message())))
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -350,6 +354,7 @@ fn to_table(c: &RunConfig) -> Table {
 }
 
 /// Replaces the `key` array of tables in the file at `path`, keeping unrelated keys and comments.
+/// A file that does not load is an error and stays as it is.
 fn write_array(path: &Path, key: &str, configs: &[&RunConfig], suppressed: Option<&[String]>) -> IdeResult<()> {
     let existing = match fs::read_to_string(path) {
         Ok(t) => Some(t),
@@ -359,8 +364,14 @@ fn write_array(path: &Path, key: &str, configs: &[&RunConfig], suppressed: Optio
     if existing.is_none() && configs.is_empty() && suppressed.is_none_or(|ids| ids.is_empty()) {
         return Ok(());
     }
-    // A file we cannot parse is replaced.
-    let mut doc = existing.as_deref().and_then(|t| t.parse::<DocumentMut>().ok()).unwrap_or_default();
+    let mut doc = match existing.as_deref() {
+        Some(text) => {
+            // Valid TOML may still not load, and then `configs` lacks what the file holds.
+            parse_doc(path, text)?;
+            text.parse::<DocumentMut>().map_err(|e| IdeError::invalid(format!("{}: {e}", path.display())))?
+        }
+        None => DocumentMut::new(),
+    };
     if configs.is_empty() {
         doc.remove(key);
     } else {
@@ -436,4 +447,85 @@ pub(crate) fn save(root: &Path, configs: &[RunConfig], removed_detected_ids: &[S
 
 pub(crate) fn save_templates(root: &Path, templates: &[RunConfig]) -> IdeResult<()> {
     write_array(&config_path(root), TEMPLATES, &templates.iter().collect::<Vec<_>>(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ide_core::error::ErrorKind;
+
+    /// Files that do not load: broken syntax, valid TOML of the wrong shape (a configuration, a template,
+    /// the whole list) and bytes that are not UTF-8.
+    const DAMAGED: [&[u8]; 5] = [
+        b"# Mine\n[[configurations]\nname = \"Server\"\n",
+        b"# Mine\n[[configurations]]\nname = \"Server\"\nargs = \"run --release\"\n",
+        b"# Mine\n[[templates]]\nkind = \"npm\"\nenv = \"NODE_ENV=dev\"\n",
+        b"# Mine\nconfigurations = \"none\"\n",
+        b"# Mine\n[[configurations]]\nname = \"\xff\"\n",
+    ];
+
+    /// A project whose `.openidea` holds only `file`.
+    fn project(file: &str, contents: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project_dir::path(dir.path(), file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        (dir, path)
+    }
+
+    fn config(local: bool) -> RunConfig {
+        let doc: FileDoc = toml::from_str("[[configurations]]\nname = \"New\"\ncommand = \"make\"\n").unwrap();
+        convert(doc.configurations, local).remove(0)
+    }
+
+    /// The save failed, the file has the bytes it had and nothing was created beside it.
+    fn assert_untouched(saved: IdeResult<()>, path: &Path, damaged: &[u8]) {
+        let shown = format!("{}: {}", path.file_name().unwrap().to_string_lossy(), damaged.escape_ascii());
+        let Err(e) = saved else { panic!("saved over {shown}") };
+        assert_eq!(e.kind, ErrorKind::InvalidInput, "{shown}");
+        assert_eq!(fs::read(path).unwrap(), damaged, "{shown}");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn saving_over_a_damaged_file_fails_and_keeps_its_bytes() {
+        for damaged in DAMAGED {
+            for file in [FILE, LOCAL_FILE] {
+                let (dir, path) = project(file, damaged);
+                let root = dir.path();
+                assert_untouched(save(root, &[config(false), config(true)], &[]), &path, damaged);
+                assert_untouched(save(root, &[], &["npm:dev".to_owned()]), &path, damaged);
+                assert_untouched(save(root, &[], &[]), &path, damaged);
+                // `save` reads the local file before it writes anything; the write refuses it by itself too.
+                assert_untouched(write_array(&path, CONFIGURATIONS, &[&config(true)], None), &path, damaged);
+                assert_untouched(write_array(&path, CONFIGURATIONS, &[], None), &path, damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn saving_templates_over_a_damaged_file_fails_and_keeps_its_bytes() {
+        for damaged in DAMAGED {
+            let (dir, path) = project(FILE, damaged);
+            assert_untouched(save_templates(dir.path(), &[config(false)]), &path, damaged);
+            assert_untouched(save_templates(dir.path(), &[]), &path, damaged);
+        }
+    }
+
+    #[test]
+    fn removing_everything_from_an_intact_file_restores_its_own_lines() {
+        let own = "# Shared setup\ndefault = \"user:new\"\n";
+        let (dir, path) = project(FILE, own.as_bytes());
+        let root = dir.path();
+        let text = || fs::read_to_string(&path).unwrap();
+        save(root, &[config(false)], &[]).unwrap();
+        save_templates(root, &[config(false)]).unwrap();
+        assert!(text().starts_with(own), "{}", text());
+        assert_eq!(load(root).unwrap(), [config(false)]);
+        // Removing the configurations keeps the templates.
+        save(root, &[], &[]).unwrap();
+        assert_eq!(load_templates(root).unwrap(), [config(false)]);
+        save_templates(root, &[]).unwrap();
+        assert_eq!(text(), own);
+    }
 }
