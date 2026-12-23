@@ -1,12 +1,14 @@
-# KaryoForge GPUI · experimental Linux pilot
+# KaryoForge GPUI for Linux
 
 This checkout contains local changes on Pecnikas/openidea-gpui at
 `8f7e1abf9ed1841d78830b057bb12883dc19d7ef`. Use the modified tree, including
 `packaging/karyoforge`. The binaries keep their Rust target names during compilation.
 The launcher in the archive is `karyoforge-gpui`. Keep `openidea-server` beside it.
-The archive includes upstream attribution and an optional Jedi profile.
+The archive includes upstream attribution and an optional Jedi profile. Its
+`BUILD.txt` names the version, the revision and the upstream base.
 
-The packaged desktop targets glibc 2.36 or newer (DT_RELR). The server
+The packaged desktop needs at least glibc 2.36 (DT_RELR). It is compiled on
+Debian 13, whose symbol versions can raise that minimum. The server
 keeps ordinary relocations. In the disposable build snapshot only, the
 builder verifies crate checksums from Cargo.lock before extracting and
 patching Linux dependencies. A plain cargo build from the checkout
@@ -74,47 +76,104 @@ regular executable. Completely quit the previous instance before switching.
 System settings are never changed. A denied request prints a warning and
 starts the client with the original policy.
 
-## Build with Docker on x86-64 Linux
+## Build a release with Docker on x86-64 Linux
 
-Run from the root of the modified checkout. The registry download needs network
-access. All compilation and test commands below use the cached dependencies.
-Use a fresh dedicated volume for an independent build. The toolchain image is
-pinned and Cargo.lock is enforced. Package repository updates and archive
-timestamps can change the binary or archive digest between builds.
+Commit first. The release is built from an export of that commit, so local
+changes, untracked files and `.git` never reach the container. The commit id
+goes in separately and is compiled into the client. Run from the root of the
+checkout in a separate `bash`, which ends at the first failure. The registry
+download needs network access. All compilation and test commands below use the
+cached dependencies. Use a fresh dedicated volume for an independent build. The
+toolchain image is pinned and Cargo.lock is enforced. Package repository updates
+and archive timestamps can change the binary or archive digest between builds.
 
 ```bash
 set -euo pipefail
+[ -z "$(git status --porcelain)" ] || { echo "Commit or remove local changes first" >&2; exit 1; }
+revision="$(git rev-parse --verify 'HEAD^{commit}')"
+tree="$(mktemp -d)"
+git archive "$revision" | tar -xf - -C "$tree"
+version="$(awk -F'"' '/^version *=/{print $2; exit}' "$tree/crates/ide-gpui/Cargo.toml")"
+context="$tree/packaging/karyoforge"
 image=karyoforge-gpui-build:rust100
 volume=karyoforge-gpui-work
-docker build -t "$image" -f packaging/karyoforge/Dockerfile packaging/karyoforge
+docker build --target build -t "$image" -f "$context/Dockerfile" "$context"
 docker volume create "$volume"
 flags=(--mount "type=volume,source=$volume,target=/work"
-  --mount "type=bind,source=$PWD,target=/input,readonly"
+  --mount "type=bind,source=$tree,target=/input,readonly"
   -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
   -e "RUSTFLAGS=-C link-arg=-fuse-ld=lld")
 docker run --rm "${flags[@]}" -w /input "$image" cargo fetch --locked --target x86_64-unknown-linux-gnu
 mkdir -p dist
 docker run --rm --network none "${flags[@]}" \
   --mount "type=bind,source=$PWD/dist,target=/output" \
-  -e KARYOFORGE_OUTPUT=/output "$image" bash /input/packaging/karyoforge/build-linux.sh
-(cd dist && sha256sum -c karyoforge-gpui-pilot-linux-x86_64.tar.gz.sha256)
+  -e KARYOFORGE_OUTPUT=/output -e KARYOFORGE_REVISION="$revision" \
+  "$image" bash /input/packaging/karyoforge/build-linux.sh
 ```
 
 The build used a 25 GiB container limit, ten Cargo jobs and LLVM lld.
 For a smaller host lower CARGO_BUILD_JOBS. Keep the Cargo cache outside
-the checkout. To run focused checks after the build in the same shell
+the checkout. For a development build mount the checkout itself at `/input`
+and leave out KARYOFORGE_REVISION. The archive and `--version` then say `dev`.
+
+Check the archive in the same shell. The client must print the revision. The
+two lines after it are the newest glibc each program needs. The search at the
+end must find no folder of this host.
+
+```bash
+archive="karyoforge-gpui-$version-linux-x86_64.tar.gz"
+(cd dist && sha256sum -c "$archive.sha256")
+check="$(mktemp -d)"
+tar -xzf "dist/$archive" -C "$check"
+cat "$check/karyoforge-gpui/BUILD.txt"
+docker run --rm --network none --mount "type=bind,source=$check,target=/check,readonly" "$image" bash -ec '
+  cd /check/karyoforge-gpui
+  ./karyoforge-gpui --version
+  for file in karyoforge-gpui openidea-server; do
+    echo "$file $(objdump -T "$file" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -n 1)"
+  done
+'
+if grep -rlaF -e "$HOME/" -e "$PWD/" -e "$tree/" "$check"; then exit 1; fi
+rm -rf "$check"
+```
+
+### Focused checks
+
+Run the interaction tests with the default test profile. The release
+profile omits the element bounds that GPUI uses to simulate clicks.
 
 ```bash
 docker run --rm --network none "${flags[@]}" "$image" bash -ec '
   cd "$(ls -td /work/snapshot.* | head -1)"
   cargo test --frozen --release -p ide-run --test import_jetbrains
-  cargo test --frozen --release -p ide-sdk --lib lightweight_python
-  cargo test --frozen --release -p ide-core --lib settings::tests
+  cargo test --frozen --release -p ide-core --lib -- settings::tests private_temp::tests
+  cargo test --frozen --release -p ide-ssh --lib secrets::tests
   cargo test --frozen --release -p ide-plugin --lib
-  xvfb-run -a cargo test --frozen --release -p ide-gpui --lib -- session::pinned_tests run::imports::tests daemons::tests instance::tests backend::profile_tests
-  xvfb-run -a cargo test --frozen --release -p ide-gpui --test menus every_area_has_a_menu
+  xvfb-run -a cargo test --frozen --release -p ide-gpui --lib -- session::tests session::pinned_tests memory::tests run::imports::tests daemons::tests instance::tests backend::profile_tests
+  xvfb-run -a cargo test --frozen -p ide-gpui --test menus every_area_has_a_menu
+  xvfb-run -a cargo test --frozen -p ide-gpui --test statusbar the_memory_indicator
+  xvfb-run -a cargo test --frozen -p ide-gpui --test run -- \
+    a_configuration_saved_while another_project_never a_failed_detection \
+    a_project_trusted_again the_session_follows an_import_is_never
 '
 ```
+
+The ide-sdk tests need an image of their own. In the build image
+`a_virtualenv_inherits_the_base_packages_only_when_asked` lacks `python3-venv` and
+`project_sdk_then_managed_sdk_with_explicit_settings_winning` lacks `nodejs`.
+Neither belongs in the build image or in the archive.
+
+```bash
+docker build --target test -t karyoforge-gpui-test:rust100 -f "$context/Dockerfile" "$context"
+docker run --rm --network none "${flags[@]}" karyoforge-gpui-test:rust100 bash -ec '
+  cd "$(ls -td /work/snapshot.* | head -1)"
+  cargo test --frozen --release -p ide-sdk --lib
+'
+rm -rf "$tree"
+```
+
+The ide-gpui tests relink the client in the shared target folder with test
+features. Package through `build-linux.sh` only, which builds it again.
 
 The packaged WGPU library tests include pixel comparisons on a fresh
 target for each frame. The registry package omits the upstream test fonts.
@@ -138,7 +197,7 @@ project copy without credentials. Trust only reviewed projects. Opening
 a trusted build can execute its code. No system installation is needed.
 
 ```bash
-tar -xzf karyoforge-gpui-pilot-linux-x86_64.tar.gz
+tar -xzf karyoforge-gpui-*-linux-x86_64.tar.gz
 ./karyoforge-gpui/karyoforge-gpui "/absolute/path/to/copy"
 ```
 
@@ -147,7 +206,19 @@ data roots. Absolute `KARYOFORGE_GPUI_CONFIG_DIR` and
 `KARYOFORGE_GPUI_DATA_DIR` override these roots individually.
 Upstream profile migration is off. In a project copy, local configuration
 still uses `.openidea/`. The upstream release checker is manual and only
-describes the upstream project. This pilot has no installer or update feed.
+describes the upstream project. There is no installer or update feed.
+
+### After an earlier pilot
+
+* Enter saved passwords, passphrases and tokens once more. The pilots kept them
+  in the system credential store under the service name of the original
+  product. This version has its own name and neither reads nor changes the old
+  entries. They stay until you delete them there. Leave those of an installed
+  original alone.
+* Temporary files go to `karyoforge-<uid>` in the system temporary folder. The
+  old `openidea-<uid>` folder is not removed, an installed original uses it too.
+* Saved C/C++, Rust and Kotlin single file configurations still compile into the
+  old folder. After saving one again in the form, delete its old compile step.
 
 ## Python and project migration
 
@@ -173,7 +244,7 @@ describes the upstream project. This pilot has no installer or update feed.
   before importing. A single chosen configuration becomes selected after a
   successful save. Importing never runs it. Check the selection before Ctrl+R.
   The last selected ID is kept in the local editor session when tabs persist.
-  The project must still be trusted and the configuration must exist.
+  It outlasts a failed detection and restricted mode, not the configuration.
   Ctrl+B in the editor navigates to a definition on Linux.
 * Inspect `.openidea/run.toml` before sharing a project. Imported environment
   variables may be sensitive. The importer does not reproduce the whole
