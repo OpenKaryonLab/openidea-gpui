@@ -16,6 +16,18 @@ fn docker(args: &[&str]) -> bool {
     Command::new("docker").args(args).output().is_ok_and(|o| o.status.success())
 }
 
+/// Whether a daemon answers that can run busybox, which is a Linux image; says why when not.
+fn linux_containers() -> bool {
+    let os = Command::new("docker").args(["info", "--format", "{{.OSType}}"]).output();
+    let os = os.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    match os.as_deref() {
+        Some("linux") => return true,
+        Some(_) => common::skipped("the Docker daemon runs Windows containers, and busybox is a Linux image"),
+        None => eprintln!("no Docker daemon: skipped"),
+    }
+    false
+}
+
 /// Removes what the test started, also when it fails.
 struct Cleanup(std::path::PathBuf);
 
@@ -42,13 +54,8 @@ fn state(panel: &Entity<ServicesPanel>, cx: &mut gpui_kit::VisualTestContext, na
 
 #[gpui_kit::test]
 fn containers_and_compose_services_list_logs_stream_and_stop_and_start_work(cx: &mut TestAppContext) {
-    if !docker(&["info"]) {
-        eprintln!("no Docker daemon: skipped");
+    if !linux_containers() {
         return;
-    }
-    let os = Command::new("docker").args(["info", "--format", "{{.OSType}}"]).output().unwrap();
-    if String::from_utf8_lossy(&os.stdout).trim() != "linux" {
-        return common::skipped("the Docker daemon runs Windows containers, and busybox is a Linux image");
     }
     let loop_cmd = "i=0; while true; do echo tick $i; i=$((i+1)); sleep 0.2; done";
     let mut rig = rig_with(
@@ -155,4 +162,78 @@ fn usage_follows_only_visible_selection(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert!(panel.read_with(&rig.cx, |p, _| p.usage_samples().is_empty()));
     assert_eq!(before, calls());
+}
+
+/// Change Limits… of a dev container: Docker applies them at once, they are kept for the next start, and a removed
+/// one is said to wait for the next build.
+#[gpui_kit::test]
+fn the_limits_of_a_dev_container_change_and_come_back_with_it(cx: &mut TestAppContext) {
+    use ide_gpui::services::limits::LimitsDialog;
+    const DEV: &str = "openidea-services-test-dev";
+    if !linux_containers() {
+        return;
+    }
+    struct Remove;
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            docker(&["rm", "-f", DEV]);
+        }
+    }
+    let mut rig = rig_with(cx, &[(".devcontainer/devcontainer.json", b"{ \"image\": \"busybox\" }\n")]);
+    let _remove = Remove;
+    docker(&["rm", "-f", DEV]);
+    let folder = format!("devcontainer.local_folder={}", rig.project().display());
+    let run = ["run", "-d", "--name", DEV, "--label", &folder, "busybox", "sleep", "600"];
+    assert!(docker(&run), "docker run");
+    let applied = || {
+        let format = "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}";
+        let out = Command::new("docker").args(["inspect", "--format", format, DEV]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::Services, window, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.services_panel());
+    rig.until("the container", |cx| state(&panel, cx, DEV).as_deref() == Some("running"));
+    click(&mut rig, format!("svc-container-{DEV}"));
+
+    let open = |rig: &mut common::Rig| -> Entity<LimitsDialog> {
+        click(rig, "svc-limits".into());
+        let view = ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<LimitsDialog>()).expect("the dialog");
+        rig.until("the limits", |cx| view.read_with(cx, |v, _| v.status.is_some()));
+        view
+    };
+    let view = open(&mut rig);
+    rig.cx.simulate_input("0.5");
+    click(&mut rig, "limits-memory".into());
+    rig.cx.simulate_input("0.001");
+    click(&mut rig, "limits-apply".into());
+    rig.until("the refusal", |cx| view.read_with(cx, |v, _| v.error.is_some()));
+    assert_eq!(applied(), "0 0", "nothing changed");
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.memory.update(cx, |i, cx| i.set_value("0.25", window, cx)));
+    });
+    click(&mut rig, "limits-apply".into());
+    let closed = |rig: &mut common::Rig| {
+        rig.until("the dialog to close", |cx| ws.read_with(cx, |w, _| w.deploy_dialog::<LimitsDialog>().is_none()));
+    };
+    closed(&mut rig);
+    assert_eq!(applied(), "500000000 268435456");
+
+    // Another tool lifted the limit; a start from here applies the kept ones again.
+    assert!(docker(&["update", "--cpus", "1", DEV]));
+    click(&mut rig, "svc-restart".into());
+    rig.until("the restart", |_| applied() == "500000000 268435456");
+    rig.until("the panel", |cx| panel.read_with(cx, |p, _| !p.busy));
+
+    let view = open(&mut rig);
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.cpus.read(cx).value().to_string()), "0.5");
+    click(&mut rig, "limits-remove".into());
+    rig.until("the removal", |cx| {
+        view.read_with(cx, |v, _| {
+            v.status.as_ref().is_some_and(|s| s.local_override.is_none() && s.pending_limit_removal.is_some())
+        })
+    });
+    click(&mut rig, "limits-cancel".into());
+    closed(&mut rig);
 }

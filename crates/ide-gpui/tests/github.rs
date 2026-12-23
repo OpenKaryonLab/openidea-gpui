@@ -3,24 +3,12 @@
 mod common;
 
 use common::gh::fake_gh;
-use common::{Rig, rig};
+use common::{Rig, git_cli, rig};
 use gpui_kit::TestAppContext;
 use gpui_kit::component::WindowExt as _;
 use ide_gpui::forge::{Account, AccountStatus, Forge, GitHub};
 use std::path::Path;
 use std::process::Command;
-
-fn git_cli(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 /// A trusted project whose `origin` is `github.com/me/app`.
 fn github_project(cx: &mut TestAppContext) -> Rig {
@@ -633,4 +621,55 @@ fn load_more_after_closing_a_loaded_issue_skips_no_issue(cx: &mut TestAppContext
     let mut numbers = page.read_with(&rig.cx, |p, _| p.numbers());
     numbers.sort_unstable();
     assert_eq!(numbers, (1..=150).collect::<Vec<_>>());
+}
+
+#[gpui_kit::test]
+fn issues_are_filtered_by_person_and_their_menu_copies_the_url_and_starts_a_branch(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let dir = rig.project();
+    git_cli(&dir, &["config", "user.name", "Tester"]);
+    git_cli(&dir, &["config", "user.email", "t@example.com"]);
+    git_cli(&dir, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let git = rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone());
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    rig.until("the repository", |cx| git.read_with(cx, |g, _| g.branch_name() == Some("main")));
+    let mut state = two_accounts();
+    let issue = |n: u64, title: &str, by: &str, to: &str| {
+        serde_json::json!({"number":n, "title":title, "body":"", "state":"open", "user":{"login":by},
+            "assignees":[{"login":to}], "labels":[{"name":"bug"}], "comments":2, "created_at":"2026-12-01T10:20:30Z"})
+    };
+    let items = [issue(1, "By alice", "alice", "bob"), issue(2, "Crash on start!", "bob", "alice")];
+    state["issues"] = serde_json::json!({"me/app": items});
+    let (page, gh) = issues_page(&mut rig, state);
+    page.update(&mut rig.cx, |p, _| p.set_git(git.clone()));
+    let numbers = |rig: &Rig| page.read_with(&rig.cx, |p, _| p.numbers());
+    click_issues(&mut rig, "issues-whose-0");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(numbers(&rig), [1]);
+    assert!(gh.read()["searches"][0].as_str().unwrap().ends_with("state:open author:@me"));
+    click_issues(&mut rig, "issues-whose-1");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(numbers(&rig), [2]);
+    click_issues(&mut rig, "issues-whose-1");
+    wait_for_issues(&mut rig, &page);
+    assert_eq!(numbers(&rig), [1, 2], "a second click lists everyone's");
+
+    let menu = |rig: &mut Rig, item: &'static str| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds("issue-row-2").expect("the issue").center();
+        let (button, none) = (gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+        rig.cx.simulate_mouse_down(at, button, none);
+        rig.cx.simulate_mouse_up(at, button, none);
+        click_issues(rig, item);
+    };
+    menu(&mut rig, "issue-menu-1");
+    let copied = rig.cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some("https://github.com/me/app/issues/2"));
+    menu(&mut rig, "issue-menu-2");
+    assert!(!rig.cx.update(|window, cx| window.has_active_dialog(cx)), "the issues make way for the question");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    assert!(overlay.read_with(&rig.cx, |o, _| o.is_open()));
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("the branch", |cx| git.read_with(cx, |g, _| g.branch_name() == Some("issue-2-crash-on-start")));
 }

@@ -4,7 +4,7 @@
 use super::normalize::{Normalizer, base64};
 use super::*;
 use crate::conversation::Conversation;
-use crate::model::{AgentEntry, AgentSubagentStatus, AgentToolDiff, AgentToolStatus};
+use crate::model::{AgentEntry, AgentSubagentStatus, AgentToolStatus};
 use crate::timeline::Timeline;
 use ide_core::IpcPath;
 use ide_jsonrpc::Framing;
@@ -131,13 +131,32 @@ fn the_negotiating_request_carries_both_versions() {
         p["clientCapabilities"]["_meta"]["parameterizedModelPicker"], true,
         "Cursor and similar agents need parameterized model options (e.g. fast on/off)"
     );
+    assert_eq!(
+        p["clientCapabilities"]["_meta"]["jetbrains"]["air"]["capabilities"],
+        json!(["modelList", "knownModels", "providerModels"]),
+        "Junie only returns the model configOption when JetBrains Air capabilities are advertised"
+    );
     // Forms only: URL mode would open pages the agent names.
     assert_eq!(p["clientCapabilities"]["elicitation"], json!({ "form": {} }));
+    // Boolean `type: "boolean"` config options are only sent to a client that says it renders
+    // them. The spec nests the flag under `configOptions`; agents whose binding names it flat
+    // read `booleanConfig`, so both go out.
+    let session = json!({
+        "booleanConfig": true,
+        "configOptions": { "boolean": {} },
+    });
+    assert_eq!(p["clientCapabilities"]["session"], session);
+    assert_eq!(p["capabilities"]["session"], session);
     // What we sent in the capture is what claude-agent-acp negotiated v2 and v1 from.
     let sent = frames(TURN, "out")[0]["params"]["clientCapabilities"].clone();
     let mut expected = sent;
-    expected["_meta"] = p["clientCapabilities"]["_meta"].clone();
+    expected["_meta"] = json!({
+        "parameterizedModelPicker": true,
+        "subagents": {},
+        "jetbrains": { "air": { "capabilities": ["modelList", "knownModels", "providerModels"] } },
+    });
     expected["elicitation"] = p["clientCapabilities"]["elicitation"].clone();
+    expected["session"] = session;
     assert_eq!(expected, p["clientCapabilities"]);
 }
 
@@ -155,7 +174,7 @@ async fn discovery_reads_effort_and_fast_from_session_new_then_stops_the_agent()
             match method {
                 "initialize" => Ok(json!({
                     "protocolVersion": 1,
-                    "agentCapabilities": { "loadSession": true }
+                    "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "close": {} } }
                 })),
                 "session/new" => Ok(json!({
                     "sessionId": "discover",
@@ -189,6 +208,7 @@ async fn discovery_reads_effort_and_fast_from_session_new_then_stops_the_agent()
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: None,
             home_dir: None,
             env_secrets: None,
@@ -199,8 +219,13 @@ async fn discovery_reads_effort_and_fast_from_session_new_then_stops_the_agent()
     );
     mgr.commands("cursor", None).await.unwrap();
     let calls = agent.calls.lock();
-    assert_eq!(calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["initialize", "session/new"]);
+    assert_eq!(
+        calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+        ["initialize", "session/new", "session/close"]
+    );
     assert_eq!(calls[1].1["mcpServers"], json!([]));
+    assert_eq!(calls[1].1["_meta"]["openidea"]["ephemeral"], json!(true));
+    assert_eq!(calls[2].1, json!({ "sessionId": "discover" }));
     let cursor = mgr.providers().into_iter().find(|p| p.id == "cursor").unwrap();
     // Per-model options (`effort`, `fast`, `context`) belong to the session's model, not provider-wide config.
     assert!(!cursor.config.iter().any(|o| o.id == "fast"));
@@ -324,7 +349,9 @@ fn a_captured_v2_turn_folds_into_the_timeline() {
         (title.as_str(), *status, kind.as_str()),
         ("Write /work/proj/note.txt", AgentToolStatus::Completed, "edit")
     );
-    assert_eq!(diffs, &[AgentToolDiff { path: IpcPath("/work/proj/note.txt".into()), added: 1, removed: 0 }]);
+    let [diff] = diffs.as_slice() else { panic!() };
+    assert_eq!(diff.path, IpcPath("/work/proj/note.txt".into()));
+    assert_eq!((diff.added, diff.removed), (1, 0));
     assert_eq!(e[3], AgentEntry::Agent { text: "done".into() });
 }
 
@@ -496,6 +523,25 @@ fn a_compaction_shows_as_a_tool_call() {
         }
     }
     assert_eq!(tool(&t.entries[0]), ("Compact conversation", AgentToolStatus::Completed, Some("Fixed the lexer")));
+    assert!(matches!(&t.entries[0], AgentEntry::Tool { compaction: Some(c), started_ms: Some(_), .. } if !c.stopped));
+}
+
+#[test]
+fn a_cancelled_compaction_is_stopped_and_a_failed_one_says_why() {
+    let (mut n, mut t) = (Normalizer::default(), Timeline::default());
+    for u in [
+        json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress" }),
+        json!({ "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "cancelled" }),
+        json!({ "sessionUpdate": "compaction_update", "compactionId": "c2", "status": "failed", "error": "No quota" }),
+    ] {
+        for v in n.normalize("s", &u) {
+            t.apply(&v);
+        }
+    }
+    let stopped = |e: &AgentEntry| matches!(e, AgentEntry::Tool { compaction: Some(c), .. } if c.stopped);
+    assert_eq!(tool(&t.entries[0]), ("Compact conversation", AgentToolStatus::Failed, None));
+    assert_eq!(tool(&t.entries[1]), ("Compact conversation", AgentToolStatus::Failed, Some("No quota")));
+    assert_eq!((stopped(&t.entries[0]), stopped(&t.entries[1])), (true, false));
 }
 
 #[test]
@@ -510,6 +556,11 @@ fn git_patches_count_their_lines_per_file() {
         t.apply(&v);
     }
     let AgentEntry::Tool { diffs, .. } = &t.entries[0] else { panic!() };
+    let first = diffs[0].preview.as_ref().unwrap();
+    assert!(first.numbered && first.patch.contains("@@ -10,2 +10,3 @@"));
+    assert!(!first.patch.contains("old.rs"));
+    assert!(diffs[1].preview.as_ref().unwrap().patch.ends_with("-a\n-b\n"));
+    assert!(diffs[2].preview.is_none());
     let stats: Vec<(&str, u32, u32)> = diffs.iter().map(|d| (d.path.0.to_str().unwrap(), d.added, d.removed)).collect();
     assert_eq!(stats, [("/repo/src/a.rs", 2, 1), ("/repo/old.rs", 0, 2), ("/repo/bin.png", 0, 0)]);
 }
@@ -527,6 +578,75 @@ impl Handler for Recorder {
     fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
         self.seen.lock().push((method.to_owned(), params));
         Ok(json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }))
+    }
+}
+
+#[test]
+fn air_subagent_updates_reach_the_task_in_both_generations() {
+    for generation in [1, 2] {
+        let recorder = Arc::new(Recorder::default());
+        let dialect = Dialect::wrap(recorder.clone());
+        dialect.generation.store(generation, Ordering::Release);
+        let translate = |update: Value| {
+            dialect.on_notification("session/update", json!({ "sessionId": "parent", "update": update }));
+            let mut seen = recorder.seen.lock();
+            assert_eq!(seen.len(), 1);
+            let (method, params) = seen.pop().unwrap();
+            assert_eq!(method, "session/update");
+            assert_eq!(params["sessionId"], "parent");
+            params["update"].clone()
+        };
+        let spawn = translate(json!({
+            "sessionUpdate": "subagent_spawned", "subagentSessionId": "child.2",
+            "name": "Explore", "task": "Find tests", "capabilities": { "cancel": true },
+            "_meta": { "cursor": { "toolCallId": "t" } }
+        }));
+        assert_eq!(
+            spawn,
+            json!({
+                "sessionUpdate": "subagent_update", "sessionId": "child.2",
+                "title": "Explore", "description": "Find tests", "capabilities": { "cancel": true },
+                "state": { "state": "running" },
+                "_meta": { "cursor": { "toolCallId": "t" }, "openidea": { "announce": true } }
+            })
+        );
+        for (state, reason) in
+            [("completed", "end_turn"), ("failed", "error"), ("cancelled", "cancelled"), ("disconnected", "cancelled")]
+        {
+            let done = translate(json!({
+                "sessionUpdate": "subagent_state_update", "subagentSessionId": "child.2", "state": state,
+                "_meta": { "cursor": { "toolCallId": "t" } }
+            }));
+            assert_eq!(
+                done,
+                json!({
+                    "sessionUpdate": "subagent_update", "sessionId": "child.2",
+                    "state": { "state": "idle", "stopReason": reason },
+                    "_meta": { "cursor": { "toolCallId": "t" } }
+                })
+            );
+        }
+        let native =
+            json!({ "sessionUpdate": "subagent_update", "sessionId": "child", "state": { "state": "running" } });
+        assert_eq!(translate(native.clone()), native);
+    }
+}
+
+#[test]
+fn invalid_air_subagent_updates_are_ignored() {
+    for generation in [1, 2] {
+        let recorder = Arc::new(Recorder::default());
+        let dialect = Dialect::wrap(recorder.clone());
+        dialect.generation.store(generation, Ordering::Release);
+        for update in [
+            json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "" }),
+            json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "parent" }),
+            json!({ "sessionUpdate": "subagent_state_update", "subagentSessionId": "", "state": "completed" }),
+            json!({ "sessionUpdate": "subagent_state_update", "subagentSessionId": "child", "state": "unknown" }),
+        ] {
+            dialect.on_notification("session/update", json!({ "sessionId": "parent", "update": update }));
+        }
+        assert!(recorder.seen.lock().is_empty());
     }
 }
 
@@ -800,4 +920,120 @@ async fn v1_agents_that_do_not_advertise_resume_keep_session_load() {
     let _: Value = conn.request("session/load", json!({ "sessionId": "s1" }), None).await.unwrap();
     let methods: Vec<String> = agent.requests.lock().iter().map(|(m, _)| m.clone()).collect();
     assert_eq!(methods, ["initialize", "session/load"]);
+}
+
+/// Regression test for #9682: Junie omits the `model` configOption from `session/new` unless
+/// `initialize` advertises `clientCapabilities._meta.jetbrains.air.capabilities`, and when it
+/// does include `model`, its options are grouped by provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn junie_discovery_advertises_jetbrains_air_capabilities_and_flattens_grouped_models() {
+    #[derive(Default)]
+    struct JunieAgent {
+        peer: std::sync::OnceLock<Peer>,
+        advertised_air_caps: AtomicBool,
+    }
+    impl Handler for JunieAgent {
+        fn on_notification(&self, _: &str, _: Value) {}
+        fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+            match method {
+                "initialize" => {
+                    let has_caps = params
+                        .pointer("/clientCapabilities/_meta/jetbrains/air/capabilities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|caps| {
+                            ["modelList", "knownModels", "providerModels"]
+                                .iter()
+                                .all(|req| caps.iter().any(|c| c.as_str() == Some(*req)))
+                        });
+                    self.advertised_air_caps.store(has_caps, Ordering::Release);
+                    Ok(json!({
+                        "protocolVersion": 1,
+                        "agentInfo": { "name": "junie", "version": "26.12.2" },
+                        "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "close": {} } }
+                    }))
+                }
+                "session/new" => {
+                    let mut config_options = vec![
+                        json!({
+                            "id": "mode",
+                            "category": "mode",
+                            "type": "select",
+                            "currentValue": "code",
+                            "options": [{"value": "code", "name": "Code"}, {"value": "ask", "name": "Ask"}]
+                        }),
+                        json!({
+                            "id": "brave_mode",
+                            "type": "boolean",
+                            "currentValue": false
+                        }),
+                    ];
+                    if self.advertised_air_caps.load(Ordering::Acquire) {
+                        config_options.push(json!({
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "junie-lite",
+                            "options": [
+                                {
+                                    "group": "jetbrains-ai",
+                                    "name": "JetBrains AI",
+                                    "options": [
+                                        {"value": "junie-lite", "name": "Lite"},
+                                        {"value": "junie-pro", "name": "Pro"}
+                                    ]
+                                }
+                            ]
+                        }));
+                    }
+                    Ok(json!({
+                        "sessionId": "junie-session",
+                        "configOptions": config_options
+                    }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    let agent = Arc::new(JunieAgent::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let custom_agents = tmp.path().join("agents");
+    std::fs::create_dir_all(&custom_agents).unwrap();
+    std::fs::write(
+        custom_agents.join("junie.toml"),
+        "name = \"Junie\"\ncommand = \"junie\"\nargs = [\"--acp=true\"]\n",
+    )
+    .unwrap();
+    let agent_for_connector = agent.clone();
+    let connector: crate::Connector = Arc::new(move |_, _, client, _| {
+        let (ca, cb) = tokio::io::duplex(1 << 20);
+        let (car, caw) = tokio::io::split(ca);
+        let (cbr, cbw) = tokio::io::split(cb);
+        let agent_peer = Peer::connect_framed(cbr, cbw, agent_for_connector.clone(), Framing::Lines);
+        let _ = agent_for_connector.peer.set(agent_peer);
+        Ok(Peer::connect_framed(car, caw, client, Framing::Lines))
+    });
+    let mgr = crate::AgentManager::with_connector(
+        crate::AgentPaths {
+            project_root: tmp.path().to_path_buf(),
+            store_dir: tmp.path().join("store"),
+            worktrees_dir: tmp.path().join("worktrees"),
+            models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
+            custom_agents_dir: Some(custom_agents),
+            home_dir: None,
+            env_secrets: None,
+            catalogs: Arc::default(),
+        },
+        tokio::runtime::Handle::current(),
+        connector,
+    );
+
+    mgr.commands("junie", None).await.unwrap();
+    assert!(agent.advertised_air_caps.load(Ordering::Acquire), "initialize must advertise JetBrains Air capabilities");
+    let junie = mgr.providers().into_iter().find(|p| p.id == "junie").unwrap();
+    let model = junie.config.iter().find(|o| o.category.as_deref() == Some("model")).expect("model configOption");
+    assert_eq!(model.current.as_deref(), Some("junie-lite"));
+    let values: Vec<(&str, &str)> = model.values.iter().map(|v| (v.value.as_str(), v.name.as_str())).collect();
+    assert_eq!(values, [("junie-lite", "Lite"), ("junie-pro", "Pro")]);
 }

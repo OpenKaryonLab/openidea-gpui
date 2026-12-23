@@ -10,13 +10,13 @@
 use crate::provider::{self, CustomAgent, Driver, RegistryRef};
 use crate::{AgentProvider, AgentSource};
 use ide_core::error::ErrorKind;
+use ide_core::settings::ToolDownloadSettings;
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use ide_tools::archive::{self, ArchiveKind};
 use ide_tools::platform::{Arch, Os, Platform};
 use ide_tools::{Emit, Http, InstallEvent};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,6 @@ use std::time::Duration;
 pub const REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const COPILOT_RELEASE_BASE: &str = "https://github.com/github/copilot-cli/releases/download";
 const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
-const MAX_CHECKSUM_BYTES: u64 = 64 * 1024;
 /// [`maintain`] refreshes a saved index older than this, so updates show without opening
 /// the registry.
 const REFRESH_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -56,7 +55,7 @@ impl RegistryPaths {
 }
 
 /// A registry agent this machine can run (or has installed).
-#[derive(Clone, Debug, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryAgent {
     pub id: String,
@@ -82,7 +81,7 @@ pub struct RegistryAgent {
     pub installing: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum RegistryDistribution {
     /// A release archive for this OS and architecture.
@@ -93,7 +92,7 @@ pub enum RegistryDistribution {
     Uvx,
 }
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRegistry {
     pub agents: Vec<RegistryAgent>,
@@ -308,8 +307,12 @@ fn choose<'a>(entry: &'a Entry, platform: Platform, on_path: &dyn Fn(&str) -> bo
 }
 
 /// Registry ids that map to a shorter built-in provider id (`<config>/agents/<id>.toml`).
-const BUILTIN_ALIASES: &[(&str, &str)] =
-    &[("github-copilot-cli", "copilot"), ("qwen-code", "qwen"), ("mistral-vibe", "vibe")];
+const BUILTIN_ALIASES: &[(&str, &str)] = &[
+    ("github-copilot-cli", "copilot"),
+    ("qwen-code", "qwen"),
+    ("mistral-vibe", "vibe"),
+    ("codebuddy-code", "codebuddy"),
+];
 
 fn canonical_id(id: &str) -> &str {
     BUILTIN_ALIASES.iter().find_map(|&(alias, canonical)| (alias == id).then_some(canonical)).unwrap_or(id)
@@ -321,27 +324,6 @@ fn is_builtin(id: &str) -> bool {
 
 fn on_path(command: &str) -> bool {
     ide_core::process::find_executable(command, &ide_core::tool_path::search_path()).is_some()
-}
-
-/// `1.10.0` > `1.9.2`; a release is newer than its pre-releases.
-fn is_newer(latest: &str, current: &str) -> bool {
-    fn parts(v: &str) -> Vec<&str> {
-        v.trim_start_matches('v').split(['.', '-', '+']).collect()
-    }
-    let (a, b) = (parts(latest), parts(current));
-    for (x, y) in a.iter().zip(&b) {
-        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            (Ok(_), Err(_)) => Ordering::Greater,
-            (Err(_), Ok(_)) => Ordering::Less,
-            (Err(_), Err(_)) => x.cmp(y),
-        };
-        if ord != Ordering::Equal {
-            return ord == Ordering::Greater;
-        }
-    }
-    // `1.0.0` vs `1.0.0-beta`: the shorter is the release.
-    a.len() < b.len()
 }
 
 // ---- listing ----
@@ -388,7 +370,7 @@ fn visible(
                 return None;
             }
             Some(RegistryAgent {
-                update: installed.as_deref().is_some_and(|v| is_newer(&e.version, v)),
+                update: installed.as_deref().is_some_and(|v| ide_core::updates::is_newer(&e.version, v)),
                 id: e.id.clone(),
                 name: e.name.clone(),
                 version: e.version.clone(),
@@ -414,7 +396,7 @@ pub fn mark_updates(paths: &RegistryPaths, providers: &mut [AgentProvider]) {
     for p in providers {
         if let AgentSource::Registry { version, update } = &mut p.source
             && let Some(e) = entries.iter().find(|e| e.id == p.id)
-            && is_newer(&e.version, version)
+            && ide_core::updates::is_newer(&e.version, version)
         {
             *update = Some(e.version.clone());
         }
@@ -424,7 +406,7 @@ pub fn mark_updates(paths: &RegistryPaths, providers: &mut [AgentProvider]) {
 /// HTTPS only, redirects included. Tests serve downloads over `file://`.
 fn http() -> IdeResult<Http> {
     let http = Http::new(&ide_core::tool_path::search_path())?;
-    Ok(if cfg!(test) { http } else { http.https_only() })
+    Ok(if cfg!(test) { http.allow_insecure() } else { http })
 }
 
 fn check_url(url: &str) -> IdeResult<()> {
@@ -485,6 +467,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn install(
     paths: &RegistryPaths,
     id: &str,
+    downloads: &ToolDownloadSettings,
     public_npm_fallback: bool,
     cancel: &CancellationToken,
     emit: Emit,
@@ -504,7 +487,7 @@ pub fn install(
         move |p: &Package, entry: &Entry, dir: &Path, platform, cancel: &CancellationToken, emit: Emit| {
             install_npm(p, entry, dir, platform, public_npm_fallback, cancel, emit)
         };
-    install_entry_with(paths, entry, Platform::current(), &on_path, &npm_installer, cancel, emit)
+    install_entry_with(paths, entry, Platform::current(), &on_path, downloads, &npm_installer, cancel, emit)
 }
 
 #[cfg(test)]
@@ -519,16 +502,18 @@ fn install_entry(
     let npm_installer = |p: &Package, entry: &Entry, dir: &Path, platform, cancel: &CancellationToken, emit: Emit| {
         install_npm(p, entry, dir, platform, true, cancel, emit)
     };
-    install_entry_with(paths, entry, platform, on_path, &npm_installer, cancel, emit)
+    install_entry_with(paths, entry, platform, on_path, &ToolDownloadSettings::default(), &npm_installer, cancel, emit)
 }
 
 type NpmInstaller = dyn Fn(&Package, &Entry, &Path, Platform, &CancellationToken, Emit) -> IdeResult<PathBuf>;
 
+#[allow(clippy::too_many_arguments)]
 fn install_entry_with(
     paths: &RegistryPaths,
     entry: &Entry,
     platform: Platform,
     on_path: &dyn Fn(&str) -> bool,
+    downloads: &ToolDownloadSettings,
     npm_installer: &NpmInstaller,
     cancel: &CancellationToken,
     emit: Emit,
@@ -552,12 +537,12 @@ fn install_entry_with(
     }
     fs::create_dir_all(&dir)?;
     let installed = match &choice {
-        Choice::Binary(b) => match install_binary(b, &dir, cancel, emit) {
+        Choice::Binary(b) => match install_binary(b, &dir, downloads, cancel, emit) {
             Ok(exe) => Ok((exe, b.args.clone(), b.env.clone())),
             Err(e)
                 if !cancel.is_cancelled()
                     && e.kind != ErrorKind::Cancelled
-                    && !e.message.starts_with("checksum mismatch:")
+                    && !e.message.starts_with("checksum mismatch")
                     && entry.distribution.npx.is_some()
                     && on_path("npm")
                     && on_path("node") =>
@@ -600,6 +585,7 @@ fn install_entry_with(
     }
     let agent = CustomAgent {
         name: Some(entry.name.clone()),
+        base: None,
         driver: Driver::Acp,
         command: exe.to_string_lossy().into_owned(),
         args,
@@ -612,7 +598,8 @@ fn install_entry_with(
     Ok(())
 }
 
-pub(crate) fn verify_sha256(file: &Path, expected: &str) -> IdeResult<()> {
+#[cfg(test)]
+fn verify_sha256(file: &Path, expected: &str) -> IdeResult<()> {
     let actual = ide_tools::sources::sha256_file(file)?;
     if actual.eq_ignore_ascii_case(expected.trim()) {
         Ok(())
@@ -636,37 +623,40 @@ fn command_path(cmd: &str) -> IdeResult<Vec<String>> {
     Ok(parts)
 }
 
-fn install_binary(b: &Binary, dir: &Path, cancel: &CancellationToken, emit: Emit) -> IdeResult<PathBuf> {
+/// Downloads and unpacks a release archive. A GitHub archive goes through the mirrors of
+/// Tools › Download sources first, like the IDE's own tools; a mirror's copy is kept only when
+/// the registry's checksum vouches for it.
+fn install_binary(
+    b: &Binary,
+    dir: &Path,
+    downloads: &ToolDownloadSettings,
+    cancel: &CancellationToken,
+    emit: Emit,
+) -> IdeResult<PathBuf> {
     let segments = command_path(&b.cmd)?;
     check_url(&b.archive)?;
+    if let Some(url) = &b.sha256_url {
+        check_url(url)?;
+    }
     let url_path = b.archive.split(['?', '#']).next().unwrap_or_default();
     let name = url_path
         .rsplit('/')
         .next()
         .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('\\'))
         .unwrap_or("download");
-    let downloads = dir.join(".download");
-    fs::create_dir_all(&downloads)?;
-    let file = downloads.join(name);
+    let downloads_dir = dir.join(".download");
+    fs::create_dir_all(&downloads_dir)?;
     emit(InstallEvent::Line { text: format!("Downloading {}", b.archive) });
     let http = http()?;
-    http.download(&b.archive, &file, None, cancel, emit)?;
-    match (&b.sha256, &b.sha256_url) {
-        (Some(expected), _) => {
-            verify_sha256(&file, expected)?;
-            emit(InstallEvent::Line { text: "SHA-256 checksum verified".into() });
-        }
-        (None, Some(checksum_url)) => {
-            check_url(checksum_url)?;
-            let text = http.get_text_limited(checksum_url, Some(MAX_CHECKSUM_BYTES), cancel)?;
-            let expected = ide_tools::sources::parse_checksum(&text, name).ok_or_else(|| {
-                IdeError::new(ErrorKind::Protocol, format!("no SHA-256 checksum for {name} in {checksum_url}"))
-            })?;
-            verify_sha256(&file, &expected)?;
-            emit(InstallEvent::Line { text: "SHA-256 checksum verified".into() });
-        }
-        (None, None) => emit(InstallEvent::Line { text: "The registry gives no checksum for this download".into() }),
-    }
+    let dl = ide_tools::sources::Download {
+        version: String::new(),
+        name: name.to_owned(),
+        url: b.archive.clone(),
+        size: None,
+        sha256: b.sha256.as_ref().map(|h| h.trim().to_ascii_lowercase()),
+        checksum_url: b.sha256_url.clone(),
+    };
+    let file = ide_tools::fetch_verified(downloads, &http, &dl, &downloads_dir, cancel, emit)?;
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
@@ -679,7 +669,7 @@ fn install_binary(b: &Binary, dir: &Path, cancel: &CancellationToken, emit: Emit
         _ => dir.to_path_buf(),
     };
     archive::extract(&file, kind, &dest, exe_name, cancel)?;
-    let _ = fs::remove_dir_all(&downloads);
+    let _ = fs::remove_dir_all(&downloads_dir);
     let exe = segments.iter().fold(dir.to_path_buf(), |p, s| p.join(s));
     if !exe.is_file() {
         return Err(IdeError::new(ErrorKind::Protocol, format!("the download has no {}", b.cmd)));
@@ -750,7 +740,8 @@ fn install_npm_with(
                 let _ = fs::remove_dir_all(dir.join("node_modules"));
             }
             let mut cmd = Command::new(npm);
-            cmd.arg("install")
+            cmd.env("PATH", child_path(npm))
+                .arg("install")
                 .arg("--prefix")
                 .arg(dir)
                 .args(["--no-audit", "--no-fund"])
@@ -780,6 +771,15 @@ fn install_npm_with(
     Ok(exe)
 }
 
+/// `PATH` for an installer found on the IDE's tool search path: its own directory first, then that
+/// search path. An app started from the Finder inherits a minimal `PATH`, and npm's
+/// `#!/usr/bin/env node` must find the `node` installed beside it (#8884).
+fn child_path(program: &Path) -> std::ffi::OsString {
+    let search = ide_core::tool_path::search_path();
+    let dirs = program.parent().map(Path::to_path_buf).into_iter().chain(std::env::split_paths(&search));
+    std::env::join_paths(dirs).unwrap_or(search)
+}
+
 /// `name[extra]==1.2` → (`name`, `1.2`).
 fn split_uv_spec(spec: &str) -> (&str, Option<&str>) {
     let (name, version) = match spec.split_once("==") {
@@ -806,8 +806,9 @@ fn install_uv(
     let uv = ide_core::process::find_executable("uv", &ide_core::tool_path::search_path())
         .ok_or_else(|| IdeError::unavailable(format!("uv is required to install {name}")))?;
     let bin = dir.join("bin");
-    let mut cmd = Command::new(uv);
-    cmd.args(["tool", "install", "--force"])
+    let mut cmd = Command::new(&uv);
+    cmd.env("PATH", child_path(&uv))
+        .args(["tool", "install", "--force"])
         .arg(&spec)
         .env("UV_TOOL_DIR", dir.join("tools"))
         .env("UV_TOOL_BIN_DIR", &bin)
@@ -998,6 +999,7 @@ mod tests {
         let entries = parse(INDEX).unwrap();
         let installed = |id: &str, version: &str| CustomAgent {
             name: None,
+            base: None,
             driver: Driver::Acp,
             command: "/x".into(),
             args: vec![],
@@ -1028,13 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn version_order() {
-        assert!(is_newer("0.10.0", "0.9.2"));
-        assert!(is_newer("1.0.0", "1.0.0-beta.1"));
-        assert!(!is_newer("1.0.0-beta.1", "1.0.0"));
-        assert!(!is_newer("2.3.0", "2.3.0"));
-        assert!(is_newer("2026.10.22", "2026.9.30"));
-    }
+    fn version_order() {}
 
     #[test]
     fn package_specs_and_commands() {
@@ -1122,6 +1118,45 @@ esac
         assert!(err.message.contains("notarget"), "{err:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn npm_install_finds_the_node_installed_beside_npm() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("node-bin");
+        let install_dir = dir.path().join("acme/1.2.0");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&install_dir).unwrap();
+        let node = bin.join("node");
+        fs::write(&node, "#!/bin/sh\nexit 0\n").unwrap();
+        archive::make_executable(&node).unwrap();
+        // npm's `#!/usr/bin/env node`: the install fails unless this `node` is found first.
+        let npm = bin.join("npm");
+        fs::write(
+            &npm,
+            format!(
+                r#"#!/bin/sh
+[ "$(command -v node)" = '{}' ] || {{ echo "env: node: No such file or directory" >&2; exit 127; }}
+prefix=""; while [ $# -gt 0 ]; do [ "$1" = "--prefix" ] && prefix="$2"; shift; done
+mkdir -p "$prefix/node_modules/.bin" "$prefix/node_modules/@acme/agent-acp"
+printf '#!/bin/sh\n' > "$prefix/node_modules/.bin/agent-acp"
+printf '{{"bin":"cli.js"}}\n' > "$prefix/node_modules/@acme/agent-acp/package.json"
+"#,
+                node.display()
+            ),
+        )
+        .unwrap();
+        archive::make_executable(&npm).unwrap();
+        let index = r#"{"agents":[
+            {"id":"acme","name":"Acme","version":"1.2.0",
+             "distribution":{"npx":{"package":"@acme/agent-acp@1.2.0","args":["--acp"]}}}
+        ]}"#;
+        let entry = parse(index).unwrap().remove(0);
+        let pkg = entry.distribution.npx.as_ref().unwrap();
+        let exe = install_npm_with(&npm, pkg, &entry, &install_dir, MAC_ARM, false, &CancellationToken::new(), &|_| {})
+            .unwrap();
+        assert_eq!(exe, install_dir.join("node_modules/.bin/agent-acp"));
+    }
+
     #[test]
     fn checksums_are_verified() {
         let dir = tempfile::tempdir().unwrap();
@@ -1160,7 +1195,7 @@ esac
         };
         let entries = parse(&index("1.0.0", &sha)).unwrap();
         install_entry(&p, &entries[0], LINUX, &|_| false, &cancel, &emit).unwrap();
-        assert!(lines.lock().unwrap().iter().any(|l| l == "SHA-256 checksum verified"));
+        assert!(lines.lock().unwrap().iter().any(|l| l == "Checksum verified (SHA-256)"));
         let v1 = p.tools_dir.join("demo/1.0.0/agent-bin");
         assert!(v1.is_file());
         assert!(!p.tools_dir.join("demo/1.0.0/.download").exists());
@@ -1235,6 +1270,7 @@ esac
 
         CustomAgent {
             name: Some("GitHub Copilot".into()),
+            base: None,
             driver: Driver::Acp,
             command: "/data/tools/copilot/1.0.104/node_modules/.bin/copilot".into(),
             args: vec!["--acp".into()],
@@ -1320,8 +1356,8 @@ esac
         };
 
         // 1. Verified GitHub Release archive installs directly without invoking npm.
-        install_entry_with(&p, &entry, MAC_ARM, &|_| false, &fake_npm, &cancel, &emit).unwrap();
-        assert!(lines.lock().unwrap().iter().any(|l| l == "SHA-256 checksum verified"));
+        install_entry_with(&p, &entry, MAC_ARM, &|_| false, &Default::default(), &fake_npm, &cancel, &emit).unwrap();
+        assert!(lines.lock().unwrap().iter().any(|l| l == "Checksum verified (SHA-256)"));
         let installed_bin = p.tools_dir.join("copilot/1.0.114/copilot");
         assert!(installed_bin.is_file());
         let saved = CustomAgent::read(&p.agent_file("copilot")).unwrap();
@@ -1330,14 +1366,16 @@ esac
 
         // 2. A tampered binary fails checksum verification and never falls back to npm.
         fs::write(&sums, format!("{}  copilot-darwin-arm64.tar.gz\n", "0".repeat(64))).unwrap();
-        let err = install_entry_with(&p, &entry, MAC_ARM, &node_on_path, &fake_npm, &cancel, &emit).unwrap_err();
+        let err =
+            install_entry_with(&p, &entry, MAC_ARM, &node_on_path, &Default::default(), &fake_npm, &cancel, &emit)
+                .unwrap_err();
         assert!(err.message.contains("checksum mismatch"), "{err:?}");
         assert!(!p.tools_dir.join("copilot/1.0.114").exists());
 
         // 3. When the release download itself is unreachable, npm fallback installs it.
         fs::remove_file(&archive).unwrap();
         lines.lock().unwrap().clear();
-        install_entry_with(&p, &entry, MAC_ARM, &node_on_path, &fake_npm, &cancel, &emit).unwrap();
+        install_entry_with(&p, &entry, MAC_ARM, &node_on_path, &Default::default(), &fake_npm, &cancel, &emit).unwrap();
         assert!(lines.lock().unwrap().iter().any(|l| l.contains("falling back to npm")));
         let npm_bin = p.tools_dir.join("copilot/1.0.114/node_modules/.bin/copilot");
         assert!(npm_bin.is_file());

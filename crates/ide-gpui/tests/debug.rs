@@ -1003,7 +1003,7 @@ fn a_session_that_ended_before_its_start_was_reported_can_be_rerun(cx: &mut Test
     let dbg = debugger(&mut rig);
     let id = ide_core::DebugSessionId(8);
     let started = E::Started { name: "t".into(), adapter: "lldb-dap".into(), parent: None };
-    for event in [started, E::Exited { code: 7 }, E::Terminated] {
+    for event in [started, E::Exited { code: 7, signal: None }, E::Terminated] {
         rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.deliver(id, &event, cx)));
     }
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.started_for_test(id, config(&["run"]), cx)));
@@ -1140,7 +1140,7 @@ fn a_lone_session_has_a_tab_with_a_state_icon_and_a_close_that_removes_it(cx: &m
 }
 
 #[gpui_kit::test]
-fn the_breakpoints_dialog_lists_line_breakpoints_and_hints_at_exception_breakpoints(cx: &mut TestAppContext) {
+fn the_breakpoints_dialog_lists_line_breakpoints_above_the_exception_filters(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     rig.trust();
     let file = write_project(&rig);
@@ -1160,8 +1160,7 @@ fn the_breakpoints_dialog_lists_line_breakpoints_and_hints_at_exception_breakpoi
         heading.origin.y < at(&mut rig, "bpd-line-0").origin.y
             && at(&mut rig, "bpd-line-1").origin.y < exceptions.origin.y
     );
-    assert!(exceptions.origin.y < at(&mut rig, "bpd-exceptions-hint").origin.y, "no session: only the hint");
-    assert!(rig.cx.debug_bounds("bpd-filter-0").is_none());
+    assert!(exceptions.origin.y < at(&mut rig, "bpd-filter-0").origin.y, "the known filters need no session");
     let remove = at(&mut rig, "bpd-rm-0").center();
     rig.cx.simulate_click(remove, Modifiers::default());
     rig.cx.run_until_parked();
@@ -1269,7 +1268,6 @@ fn a_live_adapter_offers_exception_filters_and_accepts_a_choice(cx: &mut TestApp
     }
     rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
     rig.until("the filters of the adapter", |cx| cx.debug_bounds("bpd-filter-0").is_some());
-    assert!(rig.cx.debug_bounds("bpd-exceptions-hint").is_none());
     let filter = rig.cx.debug_bounds("bpd-filter-0").unwrap().center();
     rig.cx.simulate_click(filter, Modifiers::default());
     rig.cx.run_until_parked();
@@ -2557,4 +2555,200 @@ fn a_test_that_skips_itself_fails_where_skips_are_refused() {
     };
     assert!(passes(false), "a skip passes");
     assert!(!passes(true), "a refused skip fails");
+}
+
+/// A frame whose Locals hold the object `order` with an expression of its own and the number `x`.
+fn order_frame(command: &str, _: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    match command {
+        "stackTrace" => json!({"stackFrames": [{"id": 12, "name": "main", "line": 1, "column": 1}], "totalFrames": 1}),
+        "scopes" => json!({"scopes": [{"name": "Locals", "variablesReference": 88, "expensive": false}]}),
+        "variables" => json!({"variables": [
+            {"name": "order", "value": "Order@1", "type": "com.shop.Order", "evaluateName": "this.order", "variablesReference": 90},
+            {"name": "x", "value": "2", "type": "int", "variablesReference": 0}]}),
+        "evaluate" => json!({"result": "7", "variablesReference": 0}),
+        _ => serde_json::Value::Null,
+    }
+}
+
+#[gpui_kit::test]
+fn a_value_is_evaluated_and_watched_from_its_menu_and_watches_move(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let mut rig = rig(cx);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let dbg = debugger(&mut rig);
+    dbg.update(&mut rig.cx, |d, cx| d.add_watch("x + 1".into(), cx));
+    let asked = common::dap::scripted(&mut rig, order_frame);
+    rig.until("the variables", |cx| dbg.read_with(cx, |d, _| row(d, "x").is_some() && !d.watch_rows()[0].1.is_empty()));
+    show_debug(&mut rig);
+    let open = |rig: &mut Rig, name: &str| {
+        dbg.update(&mut rig.cx, |d, cx| {
+            let path = row(d, name).unwrap().path;
+            d.open_menu(point(px(300.), px(300.)), ide_gpui::debug::DbgMenu::Variable(path), cx);
+        });
+        rig.cx.run_until_parked();
+    };
+    let click = |rig: &mut Rig, id: &'static str| {
+        let button = at(rig, id).center();
+        rig.cx.simulate_click(button, Modifiers::default());
+        rig.cx.run_until_parked();
+    };
+    open(&mut rig, "x");
+    assert!(rig.cx.debug_bounds("dbg-menu-24").is_none(), "an int has no declaration to jump to");
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.close_menu(cx)));
+
+    open(&mut rig, "order");
+    assert!(rig.cx.debug_bounds("dbg-menu-24").is_some(), "Jump to Type Source");
+    click(&mut rig, "dbg-menu-25");
+    let watches =
+        |rig: &Rig| dbg.read_with(&rig.cx, |d, _| d.watch_rows().into_iter().map(|w| w.0).collect::<Vec<_>>());
+    assert_eq!(watches(&rig), ["x + 1", "this.order"], "Add to Watches takes the adapter's expression");
+
+    // Evaluate Expression opens the dialog with the value's expression, and Enter runs it.
+    open(&mut rig, "order");
+    while asked.try_recv().is_ok() {}
+    click(&mut rig, "dbg-menu-7");
+    assert!(rig.cx.update(|window, cx| window.has_active_dialog(cx)));
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("the evaluation", |_| {
+        asked.try_iter().any(|(command, args)| command == "evaluate" && args["expression"] == "this.order")
+    });
+    rig.cx.update(|window, cx| window.close_dialog(cx));
+    rig.cx.run_until_parked();
+
+    // The selected watch moves with its shortcut, and stops at the end of the list.
+    rig.until("both values", |cx| dbg.read_with(cx, |d, _| d.watch_rows().iter().all(|w| w.1 == "7")));
+    while asked.try_recv().is_ok() {}
+    click(&mut rig, "dbg-watch-0");
+    rig.cx.simulate_keystrokes("alt-shift-down");
+    assert_eq!(watches(&rig), ["this.order", "x + 1"]);
+    rig.cx.simulate_keystrokes("alt-shift-down");
+    assert_eq!(watches(&rig), ["this.order", "x + 1"]);
+    rig.cx.simulate_keystrokes("alt-shift-up");
+    assert_eq!(watches(&rig), ["x + 1", "this.order"]);
+    assert!(asked.try_iter().all(|(command, _)| command != "evaluate"), "moving evaluates nothing again");
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
+}
+
+#[gpui_kit::test]
+fn clear_all_in_console_empties_the_debug_console(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let dbg = debugger(&mut rig);
+    common::dap::scripted(&mut rig, order_frame);
+    rig.until("the stop", |cx| dbg.read_with(cx, |d, _| row(d, "x").is_some()));
+    dbg.update(&mut rig.cx, |d, cx| d.show_tab(ide_gpui::debug::DebugTab::Console, cx));
+    show_debug(&mut rig);
+    let field = at(&mut rig, "dbg-console-field").center();
+    rig.cx.simulate_click(field, Modifiers::default());
+    rig.cx.simulate_input("x + 1");
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("the value", |cx| dbg.read_with(cx, |d, _| d.console_text().contains("x + 1")));
+    rig.cx.dispatch_action(ide_gpui::run::ClearConsole);
+    assert_eq!(dbg.read_with(&rig.cx, |d, _| d.console_text()), "");
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
+}
+
+#[gpui_kit::test]
+fn exception_filters_are_offered_before_a_session_and_kept_for_the_project(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let dbg = debugger(&mut rig);
+    rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
+    rig.cx.run_until_parked();
+    for filter in ["java-debug:caught", "debugpy:raised", "js-debug:all", "codelldb:rust_panic"] {
+        assert!(rig.cx.debug_bounds(leak(format!("bpd-filter-{filter}"))).is_some(), "{filter}");
+    }
+    dbg.update(&mut rig.cx, |d, cx| d.set_exception_choice("js-debug:all", true, cx));
+    rig.cx.run_until_parked();
+    let root = rig.project().to_path_buf();
+    let store = rig.dir.path().join("config/debugger.json");
+    let kept = ide_gpui::dbgdata::load(&store, &root).exceptions;
+    assert_eq!(kept, [("js-debug:all".to_owned(), true)].into());
+}
+
+/// An adapter with two exception filters, `odd` on by default.
+fn filtering_adapter(command: &str, args: &serde_json::Value) -> serde_json::Value {
+    if command != "initialize" {
+        return order_frame(command, args);
+    }
+    serde_json::json!({"supportsConfigurationDoneRequest": true, "exceptionBreakpointFilters": [
+        {"filter": "odd", "label": "Odd", "default": true}, {"filter": "even", "label": "Even", "default": false}]})
+}
+
+#[gpui_kit::test]
+fn a_session_starts_with_the_exception_filters_chosen_before_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    let dbg = debugger(&mut rig);
+    dbg.update(&mut rig.cx, |d, cx| {
+        d.set_exception_choice("fixture:odd", false, cx);
+        d.set_exception_choice("fixture:even", true, cx);
+    });
+    rig.settle(std::time::Duration::from_millis(200));
+    let asked = common::dap::scripted(&mut rig, filtering_adapter);
+    rig.until("the stop", |cx| dbg.read_with(cx, |d, _| row(d, "x").is_some()));
+    let sent: Vec<_> = asked.try_iter().filter(|(command, _)| command == "setExceptionBreakpoints").collect();
+    assert_eq!(sent[0].1["filters"], serde_json::json!(["even"]));
+    rig.cx.update(|window, cx| ide_gpui::debug::open_breakpoints(dbg.clone(), window, cx));
+    rig.until("the adapter's filters", |cx| cx.debug_bounds("bpd-filter-fixture:even").is_some());
+    dbg.update(&mut rig.cx, |d, cx| d.stop(cx));
+    rig.until("the end", |cx| dbg.read_with(cx, |d, _| !d.is_live()));
+}
+
+fn value(name: &str, value: &str, type_name: &str) -> ide_gpui::debug::Node {
+    ide_gpui::debug::Node {
+        name: name.into(),
+        value: value.into(),
+        type_name: Some(type_name.into()),
+        reference: 0,
+        children: None,
+        open: false,
+        memory: None,
+        variable: None,
+        evaluate_name: None,
+        read_only: true,
+    }
+}
+
+#[gpui_kit::test]
+fn a_marked_jvm_object_shows_its_label_wherever_it_appears_until_it_is_unmarked(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = write_project(&rig);
+    open(&mut rig, &file);
+    let dbg = debugger(&mut rig);
+    show_debug(&mut rig);
+    let locals = vec![value("order", "Order@31", "Order"), value("same", "Order@31", "Object"), value("n", "3", "int")];
+    let scope = ide_gpui::debug::Node { reference: 1, children: Some(locals), open: true, ..value("Local", "", "") };
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.stand_in_jvm(file.clone(), 0, vec![scope], cx)));
+
+    // From the row's menu.
+    let row = at(&mut rig, "dbg-var-1").center();
+    rig.cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    rig.cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::none());
+    let item = at(&mut rig, "dbg-menu-31").center();
+    rig.cx.simulate_click(item, Modifiers::none());
+    rig.cx.run_until_parked();
+    rig.cx.simulate_input("first");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    let marks =
+        |rig: &Rig| dbg.read_with(&rig.cx, |d, _| d.current_rows().into_iter().map(|r| r.mark).collect::<Vec<_>>());
+    assert_eq!(marks(&rig), [None, Some("first".into()), Some("first".into()), None]);
+    let shown = dbg.read_with(&rig.cx, |d, _| d.variable_rows());
+    assert_eq!(shown[1].2, "[first] Order@31");
+    at(&mut rig, "dbg-var-mark-2");
+
+    // F3 on the selected row takes it away.
+    let row = at(&mut rig, "dbg-var-2").center();
+    rig.cx.simulate_click(row, Modifiers::none());
+    rig.cx.simulate_keystrokes("f3");
+    rig.cx.run_until_parked();
+    assert_eq!(marks(&rig), [None, None, None, None]);
 }

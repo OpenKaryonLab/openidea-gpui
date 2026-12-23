@@ -162,7 +162,6 @@ mod tests {
     use super::*;
     use ide_core::LanguageId;
     use ide_language::LanguageRegistry;
-    use std::os::unix::fs::PermissionsExt;
 
     fn toy(granted: &[&str]) -> RemoteLanguage {
         let language = ide_language::plugin_point::parse_definition(
@@ -178,12 +177,22 @@ mod tests {
     }
 
     #[test]
+    fn plugin_indentation_round_trips_from_the_desktop() {
+        let mut entry = toy(&[]);
+        entry.language.indent = Some(ide_language::IndentConfig { tab_size: 3, insert_spaces: true });
+        let wire = serde_json::to_value(&entry).unwrap();
+        let received: RemoteLanguage = serde_json::from_value(wire).unwrap();
+        let indent = received.language.indent.unwrap();
+        assert_eq!((indent.tab_size, indent.insert_spaces), (3, true));
+        assert_eq!(RemotePluginLanguages::new(None).sync(vec![received]).languages, 1);
+    }
+
+    #[test]
     fn syncs_languages_and_pins_granted_programs_on_this_machine() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("toylsp"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(bin.join("toylsp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::write_executable_script(&bin.join("toylsp"), "#!/bin/sh\n");
         let path = bin.clone().into_os_string();
         let remote = RemotePluginLanguages::with_path(Some(tmp.path()), Arc::new(move || Some(path.clone())));
         let registry = LanguageRegistry::load(None).unwrap();

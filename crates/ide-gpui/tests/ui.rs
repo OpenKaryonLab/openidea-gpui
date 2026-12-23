@@ -283,6 +283,9 @@ fn one_undo_in_the_renamed_tab_takes_back_the_name_and_the_imports(cx: &mut Test
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
     rig.cx.run_until_parked();
     rig.cx.dispatch_action(gpui_kit::base::input::Undo);
+    // As the file system event about the move does when it comes before the move reports back.
+    let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    rig.cx.update(|window, cx| editors.update(cx, |e, cx| e.forget_under(&price, window, cx)));
     rig.until("the undo", |_, _| money.is_file() && !price.exists() && read(&main_py) == main);
     rig.until("the tab of money.py", |ws, cx| {
         ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().iter().any(|v| v.read(cx).path == money))

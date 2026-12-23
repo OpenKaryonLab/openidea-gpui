@@ -456,6 +456,11 @@ impl TestAppContext {
         self.test_platform.opened_url.borrow().clone()
     }
 
+    /// OpenIDEA: returns the last path opened with the application of the system (if any)
+    pub fn opened_path(&self) -> Option<std::path::PathBuf> {
+        self.test_platform.opened_path.borrow().clone()
+    }
+
     /// Returns the application identity configured during this test.
     pub fn app_identity(&self) -> Option<(SharedString, SharedString)> {
         self.test_platform.app_identity()

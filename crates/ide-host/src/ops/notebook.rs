@@ -69,6 +69,14 @@ pub async fn notebook_reload(host: &Host, window: &str, id: String) -> IdeResult
         .map_err(|error| IdeError::internal(error.to_string()))?
 }
 
+/// Takes the notebook file another program changed, unless it has unsaved changes or is
+/// running here; `None` when nothing was taken.
+#[command(trust = always)]
+pub async fn notebook_reload_external(host: &Host, window: &str, id: String) -> IdeResult<Option<NotebookSnapshot>> {
+    let notebooks = host.project(window)?.notebooks.clone();
+    host.blocking(move || notebooks.reload_external(&id)).await
+}
+
 #[command(trust = trusted)]
 pub async fn notebook_restart(host: &Host, window: &str, id: String) -> IdeResult<NotebookSnapshot> {
     host.require_trust(window)?;
@@ -206,7 +214,7 @@ fn remote_kernel(host: &Host, choice: &str) -> IdeResult<RemoteKernel> {
 }
 
 /// A Jupyter server notebooks can run on.
-#[derive(serde::Serialize, specta::Type)]
+#[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct JupyterServer {
     /// Base URL, ending in `/`.
     pub url: String,
@@ -275,6 +283,7 @@ ide_command::domain!(
     notebook_open,
     notebook_redo,
     notebook_reload,
+    notebook_reload_external,
     notebook_restart,
     notebook_save,
     notebook_undo,

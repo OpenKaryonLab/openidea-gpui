@@ -152,6 +152,14 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
     let host = &host;
     let w = "main";
     let file = project.root.join("src/a.txt");
+    #[cfg(unix)]
+    let history_path = {
+        let link = project.root.join("linked.txt");
+        std::os::unix::fs::symlink(external.root.join("src/a.txt"), &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let history_path = file.clone();
     let root = || Some(project.root.clone());
     let log = || Some(external.root.clone());
 
@@ -165,10 +173,12 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
         call!("vcs_ignored_files", "", ops::vcs::vcs_ignored_files(host, w)),
         call!("vcs_status_paths", "", ops::vcs::vcs_status_paths(host, w, vec![file.clone()])),
         call!("vcs_roots", "", vcs::vcs_roots(host, w)),
+        call!("vcs_refresh_roots", "", vcs::vcs_refresh_roots(host, w)),
         call!("vcs_project_update_plan", "", vcs::vcs_project_update_plan(host, w, vec![root()])),
         call!("vcs_detected_roots", "", vcs::vcs_detected_roots(host, w)),
         call!("vcs_branch_info", "", vcs::vcs_branch_info(host, w, root())),
         call!("vcs_line_hunks", "", vcs::vcs_line_hunks(host, w, file.clone())),
+        call!("vcs_linked_file_has_history", "", vcs::vcs_linked_file_has_history(host, w, history_path)),
         call!("vcs_staging_line_hunks", "", vcs::vcs_staging_line_hunks(host, w, file.clone(), None)),
         call!("vcs_file_at", "", vcs::vcs_file_at(host, w, file.clone(), None)),
         call!("vcs_image_at", "", vcs::vcs_image_at(host, w, project.root.join("asset.jpg"), ":0".into())),
@@ -371,6 +381,10 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
             }),
         ),
         // Last: it rewrites nothing of an existing repository, but it does touch it.
+        call!("vcs_refs_version", "project", vcs::vcs_refs_version(host, w, root())),
+        call!("vcs_refs_version", "external", vcs::vcs_refs_version(host, w, log())),
+        call!("vcs_commit_refs", "project", vcs::vcs_commit_refs(host, w, root(), vec![project.head.clone()])),
+        call!("vcs_commit_refs", "external", vcs::vcs_commit_refs(host, w, log(), vec![external.head.clone()])),
         call!("vcs_init", "", vcs::vcs_init(host, w, project.root.clone())),
     ];
 

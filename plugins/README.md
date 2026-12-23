@@ -351,35 +351,36 @@ installing (or when a new version asks for more). Low-risk capabilities are
 listed; high-risk ones are called out as equivalent to running code on the
 machine. Users can revoke optional capabilities in Settings › Plugins.
 
-| Capability               | Risk   | Unlocks today                                                                                                                                                           |
-| ------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ide.commands`           | high   | Run any IDE action or other plugins' commands as if you chose them, including running programs, committing and pushing. API 1.4; declared own commands are exempt.      |
-| `database.sources`       | medium | API 1.4: manage only the plugin's own project database sources, write their secure credentials and request connection; trusted projects only.                           |
-| `project.read`           | low    | `Project::root`, `read_file`, `read_bytes`, `find_files`, `symbols`, `search_text`, `host::projects`, `publish_diagnostics`, `problems`, editor opening and decorations |
-| `project.write`          | high   | `Project::write_file` — creates and replaces text files inside the open projects, the settings and build scripts a trusted project runs included                        |
-| `fs.read:<path>`         | high   | `host::fs::read_file`, `read_bytes`, `stat`, `read_dir` — files outside the projects, under the grant's directory                                                       |
-| `fs.write:<path>`        | high   | `host::fs::write_file`, `write_bytes` — files under that path; doesn't imply reading                                                                                    |
-| `editor.read`            | low    | `TextEditor::document`, `selections`, `host::open_editors`                                                                                                              |
-| `editor.write`           | medium | `TextEditor::apply_edits`                                                                                                                                               |
-| `vcs.read`               | low    | `Project::vcs_status`, `vcs_remotes`, `vcs_log`, `vcs_blame`, `vcs_diff` (new reads require trust), `host::pending_commit`, before-commit checks                        |
-| `vcs.write`              | medium | `Project::vcs_fetch` (trusted projects only), `host::set_commit_message`                                                                                                |
-| `build.read`             | low    | API 1.10: `Project::build_dependencies`, the Maven / Gradle dependency graph the IDE resolved; trusted projects only                                                    |
-| `storage`                | low    | `host::storage` (64 MiB per plugin, counting UTF-8 bytes of keys and values)                                                                                            |
-| `events`                 | low    | file opened/saved, editor focused, repository changed events                                                                                                            |
-| `events.input`           | medium | `action-performed` and `input-mode-changed` events                                                                                                                      |
-| `process:<program>`      | high   | `Project::run_process`, language servers, debug adapters, runs                                                                                                          |
-| `lsp:<server>`           | high   | API 1.9: `Project::language_server_request` / `language_server_notify` to that running language server (its name in the language definition); trusted projects only     |
-| `java.agent`             | high   | API 1.10: the `[[contributes.javaAgents]]` jar runs inside the Java applications you start; derived from that declaration, never listed                                 |
-| `net:<host>`             | medium | `host::fetch` over HTTPS (also loopback HTTP); `*.example.com` matches subdomains                                                                                       |
-| `net:ask`                | medium | Ask the user at the first request to an HTTPS (or loopback) host that is not declared; one answer per host, revocable; API 1.5                                          |
-| `net.http:<host>`        | medium | Unencrypted HTTP to that host; API 1.4, same wildcard rules as `net:`                                                                                                   |
-| `net:setting:<key>`      | medium | API 1.18: the host of the plugin's `string` setting `<key>` over HTTPS (also loopback HTTP), approved when the user applies the value in Settings; bare host or URL     |
-| `net.http:setting:<key>` | medium | API 1.18: the same setting's host over unencrypted HTTP, approved the same way                                                                                          |
-| `ipc:<path>`             | high   | Local Unix sockets or Windows named pipes on the project machine; API 1.4                                                                                               |
-| `secrets`                | medium | `{{secret:<name>}}` in request headers, `host::secret_is_set`, `secret_set`, `secret_delete`                                                                            |
-| `clipboard`              | medium | `host::copy_to_clipboard` and the clipboard API in the plugin's web views                                                                                               |
-| `clipboard.read`         | medium | API 1.11: `host::read_clipboard`, the clipboard's text and image, only in commands and view actions the user ran                                                        |
-| `agents`                 | medium | API 1.18: `host::fork_agent_session`, fork a recorded native agent session into a new task in the project; trusted projects only                                        |
+| Capability               | Risk   | Unlocks today                                                                                                                                                                                                                          |
+| ------------------------ | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ide.commands`           | high   | Run any IDE action or other plugins' commands as if you chose them, including running programs, committing and pushing. API 1.4; declared own commands are exempt.                                                                     |
+| `database.sources`       | medium | API 1.4: manage only the plugin's own project database sources, write their secure credentials and request connection; trusted projects only.                                                                                          |
+| `project.read`           | low    | `Project::root`, `read_file`, `read_bytes`, `find_files`, `symbols`, `search_text`, `host::projects`, `publish_diagnostics`, `problems`, editor opening and decorations                                                                |
+| `project.write`          | high   | `Project::write_file` — creates and replaces text files inside the open projects, the settings and build scripts a trusted project runs included                                                                                       |
+| `fs.read:<path>`         | high   | `host::fs::read_file`, `read_bytes`, `stat`, `read_dir` — files outside the projects, under the grant's directory                                                                                                                      |
+| `fs.write:<path>`        | high   | `host::fs::write_file`, `write_bytes` — files under that path; doesn't imply reading                                                                                                                                                   |
+| `editor.read`            | low    | `TextEditor::document`, `selections`, `host::open_editors`                                                                                                                                                                             |
+| `editor.write`           | medium | `TextEditor::apply_edits`                                                                                                                                                                                                              |
+| `vcs.read`               | low    | `Project::vcs_status`, `vcs_remotes`, `vcs_log`, `vcs_blame`, `vcs_diff` (new reads require trust), `host::pending_commit`, before-commit checks                                                                                       |
+| `vcs.write`              | medium | `Project::vcs_fetch` (trusted projects only), `host::set_commit_message`                                                                                                                                                               |
+| `build.read`             | low    | API 1.10 (`build_dependencies`), API 1.21 (`sdks`, `artifacts`), API 1.23 (`maven_projects`, `maven_dependencies`): Maven / Gradle dependency graph, installed SDKs/toolchains, and Project Structure artifacts; trusted projects only |
+| `build.run`              | high   | API 1.23 (`reload_maven`, `run_maven`): reload Maven projects and run, debug, or save Maven goal configurations through the IDE's Maven runner; trusted projects only                                                                  |
+| `storage`                | low    | `host::storage` (64 MiB per plugin, counting UTF-8 bytes of keys and values)                                                                                                                                                           |
+| `events`                 | low    | file opened/saved, editor focused, repository changed events                                                                                                                                                                           |
+| `events.input`           | medium | `action-performed` and `input-mode-changed` events                                                                                                                                                                                     |
+| `process:<program>`      | high   | `Project::run_process`, language servers, debug adapters, runs                                                                                                                                                                         |
+| `lsp:<server>`           | high   | API 1.9: `Project::language_server_request` / `language_server_notify` to that running language server (its name in the language definition); trusted projects only                                                                    |
+| `java.agent`             | high   | API 1.10: the `[[contributes.javaAgents]]` jar runs inside the Java applications you start; derived from that declaration, never listed                                                                                                |
+| `net:<host>`             | medium | `host::fetch` over HTTPS (also loopback HTTP); `*.example.com` matches subdomains                                                                                                                                                      |
+| `net:ask`                | medium | Ask the user at the first request to an HTTPS (or loopback) host that is not declared; one answer per host, revocable; API 1.5                                                                                                         |
+| `net.http:<host>`        | medium | Unencrypted HTTP to that host; API 1.4, same wildcard rules as `net:`                                                                                                                                                                  |
+| `net:setting:<key>`      | medium | API 1.18: the host of the plugin's `string` setting `<key>` over HTTPS (also loopback HTTP), approved when the user applies the value in Settings; bare host or URL                                                                    |
+| `net.http:setting:<key>` | medium | API 1.18: the same setting's host over unencrypted HTTP, approved the same way                                                                                                                                                         |
+| `ipc:<path>`             | high   | Local Unix sockets or Windows named pipes on the project machine; API 1.4                                                                                                                                                              |
+| `secrets`                | medium | `{{secret:<name>}}` in request headers, `host::secret_is_set`, `secret_set`, `secret_delete`                                                                                                                                           |
+| `clipboard`              | medium | `host::copy_to_clipboard` and the clipboard API in the plugin's web views                                                                                                                                                              |
+| `clipboard.read`         | medium | API 1.11: `host::read_clipboard`, the clipboard's text and image, only in commands and view actions the user ran                                                                                                                       |
+| `agents`                 | medium | API 1.18: `host::fork_agent_session`, fork a recorded native agent session into a new task in the project; trusted projects only                                                                                                       |
 
 `process:` capabilities are also derived from what the contributions start: a
 language's `language-servers` and `debugger` commands and a run detector's
@@ -436,6 +437,91 @@ are always available. Calling a gated function without its capability returns
 (Git Toolbox still shows the branch without `vcs.write`).
 
 ## 3. Writing code (Rust SDK)
+
+- **Native input-method actions (`ide.commands`).** A plugin with the `ide.commands`
+  capability can call these **hidden stable actions** through
+  `host::execute_command(id, arg)` to switch the local operating system's input language
+  (Windows only):
+
+  | Action id                     | `arg`               | Effect                                              |
+  | ----------------------------- | ------------------- | --------------------------------------------------- |
+  | `inputMethod.switchToEnglish` | `EN=<hkl>,CN=<hkl>` | Switch to an English layout.                        |
+  | `inputMethod.switchToChinese` | `EN=<hkl>,CN=<hkl>` | Switch to a Chinese layout or open the Chinese IME. |
+  | `inputMethod.toggle`          | `EN=<hkl>,CN=<hkl>` | Toggle between English and Chinese.                 |
+
+  `EN` and `CN` are optional Win32 HKL handles in hex (for example `EN=0409,CN=08040804`).
+  An omitted value is discovered from the installed layouts; `CN` can be omitted when
+  no Chinese layout is installed. The switch is performed in the desktop process on
+  the UI thread, including from a remote project window, because the OS input state
+  is local to that desktop. These actions have no default shortcut and are hidden
+  from Find Action. On macOS/Linux the underlying commands return `unavailable`;
+  a plugin should treat that as "switching not supported here" and keep any
+  reminder or status display it already shows.
+
+  An IDE action that is registered but currently disabled returns `Error::Failed`
+  (`Action unavailable: <id>`) to the plugin; an unknown action id stays not-found.
+
+### API 1.23
+
+Use `engines.openidea = "^1.23"` and the
+matching SDK. Plugins for 1.22 and earlier keep working. New in 1.23:
+
+- **Byte ranges in large files.** `host::fs::read_range(path, offset, max)` returns up to
+  16 MiB and the file size using the same grants as `read_bytes`. To follow a growing log,
+  resume at `range.offset + range.data.len() as u64` on the next call.
+- **Secrets in HTTP request bodies.** Use `{{secret:<name>}}` in UTF-8 bodies
+  for OAuth token exchange and refresh. See [Network and secrets](#network-and-secrets).
+
+- **Message dialogs (`ui.message`).** `host::message(NotificationLevel::Info, title, body)`
+  shows an info, warning or error dialog with one OK button. OK or Escape completes
+  successfully; cancelling the request or closing its window returns an error. It uses
+  the same window and budget rules as `confirm`, and needs no capability. Use `message`
+  for information in a dialog, `confirm` for an OK / Cancel decision, and `notify` for a
+  non-blocking balloon.
+
+- **Maven build models & runners (`build.read` / `build.run`).** `Project::maven_projects`
+  returns resolved modules, parent/aggregator relationships, declared plugins/mojos, and
+  sync state; `Project::maven_dependencies(pom)` returns the module dependency tree with
+  classifiers, types, optional flags, conflict winners, and local JAR sizes. Under the
+  high-risk `build.run` capability, `host::reload_maven` and `host::run_maven(&MavenRunRequest)`
+  trigger Maven reimport, run/debug goals, or save Maven goal configurations through the
+  IDE's Maven runner, and plugins can subscribe to `"build-synced"` (`EventKind::BuildSynced`)
+  to refresh after sync.
+- **Fixed-port OAuth loopback (`auth.begin-loopback-port`).**
+  `host::begin_loopback_port(path, port)` binds an explicit unprivileged loopback
+  port (`1024..=65535`) on `127.0.0.1` and (best-effort) `[::1]` and returns
+  `http://localhost:<port>/<path>`, for OAuth providers whose registered
+  localhost redirect URI requires a fixed port. Passing `port = 0` chooses an
+  ephemeral port on `127.0.0.1` like `begin_loopback`. On callback arrival,
+  OpenIDEA serves an HTML completion page and brings the invoking window back
+  to focus.
+- **Reloaded Java classes (`java-classes-redefined`).** After Reload Changed Classes,
+  each Java debug session tells `{session, config, classes, error}` through `Event::Other`.
+
+### API 1.22
+
+Use `engines.openidea = "^1.22"` and the
+matching SDK. Plugins for 1.21 and earlier keep working. New in 1.22:
+
+- **Hidden commands.** `hidden = true` on a `[[contributes.commands]]` entry keeps
+  the command out of Find Action and the shortcut list. It stays runnable from everything that names it: gutter, hover
+  and code-lens actions, console links, notification actions, status bar items,
+  `[[contributes.menus]]`, `[[contributes.keymaps]]`, `prepareCommand` and
+  `host::execute_command`. Use it for plumbing commands that need an argument.
+- **`host::pick_at(title, path, line, items)`** (`ui.pick-at`) is `pick` shown
+  as the IDE's native list popup at 0-based `line` of `path` when that file's
+  editor is visible in the calling window; elsewhere it falls back to the centred
+  `pick`. It takes the same `PickItem { key, label, description? }` list and
+  returns the chosen `key` (or `None` when dismissed), which the plugin handles
+  itself — no command declaration is needed. Same rules as `pick`: no capability,
+  the wait is outside the call's budget, and it fails with `invalid` outside a
+  window. An out-of-range line falls back to the centred `pick`.
+
+### API 1.21
+
+Use `engines.openidea = "^1.21"` and the matching SDK. The
+[versioning page](../docs/en/plugins/versioning.mdx) lists what 1.21 added and which
+parts of it need the web version of the IDE.
 
 ### API 1.19
 
@@ -568,13 +654,13 @@ API 1.15.0 is in development on `main`. Use `engines.openidea = "^1.15"` and the
 matching SDK. Plugins for 1.14 and earlier keep working. New in 1.15:
 
 - [Events](#events): `caret-moved` (API 1.15) delivers `{path, line, col,
-  settled}` with 0-based UTF-16 positions when the caret moves in the focused
+settled}` with 0-based UTF-16 positions when the caret moves in the focused
   editor, so line-scoped labels follow it. `settled` is true for the final
   position once the caret rests: defer costly work (loading data behind a
   hover) until then. Subscribe at run time or declare `on-event:caret-moved`;
   requires `events`.
 - **Agent skills (`[[contributes.skills]]`).** Declarative `path =
-  "skills/<name>/SKILL.md"` entries expose bundled `SKILL.md` folders (up to
+"skills/<name>/SKILL.md"` entries expose bundled `SKILL.md` folders (up to
   2 MiB per skill, no symlinks leaving the package) under the **Plugins** group
   in Settings › Agents › Skills and the Composer picker, staged into agent
   sessions while the plugin is enabled; workspace and user skills take
@@ -975,9 +1061,10 @@ then run `openidea-plugin check`.
 | `host::input(prompt, value)`                                                                                   | `ui.input`                                   | A one-line text box pre-filled with `value`; `None` when dismissed. Same rules as `pick`.                                                                                                                                                                                                                                                                                                                                                   |
 | `host::input_multiline(prompt, value)`                                                                         | `ui.input-multiline`                         | A multi-line text box pre-filled with `value`; `None` when dismissed; Cmd/Ctrl+Enter confirms. Only from a command or event of a window.                                                                                                                                                                                                                                                                                                    |
 | `host::confirm(title, body)`                                                                                   | `ui.confirm`                                 | OK / Cancel; `true` on OK. Same rules as `pick`.                                                                                                                                                                                                                                                                                                                                                                                            |
+| `host::message(kind, title, body)`                                                                             | `ui.message`                                 | API 1.23: info, warning or error dialog with one OK button. OK / Escape succeeds; request or window cancellation returns an error. Same window and budget rules as `confirm`.                                                                                                                                                                                                                                                               |
 | `host::locale()`                                                                                               | `ui.locale`                                  | The IDE's UI language as a BCP 47 tag (`en`, `fr`, `zh-CN`); no capability. See _Translations_.                                                                                                                                                                                                                                                                                                                                             |
 | `host::log(level, msg)`                                                                                        | `log`                                        | IDE log, tagged with the plugin id. `eprintln!` output is logged too and shown when the plugin crashes.                                                                                                                                                                                                                                                                                                                                     |
-| `Project::find_files(glob, limit)`                                                                             | `workspace.project.find-files`               | Project-relative glob (`**/*Mapper.xml`); honours `.gitignore`; at most `limit` paths.                                                                                                                                                                                                                                                                                                                                                      |
+| `Project::find_files(glob, limit)`                                                                             | `workspace.project.find-files`               | Project-relative glob (`**/*Mapper.xml`); honours `.gitignore`; at most `limit` paths. Stops before the call deadline and returns an error instead of trapping when cancelled or timed out.                                                                                                                                                                                                                                                 |
 | `Project::symbols(query, limit)`                                                                               | `workspace.symbols`                          | New in 1.3; `project.read`. Fuzzy in-memory search (no LSP): name, camelCase kind, container and UTF-16 location. Queries ≤ 256 UTF-8 bytes; limits capped at 1000. Snapshot notes below.                                                                                                                                                                                                                                                   |
 | `host::publish_diagnostics(path, items)`                                                                       | `diagnostics.publish`                        | Replaces this plugin's problems for the file (editor squiggles and the Problems view); an empty list clears them.                                                                                                                                                                                                                                                                                                                           |
 | `host::fetch(request)` → `{status, headers, body}`                                                             | `net.fetch`                                  | See _Network_.                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -1056,6 +1143,12 @@ adds the two ways to the bytes:
 ```rust
 let bytes = project.read_bytes(&doc.path)?;  // the PDF's exact bytes
 ```
+
+For a large or growing file, `host::fs::read_range(path, offset, max)`
+(`fs.read-range`, API 1.23) reads up to 16 MiB per call from disk using the
+same grants as `fs::read_bytes`. Each result includes the byte offset, the
+bytes read and the size of the opened file before reading. At or past EOF,
+the result has no bytes and its offset equals that size.
 
 ### Requests to a language server (API 1.9)
 
@@ -1811,7 +1904,13 @@ the tool that found them (`source`) and be `unnecessary` (faded) or
 `deprecated` (struck through).
 Editor providers run under the edit-path budget: 50 ms, after which the
 result is dropped, and an interruption at 500 ms. Every plugin providing a
-kind is asked at the same time, so each has the whole budget.
+kind is asked at the same time, so each has the whole budget. When a
+plugin's `line-markers` call is dropped, the editor keeps the markers it
+shows from that plugin until the next edit or plugin event asks it again. Saving
+a file also asks `line-markers` again in the visible editors of the same
+project root whose language a plugin declares along with the saved file's
+(hidden tabs ask once shown), so markers built from other files follow their
+saved changes.
 
 Providers run in the plugin's one instance, with its commands, events and
 views: they see the same memory (Checkstyle answers quick fixes from the
@@ -2132,12 +2231,20 @@ Only a grant's last path segment may contain `*`, for example
 `ipc:$TMPDIR/discord-ipc-*`. It never grants TCP. A remote project's connection
 runs on the server. Reads and writes honor cancellation and the call budget;
 reads return empty bytes on timeout or EOF, and each operation is capped at 1 MiB.
+Like `process` and `net`, connect, write and read stop shortly before the call's
+deadline, so a peer that stalls comes back as an error (or an empty read) the
+plugin can handle, not a timeout of the whole call. A write that fails may have
+sent part of its bytes; drop a framed connection after one.
 
 Secrets declared under `[[contributes.secrets]]` are entered by the user in
-Settings › Plugins and kept in the system keychain. The plugin never reads
-them: it writes `{{secret:<name>}}` in a request header and the host fills it
-in on the way out (`secrets` capability). `host::secret_is_set(name)` tells
-whether the user has entered one.
+Settings › Plugins and kept in the system keychain. Plugins with `secrets`
+can write `{{secret:<name>}}` in a request header or, since API 1.23, in a UTF-8
+request body. The host substitutes the calling plugin's secret after checking
+its network grant. It percent-encodes body values for
+`application/x-www-form-urlencoded` and passes binary bodies through as supplied.
+Redirects cannot forward expanded secrets to another origin. The host replaces
+direct echoes of expanded values in response headers and bodies with their
+placeholders. `host::secret_is_set(name)` tells whether the user has entered one.
 
 API 1.4 can also store or delete declared secrets with `host::secret_set` and
 `host::secret_delete`; the plugin still cannot read them. An OAuth flow uses
@@ -2408,8 +2515,18 @@ the selection includes a group node. The command gets the selection as its
 argument, JSON text:
 
 ```json
-{"services": [{"provider": "runConfigurations", "id": "app", "kind": "spring-boot",
-  "name": "App", "running": true, "runConfigurationId": "app"}]}
+{
+  "services": [
+    {
+      "provider": "runConfigurations",
+      "id": "app",
+      "kind": "spring-boot",
+      "name": "App",
+      "running": true,
+      "runConfigurationId": "app"
+    }
+  ]
+}
 ```
 
 `host::start_run` still starts only the plugin's own configurations. To launch
@@ -2686,14 +2803,16 @@ This API is a web bridge extension; existing WIT signatures are unchanged.
 A web view can open a read-only editor tab backed by an authorized process:
 
 ```js
-openidea.postMessage(JSON.stringify({
-  op: "open-log-tab",
-  key: "server-output",
-  title: "Server logs",
-  program: "my-server",
-  args: ["logs"],
-  toggles: [{ id: "verbose", label: "Verbose", args: ["--verbose"] }],
-}));
+openidea.postMessage(
+  JSON.stringify({
+    op: "open-log-tab",
+    key: "server-output",
+    title: "Server logs",
+    program: "my-server",
+    args: ["logs"],
+    toggles: [{ id: "verbose", label: "Verbose", args: ["--verbose"] }],
+  }),
+);
 ```
 
 Declare `engines.openidea = "^1.3"` and `process:my-server` in the manifest.
@@ -2977,20 +3096,28 @@ plugin-defined toolbar actions that call back into the plugin. Declare
 `engines.openidea = "^1.3"` when using this protocol:
 
 ```js
-openidea.postMessage(JSON.stringify({
-  op: "open-content-tab",
-  key: "service-config",
-  title: "service.toml",
-  fileName: "service.toml",
-  language: "toml",
-  content: "name = \"demo\"\nreplicas = 2\n",
-  readOnly: false,
-  actions: [
-    { id: "reload", label: "Reload", icon: "rerun" },
-    { id: "diff", label: "Diff", icon: "diff" },
-    { id: "save", label: "Apply", icon: "green-checkmark", primary: true, save: true },
-  ],
-}));
+openidea.postMessage(
+  JSON.stringify({
+    op: "open-content-tab",
+    key: "service-config",
+    title: "service.toml",
+    fileName: "service.toml",
+    language: "toml",
+    content: 'name = "demo"\nreplicas = 2\n',
+    readOnly: false,
+    actions: [
+      { id: "reload", label: "Reload", icon: "rerun" },
+      { id: "diff", label: "Diff", icon: "diff" },
+      {
+        id: "save",
+        label: "Apply",
+        icon: "green-checkmark",
+        primary: true,
+        save: true,
+      },
+    ],
+  }),
+);
 ```
 
 `title` (1–256 characters) and `content` (at most 1 Mi UTF-16 code units, no NUL)
@@ -3105,12 +3232,19 @@ For a model-profile table, use:
 {
   "properties": {
     "profiles": {
-      "type": "array", "title": "Model profiles", "group": "Provider",
+      "type": "array",
+      "title": "Model profiles",
+      "group": "Provider",
       "items": {
         "type": "object",
         "properties": {
           "name": { "type": "string", "title": "Name" },
-          "provider": { "type": "string", "title": "Provider", "enum": ["local", "openai"], "default": "local" },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "enum": ["local", "openai"],
+            "default": "local"
+          },
           "baseUrl": { "type": "string", "title": "Base URL" },
           "model": { "type": "string", "title": "Model" }
         }
@@ -3135,12 +3269,100 @@ prevents the command; a command error appears beside the button. Successful
 commands report through plugin notifications. Cancel after an action does not
 undo settings that action already applied. Secrets remain under
 `[[contributes.secrets]]`; never store API keys in a profile table. Custom web
-settings pages and conditional fields are unsupported; use a plugin view for
-other custom UI.
+settings pages are unsupported; use a plugin view for other custom UI.
 
 See the [complete two-page fixture](../crates/ide-plugin/tests/fixtures/settings-pages)
 for a model-profile table and working Test action, and the
 [Rust SDK settings example](../sdk/rust/openidea-plugin/README.md#multi-page-settings-api-13).
+
+#### Controls, option labels and conditions (API 1.21)
+
+Require `engines.openidea = "^1.21"` when a property uses `presentation`,
+`enumOptions` or `when`:
+
+```json
+{
+  "properties": {
+    "density": {
+      "type": "string",
+      "title": "Density",
+      "presentation": "segmented",
+      "enum": ["compact", "custom"],
+      "default": "compact",
+      "enumOptions": [
+        {
+          "value": "compact",
+          "label": "Compact",
+          "description": "Smaller rows",
+          "icon": "icons/compact.svg",
+          "iconDark": "icons/compact_dark.svg"
+        },
+        { "value": "custom", "label": "Custom" }
+      ]
+    },
+    "rowHeight": {
+      "type": "integer",
+      "title": "Row height",
+      "presentation": "slider",
+      "minimum": 16,
+      "maximum": 40,
+      "step": 2,
+      "default": 24,
+      "when": { "key": "density", "equals": "custom" }
+    },
+    "accent": {
+      "type": "string",
+      "title": "Accent",
+      "presentation": "color",
+      "default": "#3574f0"
+    },
+    "packs": {
+      "type": "array",
+      "title": "Icon packs",
+      "presentation": "checkbox-list",
+      "items": { "type": "string", "enum": ["react", "rust"] },
+      "default": ["rust"]
+    }
+  }
+}
+```
+
+`presentation` chooses the control of a setting of the page (not of a list item
+or table column):
+
+| `presentation`  | Setting                                             | Control                                                                        |
+| --------------- | --------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `select`        | `string` with `enum`                                | Drop-down (the default)                                                        |
+| `radio`         | `string` with `enum`                                | A radio button per value, its description below                                |
+| `segmented`     | `string` with `enum`                                | Adjoining buttons, the description as a tooltip                                |
+| `slider`        | `number` / `integer` with `minimum` below `maximum` | Slider moving by `step` (default 1, or 1/100 of the range for a `number`)      |
+| `color`         | `string` without `enum` or `multiline`              | Swatch opening the colour picker, `#rrggbb` field; the value must be `#rrggbb` |
+| `checkbox-list` | `array` whose `items` are strings with `enum`       | A checkbox per value; the list holds each value once, in `enum` order          |
+
+`enumOptions` describes each value of the `enum` beside it exactly once
+(`value`, `label`, `description?`, `icon?`, `iconDark?`); the page shows the
+labels in `enum` order, the description as a hint, and the icon — a package SVG
+sanitised like file icons, `iconDark` needing `icon` — in radio buttons,
+segments, drop-downs and checkbox lists. Settings search matches labels and
+descriptions, and `locales/` translates them; `host::setting` still returns the
+`enum` value. Icons are for settings of the page and their list `items`, not
+table columns; a plugin has at most 256 option icons.
+
+`minimum`, `maximum` and `step` apply to any `number` or `integer` setting or
+table column: a stored value outside the bounds reads as the default, and a
+missing `default` is 0 brought within them. Manifests that admit an API older
+than 1.21 keep ignoring these three words, as older IDEs did.
+
+`when` (`{"key", "equals"}` or `{"key", "in": [...]}`, 1–100 values) hides the
+setting, rather than disabling it, unless the named setting of the **same page**
+has one of the values. It names a boolean, string or number setting and the
+values must be valid for it; conditions may chain (a hidden setting hides those
+that depend on it) but not form a cycle. The value of a hidden setting is kept.
+
+Installing and `openidea-plugin check` refuse a presentation that doesn't fit
+its setting, `enumOptions` with a missing, extra or repeated value, an
+unreadable or unsafe icon, and a `when` naming an unknown, list or own key. See
+the [`settings-controls` fixture](../crates/ide-plugin/tests/fixtures/settings-controls).
 
 ### Remote projects
 
@@ -3170,7 +3392,11 @@ WASI, plus the host functions above. Every call into the plugin is bounded:
   providers (syntax, completion, code actions, navigation, line markers) get
   50 ms — a later result is dropped, but the instance keeps running — and are
   interrupted at 500 ms;
-- **memory:** 256 MiB of linear memory.
+- **memory:** 256 MiB total across all of the plugin's linear memories;
+- **table elements:** 1,048,576 total across all of the plugin's tables.
+
+Typical Rust components are unaffected. If growing a table would exceed
+the total element limit, the plugin traps.
 
 Each active plugin runs on its own thread; calls are queued, never run
 concurrently in one instance. A panic, trap, permission violation or exceeded
@@ -3189,7 +3415,11 @@ and reclaims. The IDE itself is never affected.
   "id": "harbor-night",
   "name": "Harbor Night",
   "kind": "dark",
-  "tokens": { "--bg-app": "#14171c", "--accent": "#2b9e93", "--syn-keyword": "#e0a46e" }
+  "tokens": {
+    "--bg-app": "#14171c",
+    "--accent": "#2b9e93",
+    "--syn-keyword": "#e0a46e"
+  }
 }
 ```
 
@@ -3218,8 +3448,13 @@ path = "icons/theme.json"
 
 ```json
 {
-  "iconDefinitions": { "rust": "icons/rust.svg", "folder-src": "icons/folder-src.svg" },
-  "file": "file", "folder": "folder", "folderExpanded": "folder-open",
+  "iconDefinitions": {
+    "rust": "icons/rust.svg",
+    "folder-src": "icons/folder-src.svg"
+  },
+  "file": "file",
+  "folder": "folder",
+  "folderExpanded": "folder-open",
   "fileExtensions": { "rs": "rust", "d.ts": "typescript-def" },
   "fileNames": { "cargo.toml": "cargo" },
   "folderNames": { "src": "folder-src" }
@@ -3239,21 +3474,39 @@ Optional fields:
 
 ```json
 {
-  "iconDefinitions": { "rust": { "light": "icons/rust.svg", "dark": "icons/rust_dark.svg" } },
+  "iconDefinitions": {
+    "rust": { "light": "icons/rust.svg", "dark": "icons/rust_dark.svg" }
+  },
   "folderOpen": "folder-open",
   "patterns": [
     { "pattern": "^.*\\.spec\\.ts$", "icon": "test-ts", "ignoreCase": true },
-    { "pattern": "/fixtures/", "icon": "fixture", "path": true, "group": "tests" },
-    { "pattern": "^src$", "icon": "folder-src", "target": "folder", "openIcon": "folder-src-open" }
+    {
+      "pattern": "/fixtures/",
+      "icon": "fixture",
+      "path": true,
+      "group": "tests"
+    },
+    {
+      "pattern": "^src$",
+      "icon": "folder-src",
+      "target": "folder",
+      "openIcon": "folder-src-open"
+    }
   ],
   "overrides": { "chevron-right": "arrow-right", "symbol-class": "class" },
   "groups": [{ "id": "tests", "name": "Tests", "enabled": false }],
   "choices": [
     {
-      "id": "arrows", "name": "Arrows", "default": "plain",
+      "id": "arrows",
+      "name": "Arrows",
+      "default": "plain",
       "options": [
         { "id": "plain", "name": "Default" },
-        { "id": "plus", "name": "Plus-Minus", "overrides": { "chevron-right": "plus" } }
+        {
+          "id": "plus",
+          "name": "Plus-Minus",
+          "overrides": { "chevron-right": "plus" }
+        }
       ]
     }
   ],
@@ -3262,7 +3515,12 @@ Optional fields:
     {
       "title": "Icons",
       "items": [
-        { "option": "hideFiles", "invert": true, "label": "Show file icons", "hint": "In trees, lists and tabs" },
+        {
+          "option": "hideFiles",
+          "invert": true,
+          "label": "Show file icons",
+          "hint": "In trees, lists and tabs"
+        },
         { "option": "groups", "columns": 2 },
         { "option": "choice", "choice": "arrows" },
         { "option": "iconSize", "label": "Icon size", "default": 16 }

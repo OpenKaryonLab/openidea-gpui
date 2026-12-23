@@ -17,24 +17,27 @@ pub const COMPOSE_SCHEMA_URL: &str =
 mod markers;
 pub mod plugin_point;
 mod registry;
+pub mod shader_languages;
 mod syntax;
+pub mod ui_toolkit;
 pub use markers::{arduino_sketch_root, is_arduino_sketch_dir, marked_root, project_spelling};
 pub use plugin_point::PluginLanguages;
 pub use registry::{FileTypes, LanguageRegistry};
 pub use syntax::{
-    ActualStub, DeclShape, JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinDecl, KotlinEdits, KotlinFunction,
-    KotlinIntroduce, KotlinMember, KotlinParam, KotlinTypes, KotlinVariable, NewParam, kotlin_call_edits,
-    kotlin_extract_interface, kotlin_extract_superclass, kotlin_fill_arguments, kotlin_introduce_parameter,
-    kotlin_introduce_property, kotlin_literal_type,
+    ActualStub, DeclShape, JavaRecursion, JavaString, JavaToKotlin, KotlinArg, KotlinCall, KotlinClass, KotlinDecl,
+    KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember, KotlinParam, KotlinTypes, KotlinVariable, NewParam,
+    kotlin_call_edits, kotlin_extract_interface, kotlin_extract_superclass, kotlin_fill_arguments,
+    kotlin_introduce_parameter, kotlin_introduce_property, kotlin_literal_type,
 };
 pub use syntax::{
     CSS_CLASS, CSS_ID, CSS_VARIABLE, ClassBases, ConfigurationKey, ExternalFold, ExternalSymbol, ExternalSyntax,
     ExternalToken, FileReference, Literal, LiteralKind, MAX_CACHED_TREES, MAX_PARSE_BYTES, ParsedTree, SpellingKind,
     SpellingRegion, Syntax, SyntaxCache, SyntaxCacheStats, SyntaxHighlightKind, SyntaxHighlights, TreeError,
-    VueComponentImport, VueRefAccess, VueRefElement, WebReference, WebReferenceKind, merge_impl_traits, merge_kinds,
-    merge_visibility, set_external_syntax, shift_pos, shift_range,
+    VariableRole, VariableRoles, VueComponentImport, VueRefAccess, VueRefElement, WebReference, WebReferenceKind,
+    merge_impl_traits, merge_kinds, merge_visibility, set_external_syntax, shift_pos, shift_range,
 };
 pub use syntax::{DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKind, ReplaceOutcome, ReplaceParam};
+pub use syntax::{EditorGrammar, ScriptTest, editor_grammars, merge_script_tests};
 pub use syntax::{
     KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
     kotlin_ts_client, plan_insertion,
@@ -47,7 +50,6 @@ pub use syntax::{
 pub use syntax::{
     PydanticArg, PydanticBinding, PydanticClass, PydanticField, PydanticLookup, PydanticModule, PydanticValidator,
 };
-pub use syntax::{ScriptTest, merge_script_tests};
 pub use syntax::{
     YamlAnchor, YamlDialect, YamlKeyStep, YamlName, YamlNameKind, YamlNames, decode_uri_component, shape_yaml_outline,
 };
@@ -98,6 +100,66 @@ pub struct LanguageConfig {
     /// Syntax nodes of the editor's grammar whose `<` `>` rainbow brackets colour.
     #[serde(default)]
     pub rainbow_brackets: RainbowBracketNodes,
+    /// Typing rules for the editor's generic indentation and pairing.
+    #[serde(default)]
+    pub editing: EditingRules,
+}
+
+/// `[editing]` of a language definition: plain data for the editor's typing rules where the
+/// language has no editor mode of its own (indentation) and everywhere (pairing), like the
+/// rules built in for Python.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditingRules {
+    /// A line whose code ends with one of these indents the next line (`{ ( [` always do).
+    #[serde(alias = "indent-after")]
+    pub indent_after: Vec<String>,
+    /// A statement starting with one of these words dedents the next line.
+    #[serde(alias = "dedent-after")]
+    pub dedent_after: Vec<String>,
+    /// Quotes auto-closed besides `'` and `"`, such as triple quotes.
+    pub pairs: Vec<String>,
+    /// String prefixes that may come right before a paired quote (`r`, `b`).
+    #[serde(alias = "string-prefixes")]
+    pub string_prefixes: Vec<String>,
+    /// Backspace in leading whitespace goes to the nearest indent position.
+    #[serde(alias = "indentation-based")]
+    pub indentation_based: bool,
+}
+
+impl EditingRules {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_ENTRY: usize = 8;
+
+    /// The definition's `[editing]` lists: 1–8 characters each, no whitespace, at most 16.
+    pub fn validate(&self) -> Result<(), String> {
+        for (key, list) in [
+            ("indent-after", &self.indent_after),
+            ("dedent-after", &self.dedent_after),
+            ("pairs", &self.pairs),
+            ("string-prefixes", &self.string_prefixes),
+        ] {
+            if list.len() > Self::MAX_ENTRIES {
+                return Err(format!("editing.{key}: at most {} entries", Self::MAX_ENTRIES));
+            }
+            if let Some(bad) = list
+                .iter()
+                .find(|e| e.is_empty() || e.chars().count() > Self::MAX_ENTRY || e.chars().any(char::is_whitespace))
+            {
+                return Err(format!(
+                    "editing.{key}: {bad:?} must be 1–{} characters without whitespace",
+                    Self::MAX_ENTRY
+                ));
+            }
+        }
+        if let Some(bad) = self.dedent_after.iter().find(|w| !w.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            return Err(format!("editing.dedent-after: {bad:?} is not a word"));
+        }
+        if let Some(bad) = self.string_prefixes.iter().find(|w| !w.chars().all(char::is_alphanumeric)) {
+            return Err(format!("editing.string-prefixes: {bad:?} must be letters or digits"));
+        }
+        Ok(())
+    }
 }
 
 /// `[rainbow-brackets]` of a language definition: node names of its editor (Lezer)
@@ -146,12 +208,23 @@ pub struct FrameworkFiles {
     /// Require the marker directly beside `folder`.
     #[serde(default)]
     pub root_marker_in_parent: bool,
+    /// Markers of a project the rule is not for. With these or `stop-markers`, the nearest
+    /// directory above decides (`exclude-markers` first), and the user's File Types
+    /// associations of the extension win over the rule.
+    #[serde(default)]
+    pub exclude_markers: Vec<String>,
+    /// The search does not go above a directory with one of these, nor into the home folder.
+    #[serde(default)]
+    pub stop_markers: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all(serialize = "camelCase", deserialize = "kebab-case"))]
 pub struct IndentConfig {
+    // Plugin languages also round-trip through the desktop's JSON representation.
+    #[serde(alias = "tabSize")]
     pub tab_size: u32,
+    #[serde(alias = "insertSpaces")]
     pub insert_spaces: bool,
 }
 
@@ -219,6 +292,20 @@ pub struct LanguageServerConfig {
     /// Opt into file-scoped dynamic registrations for documents of other languages within the server root.
     #[serde(default)]
     pub dynamic_documents: bool,
+    /// The `languageId` this server is told for the language's documents, when it
+    /// knows them under another one (`php` for a PHP server on a Blade view).
+    #[serde(default)]
+    pub language_id: Option<String>,
+    /// Another language whose server of this name also reads this language's files
+    /// (the PHP server on the project's Twig templates and `.env`). The server is
+    /// used only below one of its root markers, and only while it is the one that
+    /// language uses there. Joins use the other language's direct server definitions.
+    #[serde(default)]
+    pub joins: Option<String>,
+    /// Glob patterns of the files of the language the server reads (`**/lang/**/*.json`);
+    /// empty means every one. `*` stays within a path segment.
+    #[serde(default)]
+    pub files: Vec<String>,
     /// What the server is used for (`completion`, `code-action`, `diagnostics`,
     /// … `FEATURES` in `ide-lsp/src/caps.rs`); empty means everything. The other
     /// capabilities it announces are ignored, so a refactoring-only server next
@@ -359,6 +446,10 @@ pub struct LanguageInfo {
     #[serde(default)]
     #[specta(optional)]
     pub rainbow_brackets: RainbowBracketNodes,
+    /// Typing rules (`[editing]`): indentation where the language has no editor mode, pairing.
+    #[serde(default)]
+    #[specta(optional)]
+    pub editing: EditingRules,
 }
 
 impl From<&LanguageConfig> for LanguageInfo {
@@ -377,6 +468,7 @@ impl From<&LanguageConfig> for LanguageInfo {
             first_line: c.first_line.clone(),
             scratch_template: c.scratch_template.clone(),
             rainbow_brackets: c.rainbow_brackets.clone(),
+            editing: c.editing.clone(),
         }
     }
 }
@@ -406,6 +498,10 @@ pub struct SymbolTag {
     /// Enclosing symbol, e.g. class name for a method.
     pub container: Option<String>,
     pub range: Range,
+    /// Whether the declaration carries its implementation (a function body, a class
+    /// body) rather than only announcing the name (`int f(void);` in C/C++).
+    #[serde(default)]
+    pub definition: bool,
     /// Bare base names written in a class definition (`class X(A, B)`); empty for
     /// every other symbol, and for languages whose classes carry none.
     #[serde(default)]

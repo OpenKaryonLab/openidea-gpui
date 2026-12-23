@@ -55,6 +55,7 @@ pub fn on_applied(cx: &mut App, hook: impl Fn(&[String], &mut Window, &mut App) 
 pub fn pages(cx: &mut App) -> Vec<PageSpec> {
     pages::ensure_builtins(cx);
     let mut pages = cx.default_global::<Registry>().pages.clone();
+    pages.extend(crate::plugins::settings::pages(cx));
     pages.sort_by(|a, b| {
         (spec::group_rank(&a.group), a.order, &a.title).cmp(&(spec::group_rank(&b.group), b.order, &b.title))
     });
@@ -63,7 +64,7 @@ pub fn pages(cx: &mut App) -> Vec<PageSpec> {
 
 /// `editor.fontSize` → `/editor/fontSize`.
 pub fn pointer(key: &str) -> String {
-    key.split('.').fold(String::new(), |mut p, seg| {
+    ide_workspace::settings::key_segments(key).into_iter().fold(String::new(), |mut p, seg| {
         p.push('/');
         p.push_str(&seg.replace('~', "~0").replace('/', "~1"));
         p
@@ -417,6 +418,9 @@ impl Draft {
                     d.reload();
                     cx.notify();
                 });
+                if written.iter().any(|k| k.starts_with("debugger.builtInServer")) {
+                    crate::filelinks::apply(cx);
+                }
                 if !written.is_empty() {
                     draft.read(cx).backend.emit(IdeEvent::SettingsChanged { key: "settings.toml".into() });
                     let hooks = cx.default_global::<Registry>().applied.clone();

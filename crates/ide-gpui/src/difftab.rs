@@ -23,7 +23,9 @@ mod imagediff;
 mod panes;
 mod review;
 mod three;
+mod words;
 pub(crate) use three::ThreeWay;
+pub use words::changed_words;
 
 pub use imagediff::{ImageDiff, ImageMode, Picture, decode_data_url, is_image};
 use panes::Panes;
@@ -207,6 +209,70 @@ pub struct Hist {
     /// Why the right side shows no diff.
     pub note: Option<String>,
     loaded: bool,
+    /// Show History for Selection: only the revisions in which these lines were different.
+    selection: Option<SelectedLines>,
+}
+
+/// The lines Show History for Selection follows, and what they were in each revision listed.
+struct SelectedLines {
+    /// The text of the editor when it was asked, unsaved edits included.
+    text: String,
+    /// Zero-based, both ends included.
+    lines: (usize, usize),
+    /// One per entry: the lines as they were in it, nothing when they did not exist yet.
+    blocks: Vec<String>,
+}
+
+fn block_of(text: &str, (from, to): (usize, usize)) -> String {
+    text.split_inclusive('\n').skip(from).take(to + 1 - from).collect()
+}
+
+/// Where lines `from..=to` of the newer text were in the older one: a changed line at either end takes the whole
+/// change with it. `None` when they were all added since.
+pub fn lines_before(older: &str, newer: &str, (from, to): (usize, usize)) -> Option<(usize, usize)> {
+    let hunks = hunk_ranges(older, newer, false);
+    let map = |line: usize, end: bool| {
+        let mut shift = 0isize;
+        for h in &hunks {
+            if h.new.contains(&line) {
+                return if end { h.old.end as isize - 1 } else { h.old.start as isize };
+            }
+            if h.new.end > line {
+                break;
+            }
+            shift += h.old.len() as isize - h.new.len() as isize;
+        }
+        line as isize + shift
+    };
+    let (start, end) = (map(from, false), map(to, true));
+    (start <= end && start >= 0).then_some((start as usize, end as usize))
+}
+
+/// The revisions, newest first, in which the lines differ from the next newer state, each with the lines as they
+/// were: `next` gives the text of a revision. Stops where the lines did not exist yet.
+pub async fn block_revisions<E, F: Future<Output = Result<String, E>>>(
+    text: &str,
+    lines: (usize, usize),
+    entries: Vec<HistoryEntry>,
+    mut next: impl FnMut(String) -> F,
+) -> Result<Vec<(HistoryEntry, String)>, E> {
+    let mut out = Vec::new();
+    let (mut newer, mut range, mut block) = (text.to_owned(), lines, block_of(text, lines));
+    for entry in entries.into_iter().filter(|e| !Hist::is_label(e)) {
+        let older = match next(entry.id.clone()).await {
+            Ok(text) => text,
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => break,
+        };
+        let before = lines_before(&older, &newer, range);
+        let was = before.map(|r| block_of(&older, r)).unwrap_or_default();
+        if !was.lines().eq(block.lines()) {
+            out.push((entry, was.clone()));
+        }
+        let Some(before) = before else { break };
+        (newer, range, block) = (older, before, was);
+    }
+    Ok(out)
 }
 
 impl Hist {
@@ -280,6 +346,9 @@ pub fn recent_label(e: &HistoryEntry, root: &Path) -> String {
 
 /// `YYYY-MM-DD HH:MM` in the local zone of a time in milliseconds.
 /// A revision as the image diff labels it: a commit by its first eight characters.
+/// Stands for the files on disk as the right side of a comparison; no revision can have a space in its name.
+pub const WORKING_TREE: &str = "Working Tree";
+
 fn short_rev(rev: &str) -> String {
     if rev.len() > 12 && rev.chars().all(|c| c.is_ascii_hexdigit()) { rev[..8].to_owned() } else { rev.to_owned() }
 }
@@ -293,11 +362,15 @@ fn stamp_in(ms: f64, zone: &jiff::tz::TimeZone) -> String {
     at.to_zoned(zone.clone()).strftime("%Y-%m-%d %H:%M").to_string()
 }
 
+type WordMarks = (Vec<std::ops::Range<usize>>, Vec<std::ops::Range<usize>>);
+
 pub struct DiffTab {
     pub history: Option<Hist>,
     three: Option<ThreeWay>,
     three_scroll: UniformListScrollHandle,
     git: Entity<Git>,
+    /// The file is on another machine.
+    remote: bool,
     workspace: WeakEntity<Workspace>,
     pub path: PathBuf,
     /// The revisions whose difference is shown instead of the working tree: from, to.
@@ -341,6 +414,8 @@ pub struct DiffTab {
     /// The pane the other one was scrolled to follow, and where it was sent.
     drive: Option<(bool, f64)>,
     hunks: Vec<Hunk>,
+    /// The changed words of the old and of the new text, as byte ranges.
+    word_marks: WordMarks,
     /// Sides a load read that no diff has landed for yet: an edit's rebuild builds on them, not on the old ones.
     pending: Option<(String, String)>,
     built: u64,
@@ -384,6 +459,16 @@ impl DiffTab {
         Self::texts(git, workspace, path, sides, ("Shelf".to_owned(), "Shelved".to_owned()), cx)
     }
 
+    /// The file whose uncommitted changes this tab shows; `None` for a diff of revisions, texts or a history.
+    pub fn local_change(&self) -> Option<&Path> {
+        let other = self.revs.is_some()
+            || self.fixed.is_some()
+            || self.three.is_some()
+            || self.history.is_some()
+            || self.review.is_some();
+        (!other).then_some(self.path.as_path())
+    }
+
     /// Two texts of `path` that no revision holds, read-only, with the names of their sides.
     pub fn texts(
         git: Entity<Git>,
@@ -418,6 +503,23 @@ impl DiffTab {
         Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, true, None, None, cx)
     }
 
+    /// Local History of lines `lines` (zero-based, both ends included) of `text`, the text `path` has in the editor.
+    pub fn local_selection_history(
+        git: Entity<Git>,
+        workspace: WeakEntity<Workspace>,
+        path: PathBuf,
+        text: String,
+        lines: (usize, usize),
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut tab = Self::build(git, workspace, vec![ChainFile { path, old: None }], 0, None, true, None, None, cx);
+        if let Some(hist) = &mut tab.history {
+            hist.selection = Some(SelectedLines { text, lines, blocks: Vec::new() });
+        }
+        tab.load(cx);
+        tab
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Shared by the constructors for revision, history and three-way diffs"
@@ -447,6 +549,7 @@ impl DiffTab {
         })];
         let mut tab = Self {
             history: history.then(|| Hist { root: chain[at].path.clone(), ..Hist::default() }),
+            remote: git.read(cx).backend().is_remote(),
             git,
             workspace,
             path: chain[at].path.clone(),
@@ -487,6 +590,7 @@ impl DiffTab {
             last_scroll: (0., 0.),
             drive: None,
             hunks: Vec::new(),
+            word_marks: Default::default(),
             pending: None,
             built: 0,
             shown_for: None,
@@ -525,8 +629,13 @@ impl DiffTab {
     }
 
     pub fn heading(&self) -> String {
-        if self.history.is_some() {
-            return format!("Local History: {}", self.rel);
+        if let Some(hist) = &self.history {
+            return match &hist.selection {
+                Some(SelectedLines { lines: (from, to), .. }) => {
+                    format!("Local History: {}:{}-{}", self.rel, from + 1, to + 1)
+                }
+                None => format!("Local History: {}", self.rel),
+            };
         }
         match &self.old_rel {
             Some(old) if *old != self.rel => format!("{old} -> {}", self.rel),
@@ -540,6 +649,12 @@ impl DiffTab {
 
     pub fn file_index(&self) -> usize {
         self.at
+    }
+
+    /// Where the shown file is among those of the change, `2/5 files`.
+    pub fn file_counter(&self) -> String {
+        let (at, count) = ((self.at + 1).to_string(), self.chain.len().to_string());
+        crate::locale::messages("{at}/{count} files", &[("at", &at), ("count", &count)])
     }
 
     pub fn show_file(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -632,6 +747,11 @@ impl DiffTab {
         if let Ok(overlay) = self.workspace.update(cx, |w, _| w.overlay().clone()) {
             overlay.update(cx, |o, cx| o.notify(crate::prompt::Level::Info, text, cx));
         }
+    }
+
+    /// The change of a file of the working tree, not one between revisions or two texts.
+    pub fn shows_local_changes(&self) -> bool {
+        self.revs.is_none() && self.history.is_none() && self.three.is_none()
     }
 
     pub fn title(&self) -> &str {
@@ -764,11 +884,11 @@ impl DiffTab {
                         let picture = |side: Option<(ImageFormat, Vec<u8>)>| side.map(|(f, b)| Picture::new(f, b));
                         let (old, new) = (picture(old), picture(new));
                         match &this.images {
-                            Some(images) => images.update(cx, |i, cx| {
-                                (i.old, i.new) = (old, new);
-                                cx.notify();
-                            }),
-                            None => this.images = Some(cx.new(|cx| ImageDiff::new(old, new, labels, cx))),
+                            Some(images) => images.update(cx, |i, cx| i.set_pictures(old, new, cx)),
+                            None => {
+                                let data = this.git.read(cx).backend().dirs.data.clone();
+                                this.images = Some(cx.new(|cx| ImageDiff::new(old, new, labels, data, cx)));
+                            }
                         }
                         this.error = None;
                     }
@@ -786,6 +906,10 @@ impl DiffTab {
 
     fn load_history(&mut self, generation: u64, cx: &mut Context<Self>) {
         let root = self.history.as_ref().map(|h| h.root.clone()).unwrap_or_default();
+        let wanted = self.history.as_ref().and_then(|h| h.selection.as_ref()).map(|s| (s.text.clone(), s.lines));
+        if let Some((text, lines)) = wanted {
+            return self.load_selection_history(root, text, lines, generation, cx);
+        }
         let list = self.git.read(cx).read_history(root, cx);
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = list.await;
@@ -814,10 +938,64 @@ impl DiffTab {
         }));
     }
 
+    fn load_selection_history(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        lines: (usize, usize),
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let read = self.git.read(cx).read_selection_history(path, text, lines, cx);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
+                match result {
+                    Ok(found) => {
+                        let hist = this.history.get_or_insert_default();
+                        let (entries, blocks) = found.into_iter().unzip();
+                        hist.entries = entries;
+                        if let Some(selection) = &mut hist.selection {
+                            selection.blocks = blocks;
+                        }
+                        hist.loaded = true;
+                        this.error = None;
+                        this.show_revision(cx);
+                    }
+                    Err(e) => {
+                        this.loading = false;
+                        this.error = Some(e.message);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// Diffs the snapshot of the active row against the text on disk, or the oldest and newest selected one.
     fn show_revision(&mut self, cx: &mut Context<Self>) {
         let Some(hist) = self.history.as_mut() else { return };
         hist.note = None;
+        if let Some(selection) = &hist.selection {
+            let picked = || hist.extra.iter().copied().chain([hist.active]);
+            let block = |row: Option<usize>| row.and_then(|r| selection.blocks.get(r)).cloned();
+            let newer = if hist.extra.is_empty() {
+                Some(block_of(&selection.text, selection.lines))
+            } else {
+                block(picked().min())
+            };
+            self.loading = false;
+            self.sides = block(picked().max()).zip(newer);
+            self.changed = false;
+            if self.sides.is_some() {
+                self.rebuild(cx);
+            }
+            return cx.notify();
+        }
         let pair = hist.range().map(|(old, new)| (new.path.0.clone(), old.id.clone(), Some(new.id.clone())));
         let single = hist.snapshot(hist.active).map(|e| (e.path.0.clone(), e.id.clone(), None));
         let deleted = |path: &Path, hist: &Hist| hist.deleted.contains(path);
@@ -894,7 +1072,7 @@ impl DiffTab {
 
     /// What Revert writes back (file, snapshot) and the question to ask first.
     pub fn revert_target(&self) -> Option<(Vec<(PathBuf, String)>, String)> {
-        let hist = self.history.as_ref()?;
+        let hist = self.history.as_ref().filter(|h| h.selection.is_none())?;
         let row = hist.entries.get(hist.active)?;
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if Hist::is_label(row) && hist.folder() {
@@ -933,7 +1111,11 @@ impl DiffTab {
             .border_color(p.border)
             .text_size(metrics::fs_small())
             .when(hist.loaded && hist.entries.is_empty(), |d| {
-                d.child(div().p_2().text_color(p.fg_muted).child("No local history for this path yet"))
+                d.child(div().p_2().text_color(p.fg_muted).child(if hist.selection.is_some() {
+                    "No local history for these lines yet"
+                } else {
+                    "No local history for this path yet"
+                }))
             })
             .children(hist.entries.iter().enumerate().map(|(i, e)| {
                 let label = Hist::is_label(e);
@@ -993,10 +1175,12 @@ impl DiffTab {
             let text = if edit_only { String::new() } else { patch(&rel, old_rel.as_deref(), &old, &new, ignore) };
             let files =
                 if text.is_empty() { Ok(Vec::new()) } else { DiffFile::parse(&text).map_err(|e| e.to_string()) };
-            (files, lane_marks(&old, &new, ignore), hunk_ranges(&old, &new, ignore), (old, new))
+            let hunks = hunk_ranges(&old, &new, ignore);
+            let words = words::of_hunks(&old, &new, &hunks, ignore);
+            (files, lane_marks(&old, &new, ignore), hunks, words, (old, new))
         });
         self.task = Some(cx.spawn(async move |this, cx| {
-            let (files, marks, hunks, sides) = work.await;
+            let (files, marks, hunks, words, sides) = work.await;
             this.update(cx, |this, cx| {
                 if built != this.built {
                     return;
@@ -1012,6 +1196,7 @@ impl DiffTab {
                         this.shown_for = Some(shown_for);
                         this.marks = marks;
                         this.hunks = hunks;
+                        this.word_marks = words;
                         this.sides = Some(sides);
                         this.pending = None;
                         if !edit_only {
@@ -1048,6 +1233,7 @@ impl DiffTab {
     pub fn set_words(&mut self, on: bool, cx: &mut Context<Self>) {
         self.words = on;
         self.state.update(cx, |s, cx| s.set_inline_unit(on.then_some(DiffInlineUnit::Word), cx));
+        self.decorate(cx);
         cx.notify();
     }
 
@@ -1260,6 +1446,7 @@ impl Render for DiffTab {
             .filter(|_| panes.is_none());
         let banner = self.error.clone().filter(|_| panes.is_some());
         let history = self.history.is_some();
+        let revertible = self.history.as_ref().is_some_and(|h| h.selection.is_none());
         let note = self.history.as_ref().and_then(|h| h.note.clone());
         let revert_label = if self.reverts_a_deleted_file() { "Restore" } else { "Revert" };
         let images = self.images.clone();
@@ -1304,6 +1491,13 @@ impl Render for DiffTab {
                             cx,
                             Self::previous_file,
                         ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "diff-file-counter".to_owned())
+                                .text_color(p.fg_muted)
+                                .child(self.file_counter()),
+                        )
                         .child(self.action(
                             "diff-next-file",
                             "chevron-right",
@@ -1390,7 +1584,7 @@ impl Render for DiffTab {
                             .text_color(p.fg_secondary)
                             .child(heading),
                     )
-                    .when(history, |d| {
+                    .when(revertible, |d| {
                         d.child(div().debug_selector(|| "history-revert".to_owned()).child(
                             Button::new("history-revert").ghost().small().label(revert_label).on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -1442,6 +1636,7 @@ impl Render for DiffTab {
                                         d.child(
                                             Diff::new(&self.state)
                                                 .bg(crate::theme::code_background(cx))
+                                                .code_size(crate::viewopts::code_size())
                                                 .when_some(annotations, |d, (list, render)| {
                                                     d.annotations(list)
                                                         .render_annotation(move |a, w, cx| render(a, w, cx))
@@ -1496,6 +1691,38 @@ mod tests {
         assert_eq!([0, 1, 2, 3].map(new_of_old), [0, 1, 4, 5], "before, in and after a change");
         assert_eq!(new_of_old(4), 6, "a deleted line sits where it was cut out");
         assert_eq!([0, 1, 2, 3, 4, 5, 6].map(old_of_new), [0, 1, 1, 1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn selected_lines_are_followed_back_through_added_removed_and_changed_lines() {
+        let newer = "new\na\nB\nc\nadded\n";
+        assert_eq!(lines_before("a\nb\nc\n", newer, (2, 2)), Some((1, 1)), "a line above shifts them");
+        assert_eq!(lines_before("a\nb\nc\n", newer, (1, 3)), Some((0, 2)));
+        assert_eq!(lines_before("a\nb\nc\n", newer, (4, 4)), None, "added since");
+        assert_eq!(lines_before("a\nx\ny\nc\n", "a\nB\nc\n", (1, 1)), Some((1, 2)), "the whole change");
+    }
+
+    #[test]
+    fn only_revisions_with_other_selected_lines_are_listed() {
+        let entry = |id: &str, kind: &str| -> HistoryEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "path": "/f", "timestampMs": 0., "label": "", "size": 0, "kind": kind,
+            }))
+            .unwrap()
+        };
+        let texts = [("3", "top\na\nTWO\n"), ("2", "a\nTWO\n"), ("1", "a\ntwo\n"), ("0", "a\n"), ("x", "never read")];
+        let entries = [("l", "label")]
+            .into_iter()
+            .chain(texts.map(|(id, _)| (id, "snapshot")))
+            .map(|(id, kind)| entry(id, kind))
+            .collect();
+        let read = |id: String| async move {
+            assert_ne!(id, "x", "the walk ends where the line did not exist");
+            texts.iter().find(|t| t.0 == id).map(|t| t.1.to_owned()).ok_or(())
+        };
+        let found = futures::executor::block_on(block_revisions("top\na\nnow\n", (2, 2), entries, read)).unwrap();
+        let found: Vec<_> = found.iter().map(|(e, block)| (e.id.as_str(), block.as_str())).collect();
+        assert_eq!(found, [("3", "TWO\n"), ("1", "two\n"), ("0", "")]);
     }
 
     #[test]

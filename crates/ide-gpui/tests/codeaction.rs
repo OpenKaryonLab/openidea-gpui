@@ -88,3 +88,52 @@ fn alt_shift_enter_applies_the_preferred_fix_without_the_list(cx: &mut TestAppCo
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     assert!(!state.read_with(&rig.cx, |s, _| s.code_action_menu_state().open));
 }
+
+/// Generate leaves its filter for the list it is about to open; a quick fix asked for before that takes none of it.
+#[gpui_kit::test]
+fn a_quick_fix_right_after_generate_is_a_quick_fix(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n")]);
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    rig.cx.run_until_parked();
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|window, cx| {
+        window.dispatch_action(Box::new(ide_gpui::lsp::GenerateCode), cx);
+        window.dispatch_action(Box::new(ide_gpui::lsp::ApplyQuickFix), cx);
+    });
+    rig.until("the fix", |cx| view.read_with(cx, |v, cx| v.text(cx)) == "_let value = 1;\n");
+}
+
+/// A chosen action that cannot run says so: the editor would only close the list.
+#[gpui_kit::test]
+fn an_action_that_fails_says_why(cx: &mut TestAppContext) {
+    let (mut rig, _) = common::rig_fake(cx, &[("refused.fk", b"let value = 1;\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = rig.project().join("refused.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    let mut asked = None::<std::time::Instant>;
+    rig.until_clocked("the list", |cx| {
+        if asked.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(3)) {
+            cx.simulate_keystrokes("alt-enter");
+            asked = Some(std::time::Instant::now());
+        }
+        state.read_with(cx, |s, _| {
+            let m = s.code_action_menu_state();
+            m.open && m.items.iter().any(|i| i.action.title == "Refused fix")
+        })
+    });
+    rig.cx.simulate_keystrokes("enter");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until_clocked("the reason", |cx| {
+        overlay.read_with(cx, |o, _| {
+            o.log().iter().any(|n| n.text.starts_with("Cannot apply \u{201c}Refused fix\u{201d}: no language server"))
+        })
+    });
+}

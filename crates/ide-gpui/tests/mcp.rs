@@ -5,7 +5,7 @@
 mod common;
 
 use common::rig_with;
-use gpui_kit::{Modifiers, TestAppContext};
+use gpui_kit::{AppContext, Context, IntoElement, Modifiers, Render, TestAppContext, Window, div};
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -249,11 +249,11 @@ fn run_configurations_breakpoints_and_open_editors_go_through_the_window(cx: &mu
     }
     assert!(listed.contains("main.sh"), "{listed}");
 
-    // When a task takes the foreground, the editor remains open but its selection is private.
+    // While an agent's task is in front, the last text tab and its selection stay readable.
     let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selections(&[(0..8, false)], cx)));
-    let current = |rig: &mut common::Rig, start, expected: Option<&str>| {
+    let current = |rig: &mut common::Rig, start, done: &dyn Fn(&serde_json::Value) -> bool| {
         let mut file = serde_json::Value::Null;
         for id in start..start + 200 {
             rig.cx.executor().advance_clock(Duration::from_millis(400));
@@ -262,19 +262,151 @@ fn run_configurations_breakpoints_and_open_editors_go_through_the_window(cx: &mu
             let result: serde_json::Value = serde_json::from_str(&got).unwrap();
             let text = result["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{got}"));
             file = serde_json::from_str(text).unwrap();
-            if file["selectedText"].as_str() == expected {
+            if done(&file) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         file
     };
-    let visible = current(&mut rig, 200, Some("echo one"));
+    let visible = current(&mut rig, 200, &|f| f["selectedText"] == "echo one");
     assert_eq!(visible["filePath"], "main.sh");
+    assert_eq!(visible["visible"], true);
     assert_eq!(visible["selectedText"], "echo one");
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_agent_tab("test-task".into(), window, cx)));
     let key = ide_gpui::agent::tab::tab_key("test-task");
     assert!(ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).extra(&key).is_some()));
-    assert_eq!(current(&mut rig, 400, None), serde_json::json!({}));
+    let behind = current(&mut rig, 400, &|f| f["visible"] == false);
+    assert_eq!((&behind["filePath"], &behind["selectedText"]), (&"main.sh".into(), &"echo one".into()), "{behind}");
+    assert_eq!(behind["visible"], false);
+    let listed = wait(&mut rig, &call(&url, &token, 600, "get_all_open_file_paths", serde_json::json!({})));
+    let listed: serde_json::Value = serde_json::from_str(&tool_text(&listed.expect("an answer"))).unwrap();
+    assert_eq!(listed["activeFilePath"], serde_json::Value::Null, "the file is not the focused one");
+
+    // Any other kind of tab in front keeps the selection to itself.
+    let editors = ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    let empty = |f: &serde_json::Value| *f == serde_json::json!({});
+    rig.cx.update(|_, cx| {
+        editors.update(cx, |a, cx| a.open_extra("notes", "Notes", "file", |cx| cx.new(|_| Notes).into(), cx))
+    });
+    assert_eq!(current(&mut rig, 700, &empty), serde_json::json!({}));
+
+    // Back on the task it is readable again, until its tab closes.
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_agent_tab("test-task".into(), window, cx)));
+    assert_eq!(current(&mut rig, 900, &|f| f["visible"] == false)["selectedText"], "echo one");
+    rig.cx.update(|window, cx| editors.update(cx, |a, cx| a.close_everywhere(&view, window, cx)));
+    assert!(ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).front_extra() == Some(key.clone())));
+    assert_eq!(current(&mut rig, 1100, &empty), serde_json::json!({}));
+    stop(&mut rig);
+}
+
+/// A tab that is neither a file nor an agent's task.
+struct Notes;
+
+impl Render for Notes {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn tool_text(answer: &str) -> String {
+    let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+    answer["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{answer}")).to_owned()
+}
+
+/// `open_file_in_editor` selects a range, opens a preview tab and leaves an agent's tab in view with the focus.
+#[gpui_kit::test]
+fn an_agent_shows_a_range_in_a_preview_tab_without_taking_the_focus(cx: &mut TestAppContext) {
+    let _server = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\nthree\n"), ("b.txt", b"four\nfive\n")]);
+    rig.trust();
+    let (url, token) = serve(&mut rig);
+    let ws = rig.ws.clone();
+    let open = |rig: &mut common::Rig, id: u32, args: serde_json::Value| {
+        let answer = call(&url, &token, id, "open_file_in_editor", args);
+        // The window answers once the host holds the text, which it looks for on a timer.
+        let mut got = None;
+        rig.until("the opened file", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            got = answer.try_recv().ok();
+            got.is_some()
+        });
+        let text = tool_text(&got.unwrap().expect("an answer"));
+        serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text))
+    };
+    let first = open(
+        &mut rig,
+        1,
+        serde_json::json!({"filePath": "a.txt", "line": 1, "column": 2, "endLine": 3, "preview": true}),
+    );
+    assert_eq!(
+        first,
+        serde_json::json!({
+            "filePath": "a.txt", "alreadyOpen": false, "preview": true,
+            "selection": {"startLine": 1, "startColumn": 2, "endLine": 3, "endColumn": 1},
+        })
+    );
+    let view = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).expect("the file is in front");
+    let selected = view.read_with(&rig.cx, |v, cx| {
+        let state = v.state.read(cx);
+        let range = ide_gpui::actions::selections(state)[0].range();
+        state.text().to_string()[range].to_owned()
+    });
+    assert_eq!(selected, "ne\ntwo\n");
+
+    // The next preview takes the place of the first one.
+    open(&mut rig, 2, serde_json::json!({"filePath": "b.txt", "preview": true}));
+    let paths = |rig: &common::Rig| {
+        ws.read_with(&rig.cx, |w, cx| {
+            let area = w.editors().read(cx);
+            area.tabs()
+                .iter()
+                .map(|t| t.read(cx).path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(paths(&rig), ["b.txt"]);
+
+    // An agent's tab stays in view: the file opens beside it.
+    let key = ide_gpui::agent::tab::tab_key("test-task");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_agent_tab("test-task".into(), window, cx)));
+    let agent_group = ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).focused_id());
+    assert_eq!(open(&mut rig, 3, serde_json::json!({"filePath": "a.txt", "line": 2})), "[success]");
+    let (groups, front) = ws.read_with(&rig.cx, |w, cx| {
+        let area = w.editors().read(cx);
+        (area.group_count(), area.front_extra())
+    });
+    assert_eq!((groups, front), (2, None), "the file is in a group of its own");
+    rig.cx
+        .update(|_, cx| ws.update(cx, |w, cx| w.editors().clone().update(cx, |a, cx| a.focus_group(agent_group, cx))));
+    assert_eq!(ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).front_extra()), Some(key));
+    stop(&mut rig);
+}
+
+/// `set_git_log_filter` sets several branches and paths; an empty list clears a filter and an omitted one stays.
+#[gpui_kit::test]
+fn an_agent_sets_the_branch_and_paths_filters_of_the_git_log(cx: &mut TestAppContext) {
+    let _server = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = rig_with(cx, &[("a.txt", b"one\n"), ("b.txt", b"two\n")]);
+    rig.trust();
+    let (url, token) = serve(&mut rig);
+    let git = rig.ws.read_with(&rig.cx, |w, cx| w.git(cx));
+    let root = rig.project();
+    let set = |rig: &mut common::Rig, id: u32, args: serde_json::Value| {
+        wait(rig, &call(&url, &token, id, "set_git_log_filter", args)).expect("an answer");
+        rig.cx.run_until_parked();
+    };
+    set(&mut rig, 1, serde_json::json!({"branches": ["main", "topic"], "paths": ["a.txt", "b.txt"]}));
+    let g = git.clone();
+    rig.until("the filter", |cx| g.read_with(cx, |g, _| g.filter.branch.is_some()));
+    let query = git.read_with(&rig.cx, |g, _| g.filter.query(0));
+    assert_eq!((query.branch.as_deref(), query.branches), (Some("main"), vec!["topic".to_owned()]));
+    let names: Vec<_> = query.paths.iter().map(|p| p.strip_prefix(&root).unwrap().to_owned()).collect();
+    assert_eq!(names, [std::path::Path::new("a.txt"), std::path::Path::new("b.txt")]);
+
+    set(&mut rig, 2, serde_json::json!({"branches": []}));
+    rig.until("the cleared filter", |cx| g.read_with(cx, |g, _| g.filter.branch.is_none()));
+    let query = git.read_with(&rig.cx, |g, _| g.filter.query(0));
+    assert_eq!((query.branches.len(), query.paths.len()), (0, 2));
     stop(&mut rig);
 }

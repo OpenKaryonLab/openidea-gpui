@@ -24,6 +24,9 @@ mod xcode;
 
 actions!(new_project, [NewProject, EditFileTemplates]);
 
+/// A choice with more options than this is a menu instead of a row of buttons.
+const MAX_CHOICE_BUTTONS: usize = 12;
+
 /// The folder of the Ruby `setting` names (`languages.ruby.interpreter`), when it is an existing file.
 pub fn ruby_bin(location: &std::path::Path, setting: &str) -> Option<PathBuf> {
     let ruby = ide_sdk::apply::setting_path(location, setting).filter(|p| p.is_file())?;
@@ -163,9 +166,9 @@ impl NewProjectDialog {
                     // Only the Initializr URL changes the metadata returned by the current providers.
                     if g.dynamic && f.id == "server" {
                         self.server_subscription =
-                            Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
+                            Some(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
                                 if matches!(event, InputEvent::Change) {
-                                    this.load_options(true, cx);
+                                    this.load_options(true, window, cx);
                                 }
                             }));
                     }
@@ -186,7 +189,7 @@ impl NewProjectDialog {
                 }));
             }
         }
-        self.load_options(false, cx);
+        self.load_options(false, window, cx);
         self.check_requirements(cx);
         cx.notify();
     }
@@ -211,6 +214,14 @@ impl NewProjectDialog {
         values
     }
 
+    /// As [`Self::collect`], without the fields that are hidden: the generator uses their defaults.
+    pub fn collect_shown(&self, cx: &App) -> Values {
+        let fields = self.fields();
+        let all = self.collect(cx);
+        let hidden = |id: &String| fields.iter().any(|f| &f.id == id && !visible(f, &fields, &all));
+        all.iter().filter(|(id, _)| !hidden(id)).map(|(id, v)| (id.clone(), v.clone())).collect()
+    }
+
     /// Folders searched before `PATH` for the generator's programs: the Ruby generators use the Ruby chosen in
     /// Settings › Languages & Frameworks › Ruby (Auto leaves `PATH` as it is).
     pub fn tool_dirs(&self, cx: &App) -> Vec<PathBuf> {
@@ -227,10 +238,10 @@ impl NewProjectDialog {
         let values = self.collect(cx);
         let dirs = self.tool_dirs(cx);
         self.requirements = None;
-        // Changing an option can trigger a probe of the interpreter typed into the form.
-        let task = if generator == "python" {
+        // Changing an option can trigger a probe of the interpreter typed into the form; the host knows the Go to use.
+        let task = if generator == "python" || ide_scaffold::needs_program(&generator, &values, "go") {
             self.backend.call(cx, move |host, w| async move {
-                ops::scaffold::scaffold_requirements(&host, &w, generator, values).await
+                ops::scaffold::scaffold_requirements(&host, &w, generator, values, dirs).await
             })
         } else {
             cx.background_spawn(async move { ide_scaffold::requirements_in(&generator, &values, &dirs) })
@@ -273,7 +284,7 @@ impl NewProjectDialog {
             location: location.into(),
             name,
             git: self.git,
-            values: self.collect(cx),
+            values: self.collect_shown(cx),
             tool_dirs: self.tool_dirs(cx).into_iter().map(Into::into).collect(),
         };
         self.running = true;
@@ -290,7 +301,8 @@ impl NewProjectDialog {
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
                 let text = match event {
-                    ScaffoldEvent::Step { text } | ScaffoldEvent::Line { text } => text,
+                    ScaffoldEvent::Step { text } => crate::locale::text(&text).to_string(),
+                    ScaffoldEvent::Line { text } => text,
                 };
                 if this
                     .update(cx, |this, cx| {
@@ -318,7 +330,7 @@ impl NewProjectDialog {
 
     fn field_row(&self, f: &Field, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = *theme::palette(cx);
-        let label = div().w(px(150.)).flex_none().text_color(p.fg_secondary).child(f.label.clone());
+        let label = div().w(px(150.)).flex_none().text_color(p.fg_secondary).child(crate::locale::text(&f.label));
         let control: AnyElement = match &f.kind {
             FieldKind::Text { readonly: true, .. } => {
                 let mut values = self.collect(cx);
@@ -347,6 +359,7 @@ impl NewProjectDialog {
                     }))
                     .into_any_element()
             }
+            FieldKind::Choice { options, .. } if options.len() > MAX_CHOICE_BUTTONS => self.choice_menu(f, options, cx),
             FieldKind::Choice { options, .. } => {
                 let current = self.values.get(&f.id).cloned().unwrap_or_default();
                 div()
@@ -364,9 +377,7 @@ impl NewProjectDialog {
                             .when(o.value == current, |b| b.primary())
                             .when(o.value != current, |b| b.ghost())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.values.insert(id.clone(), value.clone());
-                                this.check_requirements(cx);
-                                cx.notify();
+                                this.choose(&id, &value, cx);
                             }))
                     }))
                     .into_any_element()
@@ -383,7 +394,9 @@ impl NewProjectDialog {
                 .child(label)
                 .child(div().flex_1().min_w_0().child(control))
                 .when(!f.hint.is_empty(), |d| {
-                    d.child(div().text_color(p.fg_muted).text_size(metrics::fs_small()).child(f.hint.clone()))
+                    d.child(
+                        div().text_color(p.fg_muted).text_size(metrics::fs_small()).child(crate::locale::text(&f.hint)),
+                    )
                 })
                 .into_any_element(),
         )
@@ -436,11 +449,10 @@ impl Render for NewProjectDialog {
         }
         let g = self.generator().clone();
         let values = self.collect(cx);
-        let fields: Vec<AnyElement> = g
-            .fields
+        let all_fields = self.fields();
+        let fields: Vec<AnyElement> = all_fields
             .iter()
-            .chain(&self.provider_fields)
-            .filter(|f| visible(f, &g.fields, &values))
+            .filter(|f| visible(f, &all_fields, &values))
             .filter_map(|f| self.field_row(f, cx))
             .collect();
         let row = |label: &str, control: AnyElement| {
@@ -486,7 +498,7 @@ impl Render for NewProjectDialog {
                         .child(icons::icon(if r.satisfied { "success" } else { "error" }, px(14.), cx))
                         .child(div().text_color(if r.satisfied { p.fg } else { p.danger }).child(text))
                         .when(!r.satisfied && !r.hint.is_empty(), |d| {
-                            d.child(div().text_color(p.fg_muted).child(r.hint.clone()))
+                            d.child(div().text_color(p.fg_muted).child(crate::locale::text(&r.hint)))
                         })
                 }))
                 .into_any_element(),
@@ -501,7 +513,7 @@ impl Render for NewProjectDialog {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().text_color(p.fg_muted).child(g.description.clone()))
+                .child(div().text_color(p.fg_muted).child(crate::locale::text(&g.description)))
                 .child(row(
                     if xcode { "Product name:" } else { "Name:" },
                     Input::new(&self.name).small().into_any_element(),
@@ -529,7 +541,7 @@ impl Render for NewProjectDialog {
                         Button::new("np-retry")
                             .small()
                             .label(crate::locale::text("Retry"))
-                            .on_click(cx.listener(|this, _, _, cx| this.load_options(false, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.load_options(false, window, cx))),
                     )
                 })
         };
@@ -608,5 +620,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn generator_text_is_translated_and_icons_exist() {
+        crate::locale::set("ru");
+        let names = ["TypeScript", "Vue Router", "Pinia", "Vitest", "ESLint", "JDK:", "Tailwind CSS"];
+        for g in ide_scaffold::catalog() {
+            assert!(icons::known(&g.icon), "{}: {}", g.id, g.icon);
+            let texts = g.fields.iter().flat_map(|f| [&f.label, &f.hint]).chain([&g.description]);
+            for text in texts.filter(|t| !t.is_empty() && !names.contains(&t.as_str())) {
+                assert_ne!(crate::locale::text(text).as_ref(), text, "{}", g.id);
+            }
+        }
+        crate::locale::set("en");
     }
 }

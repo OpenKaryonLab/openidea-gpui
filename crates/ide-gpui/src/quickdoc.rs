@@ -27,7 +27,8 @@ pub enum Block {
 /// The markdown split at its fenced code blocks: the signature is drawn as code text of our own, not by the markdown view.
 pub fn blocks(markdown: &str) -> Vec<Block> {
     let mut out = Vec::new();
-    let (mut text, mut fenced, mut lang) = (String::new(), false, String::new());
+    // `fence`: the number of backticks that opened the block, 0 outside one; as many or more close it.
+    let (mut text, mut fence, mut lang) = (String::new(), 0, String::new());
     let mut flush = |text: &mut String, fenced: bool, lang: &str| {
         let body = text.trim_matches('\n');
         if !body.trim().is_empty() {
@@ -40,16 +41,19 @@ pub fn blocks(markdown: &str) -> Vec<Block> {
         text.clear();
     };
     for line in markdown.lines() {
-        if let Some(info) = line.trim_start().strip_prefix("```") {
-            flush(&mut text, fenced, &lang);
-            fenced = !fenced;
-            lang = if fenced { info.split_whitespace().next().unwrap_or_default().to_owned() } else { String::new() };
+        let info = line.trim_start().trim_start_matches('`');
+        let ticks = line.trim_start().len() - info.len();
+        if ticks >= 3 && ticks >= fence {
+            flush(&mut text, fence > 0, &lang);
+            fence = if fence == 0 { ticks } else { 0 };
+            lang =
+                if fence > 0 { info.split_whitespace().next().unwrap_or_default().to_owned() } else { String::new() };
         } else {
             text.push_str(line);
             text.push('\n');
         }
     }
-    flush(&mut text, fenced, &lang);
+    flush(&mut text, fence > 0, &lang);
     out
 }
 
@@ -328,9 +332,14 @@ fn contents(hover: lsp_types::Hover) -> Vec<Block> {
     }
 }
 
-/// Wraps the signature block (the first block, or the one after the diagnostics and their `---`) of a Kotlin answer.
+/// Wraps the signature block of a Kotlin answer: the first block, the one after the diagnostics and their `---`,
+/// or, as Kotlin LSP writes the documentation first, the last one.
 fn wrap_signature(blocks: &mut [Block], document_language: &str) {
-    let at = usize::from(matches!(blocks.first(), Some(Block::Prose(t)) if t.lines().last() == Some("---")));
+    let at = match blocks {
+        [Block::Prose(t), Block::Code(..), ..] if t.lines().last() == Some("---") => 1,
+        [Block::Prose(_), .., Block::Code(..)] => blocks.len() - 1,
+        _ => 0,
+    };
     if let Some(Block::Code(lang, text)) = blocks.get_mut(at) {
         let lang = if lang.is_empty() { document_language } else { lang };
         if lang.eq_ignore_ascii_case("kotlin")
@@ -491,7 +500,24 @@ mod tests {
         assert_eq!(run(vec![code("scala")], "kotlin"), [code("scala")]);
         let after = run(vec![diagnostics.clone(), code("kotlin"), code("kotlin")], "fake");
         assert_eq!(after, [diagnostics.clone(), Block::Code("kotlin".into(), wrapped), code("kotlin")]);
-        let prose = Block::Prose("some docs".into());
-        assert_eq!(run(vec![prose.clone(), code("kotlin")], "fake"), [prose, code("kotlin")]);
+        let (docs, more) = (Block::Prose("some docs".into()), Block::Prose("more".into()));
+        let example_then_docs = vec![docs, code("kotlin"), more];
+        assert_eq!(run(example_then_docs.clone(), "fake"), example_then_docs);
+    }
+
+    #[test]
+    fn the_signature_below_the_documentation_of_kotlin_lsp_is_wrapped() {
+        let answer = "A [Order](file:///Order.kt#2,12) of the shop.\n```kotlin\nval example = 1\n```\n````kotlin\ndata class Order(val id: Long, val customer: String?, val lines: Map<String, String> = ..., val total: Double = ...)\n````\n";
+        let mut answer = blocks(answer);
+        wrap_signature(&mut answer, "kotlin");
+        assert_eq!(answer.len(), 3);
+        assert_eq!(answer[1], Block::Code("kotlin".into(), "val example = 1".into()));
+        let signature = "data class Order(\n    val id: Long,\n    val customer: String?,\n    val lines: Map<String, String> = ...,\n    val total: Double = ...\n)";
+        assert_eq!(answer[2], Block::Code("kotlin".into(), signature.into()));
+    }
+
+    #[test]
+    fn a_longer_fence_keeps_a_shorter_one_inside() {
+        assert_eq!(blocks("````md\n```\nx\n```\n````"), [Block::Code("md".into(), "```\nx\n```".into())]);
     }
 }

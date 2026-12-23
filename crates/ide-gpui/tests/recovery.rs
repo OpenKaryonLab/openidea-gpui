@@ -343,6 +343,26 @@ fn save_as_on_a_gone_file_writes_the_text_and_moves_the_tab(first: &mut TestAppC
     b.until("the recovery file to go", |r| r.files().is_empty());
 }
 
+/// The host's threads outlive the app for a moment: what they raise by then has no app to go to.
+#[gpui_kit::test]
+fn an_event_raised_after_the_app_quit_goes_nowhere(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.executor().allow_parking();
+    let app = cx.new_app();
+    // As the test macro holds them for each of its apps: the window's events can still be found then.
+    let counts = app.update(|cx| cx.ref_counts_drop_handle());
+    let backend = app.update(|cx| {
+        Backend::init(cx, Dirs::under(dir.path())).unwrap();
+        Backend::for_window(cx)
+    });
+    cx.run_until_parked();
+    app.quit();
+    backend.emit(ide_core::IdeEvent::AskpassDone { id: 1 });
+    drop(app);
+    cx.run_until_parked();
+    drop((backend, counts));
+}
+
 #[gpui_kit::test]
 fn text_typed_while_save_as_writes_keeps_the_tab_and_its_text(first: &mut TestAppContext, second: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

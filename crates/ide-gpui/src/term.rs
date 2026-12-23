@@ -11,6 +11,7 @@ use crate::ctxpop;
 use crate::findbar::{Closed, FindBar};
 use crate::icons;
 use crate::links::{self, Link};
+use crate::plugins::console::Look;
 use crate::serial::Serial;
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
@@ -59,9 +60,21 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", Tab, ctx),
         KeyBinding::new("shift-tab", BackTab, ctx),
         KeyBinding::new("ctrl-c", Interrupt, ctx),
+        // Ctrl+C and Ctrl+V belong to the shell.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", input::Copy, ctx),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-v", input::Paste, ctx),
         KeyBinding::new("cmd-c", input::Copy, ctx),
         KeyBinding::new("cmd-v", input::Paste, ctx),
     ]);
+    // Ctrl+C is the shell's own key there.
+    if !cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-c", input::Copy, ctx),
+            KeyBinding::new("ctrl-shift-v", input::Paste, ctx),
+        ]);
+    }
 }
 
 struct Bound;
@@ -143,6 +156,17 @@ impl Dimensions for Dims {
 
 pub type Send_ = Box<dyn Fn(String, &mut App)>;
 pub type Resized = Box<dyn Fn(u16, u16, &mut App)>;
+/// The most rows a line is followed up or down from the one asked about.
+const MAX_WRAPPED: i32 = 50;
+
+/// A printed line and where each of its characters sits, as (grid line, column).
+struct WholeLine {
+    first: i32,
+    last: i32,
+    text: String,
+    cells: Vec<(i32, usize)>,
+}
+
 pub type LinkOpened = Rc<dyn Fn(Link, &mut App)>;
 
 /// Columns of a grid that does not wrap: longer lines are scrolled sideways.
@@ -179,8 +203,11 @@ pub struct TermView {
     marked: Option<String>,
     task: Option<Task<()>>,
     opened: Option<LinkOpened>,
-    /// The link under the pointer: viewport row and column range.
-    hover: Option<(i32, usize, usize)>,
+    /// The link under the pointer: the viewport row of its line, its column range, counted on over the rows the line
+    /// wraps to, and what a plugin says about it.
+    hover: Option<(i32, usize, usize, Option<String>)>,
+    /// Plugins may style this output and add links to it (Run consoles).
+    pub(crate) plugin_rules: bool,
     down_at: Option<Point<Pixels>>,
     no_wrap: bool,
     hscroll: usize,
@@ -301,6 +328,7 @@ impl TermView {
             task: None,
             opened: None,
             hover: None,
+            plugin_rules: false,
             down_at: None,
             no_wrap: false,
             hscroll: 0,
@@ -349,6 +377,11 @@ impl TermView {
     pub fn text(&self) -> String {
         let (top, bottom) = (self.term.topmost_line(), self.term.bottommost_line());
         self.term.bounds_to_string(GridPoint::new(top, Column(0)), GridPoint::new(bottom, self.term.last_column()))
+    }
+
+    /// Clears the screen, the scrollback and the modes, as a new terminal has them.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.process("\x1bc\x1b[3J", cx);
     }
 
     pub fn attach(&mut self, feed: Feed, cx: &mut Context<Self>) {
@@ -560,9 +593,32 @@ impl TermView {
         }
     }
 
+    /// The selected text, when there is any.
+    pub fn selection(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|t| !t.is_empty())
+    }
+
+    /// Selects everything the terminal holds, scrollback included.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let top = GridPoint::new(self.term.topmost_line(), Column(0));
+        let bottom = GridPoint::new(self.term.bottommost_line(), self.term.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, top, Side::Left);
+        selection.update(bottom, Side::Right);
+        self.term.selection = Some(selection);
+        cx.notify();
+    }
+
+    /// Whether the program gets the clicks.
+    pub fn takes_mouse(&self) -> bool {
+        self.prefs.mouse_reporting && self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
     pub fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.term.selection_to_string().filter(|t| !t.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else if !cfg!(target_os = "macos") && self.term.mode().intersects(TermMode::MOUSE_MODE) {
+            // A program that tracks the mouse keeps its own selection and copies it on ^C.
+            self.write("\x03".into(), cx);
         }
     }
 
@@ -703,15 +759,86 @@ impl TermView {
         (0..self.term.columns()).map(|c| grid[GridPoint::new(line, Column(c))].c).collect()
     }
 
-    /// The link under `position`: its viewport row, its column range and the link itself.
-    fn link_at(&self, position: Point<Pixels>) -> Option<(i32, usize, usize, Link)> {
+    /// The printed line `line` is part of, put together from the rows it wrapped to.
+    fn whole_line(&self, line: Line) -> WholeLine {
+        let grid = self.term.grid();
+        let last = Column(self.term.columns() - 1);
+        let wraps = |l: i32| grid[GridPoint::new(Line(l), last)].flags.contains(Flags::WRAPLINE);
+        let (top, bottom) = (self.term.topmost_line().0, self.term.bottommost_line().0);
+        let mut first = line.0;
+        while first > top && line.0 - first < MAX_WRAPPED && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut out = WholeLine { first, last: first, text: String::new(), cells: Vec::new() };
+        loop {
+            for col in 0..=last.0 {
+                let cell = &grid[GridPoint::new(Line(out.last), Column(col))];
+                if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    out.text.push(cell.c);
+                    out.cells.push((out.last, col));
+                }
+            }
+            if out.last >= bottom || out.last - first >= 2 * MAX_WRAPPED || !wraps(out.last) {
+                break;
+            }
+            out.last += 1;
+        }
+        let text = out.text.trim_end().len();
+        out.text.truncate(text);
+        out.cells.truncate(out.text.chars().count());
+        out
+    }
+
+    /// `whole_line` when the program printed it: the IDE's own lines are dim.
+    fn printed_line(&self, line: Line) -> Option<WholeLine> {
+        let line = self.whole_line(line);
+        let (_, at) = line.text.chars().zip(&line.cells).find(|(c, _)| *c != ' ')?;
+        let own = self.term.grid()[GridPoint::new(Line(at.0), Column(at.1))].flags.contains(Flags::DIM);
+        (!own).then_some(line)
+    }
+
+    /// How plugins want the cells on screen to look, by grid line and column.
+    pub fn plugin_looks(&self, cx: &App) -> HashMap<(i32, usize), Look> {
+        let mut out = HashMap::new();
+        let rules = crate::plugins::console::rules(cx);
+        if !self.plugin_rules || rules.is_empty() {
+            return out;
+        }
+        let offset = self.display_offset() as i32;
+        let mut line = -offset;
+        while line < self.term.screen_lines() as i32 - offset {
+            if let Some(whole) = self.printed_line(Line(line)) {
+                let chars: Vec<usize> = whole.text.char_indices().map(|(i, _)| i).collect();
+                for (range, look) in rules.looks(&whole.text) {
+                    let from = chars.partition_point(|i| *i < range.start);
+                    let to = chars.partition_point(|i| *i < range.end);
+                    out.extend(whole.cells[from..to].iter().map(|c| (*c, look)));
+                }
+                line = whole.last.max(line);
+            }
+            line += 1;
+        }
+        out
+    }
+
+    /// The link under `position`, as `hover` has it, and the link itself. A long one goes on over the rows the terminal
+    /// wrapped it to.
+    fn link_at(&self, position: Point<Pixels>, cx: &App) -> Option<(i32, usize, usize, Link)> {
         self.opened.as_ref()?;
         let (point, _) = self.cell_at(position);
-        let text = self.line_text(point.line);
-        let col = point.column.0;
-        let row = point.line.0 + self.display_offset() as i32;
-        links::find_links(&text).into_iter().find_map(|l| {
+        let rules = Some(crate::plugins::console::rules(cx)).filter(|r| self.plugin_rules && !r.is_empty());
+        let line = if rules.is_some() { self.printed_line(point.line)? } else { self.whole_line(point.line) };
+        let columns = self.term.columns();
+        let at = |(l, c): (i32, usize)| (l - line.first) as usize * columns + c;
+        let col = at((point.line.0, point.column.0));
+        let row = line.first + self.display_offset() as i32;
+        let found = rules.map_or_else(|| links::find_links(&line.text), |r| r.links(&line.text));
+        found.into_iter().find_map(|l| {
             let (s, e) = l.range();
+            let last = *line.cells.get(e.checked_sub(1)?)?;
+            // A wide character takes two cells: the second one is no part of the text.
+            let wide = self.term.grid()[GridPoint::new(Line(last.0), Column(last.1))].flags.contains(Flags::WIDE_CHAR);
+            let (s, e) = (at(*line.cells.get(s)?), at(last) + if wide { 2 } else { 1 });
             (s <= col && col < e).then_some((row, s, e, l))
         })
     }
@@ -878,7 +1005,10 @@ impl TermView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.opened.is_some() && event.pressed_button.is_none() {
-            let hover = self.link_at(event.position).map(|(row, s, e, _)| (row, s, e));
+            let hover = self.link_at(event.position, cx).map(|(row, s, e, link)| {
+                let tooltip = if let Link::Plugin { tooltip, .. } = link { tooltip } else { None };
+                (row, s, e, tooltip)
+            });
             if hover != self.hover {
                 self.hover = hover;
                 cx.notify();
@@ -901,7 +1031,7 @@ impl TermView {
             if !clicked && self.prefs.copy_on_selection {
                 self.copy(cx);
             }
-            if clicked && let Some((.., link)) = self.link_at(event.position) {
+            if clicked && let Some((.., link)) = self.link_at(event.position, cx) {
                 self.term.selection = None;
                 if let Some(opened) = self.opened.clone() {
                     opened(link, cx);
@@ -999,6 +1129,7 @@ impl Render for TermView {
             .on_mouse_move(cx.listener(|this, e, _, cx| this.on_mouse_move(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, e, _, cx| this.on_mouse_up(e, cx)))
             .on_scroll(cx.listener(|this, e, _, cx| this.on_wheel(e, cx)))
+            .when_some(self.hover.as_ref().and_then(|h| h.3.clone()), |d, tip| d.tooltip(crate::theme::tooltip(tip)))
             .child(
                 canvas(
                     {
@@ -1047,6 +1178,7 @@ impl TermView {
         let origin = |row: i32, col: usize| bounds.origin + point(cw * col as f32, ch * row as f32);
 
         let (columns, hit) = (self.term.columns(), self.found_cells());
+        let looks = self.plugin_looks(cx);
         let mut backgrounds: Vec<(i32, usize, usize, Hsla)> = Vec::new();
         let mut run = Run::default();
         for indexed in content.display_iter {
@@ -1065,7 +1197,14 @@ impl TermView {
             if bold_named && let Color::Named(n) = cell.fg {
                 fg = self.hsla(Color::Named(n.to_bright()), cx);
             }
-            if cell.flags.contains(Flags::DIM) {
+            let look = looks.get(&(indexed.point.line.0, indexed.point.column.0)).copied().unwrap_or_default();
+            if let Some(color) = look.fg {
+                fg = self.hsla(Color::Named(color), cx);
+            }
+            if let Some(color) = look.bg {
+                bg = self.hsla(Color::Named(color), cx);
+            }
+            if cell.flags.contains(Flags::DIM) || look.dim {
                 fg = fg.opacity(0.66);
             }
             if cell.flags.contains(Flags::INVERSE) {
@@ -1094,10 +1233,10 @@ impl TermView {
             }
             let style = Style {
                 fg,
-                bold: cell.flags.intersects(Flags::BOLD),
-                italic: cell.flags.contains(Flags::ITALIC),
-                underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
-                strike: cell.flags.contains(Flags::STRIKEOUT),
+                bold: cell.flags.intersects(Flags::BOLD) || look.bold,
+                italic: cell.flags.contains(Flags::ITALIC) || look.italic,
+                underline: cell.flags.intersects(Flags::ALL_UNDERLINES) || look.underline,
+                strike: cell.flags.contains(Flags::STRIKEOUT) || look.strike,
             };
             if wide || !cell.c.is_ascii() && cell.c.is_whitespace() {
                 run.flush();
@@ -1124,11 +1263,18 @@ impl TermView {
             window.paint_quad(fill(rect, color));
         }
         run.paint_all(origin, (&family, size, ch, cw), window, cx);
-        if let Some((row, start, end)) = self.hover {
-            let (s, e) = (start.max(self.hscroll) - self.hscroll, end.saturating_sub(self.hscroll));
-            if e > s {
-                let at = origin(row, s) + point(px(0.), ch - px(1.));
-                window.paint_quad(fill(Bounds { origin: at, size: size_of(cw * (e - s) as f32, px(1.)) }, foreground));
+        if let &Some((row, start, end, _)) = &self.hover {
+            let columns = self.term.columns();
+            for part in start / columns..end.div_ceil(columns) {
+                let row = row + part as i32;
+                let from = start.max(part * columns) - part * columns;
+                let to = end.min((part + 1) * columns) - part * columns;
+                let (s, e) = (from.max(self.hscroll) - self.hscroll, to.saturating_sub(self.hscroll));
+                if e > s && (0..self.term.screen_lines() as i32).contains(&row) {
+                    let at = origin(row, s) + point(px(0.), ch - px(1.));
+                    let line = Bounds { origin: at, size: size_of(cw * (e - s) as f32, px(1.)) };
+                    window.paint_quad(fill(line, foreground));
+                }
             }
         }
 
@@ -1433,6 +1579,8 @@ struct Tab_ {
     custom: Option<String>,
     exit: Option<Option<i32>>,
     group: u32,
+    /// The key, the operation and the host of a terminal a plugin opened.
+    plugin: Option<(String, String, Arc<ide_host::plugins::PluginHost>)>,
 }
 
 /// The tab groups the tool window is split into: a group, or groups side by side (`horizontal`) or stacked.
@@ -1742,6 +1890,19 @@ impl TermPanel {
         }
     }
 
+    /// Selects and focuses the tab of the active split `step` places after the shown one, wrapping; `false` with
+    /// fewer than two tabs there.
+    pub fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let tabs = self.group_tabs(self.active_group());
+        let Some(at) = tabs.iter().position(|i| *i == self.active).filter(|_| tabs.len() > 1) else { return false };
+        self.select(tabs[(at as isize + step).rem_euclid(tabs.len() as isize) as usize]);
+        if let Some(view) = self.active_view() {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn active_group(&self) -> u32 {
         self.tabs.get(self.active).map(|t| t.group).unwrap_or_else(|| self.groups()[0])
     }
@@ -1884,9 +2045,23 @@ impl TermPanel {
             2 => (0..self.tabs.len()).rev().for_each(|i| self.close_tab(i, cx)),
             3 => (0..self.tabs.len()).rev().filter(|i| *i != tab).for_each(|i| self.close_tab(i, cx)),
             4 | 5 => self.split_tab(tab, command == 4, false, window, cx),
+            8 => self.copy_working_directory(tab, cx),
             _ => self.split_tab(tab, command == 6, true, window, cx),
         }
         cx.notify();
+    }
+
+    /// Copies the directory the shell of `tab` last reported; without shell integration, the one it started in.
+    fn copy_working_directory(&mut self, tab: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.terminal_id(tab) else { return };
+        let asked = self.backend.call(cx, |host, w| async move { Ok(ops::term::term_list(&host, &w).await) });
+        cx.spawn(async move |_, cx| {
+            let Ok(sessions) = asked.await else { return };
+            if let Some(session) = sessions.into_iter().find(|s| s.id == id && !s.cwd.is_empty()) {
+                cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(session.cwd)));
+            }
+        })
+        .detach();
     }
 
     pub fn open_shell_menu(&mut self, at: Point<Pixels>, group: u32, cx: &mut Context<Self>) {
@@ -1922,6 +2097,47 @@ impl TermPanel {
     /// The options the views of the tabs run with.
     pub fn view_prefs(&self, cx: &App) -> Vec<Prefs> {
         self.tabs.iter().map(|t| t.view.read(cx).prefs.clone()).collect()
+    }
+
+    /// The connection to the project's machine is back: the shells that still run there continue in their tabs.
+    /// None runs on a restarted server, where their ids may name others.
+    pub fn reconnected(&mut self, restarted: bool, cx: &mut Context<Self>) {
+        if restarted {
+            let open: Vec<_> = self.tabs.iter().filter(|t| t.exit.is_none()).filter_map(|t| t.id.get()).collect();
+            return open.into_iter().for_each(|id| self.exited(id, None, cx));
+        }
+        for tab in self.tabs.iter().filter(|t| t.exit.is_none()) {
+            let Some(id) = tab.id.get() else { continue };
+            let (cols, rows) = tab.view.read(cx).size();
+            let (sink, view) = (tab.sink.clone(), tab.view.clone());
+            let (held, ready) = std::sync::mpsc::channel::<String>();
+            // What the shell writes before its earlier output is shown waits for it.
+            let live = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
+            let gate = live.clone();
+            let task = self.backend.call(cx, move |host, w| async move {
+                let output = Channel::new(move |chunk: String| match &*gate.lock().unwrap() {
+                    Some(held) => held.send(chunk).unwrap_or_default(),
+                    None => sink.send(chunk),
+                });
+                ops::term::term_attach(&host, &w, id, cols, rows, output).await
+            });
+            let sink = tab.sink.clone();
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| match result {
+                    Ok(attached) => {
+                        view.update(cx, |v, cx| v.reset(cx));
+                        sink.try_send(attached.buffered);
+                        let mut gate = live.lock().unwrap();
+                        ready.try_iter().for_each(|chunk| sink.try_send(chunk));
+                        *gate = None;
+                    }
+                    Err(_) => this.exited(id, None, cx),
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     fn exited(&mut self, id: TerminalId, code: Option<i32>, cx: &mut Context<Self>) {
@@ -1965,6 +2181,50 @@ impl TermPanel {
             })
         });
         self.open_tab(None, spawn, window, cx);
+    }
+
+    /// A tab running `program` with `args` instead of a shell, titled `title`.
+    pub fn command_tab(
+        &mut self,
+        title: String,
+        program: String,
+        args: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_project(cx);
+        let Some(root) = self.root.clone() else { return };
+        let backend = self.backend.clone();
+        let spawn: Spawn = Box::new(move |cols, rows, sink, cx| {
+            backend.call_trusted(cx, move |host, w| async move {
+                let settings = crate::backend::effective_settings(&host, &w).terminal;
+                let mut options = tab_options(&settings, &root, Some(program), Some(root.clone()), cols, rows);
+                (options.args, options.shell_integration) = (args, false);
+                let channel = Channel::new(move |chunk: String| sink.send(chunk));
+                ops::term::term_spawn(&host, &w, options, channel).await
+            })
+        });
+        self.open_tab(Some(title), spawn, window, cx);
+    }
+
+    /// A tab with the login shell of SSH configuration `id`, in the remote folder `dir` or its start directory.
+    pub fn ssh_tab(
+        &mut self,
+        id: String,
+        title: String,
+        dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_project(cx);
+        let backend = self.backend.clone();
+        let spawn: Spawn = Box::new(move |cols, rows, sink, cx| {
+            backend.call_trusted(cx, move |host, w| async move {
+                let output = std::sync::Arc::new(move |chunk: String| sink.send(chunk));
+                ops::term::spawn_ssh(&host, &w, &id, dir.as_deref(), cols, rows, output).await
+            })
+        });
+        self.open_tab(Some(title), spawn, window, cx);
     }
 
     /// A tab running agent `id`'s sign-in (`agent_login_spawn`), titled after its `name`.
@@ -2040,6 +2300,7 @@ impl TermPanel {
             custom: title,
             exit: None,
             group,
+            plugin: None,
         });
         self.select(self.tabs.len() - 1);
         cx.spawn(async move |this, cx| {
@@ -2074,6 +2335,41 @@ impl TermPanel {
         cx.notify();
     }
 
+    /// The tab of a plugin's terminal `key`, running what `operation` was approved for; it is brought to the front
+    /// while its process runs.
+    pub(crate) fn plugin_tab(
+        &mut self,
+        plugins: Arc<ide_host::plugins::PluginHost>,
+        operation: String,
+        key: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_project(window, cx);
+        let same = |t: &Tab_| t.plugin.as_ref().is_some_and(|(k, _, _)| *k == key);
+        if let Some(i) = self.tabs.iter().position(|t| same(t) && t.exit.is_none()) {
+            self.select(i);
+            return cx.notify();
+        }
+        if let Some(i) = self.tabs.iter().position(same) {
+            self.close_tab(i, cx);
+        }
+        let backend = self.backend.clone();
+        let (host, op) = (plugins.clone(), operation.clone());
+        let spawn: Spawn = Box::new(move |cols, rows, sink, cx| {
+            backend.call_trusted(cx, move |ide, w| async move {
+                let channel = Channel::new(move |text: String| sink.send(text));
+                ide_host::plugins::commands::plugin_terminal_session_spawn(&ide, &host, &w, op, cols, rows, channel)
+                    .await
+            })
+        });
+        self.open_tab(Some(title), spawn, window, cx);
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.plugin = Some((key, operation, plugins));
+        }
+    }
+
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -2082,6 +2378,10 @@ impl TermPanel {
         let active_serial = self.tabs.get(self.active).map(|t| t.serial);
         let groups_before = self.groups();
         let tab = self.tabs.remove(index);
+        if let Some((_, operation, plugins)) = tab.plugin {
+            let window = self.backend.window.clone();
+            cx.background_spawn(async move { plugins.close_terminal_session(&window, &operation).ok() }).detach();
+        }
         if let Some(id) = tab.id.get() {
             self.backend.call(cx, move |host, _| async move { ops::term::term_kill(&host, id) }).detach();
         }
@@ -2095,18 +2395,24 @@ impl TermPanel {
         cx.notify();
     }
 
+    /// Restarts the tabs when the window has another project, with a first shell in it.
     fn sync_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.follow_project(cx) && self.root.is_some() {
+            self.new_tab(None, window, cx);
+        }
+    }
+
+    /// Closes the tabs of another project; whether the project changed.
+    fn follow_project(&mut self, cx: &mut Context<Self>) -> bool {
         let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
         if root == self.root {
-            return;
+            return false;
         }
-        self.root = root.clone();
+        self.root = root;
         while !self.tabs.is_empty() {
             self.close_tab(0, cx);
         }
-        if root.is_some() {
-            self.new_tab(None, window, cx);
-        }
+        true
     }
 }
 
@@ -2363,6 +2669,8 @@ impl Render for TermPanel {
             let carry = self.tabs.get(tab).is_some_and(|t| self.group_tabs(t.group).len() > 1);
             let rows = vec![
                 ctxpop::Row::item(0, "Rename Session\u{2026}"),
+                ctxpop::Row::item(8, "Copy Working Directory")
+                    .when(self.terminal_id(tab).is_some() && self.exit_code(tab).is_none()),
                 ctxpop::Row::Sep,
                 ctxpop::Row::item(1, "Close Tab"),
                 ctxpop::Row::item(2, "Close All Tabs"),

@@ -157,7 +157,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn in_terminal_window(
+    pub(crate) fn in_terminal_window(
         &self,
         window: &mut Window,
         cx: &mut App,

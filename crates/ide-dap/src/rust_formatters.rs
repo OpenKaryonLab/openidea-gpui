@@ -101,7 +101,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_sysroot_probe_runs_prepared() {
-        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        crate::test_overlay();
         let dir = tempfile::tempdir().unwrap();
         let rustc = dir.path().join("rustc");
         ide_core::script::write_executable_script(&rustc, "#!/bin/sh\necho \"/prepared=$OPENIDEA_TEST_PREPARED\"\n");

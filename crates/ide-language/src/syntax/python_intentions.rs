@@ -1,6 +1,7 @@
 //! PyCharm's Python intentions that no Python server offers, as the web version's
 //! `semantic/python/{docstring,createFromUsage,typeHints}.ts`: Insert a documentation string stub,
-//! Create function / class from usage, and type hints for a function's defaulted parameters.
+//! Create function / class from usage, type hints for a function's defaulted parameters, and converting the quotes
+//! of a string.
 //! Offsets are byte offsets into the text.
 
 use crate::{LanguageId, Syntax};
@@ -40,6 +41,7 @@ impl Syntax {
                 unresolved.iter().flat_map(|&at| create_from_usage(tree, text, at, unit)).collect();
             out.extend(docstring_stub(tree, text, caret, format, unit));
             out.extend(type_hints(tree, text, caret));
+            out.extend(convert_quotes(tree, text, caret));
             Some(out)
         })
         .unwrap_or_default()
@@ -446,6 +448,155 @@ fn type_hints(tree: &Tree, text: &str, at: usize) -> Option<PythonIntention> {
     Some(PythonIntention { title: format!("Add type hints for function '{name}'"), edits, select: caret..caret })
 }
 
+// Convert single-quoted string to double-quoted string, and back.
+
+/// The outermost strings in the replacement fields of an f-string; `None` when a self-documenting field
+/// (`{d["k"]=}`) has one: Python prints that field's source, so other quotes would change the value.
+fn nested_strings<'t>(string: Node<'t>) -> Option<Vec<Node<'t>>> {
+    let mut out = Vec::new();
+    let mut cursor = string.walk();
+    for field in string.named_children(&mut cursor).filter(|n| n.kind() == "interpolation") {
+        let before = out.len();
+        each(field, &mut |n| {
+            if n.kind() == "string" {
+                out.push(n);
+            }
+            n.kind() != "string"
+        });
+        let mut inner = field.walk();
+        if out.len() > before && field.children(&mut inner).any(|n| n.kind() == "=") {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn other(quote: char) -> char {
+    if quote == '"' { '\'' } else { '"' }
+}
+
+/// The quote of a terminated string on one line; `None` when it cannot be converted.
+fn quote_of(text: &str, string: Node) -> Option<char> {
+    let whole = slice(text, string);
+    let at = whole.find(['"', '\''])?;
+    let quote = whole[at..].chars().next()?;
+    let closed = string.child(string.child_count().checked_sub(1)? as u32)?;
+    if string.has_error()
+        || whole[at..].starts_with(&quote.to_string().repeat(3))
+        || closed.kind() != "string_end"
+        || closed.is_missing()
+    {
+        return None;
+    }
+    let nested = nested_strings(string)?;
+    if nested.iter().any(|n| quote_of(text, *n).is_none()) {
+        return None;
+    }
+    // A raw string keeps its backslashes: a quote that would need one, or lose one, cannot change.
+    if whole[..at].contains(['r', 'R']) {
+        let mut own = String::new();
+        let mut from = string.start_byte() + at + 1;
+        for n in &nested {
+            own.push_str(&text[from..n.start_byte()]);
+            from = n.end_byte();
+        }
+        own.push_str(&text[from..string.end_byte() - 1]);
+        if own.contains(other(quote)) || own.contains(&format!("\\{quote}")) {
+            return None;
+        }
+    }
+    Some(quote)
+}
+
+/// `text` with `quote` and the other quote swapped: a quote of the new kind gets a backslash, one of the old kind
+/// loses its own.
+fn flip(text: &str, quote: char) -> String {
+    let to = other(quote);
+    let mut out = String::with_capacity(text.len() + 2);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c == quote => out.push(to),
+            c if c == to => out.extend(['\\', to]),
+            '\\' => match chars.next() {
+                Some(next) if next == quote => out.push(next),
+                Some(next) => out.extend(['\\', next]),
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The converted text of `string` up to the byte `upto`; the strings in its fields change their own quotes.
+fn converted(text: &str, string: Node, quote: char, upto: usize) -> String {
+    let mut out = String::new();
+    let mut from = string.start_byte();
+    for n in nested_strings(string).unwrap_or_default() {
+        if n.start_byte() >= upto {
+            break;
+        }
+        out.push_str(&flip(&text[from..n.start_byte()], quote));
+        out.push_str(&converted(text, n, quote_of(text, n).unwrap_or(quote), upto));
+        from = n.end_byte();
+    }
+    let end = string.end_byte().min(upto);
+    if from < end {
+        out.push_str(&flip(&text[from..end], quote));
+    }
+    out
+}
+
+/// The string at the caret changes its quotes, with every part of an implicit concatenation that shares them. Not in
+/// a docstring, a triple-quoted string or a replacement field.
+fn convert_quotes(tree: &Tree, text: &str, caret: usize) -> Option<PythonIntention> {
+    let mut touched: Vec<Node> = Vec::new();
+    each(tree.root_node(), &mut |n| {
+        let inside = n.start_byte() <= caret && caret <= n.end_byte();
+        if inside && n.kind() == "string" {
+            touched.push(n);
+        }
+        inside && n.kind() != "string"
+    });
+    // Between two strings the one after the caret counts.
+    let string = touched.pop()?;
+    let mut cursor = string.walk();
+    let in_field = string
+        .named_children(&mut cursor)
+        .any(|n| n.kind() == "interpolation" && n.start_byte() < caret && caret < n.end_byte());
+    let quote = quote_of(text, string).filter(|_| !in_field)?;
+    let literal = string.parent().filter(|p| p.kind() == "concatenated_string").unwrap_or(string);
+    let mut statement = literal.parent();
+    while statement.is_some_and(|s| s.kind() == "parenthesized_expression") {
+        statement = statement.and_then(|s| s.parent());
+    }
+    if let Some(s) = statement.filter(|s| is_docstring(*s, text)) {
+        let body = s.parent()?;
+        let owner = body.parent().map(|o| o.kind());
+        let documents = body.kind() == "module" || matches!(owner, Some("function_definition" | "class_definition"));
+        if documents && first_statement(body) == Some(s) {
+            return None;
+        }
+    }
+    let mut cursor = literal.walk();
+    let mut parts: Vec<Node> = literal.named_children(&mut cursor).filter(|n| n.kind() == "string").collect();
+    if literal == string || parts.iter().any(|p| quote_of(text, *p) != Some(quote)) {
+        parts = vec![string];
+    }
+    let mut at = caret;
+    for p in parts.iter().filter(|p| p.start_byte() < caret) {
+        let until = p.end_byte().min(caret);
+        at = at + converted(text, *p, quote, until).len() - (until - p.start_byte());
+    }
+    let title = match quote {
+        '\'' => "Convert single-quoted string to double-quoted string",
+        _ => "Convert double-quoted string to single-quoted string",
+    };
+    let edits = parts.iter().map(|p| (p.byte_range(), converted(text, *p, quote, p.end_byte()))).collect();
+    Some(PythonIntention { title: title.into(), edits, select: at..at })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +619,50 @@ mod tests {
 
     fn titled<'a>(all: &'a [PythonIntention], title: &str) -> &'a PythonIntention {
         all.iter().find(|i| i.title == title).unwrap_or_else(|| panic!("{title} in {all:?}"))
+    }
+
+    /// `text` with the caret at `|`, after the quotes of the string there are converted.
+    fn quotes(text: &str) -> Option<String> {
+        let at = text.find('|').unwrap();
+        let text = text.replacen('|', "", 1);
+        let all = Syntax::new().python_intentions(&LanguageId::new("python"), &text, at, &[], "rest", "    ");
+        let found = all.iter().find(|i| i.title.starts_with("Convert "))?;
+        let mut done = apply(&text, found);
+        done.insert(found.select.start, '|');
+        Some(done)
+    }
+
+    #[test]
+    fn a_strings_quotes_convert_both_ways_with_their_escapes() {
+        for (from, to) in [
+            ("x = 'a|b'\n", "x = \"a|b\"\n"),
+            ("x = \"a|b\"\n", "x = 'a|b'\n"),
+            (r#"x = 'say "hi" it\'s| ok'"#, r#"x = "say \"hi\" it's| ok""#),
+            (r"x = b'\n\\|'", r#"x = b"\n\\|""#),
+            ("x = 'a' 'b|'\n", "x = \"a\" \"b|\"\n"),
+            ("x = \"a\" 'b|'\n", "x = \"a\" \"b|\"\n"),
+            ("x = f'{d[\"k\"]} |é'\n", "x = f\"{d['k']} |é\"\n"),
+            ("def f():\n    return 'a|'\n", "def f():\n    return \"a|\"\n"),
+        ] {
+            assert_eq!(quotes(from).as_deref(), Some(to), "{from}");
+        }
+    }
+
+    #[test]
+    fn strings_whose_value_would_change_keep_their_quotes() {
+        for text in [
+            "x = '''a|b'''\n",
+            "x = 'a|b\n",
+            r#"x = r'a"|b'"#,
+            r"x = r'a\'|b'",
+            "x = f'{d[\"k\"]=} |'\n",
+            "x = f'{d[\"k|\"]}'\n",
+            "def f():\n    'Do|cs'\n",
+            "'Mod|ule'\n",
+            "x = |1\n",
+        ] {
+            assert_eq!(quotes(text), None, "{text}");
+        }
     }
 
     const TASKS: &str = "class Tasks:\n    def add(self, title: str, priority: int = 1) -> Task:\n        if not title:\n            raise ValueError(\"title\")\n        return Task(title, priority)\n";

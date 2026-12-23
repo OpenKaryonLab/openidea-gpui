@@ -246,9 +246,8 @@ async fn debug_of_gradle_run_with_kotlin_and_java_breakpoints() {
     run.name = "gradle run".into();
     run.args = vec!["run".into()];
     run.is_test = false;
-    let script = ops::run::run_gradle_init_script(jvmagent::GRADLE_SCRIPT_NAME.into(), jvmagent::GRADLE_SCRIPT.into())
-        .await
-        .unwrap();
+    let script =
+        ops::run::run_gradle_init_script(jvmagent::GRADLE_SCRIPT_NAME.into(), jvmagent::gradle_script()).await.unwrap();
     let launch = jvmagent::launch(&run, None, Some(&script)).unwrap();
     let ports: Arc<Mutex<Vec<u16>>> = Arc::default();
     let watch = Arc::new(Mutex::new(jvmagent::PortWatch::new(None)));

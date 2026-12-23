@@ -174,6 +174,7 @@ async fn super_methods_of(host: &Host, root: &Path, id: ide_core::DocId, row: u3
             let raw = ops::lsp::lsp_type_hierarchy(
                 host,
                 WINDOW,
+                ide_core::RequestId::next(),
                 DocId(id.0),
                 Pos::new(at.0, at.1),
                 ide_lsp::types::HierarchyDirection::Incoming,

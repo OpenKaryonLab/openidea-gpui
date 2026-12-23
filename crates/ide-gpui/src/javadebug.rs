@@ -101,6 +101,13 @@ pub fn java_project_name(root: &Path) -> String {
     }
 }
 
+/// The name jdtls imported the Java project at `root` under, asked from the server: it names Maven projects after a
+/// configurable template. The files name it when the server finds no main class to answer with.
+async fn imported_name(host: &Host, window: &str, root: &Path, main_class: Option<&str>) -> String {
+    let named = ops::java::java_project_name(host, window, root.to_path_buf(), main_class.map(str::to_owned)).await;
+    named.ok().flatten().unwrap_or_else(|| java_project_name(root))
+}
+
 /// A `.{ext}` file kept anywhere under `src` (symlinked directories are not followed). A Gradle
 /// build's top directory holds no `src`: its modules do, so the whole tree counts there, except
 /// hidden and generated folders, `buildSrc` and builds of their own (a nested `settings.gradle*`).
@@ -210,6 +217,11 @@ fn with_enhanced(extra: &mut Value, config: &RunConfig) {
     }
 }
 
+/// The configuration's own Shorten command line; `None` for Automatic.
+fn chosen_shortening(config: &RunConfig) -> Option<&str> {
+    config.extras.params.get("shortenCommandLine").map(|v| v.trim()).filter(|v| !v.is_empty())
+}
+
 fn vm_args(f: &Facts) -> Vec<String> {
     console_vm_args(f.config, &f.parsed.vm_args).into_iter().chain(f.parsed.vm_args.iter().cloned()).collect()
 }
@@ -243,7 +255,7 @@ pub fn java_launch_config(f: &Facts, port: u16, project: Option<String>) -> Laun
     }
     extra.insert("vmArgs".into(), json!(join_java_args(&vm_args(f))));
     extra.insert("args".into(), json!(join_java_args(&f.parsed.program_args)));
-    extra.insert("shortenCommandLine".into(), json!(f.shorten.unwrap_or("none")));
+    extra.insert("shortenCommandLine".into(), json!(chosen_shortening(f.config).or(f.shorten).unwrap_or("none")));
     extra.insert("console".into(), json!("internalConsole"));
     extra.insert("stopOnEntry".into(), json!(false));
     let mut extra = Value::Object(extra);
@@ -289,14 +301,17 @@ pub async fn java_launch(
         Debugger::KotlinLsp(port) => return Ok((into_kotlin_lsp(kotlin_launch(&facts), port), module)),
         Debugger::Java => {}
     }
-    if ops::java::java_debug_adapter(host, window, PathBuf::from(&module))? == JAVA_ANALYZER {
+    if ops::java::java_debug_adapter(host, window, PathBuf::from(&module)).await? == JAVA_ANALYZER {
         return Err(IdeError::unavailable(
             "This module is served by java-analyzer, whose debugger is not supported yet in this editor.",
         ));
     }
     let port = ops::java::java_debug_server(host, window, PathBuf::from(&module)).await?;
     let project_root = info.project_root.as_ref().map(|p| p.0.clone()).unwrap_or(module_dir);
-    let project = (!is_pom_only(&project_root)).then(|| java_project_name(&project_root));
+    let project = match is_pom_only(&project_root) {
+        true => None,
+        false => Some(imported_name(host, window, &project_root, facts.parsed.main_class.as_deref()).await),
+    };
     Ok((java_launch_config(&facts, port, project), module))
 }
 
@@ -304,16 +319,16 @@ pub async fn java_launch(
 /// attach to the top of a multi-module build ("Cannot evaluate, please specify projectName in launch.json"): the
 /// module that applies the `application` plugin stands in for it, when there is exactly one. Its classpath holds
 /// the build's other modules, so the frames of those evaluate too.
-fn attach_project_name(dir: &Path, config: &RunConfig) -> Option<String> {
+fn attach_project_dir(dir: &Path, config: &RunConfig) -> Option<PathBuf> {
     // An Android App run names its module (`:feature:demo`); the Java project is that module's.
     if config.kind == "android" {
         let module = config.extras.params.get("module").map_or("", |m| m.trim().trim_matches(':'));
-        return Some(java_project_name(&dir.join(module.replace(':', "/"))));
+        return Some(dir.join(module.replace(':', "/")));
     }
     let top =
         config.kind == "gradle" && (dir.join("settings.gradle").exists() || dir.join("settings.gradle.kts").exists());
     if !top {
-        return Some(java_project_name(dir));
+        return Some(dir.to_path_buf());
     }
     static APPLICATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -342,7 +357,7 @@ fn attach_project_name(dir: &Path, config: &RunConfig) -> Option<String> {
         }
     }
     match apps.as_slice() {
-        [only] => Some(java_project_name(only)),
+        [only] => Some(only.clone()),
         _ => None,
     }
 }
@@ -391,15 +406,15 @@ pub async fn attach_launch(
     let server = match recorded {
         Some(server) => server,
         None => {
-            if ops::java::java_debug_adapter(host, window, PathBuf::from(&module))? == JAVA_ANALYZER {
+            if ops::java::java_debug_adapter(host, window, PathBuf::from(&module)).await? == JAVA_ANALYZER {
                 return Ok((attach(JAVA_ANALYZER, listening), module));
             }
             ops::java::java_debug_server(host, window, PathBuf::from(&module)).await?
         }
     };
     let mut extra = json!({"debugServer": server, "hostName": "127.0.0.1", "port": port, "timeout": 30_000});
-    if let Some(project) = attach_project_name(&dir, config) {
-        extra["projectName"] = json!(project);
+    if let Some(project) = attach_project_dir(&dir, config) {
+        extra["projectName"] = json!(imported_name(host, window, &project, None).await);
     }
     Ok((attach(JAVA_ADAPTER, extra), module))
 }
@@ -490,6 +505,19 @@ mod tests {
     }
 
     #[test]
+    fn the_configurations_shortening_wins_over_the_automatic_one() {
+        let mut c = config("application", &["-cp", "${classpath}", "app.Main"]);
+        let p = javarun::parse_java_args(&c.args);
+        let of = |c: &RunConfig| {
+            let facts = Facts { shorten: Some("argfile"), ..facts(c, &p, "java") };
+            extra(&java_launch_config(&facts, 1, None))["shortenCommandLine"].clone()
+        };
+        assert_eq!(of(&c), "argfile");
+        c.extras.params.insert("shortenCommandLine".into(), "jarmanifest".into());
+        assert_eq!(of(&c), "jarmanifest");
+    }
+
+    #[test]
     fn the_module_of_a_run_is_its_folder_below_the_root() {
         let mut c = config("gradle", &["test"]);
         assert_eq!(run_module(Path::new("/p"), &c), "");
@@ -561,9 +589,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("javadebug-top-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let c = config("gradle", &["run"]);
-        assert_eq!(attach_project_name(&dir, &c), Some(java_project_name(&dir)));
+        assert_eq!(attach_project_dir(&dir, &c), Some(dir.clone()));
         std::fs::write(dir.join("settings.gradle.kts"), "").unwrap();
-        assert_eq!(attach_project_name(&dir, &c), None);
+        assert_eq!(attach_project_dir(&dir, &c), None);
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(dir.join("lib/build.gradle.kts"), "plugins {\n    `java-library`\n}\n").unwrap();
         std::fs::create_dir_all(dir.join("app")).unwrap();
@@ -572,14 +600,14 @@ mod tests {
             "plugins {\n    id(\"kotlin-conventions\")\n    application\n}\n",
         )
         .unwrap();
-        assert_eq!(attach_project_name(&dir, &c), Some("app".into()));
+        assert_eq!(attach_project_dir(&dir, &c), Some(dir.join("app")));
         std::fs::create_dir_all(dir.join("tool")).unwrap();
         std::fs::write(dir.join("tool/build.gradle"), "apply plugin: 'application'\n").unwrap();
-        assert_eq!(attach_project_name(&dir, &c), None, "two applications: no guess");
-        assert!(attach_project_name(&dir, &config("maven", &["test"])).is_some());
+        assert_eq!(attach_project_dir(&dir, &c), None, "two applications: no guess");
+        assert!(attach_project_dir(&dir, &config("maven", &["test"])).is_some());
         let mut android = config("android", &[]);
         android.extras.params.insert("module".into(), ":feature:demo".into());
-        assert_eq!(attach_project_name(&dir, &android), Some("demo".into()), "an Android run's own module");
+        assert_eq!(attach_project_dir(&dir, &android), Some(dir.join("feature/demo")), "an Android run's own module");
         std::fs::remove_dir_all(dir).ok();
     }
 }

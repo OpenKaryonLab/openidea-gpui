@@ -12,6 +12,12 @@ use crate::SemanticThemeTokens;
 /// applications can provide any resolver, independently of their parser.
 pub trait HighlightStyleResolver: Send + Sync {
     fn style(&self, name: &str) -> Option<HighlightStyle>;
+
+    /// OpenIDEA: the style of `name` in a text of `language`, which a theme may colour in its own way.
+    fn style_in(&self, language: &str, name: &str) -> Option<HighlightStyle> {
+        let _ = language;
+        self.style(name)
+    }
 }
 
 #[derive(Default)]
@@ -21,6 +27,14 @@ impl HighlightStyleResolver for NoHighlightStyles {
     fn style(&self, _: &str) -> Option<HighlightStyle> {
         None
     }
+}
+
+/// OpenIDEA: see [`InputHighlighter::syntax_nodes`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxNode {
+    pub name: &'static str,
+    pub range: std::ops::Range<usize>,
+    pub parent: Option<usize>,
 }
 
 /// Parser-independent syntax highlighting seam consumed by the Base editor.
@@ -39,6 +53,12 @@ pub trait InputHighlighter {
     /// templates) or a markup tag, as the syntax tree says; a comparison or a shift is not.
     fn is_angle_delimiter(&self, _offset: usize) -> bool {
         false
+    }
+
+    /// OpenIDEA: the syntax tree's nodes that touch `ranges`, at most `limit`, each after its parent: name, byte
+    /// range and the parent's place in the list. `None` while the text is being parsed.
+    fn syntax_nodes(&self, _ranges: &[std::ops::Range<usize>], _limit: usize) -> Option<Vec<SyntaxNode>> {
+        Some(Vec::new())
     }
 
     /// OpenIDEA: the names of the opening and the closing tag (HTML, JSX) the byte range `at` touches.
@@ -141,6 +161,8 @@ pub struct InputEditorStyle {
     pub editor_gutter_background: Option<Hsla>,
     pub editor_gutter_border: Option<Hsla>,
     pub fold_icon_renderer: Option<FoldIconRenderer>,
+    /// OpenIDEA: the icon at the last line of an open block (`set_fold_end_arrows`).
+    pub fold_end_icon_renderer: Option<FoldIconRenderer>,
 }
 
 impl InputEditorStyle {
@@ -178,10 +200,7 @@ impl InputEditorStyle {
             caret: or(self.caret, foreground),
             // A theme without an error colour still marks errors and
             // misspelled words, in its destructive colour.
-            diagnostics: DiagnosticColors {
-                error: or(self.diagnostics.error, colors.destructive),
-                ..self.diagnostics
-            },
+            diagnostics: DiagnosticColors { error: or(self.diagnostics.error, colors.destructive), ..self.diagnostics },
             ..self.clone()
         }
     }
@@ -203,6 +222,7 @@ impl Default for InputEditorStyle {
             editor_gutter_background: None,
             editor_gutter_border: None,
             fold_icon_renderer: None,
+            fold_end_icon_renderer: None,
         }
     }
 }
@@ -236,12 +256,7 @@ mod tests {
         assert_eq!(resolved.border, tokens.colors.border);
         // The point of the change: every one of these was transparent, so an
         // input nothing projected onto painted its text in nothing at all.
-        for colour in [
-            resolved.foreground,
-            resolved.caret,
-            resolved.muted_foreground,
-            resolved.selection,
-        ] {
+        for colour in [resolved.foreground, resolved.caret, resolved.muted_foreground, resolved.selection] {
             assert!(colour.a > 0., "{colour:?} is still invisible");
         }
     }
@@ -255,11 +270,7 @@ mod tests {
     #[test]
     fn projected_colours_are_kept_verbatim() {
         let chosen = hsla(0.3, 0.4, 0.5, 1.0);
-        let style = InputEditorStyle {
-            foreground: chosen,
-            caret: chosen,
-            ..Default::default()
-        };
+        let style = InputEditorStyle { foreground: chosen, caret: chosen, ..Default::default() };
         let resolved = style.resolved(&dark());
 
         assert_eq!(resolved.foreground, chosen);

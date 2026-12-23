@@ -455,7 +455,7 @@ impl AgentPanel {
     pub(super) fn load_mcp(&mut self, cx: &mut Context<Self>) {
         let call = self.backend.call(cx, |host, w| async move {
             let servers = ops::agent::agent_mcp_list(&host, &w)?;
-            Ok((servers, ops::project::settings_get(&host, &w).mcp_server.enabled))
+            Ok((servers, crate::backend::effective_settings(&host, &w).mcp_server.enabled))
         });
         cx.spawn(async move |this, cx| {
             let result = call.await;

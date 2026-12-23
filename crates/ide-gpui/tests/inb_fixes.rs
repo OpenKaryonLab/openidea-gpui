@@ -88,7 +88,8 @@ fn a_load_started_in_another_project_is_ignored(cx: &mut TestAppContext) {
         panel.update(cx, |p, cx| {
             p.choose(None, cx);
             p.server = Some("a".into());
-            p.loaded("a", old, Ok(("/".into(), Vec::new())), cx);
+            let root = ide_remote::service::DeploymentRoot { root: "/".into(), mappings: Vec::new() };
+            p.loaded("a", old, Ok((root, Vec::new())), cx);
         })
     });
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.root.clone()), None);

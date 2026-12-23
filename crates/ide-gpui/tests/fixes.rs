@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Rig, rig_with};
+use common::{Rig, git_cli, rig_with};
 use gpui_kit::component::input::{Paste, Position};
 use gpui_kit::{AppContext as _, ClipboardItem, Entity, EntityInputHandler as _, TestAppContext};
 use ide_core::{DocId, IdeResult, Pos, Range, TextEdit};
@@ -321,11 +321,15 @@ fn save_all_then_is_dropped_when_typing_went_on(cx: &mut TestAppContext) {
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
     let flag = ran.clone();
     rig.cx.update(|_, cx| editors.update(cx, |a, cx| a.save_all_then(move |_, _| flag.set(true), cx)));
-    insert_now(&mut rig, "Y");
+    // Typed once the save is on disk and before the window hears of it: a save that takes the typing along is complete.
     let v = view(&rig);
-    rig.until("the first save", |cx| {
-        std::fs::read_to_string(v.read_with(cx, |v, _| v.path.clone())).unwrap().starts_with('X')
-    });
+    let path = v.read_with(&rig.cx, |v, _| v.path.clone());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::fs::read_to_string(&path).unwrap_or_default() != "Xhello\n" {
+        assert!(std::time::Instant::now() < end, "the first save");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    insert_now(&mut rig, "Y");
     wait_a_while(&mut rig, 300);
     rig.cx.dispatch_action(Save);
     rig.until("a clean tab", |cx| v.read_with(cx, |v, _| !v.is_dirty()));
@@ -392,18 +396,6 @@ fn closing_the_last_tab_keeps_the_shortcuts_working(cx: &mut TestAppContext) {
     assert!(quick.read_with(&rig.cx, |q, _| q.is_open()));
     rig.cx.simulate_keystrokes("escape");
     assert!(rig.cx.update(|window, cx| window.is_action_available(&OpenFile, cx)));
-}
-
-fn git_cli(dir: &std::path::Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn init_repo(rig: &Rig) -> PathBuf {

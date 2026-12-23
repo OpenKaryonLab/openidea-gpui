@@ -21,7 +21,8 @@ actions!(
         ToggleSoftWrap,
         ToggleWhitespaces,
         ToggleInlineBlame,
-        ToggleCodeVision
+        ToggleCodeVision,
+        ToggleInlayHints
     ]
 );
 
@@ -120,6 +121,7 @@ pub fn reapply(
         s.set_soft_wrap(on_wrap, window, cx);
         s.set_show_whitespaces(on_whitespace, window, cx);
         s.set_wrapping_indent(wrap_indent(settings), window, cx);
+        s.set_fold_end_arrows(settings.editor.folding.show_bottom_arrows, cx);
     });
 }
 
@@ -168,32 +170,39 @@ pub fn soft_wrap(settings: &Settings, path: &Path) -> bool {
     settings.editor.soft_wrap && matches_patterns(if files.is_empty() { "*" } else { files }, &name)
 }
 
-/// Whether a settings file (TOML, nested or dotted keys) sets the boolean at the dotted `key` itself.
-fn sets_bool(text: &str, key: &str) -> bool {
-    let Ok(table) = text.parse::<toml::Table>() else { return false };
+/// What a settings file (TOML, nested or dotted keys) sets the dotted `key` to itself.
+fn value_at(text: &str, key: &str) -> Option<toml::Value> {
+    let table = text.parse::<toml::Table>().ok()?;
     let (path, last) = key.rsplit_once('.').unwrap_or(("", key));
     let mut at = &table;
     for k in path.split('.').filter(|k| !k.is_empty()) {
-        match at.get(k).and_then(toml::Value::as_table) {
-            Some(t) => at = t,
-            None => return false,
-        }
+        at = at.get(k)?.as_table()?;
     }
-    at.get(last).is_some_and(toml::Value::is_bool)
+    at.get(last).cloned()
+}
+
+/// Whether a settings file sets the boolean at the dotted `key` itself.
+fn sets_bool(text: &str, key: &str) -> bool {
+    value_at(text, key).is_some_and(|v| v.is_bool())
+}
+
+/// The layer that sets the effective setting `key`, as `sets` tells of a file: the project's, else the user's.
+fn layer(backend: &crate::backend::Backend, sets: impl Fn(&str) -> bool) -> ide_workspace::SettingsScope {
+    use ide_workspace::SettingsScope::{Global, Project};
+    let project = backend.host.project(&backend.window).ok();
+    let text = project.and_then(|p| std::fs::read_to_string(p.settings.file(Project)?).ok());
+    if text.is_some_and(|t| sets(&t)) { Project } else { Global }
+}
+
+/// The layer a view's own option writes the setting `key` to: the project's when that sets it, else the user's.
+pub fn layer_of(backend: &crate::backend::Backend, key: &str) -> ide_workspace::SettingsScope {
+    layer(backend, |text| value_at(text, key).is_some())
 }
 
 impl Workspace {
     /// The layer that sets the effective boolean setting `key`: the project's, else the user's.
     fn scope_of(&self, key: &str) -> ide_workspace::SettingsScope {
-        use ide_workspace::SettingsScope::{Global, Project};
-        let in_project = self
-            .backend()
-            .host
-            .project(&self.backend().window)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p.settings.file(Project)?).ok())
-            .is_some_and(|t| sets_bool(&t, key));
-        if in_project { Project } else { Global }
+        layer(self.backend(), |text| sets_bool(text, key))
     }
 }
 
@@ -251,7 +260,7 @@ impl Workspace {
     /// else the user's); editors follow the settings event.
     pub fn toggle_code_vision(&mut self, cx: &mut Context<Self>) {
         let (host, window) = (&self.backend().host, &self.backend().window);
-        let on = !ide_host::ops::project::settings_get(host, window).editor.inlay.code_vision;
+        let on = !crate::backend::effective_settings(host, window).editor.inlay.code_vision;
         let scope = self.scope_of("editor.inlay.codeVision");
         self.backend()
             .call(cx, move |host, w| async move {
@@ -261,10 +270,23 @@ impl Workspace {
             .detach();
     }
 
+    /// Toggle Inlay Hints Globally: flips the effective `editor.inlayHints`, as `toggle_code_vision` does its setting.
+    pub fn toggle_inlay_hints(&mut self, cx: &mut Context<Self>) {
+        let (host, window) = (&self.backend().host, &self.backend().window);
+        let on = !ide_host::ops::project::settings_get(host, window).editor.inlay_hints;
+        let scope = self.scope_of("editor.inlayHints");
+        self.backend()
+            .call(cx, move |host, w| async move {
+                ide_host::ops::project::settings_set(&host, &w, scope, "editor.inlayHints".into(), on.to_string())
+                    .map(drop)
+            })
+            .detach();
+    }
+
     /// Flips the effective `vcs.git.inlineBlame` in the layer that sets it (the project's, else the user's); editors follow the settings event.
     pub fn toggle_inline_blame(&mut self, cx: &mut Context<Self>) {
         let (host, window) = (&self.backend().host, &self.backend().window);
-        let on = !ide_host::ops::project::settings_get(host, window).vcs.git.inline_blame;
+        let on = !crate::backend::effective_settings(host, window).vcs.git.inline_blame;
         let scope = self.scope_of("vcs.git.inlineBlame");
         self.backend()
             .call(cx, move |host, w| async move {

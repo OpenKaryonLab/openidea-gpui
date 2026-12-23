@@ -4,8 +4,8 @@ use crate::input::{
     element::TextElement, layout::LastLayout, mode::LayoutMode,
 };
 use gpui::{
-    Bounds, Context, Hsla, Path, PathBuilder, Pixels, Point, SharedString, TextRun, TextStyle, Window,
-    point, px,
+    Bounds, Context, Hsla, PaintQuad, Path, PathBuilder, Pixels, Point, SharedString, TextRun, TextStyle, Window,
+    point, px, size,
 };
 use ropey::RopeSlice;
 
@@ -19,20 +19,13 @@ pub struct TabSize {
 
 impl Default for TabSize {
     fn default() -> Self {
-        Self {
-            tab_size: 2,
-            hard_tabs: false,
-        }
+        Self { tab_size: 2, hard_tabs: false }
     }
 }
 
 impl TabSize {
     pub(super) fn to_string(&self) -> SharedString {
-        if self.hard_tabs {
-            "\t".into()
-        } else {
-            " ".repeat(self.tab_size).into()
-        }
+        if self.hard_tabs { "\t".into() } else { " ".repeat(self.tab_size).into() }
     }
 
     /// Count the indent size of the line in spaces.
@@ -60,10 +53,7 @@ impl LayoutMode {
     /// text field has nothing to indent.
     #[inline]
     pub(super) fn is_indentable(&self) -> bool {
-        matches!(
-            self,
-            LayoutMode::PlainText { .. } | LayoutMode::CodeEditor { .. }
-        )
+        matches!(self, LayoutMode::PlainText { .. } | LayoutMode::CodeEditor { .. })
     }
 
     #[inline]
@@ -117,29 +107,34 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         last_layout: &LastLayout,
         text_style: &TextStyle,
         window: &mut Window,
-    ) -> Vec<(Path, Option<Hsla>)> {
+    ) -> (Vec<(Path, Option<Hsla>)>, Vec<PaintQuad>) {
         if !state.is_multi_line() || !state.mode.has_indent_guides() {
-            return Vec::new();
+            return Default::default();
         }
         // OpenIDEA: one path per colour of the rainbow guides; level `k` takes colour `k % n`.
         let colors = &state.indent_guide_colors;
-        let mut builders: Vec<PathBuilder> =
-            (0..colors.len().max(1)).map(|_| PathBuilder::stroke(px(1.))).collect();
+        let mut builders: Vec<PathBuilder> = (0..colors.len().max(1)).map(|_| PathBuilder::stroke(px(1.))).collect();
         let slots = builders.len();
+        // OpenIDEA: the whitespace of each level in its colour, clipped to the line's own indent.
+        let level_fills = &state.indent_level_fills;
+        let mut quads = Vec::new();
+        let mut fill_level = |level: usize, x: Pixels, top: Pixels, width: Pixels, rows: usize, height: Pixels| {
+            if !level_fills.is_empty() {
+                let color = level_fills[level % level_fills.len()];
+                let area = Bounds::new(point(x, top) + bounds.origin, size(width, height * rows.max(1) as f32));
+                quads.push(gpui::fill(area, color));
+            }
+        };
 
-        let indent_width =
-            self.measure_indent_width(text_style, state.mode.tab_size().tab_size, window);
+        let indent_width = self.measure_indent_width(text_style, state.mode.tab_size().tab_size, window);
 
         let tab_size = state.mode.tab_size();
         let line_height = last_layout.line_height;
         let mut offset_y = last_layout.visible_top;
         let mut last_indents = vec![];
 
-        for (ix, (&buffer_line, line_layout)) in last_layout
-            .visible_buffer_lines
-            .iter()
-            .zip(last_layout.lines.iter())
-            .enumerate()
+        for (ix, (&buffer_line, line_layout)) in
+            last_layout.visible_buffer_lines.iter().zip(last_layout.lines.iter()).enumerate()
         {
             let (spacer_above, spacer_below) = last_layout.spacers(ix);
             offset_y += spacer_above;
@@ -149,17 +144,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             if line.len() > 0 {
                 let indent_count = tab_size.indent_count(&line);
                 for offset in (0..indent_count).step_by(tab_size.tab_size) {
-                    let x = if indent_count > 0 {
-                        indent_width * offset as f32 / tab_size.tab_size as f32
-                    } else {
-                        px(0.)
-                    };
+                    let x =
+                        if indent_count > 0 { indent_width * offset as f32 / tab_size.tab_size as f32 } else { px(0.) };
 
-                    let (from, to) =
-                        guide_segment(x + last_layout.text_origin_x, offset_y, rows, line_height);
+                    let (from, to) = guide_segment(x + last_layout.text_origin_x, offset_y, rows, line_height);
                     let builder = &mut builders[current_indents.len() % slots];
                     builder.move_to(from);
                     builder.line_to(to);
+                    let columns = (indent_count - offset).min(tab_size.tab_size) as f32;
+                    let width = indent_width * columns / tab_size.tab_size as f32;
+                    fill_level(current_indents.len(), from.x, offset_y, width, rows, line_height);
                     current_indents.push(from.x);
                 }
             } else if last_indents.len() > 0 {
@@ -168,6 +162,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     let builder = &mut builders[level % slots];
                     builder.move_to(from);
                     builder.line_to(to);
+                    fill_level(level, *x, offset_y, indent_width, rows, line_height);
                 }
                 current_indents = last_indents.clone();
             }
@@ -176,14 +171,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             last_indents = current_indents;
         }
 
-        builders
+        let guides = builders
             .into_iter()
             .enumerate()
             .filter_map(|(ix, mut builder)| {
                 builder.translate(bounds.origin);
                 Some((builder.build().ok()?, colors.get(ix).copied()))
             })
-            .collect()
+            .collect();
+        (guides, quads)
     }
 }
 
@@ -192,26 +188,15 @@ impl InputBaseState<crate::input::EditorMode> {
     /// Set whether to show indent guides, default is true.
     #[doc(hidden)]
     pub fn indent_guides(mut self, indent_guides: bool) -> Self {
-        if let LayoutMode::CodeEditor {
-            indent_guides: l, ..
-        } = &mut self.mode
-        {
+        if let LayoutMode::CodeEditor { indent_guides: l, .. } = &mut self.mode {
             *l = indent_guides;
         }
         self
     }
 
     /// Set indent guides at runtime.
-    pub fn set_indent_guides(
-        &mut self,
-        indent_guides: bool,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let LayoutMode::CodeEditor {
-            indent_guides: l, ..
-        } = &mut self.mode
-        {
+    pub fn set_indent_guides(&mut self, indent_guides: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if let LayoutMode::CodeEditor { indent_guides: l, .. } = &mut self.mode {
             *l = indent_guides;
         }
         cx.notify();
@@ -219,12 +204,7 @@ impl InputBaseState<crate::input::EditorMode> {
 }
 
 impl<M: InputModeKind> InputBaseState<M> {
-    pub(super) fn indent_inline(
-        &mut self,
-        _: &IndentInline,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn indent_inline(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
         // First, try to accept inline completion if present
         if M::accept_inline_completion(self, window, cx) {
             return;
@@ -236,21 +216,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.indent(true, window, cx);
     }
 
-    pub(super) fn outdent_inline(
-        &mut self,
-        _: &OutdentInline,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn outdent_inline(&mut self, _: &OutdentInline, window: &mut Window, cx: &mut Context<Self>) {
         self.outdent(false, window, cx);
     }
 
-    pub(super) fn outdent_block(
-        &mut self,
-        _: &Outdent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn outdent_block(&mut self, _: &Outdent, window: &mut Window, cx: &mut Context<Self>) {
         self.outdent(true, window, cx);
     }
 
@@ -267,13 +237,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// A batch keeps the whole operation a single undo transaction (instead of
     /// one push per line) and restores the correct multi-selection extents on
     /// undo/redo.
-    fn apply_indent(
-        &mut self,
-        direction: IndentDirection,
-        block: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_indent(&mut self, direction: IndentDirection, block: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_editable() || !self.is_multi_line() || !self.mode.is_indentable() {
             cx.propagate();
             return;
@@ -337,13 +301,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                     edits.push((line_start..line_start, tab_indent.to_string()));
                 }
                 IndentDirection::Outdent => {
-                    if self
-                        .text
-                        .slice(line_start..)
-                        .chars()
-                        .take(tab_indent.chars().count())
-                        .eq(tab_indent.chars())
-                    {
+                    if self.text.slice(line_start..).chars().take(tab_indent.chars().count()).eq(tab_indent.chars()) {
                         edits.push((line_start..line_start + tab_len, String::new()));
                     }
                 }
@@ -353,14 +311,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         // Map both endpoints through every earlier edit, including edits belonging
         // to other cursors. A point inside removed indentation stays on its line.
         let map_offset = |offset: usize| match direction {
-            IndentDirection::Indent => {
-                offset + edits.partition_point(|(range, _)| range.start <= offset) * tab_len
-            }
+            IndentDirection::Indent => offset + edits.partition_point(|(range, _)| range.start <= offset) * tab_len,
             IndentDirection::Outdent => {
                 let preceding = edits.partition_point(|(range, _)| range.end <= offset);
-                let partial = edits
-                    .get(preceding)
-                    .map_or(0, |(range, _)| offset.saturating_sub(range.start));
+                let partial = edits.get(preceding).map_or(0, |(range, _)| offset.saturating_sub(range.start));
                 offset - preceding * tab_len - partial
             }
         };
@@ -398,13 +352,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 IndentDirection::Outdent => {
                     let row = self.text.offset_to_point(cursor).row;
                     let start = self.text.line_start_offset(row);
-                    if self
-                        .text
-                        .slice(start..)
-                        .chars()
-                        .take(tab_indent.chars().count())
-                        .eq(tab_indent.chars())
-                    {
+                    if self.text.slice(start..).chars().take(tab_indent.chars().count()).eq(tab_indent.chars()) {
                         ranges.push(start..start + tab_len);
                     }
                 }
@@ -436,17 +384,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             let cursor = sel.cursor_offset();
             let new_offset = match direction {
                 IndentDirection::Indent => {
-                    let inserted_before = edits
-                        .iter()
-                        .filter(|(range, _)| range.start <= cursor)
-                        .count();
+                    let inserted_before = edits.iter().filter(|(range, _)| range.start <= cursor).count();
                     cursor + inserted_before * tab_len
                 }
                 IndentDirection::Outdent => {
-                    let removed_before: usize = edits
-                        .iter()
-                        .map(|(range, _)| range.end.min(cursor) - range.start.min(cursor))
-                        .sum();
+                    let removed_before: usize =
+                        edits.iter().map(|(range, _)| range.end.min(cursor) - range.start.min(cursor)).sum();
                     cursor - removed_before
                 }
             };
@@ -473,35 +416,20 @@ mod tests {
 
     #[test]
     fn test_tab_size() {
-        let tab = TabSize {
-            tab_size: 2,
-            hard_tabs: false,
-        };
+        let tab = TabSize { tab_size: 2, hard_tabs: false };
         assert_eq!(tab.to_string(), "  ");
-        let tab = TabSize {
-            tab_size: 4,
-            hard_tabs: false,
-        };
+        let tab = TabSize { tab_size: 4, hard_tabs: false };
         assert_eq!(tab.to_string(), "    ");
 
-        let tab = TabSize {
-            tab_size: 2,
-            hard_tabs: true,
-        };
+        let tab = TabSize { tab_size: 2, hard_tabs: true };
         assert_eq!(tab.to_string(), "\t");
-        let tab = TabSize {
-            tab_size: 4,
-            hard_tabs: true,
-        };
+        let tab = TabSize { tab_size: 4, hard_tabs: true };
         assert_eq!(tab.to_string(), "\t");
     }
 
     #[test]
     fn test_tab_size_indent_count() {
-        let tab = TabSize {
-            tab_size: 4,
-            hard_tabs: false,
-        };
+        let tab = TabSize { tab_size: 4, hard_tabs: false };
         assert_eq!(tab.indent_count(&RopeSlice::from("abc")), 0);
         assert_eq!(tab.indent_count(&RopeSlice::from("  abc")), 2);
         assert_eq!(tab.indent_count(&RopeSlice::from("    abc")), 4);
@@ -529,8 +457,7 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
 
     pub fn set_tab_size(&mut self, tab: TabSize, cx: &mut Context<Self>) {
         match &mut self.mode {
-            LayoutMode::PlainText { tab: value, .. }
-            | LayoutMode::CodeEditor { tab: value, .. } => *value = tab,
+            LayoutMode::PlainText { tab: value, .. } | LayoutMode::CodeEditor { tab: value, .. } => *value = tab,
             _ => {}
         }
         cx.notify();

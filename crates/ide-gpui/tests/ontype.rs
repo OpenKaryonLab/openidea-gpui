@@ -66,9 +66,13 @@ fn caret(rig: &Rig, state: &Entity<EditorState>) -> std::ops::Range<usize> {
 
 fn wait_for(rig: &mut Rig, what: &str, done: impl Fn(&Rig) -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last = std::time::Instant::now();
     while !done(rig) {
-        assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
-        rig.cx.executor().advance_clock(Duration::from_millis(200));
+        let now = std::time::Instant::now();
+        assert!(now < end, "timed out waiting for {what}");
+        // No faster than the wall clock: a request gives up once the host has not had the text for two seconds.
+        rig.cx.executor().advance_clock((now - last).min(Duration::from_millis(50)));
+        last = now;
         rig.cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -76,11 +80,7 @@ fn wait_for(rig: &mut Rig, what: &str, done: impl Fn(&Rig) -> bool) {
 
 /// Lets everything in flight arrive.
 fn settle(rig: &mut Rig) {
-    for _ in 0..10 {
-        rig.cx.executor().advance_clock(Duration::from_millis(200));
-        rig.cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    rig.settle(Duration::from_millis(500));
 }
 
 fn requests(rig: &Rig, method: &str) -> Vec<serde_json::Value> {

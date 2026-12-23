@@ -12,7 +12,7 @@ use std::{
 use gpui::{HighlightStyle, SharedString, Task};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit as BaseInputEdit, InputHighlighter,
-    InputHighlighterFactory, RopeExt as _,
+    InputHighlighterFactory, RopeExt as _, SyntaxNode,
 };
 use ropey::{LineType, Rope};
 use tree_sitter::{InputEdit, ParseOptions, Point};
@@ -24,9 +24,9 @@ use super::{
 
 pub(crate) fn input_highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|language| {
-        LanguageRegistry::singleton().has_parser(language).then(|| {
-            Box::new(TreeSitterInputHighlighter::new(language)) as Box<dyn InputHighlighter>
-        })
+        LanguageRegistry::singleton()
+            .has_parser(language)
+            .then(|| Box::new(TreeSitterInputHighlighter::new(language)) as Box<dyn InputHighlighter>)
     })
 }
 
@@ -37,6 +37,8 @@ const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
 struct TreeSitterInputHighlighter {
     inner: Rc<RefCell<SyntaxHighlighter>>,
     parse_task: Rc<RefCell<Option<Task<()>>>>,
+    /// OpenIDEA: a background parse is on its way.
+    parsing: Rc<std::cell::Cell<bool>>,
 }
 
 impl TreeSitterInputHighlighter {
@@ -44,6 +46,7 @@ impl TreeSitterInputHighlighter {
         Self {
             inner: Rc::new(RefCell::new(SyntaxHighlighter::new(language))),
             parse_task: Rc::new(RefCell::new(None)),
+            parsing: Rc::default(),
         }
     }
 
@@ -57,6 +60,7 @@ impl TreeSitterInputHighlighter {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<EditorState>,
     ) {
+        self.parsing.set(!completed);
         if completed {
             self.parse_task.borrow_mut().take();
             return;
@@ -64,6 +68,7 @@ impl TreeSitterInputHighlighter {
 
         let highlighter = self.inner.clone();
         let parse_task = self.parse_task.clone();
+        let parsing = self.parsing.clone();
         let language = highlighter.borrow().language().clone();
         let old_tree = highlighter.borrow().tree().cloned();
         let injection_data = highlighter.borrow().injection_parse_data();
@@ -85,8 +90,7 @@ impl TreeSitterInputHighlighter {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (mut parser, grammar) =
-                        LanguageRegistry::singleton().parser(&language).ok()?;
+                    let (mut parser, grammar) = LanguageRegistry::singleton().parser(&language).ok()?;
                     parser.set_language(&grammar).ok()?;
                     let mut progress = |_: &tree_sitter::ParseState| {
                         if parse_cancel.load(Ordering::Relaxed) {
@@ -119,19 +123,15 @@ impl TreeSitterInputHighlighter {
                             )
                         })
                         .unwrap_or_default();
-                    let folds = if folding {
-                        extract_fold_ranges(&tree, &text)
-                    } else {
-                        Vec::new()
-                    };
+                    let folds = if folding { extract_fold_ranges(&tree, &text) } else { Vec::new() };
                     Some((tree, injections, folds))
                 })
                 .await;
 
+            // A newer parse replaces this task, so the flag is this one's.
+            parsing.set(false);
             if let Some((tree, injections, folds)) = result {
-                highlighter
-                    .borrow_mut()
-                    .apply_background_tree(tree, &text_for_apply, injections);
+                highlighter.borrow_mut().apply_background_tree(tree, &text_for_apply, injections);
                 let _ = entity.update(cx, |state, cx| {
                     state.apply_highlighter_fold_candidates(folds, cx);
                 });
@@ -142,12 +142,7 @@ impl TreeSitterInputHighlighter {
 }
 
 impl SyntaxHighlighter {
-    pub(crate) fn update_input(
-        &mut self,
-        edit: Option<BaseInputEdit>,
-        text: &Rope,
-        timeout: Option<Duration>,
-    ) -> bool {
+    pub(crate) fn update_input(&mut self, edit: Option<BaseInputEdit>, text: &Rope, timeout: Option<Duration>) -> bool {
         self.update(edit.map(to_tree_sitter_edit), text, timeout)
     }
 }
@@ -201,6 +196,39 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         matches!(node.kind(), "<" | ">" | "</" | "/>") && node.parent().is_some_and(|p| PARENTS.contains(&p.kind()))
     }
 
+    fn syntax_nodes(&self, ranges: &[Range<usize>], limit: usize) -> Option<Vec<SyntaxNode>> {
+        if self.parsing.get() {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        let mut nodes = Vec::new();
+        let Some(tree) = inner.tree() else { return Some(nodes) };
+        let mut cursor = tree.walk();
+        let mut parents: Vec<usize> = Vec::new();
+        loop {
+            let node = cursor.node();
+            let at = node.byte_range();
+            let touches = !at.is_empty() && ranges.iter().any(|r| at.start < r.end && at.end > r.start);
+            if touches {
+                if nodes.len() == limit {
+                    break;
+                }
+                nodes.push(SyntaxNode { name: node.kind(), range: at, parent: parents.last().copied() });
+                if cursor.goto_first_child() {
+                    parents.push(nodes.len() - 1);
+                    continue;
+                }
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Some(nodes);
+                }
+                parents.pop();
+            }
+        }
+        Some(nodes)
+    }
+
     fn tag_names_at(&self, at: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
         const OPEN: [&str; 2] = ["start_tag", "jsx_opening_element"];
         const CLOSE: [&str; 2] = ["end_tag", "jsx_closing_element"];
@@ -217,7 +245,9 @@ impl InputHighlighter for TreeSitterInputHighlighter {
                     Some(name.byte_range())
                 };
                 let find = |kinds: &[&str]| {
-                    (0..element.child_count() as u32).filter_map(|i| element.child(i)).find(|c| kinds.contains(&c.kind()))
+                    (0..element.child_count() as u32)
+                        .filter_map(|i| element.child(i))
+                        .find(|c| kinds.contains(&c.kind()))
                 };
                 return Some((name(find(&OPEN)?)?, name(find(&CLOSE)?)?));
             }
@@ -257,10 +287,7 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         let Some((_, text)) = edits.last() else {
             return;
         };
-        let edits: Vec<InputEdit> = edits
-            .iter()
-            .map(|(edit, _)| to_tree_sitter_edit(*edit))
-            .collect();
+        let edits: Vec<InputEdit> = edits.iter().map(|(edit, _)| to_tree_sitter_edit(*edit)).collect();
         let completed = {
             let mut highlighter = self.inner.borrow_mut();
             if text.len() > SYNC_PARSE_MAX_BYTES {
@@ -283,11 +310,7 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         self.inner.borrow().styles(range, resolver)
     }
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
-        self.inner
-            .borrow()
-            .tree()
-            .map(|tree| extract_fold_ranges(tree, text))
-            .unwrap_or_default()
+        self.inner.borrow().tree().map(|tree| extract_fold_ranges(tree, text)).unwrap_or_default()
     }
 
     fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
@@ -320,17 +343,8 @@ fn extract_fold_ranges(tree: &tree_sitter::Tree, text: &Rope) -> Vec<FoldRange> 
 
 /// Fold ranges of the nodes whose rows intersect `rows`. A fold can end on the row after
 /// its node (see [`fold_range_for_node`]), so that row counts as one of the node's.
-fn extract_fold_ranges_in_rows(
-    tree: &tree_sitter::Tree,
-    text: &Rope,
-    rows: RangeInclusive<usize>,
-) -> Vec<FoldRange> {
-    fn collect(
-        node: tree_sitter::Node,
-        text: &Rope,
-        rows: &RangeInclusive<usize>,
-        ranges: &mut Vec<FoldRange>,
-    ) {
+fn extract_fold_ranges_in_rows(tree: &tree_sitter::Tree, text: &Rope, rows: RangeInclusive<usize>) -> Vec<FoldRange> {
+    fn collect(node: tree_sitter::Node, text: &Rope, rows: &RangeInclusive<usize>, ranges: &mut Vec<FoldRange>) {
         let start = node.start_position().row;
         let end = node.end_position().row;
         // A node on one row has no child that spans two rows.
@@ -362,6 +376,9 @@ fn extract_fold_ranges_in_rows(
 /// VS Code and Zed do; the closer of a brace goes with the fold and the placeholder repeats it, as the web does) or more code follows the node on that row (`) t; SELECT 1`).
 fn fold_range_for_node(node: tree_sitter::Node, text: &Rope) -> Option<FoldRange> {
     let start = node.start_position().row;
+    if let Some(branch) = next_branch_row(node) {
+        return (branch - start >= 2).then(|| FoldRange::new(start, branch));
+    }
     let end = node.end_position().row;
     let start_line = text.get_line(start, LineType::LF)?.to_string();
     let end_line = text.get_line(end, LineType::LF)?.to_string();
@@ -373,6 +390,22 @@ fn fold_range_for_node(node: tree_sitter::Node, text: &Rope) -> Option<FoldRange
     } else {
         Some(FoldRange::new(start, end + 1))
     }
+}
+
+/// OpenIDEA: the row of the next `{:else}`, `{:then}` or `{:catch}` of a Svelte block, where the fold of its opening
+/// tag or of the branch before ends.
+fn next_branch_row(node: tree_sitter::Node) -> Option<usize> {
+    let opens = |n: tree_sitter::Node| n.child(0).is_some_and(|c| c.kind().ends_with("_start"));
+    if !opens(node) {
+        return None;
+    }
+    let branch = |n: &tree_sitter::Node| n.kind().ends_with("_block") && opens(*n);
+    let inner = node.named_children(&mut node.walk()).find(branch);
+    let mut next = node.next_named_sibling();
+    if !branch(&node) {
+        next = None;
+    }
+    inner.or(next.filter(branch)).map(|n| n.start_position().row)
 }
 
 /// The first row ends with an opening bracket and the last row starts with its closer.
@@ -404,60 +437,37 @@ mod tests {
         let text = Rope::from(source);
         let mut highlighter = SyntaxHighlighter::new(language);
         highlighter.update(None, &text, None);
-        let tree = highlighter
-            .tree()
-            .expect("the highlighter parsed the source");
-        extract_fold_ranges(tree, &text)
-            .iter()
-            .map(|range| (range.start_line, range.end_line))
-            .collect()
+        let tree = highlighter.tree().expect("the highlighter parsed the source");
+        extract_fold_ranges(tree, &text).iter().map(|range| (range.start_line, range.end_line)).collect()
     }
 
     #[test]
     fn statement_without_brackets_hides_its_last_line() {
         // `WHERE id = 1;` is the last row of the statement and of the WHERE clause,
         // so both folds hide it.
-        assert_eq!(
-            fold_spans("sql", "SELECT id\nFROM users\nWHERE id = 1;\n"),
-            [(0, 3), (1, 3)]
-        );
+        assert_eq!(fold_spans("sql", "SELECT id\nFROM users\nWHERE id = 1;\n"), [(0, 3), (1, 3)]);
     }
 
     #[test]
     fn statement_ending_on_the_last_text_line_still_folds() {
-        assert_eq!(
-            fold_spans("sql", "SELECT 1\nFROM t\nWHERE a = 1"),
-            [(0, 3), (1, 3)]
-        );
+        assert_eq!(fold_spans("sql", "SELECT 1\nFROM t\nWHERE a = 1"), [(0, 3), (1, 3)]);
     }
 
     #[test]
     fn closing_bracket_line_stays_visible_except_for_a_brace() {
-        assert_eq!(
-            fold_spans("json", "{\n  \"a\": 1,\n  \"b\": 2\n}"),
-            [(0, 4)]
-        );
-        assert_eq!(
-            fold_spans("rust", "fn main() {\n    let x = 1;\n}\n"),
-            [(0, 3)]
-        );
+        assert_eq!(fold_spans("json", "{\n  \"a\": 1,\n  \"b\": 2\n}"), [(0, 4)]);
+        assert_eq!(fold_spans("rust", "fn main() {\n    let x = 1;\n}\n"), [(0, 3)]);
     }
 
     #[test]
     fn code_after_the_node_on_its_last_line_stays_visible() {
         // The statement ends with `;` on row 2, and `SELECT 3` follows it there.
-        assert_eq!(
-            fold_spans("sql", "SELECT 1\nFROM t\nWHERE a = 1; SELECT 3\n"),
-            [(0, 2)]
-        );
+        assert_eq!(fold_spans("sql", "SELECT 1\nFROM t\nWHERE a = 1; SELECT 3\n"), [(0, 2)]);
     }
 
     #[test]
     fn separators_and_comments_after_the_node_do_not_count_as_code() {
-        assert_eq!(
-            fold_spans("sql", "SELECT id\nFROM users\nWHERE id = 1; -- done\n"),
-            [(0, 3), (1, 3)]
-        );
+        assert_eq!(fold_spans("sql", "SELECT id\nFROM users\nWHERE id = 1; -- done\n"), [(0, 3), (1, 3)]);
     }
 
     #[test]

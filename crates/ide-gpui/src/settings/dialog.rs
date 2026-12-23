@@ -424,22 +424,16 @@ impl Render for SettingsView {
                 .label(tr("Apply"))
                 .small()
                 .disabled(!modified || applying)
-                .on_click(move |_, window, cx| Draft::apply(&draft, window, cx).detach())
+                .on_click(move |_, window, cx| crate::plugins::settings::apply(&draft, false, window, cx).detach())
         };
         let ok = {
             let draft = self.draft.clone();
-            Button::new("settings-ok").label(tr("OK")).primary().small().disabled(applying).on_click(
-                move |_, window, cx| {
-                    let task = Draft::apply(&draft, window, cx);
-                    window
-                        .spawn(cx, async move |cx| {
-                            if task.await {
-                                cx.update(|window, cx| window.close_dialog(cx)).ok();
-                            }
-                        })
-                        .detach();
-                },
-            )
+            Button::new("settings-ok")
+                .label(tr("OK"))
+                .primary()
+                .small()
+                .disabled(applying)
+                .on_click(move |_, window, cx| crate::plugins::settings::apply(&draft, true, window, cx).detach())
         };
         div()
             .key_context("SettingsDialog")
@@ -475,6 +469,12 @@ impl Render for SettingsView {
 
 /// Opens the dialog, at the page `page` if given.
 pub fn open(backend: Backend, page: Option<&str>, window: &mut Window, cx: &mut App) {
+    if let (Some(page), Some(view)) = (page, current(cx))
+        && view.read(cx).draft.read(cx).backend().window == backend.window
+        && view.update(cx, |v, cx| v.select(page, cx))
+    {
+        return;
+    }
     let view = cx.new(|cx| SettingsView::new(backend, window, cx));
     if let Some(page) = page {
         view.update(cx, |v, cx| v.select(page, cx));
@@ -555,6 +555,19 @@ mod tests {
         assert!(search_words(&select).iter().all(|w| w.as_ref() != "Вертикальная черта"));
     }
 
+    /// Names, samples and units that read the same in Russian.
+    #[rustfmt::skip]
+    const SAME_IN_RUSSIAN: &[&str] = &[
+        ".NET", "Composer", "Docker", "Docker Compose", "JRE", "Laravel Pint", "Maven", "PHP", "PHP-CS-Fixer",
+        "composer.json", "yappi", "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Detekt", "English", "Epytext",
+        "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
+        "HotSwap", "IntelliJ IDEA", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
+        "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
+        "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Unity", "Windows (\\r\\n)", "Wrapper", "Xcode",
+        "amd64", "android", "arm", "arm64", "cProfile", "cgo", "darwin", "freebsd", "ios", "js", "linux",
+        "py-spy", "pytest", "reStructuredText", "riscv64", "wasip1", "wasm", "windows", "Русский",
+    ];
+
     /// Every text of the registered pages as the window shows it now.
     fn shown(specs: &[PageSpec]) -> Vec<String> {
         let mut out = Vec::new();
@@ -607,11 +620,23 @@ mod tests {
         crate::locale::set("en");
         let english = shown(&specs);
         assert_eq!(english, sources(&specs), "English again after the switch back");
-        let changed = russian.iter().zip(&english).filter(|(r, e)| r != e).count();
-        assert!(changed * 2 > english.len(), "most texts follow the language: {changed} of {}", english.len());
-        let missing: std::collections::BTreeSet<_> =
+        // The labels of an owned list are data, such as the installed fonts.
+        let options = specs.iter().flat_map(|s| &s.sections).flat_map(|s| &s.options);
+        let data: Vec<&str> = options
+            .filter_map(|o| match o {
+                Opt::Select { options, translate: false, .. } => Some(options),
+                _ => None,
+            })
+            .flatten()
+            .map(|(_, label)| label.as_ref())
+            .collect();
+        let missing: std::collections::BTreeSet<&str> =
             russian.iter().zip(&english).filter(|(r, e)| r == e).map(|(_, e)| e.as_str()).collect();
-        eprintln!("without a Russian entry ({}): {missing:?}", missing.len());
+        let forgotten: Vec<_> = missing
+            .into_iter()
+            .filter(|t| t.contains(char::is_alphabetic) && !SAME_IN_RUSSIAN.contains(t) && !data.contains(t))
+            .collect();
+        assert!(forgotten.is_empty(), "add these to data/ru.json: {forgotten:#?}");
         crate::locale::set("ru");
         assert_eq!(shown(&specs), russian, "the same Russian every time");
     }

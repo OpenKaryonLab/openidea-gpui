@@ -268,7 +268,7 @@ mod tests {
     #[tokio::test]
     async fn cargo_metadata_runs_prepared() {
         use std::os::unix::fs::PermissionsExt;
-        ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
+        crate::test_overlay();
         let dir = tempfile::tempdir().unwrap();
         let cargo = dir.path().join("cargo");
         std::fs::write(&cargo, "#!/bin/sh\necho \"{\\\"prepared\\\": \\\"$OPENIDEA_TEST_PREPARED\\\"}\"\n").unwrap();

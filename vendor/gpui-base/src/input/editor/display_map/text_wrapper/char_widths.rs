@@ -97,10 +97,7 @@ impl CharWidths {
         shaped: &mut impl FnMut(&str) -> Pixels,
         glyph_starts: &mut impl FnMut(&str) -> Vec<Pixels>,
     ) -> Option<LineWidths<'_>> {
-        if line.is_empty()
-            || (tab_stop <= px(0.) && line.contains('\t'))
-            || is_printable_ascii(line)
-        {
+        if line.is_empty() || (tab_stop <= px(0.) && line.contains('\t')) || is_printable_ascii(line) {
             return None;
         }
         if self.ascii.is_none() {
@@ -173,11 +170,7 @@ impl CharWidths {
                 }
             }
         }
-        if self.unmeasured.is_empty() {
-            Summed::Done { ascii_and_tabs }
-        } else {
-            Summed::Unmeasured
-        }
+        if self.unmeasured.is_empty() { Summed::Done { ascii_and_tabs } } else { Summed::Unmeasured }
     }
 
     /// Measure the characters in `unmeasured`, several to a shaping call.
@@ -209,11 +202,7 @@ impl CharWidths {
     ///
     /// Returns false, having recorded nothing, when the shaper did not return one glyph per
     /// character, because the glyphs cannot be matched to characters then.
-    fn measure_batch(
-        &mut self,
-        batch: &[char],
-        glyph_starts: &mut impl FnMut(&str) -> Vec<Pixels>,
-    ) -> bool {
+    fn measure_batch(&mut self, batch: &[char], glyph_starts: &mut impl FnMut(&str) -> Vec<Pixels>) -> bool {
         let stride = RUN_CHARS + 1;
         let mut text = String::with_capacity(batch.len() * stride * 3);
         for (i, &c) in batch.iter().enumerate() {
@@ -279,12 +268,7 @@ impl CharWidths {
 
     /// Whether the summed width of `line` matches its shaped width, shaping it once per distinct
     /// text. The result does not depend on the wrap width.
-    fn passes_line_check(
-        &mut self,
-        line: &str,
-        tab_stop: Pixels,
-        shaped: &mut impl FnMut(&str) -> Pixels,
-    ) -> bool {
+    fn passes_line_check(&mut self, line: &str, tab_stop: Pixels, shaped: &mut impl FnMut(&str) -> Pixels) -> bool {
         let mut hasher = DefaultHasher::new();
         line.hash(&mut hasher);
         let key = hasher.finish();
@@ -297,23 +281,14 @@ impl CharWidths {
     }
 
     /// Whether the summed width of `line`, whose prefix sums are filled, equals its shaped width.
-    fn matches_shaper(
-        &self,
-        line: &str,
-        tab_stop: Pixels,
-        shaped: &mut impl FnMut(&str) -> Pixels,
-    ) -> bool {
+    fn matches_shaper(&self, line: &str, tab_stop: Pixels, shaped: &mut impl FnMut(&str) -> Pixels) -> bool {
         let summed = f32::from(self.view(tab_stop).width(0..line.len()));
         let actual = f32::from(shaped(line));
         (summed - actual).abs() <= LINE_TOLERANCE.max(actual * LINE_TOLERANCE_RATIO)
     }
 
     fn view(&self, tab_stop: Pixels) -> LineWidths<'_> {
-        LineWidths {
-            prefix: &self.prefix,
-            tabs: &self.tabs,
-            tab_stop: f64::from(f32::from(tab_stop)),
-        }
+        LineWidths { prefix: &self.prefix, tabs: &self.tabs, tab_stop: f64::from(f32::from(tab_stop)) }
     }
 }
 

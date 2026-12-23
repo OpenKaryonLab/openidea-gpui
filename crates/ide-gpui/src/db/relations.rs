@@ -1,4 +1,5 @@
 use super::*;
+use crate::ctxpop;
 use ide_db::{CompletionModel, ForeignKey};
 
 type Name = (String, String);
@@ -17,6 +18,24 @@ pub(super) struct Navigation {
     seeds: HashSet<Name>,
     pub(super) current: Option<Destination>,
     history: Vec<Snapshot>,
+    /// The Go to Related Rows menu, where it opened.
+    menu: Option<Point<Pixels>>,
+}
+
+/// A foreign key of the shown table, followed one way or the other.
+#[derive(Clone)]
+struct Link {
+    selector: (usize, usize),
+    kind: &'static str,
+    to: Name,
+    from_columns: Vec<String>,
+    to_columns: Vec<String>,
+}
+
+impl Link {
+    fn label(&self) -> String {
+        format!("{} · {} → {}", self.kind, self.from_columns.join(", "), self.to.1)
+    }
 }
 
 struct Snapshot {
@@ -132,7 +151,73 @@ impl TableView {
         }
     }
 
-    fn follow(&mut self, name: Name, from: &[String], to: &[String], cx: &mut Context<Self>) {
+    /// The links of the shown table: to the rows it refers to and to the rows that refer to it.
+    fn related(&self, model: &CompletionModel) -> Vec<Link> {
+        let name = self.target().name;
+        let mut out = Vec::new();
+        for (i, k) in model.foreign_keys.iter().enumerate() {
+            let (a, b) = endpoints(k);
+            let ways =
+                [(&a, &b, &k.columns, &k.ref_columns, "Parent"), (&b, &a, &k.ref_columns, &k.columns, "Children")];
+            for (j, (src, to, from_columns, to_columns, kind)) in ways.into_iter().enumerate() {
+                if *src == name {
+                    out.push(Link {
+                        selector: (i, j),
+                        kind,
+                        to: to.clone(),
+                        from_columns: from_columns.clone(),
+                        to_columns: to_columns.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Go to Related Rows for the selected row: its only link at once, else a menu of them at the cell.
+    pub fn related_rows(&mut self, cx: &mut Context<Self>) {
+        let links = self.nav.model.as_ref().map(|m| self.related(m)).unwrap_or_default();
+        if self.nav.diagram || self.grid.read(cx).selected.is_none() {
+            return;
+        }
+        match links.as_slice() {
+            [] => {}
+            [only] => self.follow(only, cx),
+            _ => self.nav.menu = Some(self.grid.read(cx).menu_position()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn related_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at = self.nav.menu?;
+        let links = self.related(self.nav.model.as_ref()?);
+        let rows: Vec<_> = links.iter().enumerate().map(|(i, l)| ctxpop::Row::data(i, l.label())).collect();
+        let (pick, close) = (cx.entity(), cx.entity());
+        let menu = ctxpop::menu(
+            "db-related",
+            at,
+            &rows,
+            move |i| {
+                let (view, link) = (pick.clone(), links[i].clone());
+                Box::new(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.nav.menu = None;
+                        this.follow(&link, cx);
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |this, cx| {
+                    this.nav.menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        );
+        Some(menu.into_any_element())
+    }
+
+    fn follow(&mut self, link: &Link, cx: &mut Context<Self>) {
         let Some((r, _)) = self.grid.read(cx).selected else {
             self.error = Some("Select a row to see related records".into());
             cx.notify();
@@ -140,7 +225,7 @@ impl TableView {
         };
         let Some(page) = &self.page else { return };
         let mut key = Vec::new();
-        for (a, b) in from.iter().zip(to) {
+        for (a, b) in link.from_columns.iter().zip(&link.to_columns) {
             let Some(i) = page.result.columns.iter().position(|c| &c.name == a) else {
                 self.error = Some("Key column changed. Reload the table.".into());
                 cx.notify();
@@ -154,7 +239,7 @@ impl TableView {
             }
             key.push(CellValue { column: b.clone(), value });
         }
-        self.visit(Destination { name, key }, cx);
+        self.visit(Destination { name: link.to.clone(), key }, cx);
     }
 
     pub(super) fn links(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -195,29 +280,17 @@ impl TableView {
                     })),
             );
             if !self.nav.diagram {
-                for (i, k) in model.foreign_keys.iter().enumerate() {
-                    let (a, b) = endpoints(k);
-                    for (j, (src, dst, from, to, kind)) in [
-                        (&a, &b, &k.columns, &k.ref_columns, "Parent"),
-                        (&b, &a, &k.ref_columns, &k.columns, "Children"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if *src != name {
-                            continue;
-                        }
-                        let (dst, from, to) = (dst.clone(), from.clone(), to.clone());
-                        bar = bar.child(
-                            Button::new(("db-link", i * 2 + j))
-                                .debug_selector(move || format!("db-link-{i}-{j}"))
-                                .small()
-                                .ghost()
-                                .label(format!("{kind} · {} → {}", from.join(", "), dst.1))
-                                .disabled(self.loading)
-                                .on_click(cx.listener(move |this, _, _, cx| this.follow(dst.clone(), &from, &to, cx))),
-                        );
-                    }
+                for link in self.related(model) {
+                    let (i, j) = link.selector;
+                    bar = bar.child(
+                        Button::new(("db-link", i * 2 + j))
+                            .debug_selector(move || format!("db-link-{i}-{j}"))
+                            .small()
+                            .ghost()
+                            .label(link.label())
+                            .disabled(self.loading)
+                            .on_click(cx.listener(move |this, _, _, cx| this.follow(&link, cx))),
+                    );
                 }
             }
         }

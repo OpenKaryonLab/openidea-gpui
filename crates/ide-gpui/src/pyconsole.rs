@@ -26,6 +26,8 @@ actions!(
     python,
     [
         ShowPythonConsole,
+        ClearPythonConsole,
+        ShowVariables,
         ExecuteSelectionInPythonConsole,
         ConsoleEnter,
         ConsoleUp,
@@ -35,6 +37,9 @@ actions!(
         ConsoleEscape
     ]
 );
+
+/// Whether the variables pane is shown, kept for the user.
+const SHOW_VARIABLES: &str = "python-console-variables";
 
 const DRIVER: &str = include_str!("../data/console.py");
 const PRELUDE: &str = include_str!("pyconsole.py");
@@ -256,7 +261,7 @@ fn continuation(code: &str) -> String {
 
 /// The settings `languages.python.interpreter` of the window's project.
 fn interpreter_setting(backend: &Backend) -> String {
-    ops::project::settings_get(&backend.host, &backend.window).languages.python.interpreter.clone()
+    backend.effective().languages.python.interpreter.clone()
 }
 
 static CONSOLES: AtomicU64 = AtomicU64::new(1);
@@ -297,6 +302,7 @@ pub struct ConsolePanel {
     /// "Python 3.12.1 (IPython 8.20.0)" once the driver is up.
     pub header: Option<String>,
     pub variables: Vec<Variable>,
+    show_variables: bool,
     /// No interpreter is selected for the project.
     pub no_interpreter: bool,
     pub history: Vec<String>,
@@ -360,6 +366,7 @@ impl ConsolePanel {
                 _ => {}
             }),
         ];
+        let show_variables = crate::session::ui_load(&backend.dirs.data, SHOW_VARIABLES).unwrap_or(true);
         Self {
             backend,
             editors,
@@ -369,6 +376,7 @@ impl ConsolePanel {
             status: Status::Stopped,
             header: None,
             variables: Vec::new(),
+            show_variables,
             no_interpreter: false,
             history: Vec::new(),
             browse: None,
@@ -607,6 +615,16 @@ impl ConsolePanel {
         self.start(cx);
     }
 
+    pub fn shows_variables(&self) -> bool {
+        self.show_variables
+    }
+
+    fn toggle_variables(&mut self, cx: &mut Context<Self>) {
+        self.show_variables = !self.show_variables;
+        crate::session::ui_store(&self.backend.dirs.data, SHOW_VARIABLES, &self.show_variables);
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.output.update(cx, |t, cx| t.clear(cx));
     }
@@ -824,6 +842,7 @@ impl ConsolePanel {
         let mono = cx.theme().mono_font_family.clone();
         let pane = div()
             .id("python-console-variables")
+            .debug_selector(|| "python-console-variables".into())
             .w(px(280.))
             .flex_none()
             .h_full()
@@ -939,6 +958,11 @@ impl Render for ConsolePanel {
                 icon_button("console-clear", "trash", "Clear", true, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
             )
+            .child(
+                icon_button("console-show-variables", "symbol-variable", "Show Variables", true, cx)
+                    .when(self.show_variables, |d| d.bg(p.tab_selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_variables(cx))),
+            )
             .child(div().pl_2().text_color(p.fg_muted).truncate().child(header));
         let busy = self.status == Status::Busy;
         let placeholder = if busy { "Input for the running code" } else { ">>>" };
@@ -967,8 +991,19 @@ impl Render for ConsolePanel {
             .child(input);
         base.flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &ClearPythonConsole, _, cx| this.clear(cx)))
+            .on_action(cx.listener(|this, _: &crate::run::ClearConsole, _, cx| this.clear(cx)))
+            .on_action(cx.listener(|this, _: &ShowVariables, _, cx| this.toggle_variables(cx)))
             .child(toolbar)
-            .child(div().flex().flex_row().flex_1().min_h_0().child(main).child(self.render_variables(cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(main)
+                    .when(self.show_variables, |d| d.child(self.render_variables(cx))),
+            )
     }
 }
 

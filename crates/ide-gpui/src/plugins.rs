@@ -1,6 +1,19 @@
 //! Plugins (`features/plugins`): the plugin host every window shares, the Plugins page (installed plugins and the
 //! marketplace, Install from Disk, Import IntelliJ Theme), plugin commands in Find Action, and plugin themes.
 
+pub mod console;
+pub mod content;
+pub mod decorations;
+pub mod events;
+pub mod prompts;
+pub mod requests;
+pub mod settings;
+pub mod status;
+pub mod ui;
+pub mod view;
+pub mod when;
+mod window;
+
 use crate::backend::{Backend, BackendEvent, EVERY_WINDOW, Tagged};
 use crate::theme::{self, metrics};
 use futures::channel::mpsc::UnboundedSender;
@@ -13,7 +26,7 @@ use ide_extension::Risk;
 use ide_host::Host;
 use ide_host::plugins::{
     ActiveTheme, CommandDecl, Consent, InstallPreview, MarketPlugin, PackageFile, PluginEvent, PluginHost, PluginInfo,
-    PluginsSnapshot, ThemeDef, ThemeKind,
+    PluginStatus, PluginsSnapshot, ThemeDef, ThemeKind,
 };
 use ide_plugin::Limits;
 use serde_json::Value;
@@ -135,7 +148,35 @@ pub fn refresh(plugins: &PluginHost, cx: &mut App) {
     let snapshot = plugins.list(None);
     let list = commands_of(&snapshot);
     cx.default_global::<Commands>().list = list;
+    ui::set(&snapshot, cx);
+    console::refresh(plugins, cx);
+    decorations::refresh(plugins, cx);
     apply_theme(snapshot.active_theme.as_ref(), cx);
+    theme::set_plugin_schemes(themes_of(&snapshot), cx);
+}
+
+/// The themes `snapshot`'s live plugins contribute, in plugin order.
+fn themes_of(snapshot: &PluginsSnapshot) -> Vec<theme::PluginTheme> {
+    let themes = snapshot.ui.iter().filter(|c| c.point == ide_host::plugins::THEMES);
+    themes.filter_map(|c| Some(plugin_theme(&c.plugin_id, serde_json::from_value(c.decl.clone()).ok()?))).collect()
+}
+
+fn plugin_theme(plugin: &str, def: ThemeDef) -> theme::PluginTheme {
+    theme::PluginTheme {
+        reference: theme_ref(plugin, &def.id),
+        name: def.name,
+        dark: def.kind != ThemeKind::Light,
+        tokens: def.tokens,
+        background: def.background_image.map(|i| {
+            let own = ide_core::settings::BackgroundImageSettings::default();
+            ide_core::settings::BackgroundImageSettings {
+                path: i.path,
+                opacity: i.opacity.unwrap_or(own.opacity),
+                fill: i.fill.unwrap_or(own.fill),
+                anchor: i.anchor.unwrap_or(own.anchor),
+            }
+        }),
+    }
 }
 
 /// The commands of `snapshot`'s live plugins, in plugin order.
@@ -166,12 +207,7 @@ pub fn take_command(cx: &mut App) -> Option<(String, String)> {
 
 /// The selected plugin theme becomes the palette's when the appearance setting names it.
 pub fn apply_theme(active: Option<&ActiveTheme>, cx: &mut App) {
-    let theme = active.map(|a| theme::PluginTheme {
-        reference: theme_ref(&a.plugin_id, &a.theme.id),
-        dark: a.theme.kind != ThemeKind::Light,
-        tokens: a.theme.tokens.clone(),
-    });
-    theme::set_plugin_theme(theme, cx);
+    theme::set_plugin_theme(active.map(|a| plugin_theme(&a.plugin_id, a.theme.clone())), cx);
 }
 
 /// How the appearance setting names a plugin theme.
@@ -193,6 +229,35 @@ pub fn consent_for(preview: &InstallPreview) -> Consent {
     }
 }
 
+/// The consent to run an installed plugin as it is; its optional capabilities as in [`consent_for`].
+pub fn consent_to_run(plugin: &PluginInfo) -> Consent {
+    let optional = plugin.capabilities.iter().filter(|c| c.optional && (c.granted || c.risk == Risk::Low));
+    Consent { optional: optional.map(|c| c.id.clone()).collect(), ..Consent::default() }
+}
+
+fn asked_lines(capabilities: &[ide_extension::CapabilityInfo]) -> Vec<String> {
+    let mut lines = vec!["It asks for:".to_owned()];
+    lines.extend(capabilities.iter().map(|c| {
+        let optional = match (c.optional, c.granted || c.risk == Risk::Low) {
+            (false, _) => "",
+            (true, true) => " (optional)",
+            (true, false) => " (optional, not granted)",
+        };
+        format!("\u{2022} {}{optional}: {}", c.id, c.description)
+    }));
+    lines
+}
+
+/// What the question before a waiting plugin runs says.
+pub fn run_text(plugin: &PluginInfo) -> String {
+    let mut lines = vec![plugin.description.clone()];
+    if !plugin.capabilities.is_empty() {
+        lines.extend(asked_lines(&plugin.capabilities));
+    }
+    lines.retain(|l| !l.is_empty());
+    lines.join("\n")
+}
+
 /// What the install question says about `preview`.
 pub fn consent_text(preview: &InstallPreview) -> String {
     let mut lines = Vec::new();
@@ -211,15 +276,7 @@ pub fn consent_text(preview: &InstallPreview) -> String {
     if preview.capabilities.is_empty() {
         lines.push(if preview.has_code { "It asks for no permissions." } else { "It holds no code." }.into());
     } else {
-        lines.push("It asks for:".into());
-        lines.extend(preview.capabilities.iter().map(|c| {
-            let optional = match (c.optional, c.granted || c.risk == Risk::Low) {
-                (false, _) => "",
-                (true, true) => " (optional)",
-                (true, false) => " (optional, not granted)",
-            };
-            format!("\u{2022} {}{optional}: {}", c.id, c.description)
-        }));
+        lines.extend(asked_lines(&preview.capabilities));
     }
     lines.extend(preview.warnings.iter().map(|w| format!("Warning: {w}")));
     lines.join("\n")
@@ -367,7 +424,13 @@ pub fn convert_intellij_theme(json: &str) -> IdeResult<ThemeDef> {
         .filter_map(|(token, keys)| keys.iter().find_map(|k| lookup(k)).map(|c| ((*token).to_owned(), c)))
         .collect();
     let dark = src["dark"].as_bool().unwrap_or(true);
-    Ok(ThemeDef { id: slug(&name), name, kind: if dark { ThemeKind::Dark } else { ThemeKind::Light }, tokens })
+    Ok(ThemeDef {
+        id: slug(&name),
+        name,
+        kind: if dark { ThemeKind::Dark } else { ThemeKind::Light },
+        tokens,
+        background_image: None,
+    })
 }
 
 fn toml_string(s: &str) -> String {
@@ -456,6 +519,8 @@ pub enum PluginsEvent {
     Changed,
     /// Install from Disk… or Import IntelliJ Theme… asks for a path.
     Pick { theme: bool },
+    /// Ask whether this plugin, which waits for consent, may run.
+    Review(Box<PluginInfo>),
 }
 
 impl EventEmitter<PluginsEvent> for PluginsPage {}
@@ -607,10 +672,14 @@ impl PluginsPage {
             .collect();
         let active = self.snapshot.as_ref().and_then(|s| s.active_theme.as_ref()).filter(|a| a.plugin_id == plugin.id);
         let (id, enabled) = (plugin.id.clone(), plugin.enabled);
+        let settings = settings::page_id(&plugin.id, None, false, cx);
+        let waiting = plugin.enabled && plugin.status == PluginStatus::NeedsConsent;
         let toggle_id = format!("plugin-toggle-{}", plugin.id);
         let remove_id = format!("plugin-uninstall-{}", plugin.id);
         let status = if let Some(error) = &plugin.error {
             Some((error.clone(), p.danger))
+        } else if waiting {
+            Some((crate::locale::text("Waiting for your permission").to_string(), p.warning))
         } else if !plugin.enabled {
             Some(("Disabled".to_owned(), p.fg_muted))
         } else {
@@ -678,6 +747,29 @@ impl PluginsPage {
                     .flex_row()
                     .gap_1()
                     .flex_none()
+                    .when(waiting, |d| {
+                        let (selector, asked) = (format!("plugin-review-{}", plugin.id), plugin.clone());
+                        d.child(
+                            Button::new(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector)
+                                .small()
+                                .primary()
+                                .label(crate::locale::text("Review Permissions\u{2026}"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PluginsEvent::Review(Box::new(asked.clone())))
+                                })),
+                        )
+                    })
+                    .children(settings.map(|page| {
+                        let selector = format!("plugin-settings-{}", plugin.id);
+                        Button::new(SharedString::from(selector.clone()))
+                            .debug_selector(move || selector)
+                            .small()
+                            .label(crate::locale::text("Settings"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                crate::settings::open(this.backend.clone(), Some(&page), window, cx)
+                            }))
+                    }))
                     .child(
                         Button::new(SharedString::from(toggle_id.clone()))
                             .debug_selector(move || toggle_id)
@@ -778,9 +870,10 @@ pub fn use_theme(backend: &Backend, plugin: &str, theme: &str, cx: &mut App) {
         if let Ok(active) = task.await {
             cx.update(|cx| {
                 apply_theme(active.as_ref(), cx);
-                if let Some(appearance) = Backend::appearance(cx) {
+                // With the editor's font and colour scheme, which are not part of the appearance settings.
+                if let Some(settings) = Backend::settings(cx) {
                     let system_dark = cx.window_appearance() == WindowAppearance::Dark;
-                    theme::set_setting(theme::Setting::from(&appearance), system_dark, cx);
+                    theme::set_setting(theme::Setting::from_settings(&settings), system_dark, cx);
                 }
             });
         }

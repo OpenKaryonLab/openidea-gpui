@@ -10,6 +10,7 @@ name = "openidea-server"
 path = "src/bin/server.rs"
 
 [dependencies]
+aho-corasick = "1"
 encoding_rs.workspace = true
 ide-command.workspace = true
 ide-core.workspace = true
@@ -79,6 +80,7 @@ tracing.workspace = true
 url = "2"
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
+rayon.workspace = true
 notify.workspace = true
 dunce.workspace = true
 dirs.workspace = true
@@ -96,7 +98,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", 
 criterion = { version = "0.5", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

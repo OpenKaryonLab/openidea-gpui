@@ -51,14 +51,21 @@ fn deactivate(rig: &mut Rig) {
 #[gpui_kit::test]
 fn an_inactive_quiet_window_is_trimmed_once(cx: &mut gpui_kit::TestAppContext) {
     let mut rig = rig(cx);
-    activate(&mut rig);
-    deactivate(&mut rig);
-    wait(&mut rig, Duration::from_millis(1900));
-    assert_eq!(trims(&mut rig), 0);
-    wait(&mut rig, Duration::from_millis(200));
-    assert_eq!(trims(&mut rig), 1);
-    wait(&mut rig, Duration::from_secs(20));
-    assert_eq!(trims(&mut rig), 1);
+    // A frame of something that finishes in the background starts the wait over: not what this is about.
+    loop {
+        activate(&mut rig);
+        deactivate(&mut rig);
+        let drawn = frames(&mut rig);
+        wait(&mut rig, Duration::from_millis(1900));
+        let early = trims(&mut rig);
+        wait(&mut rig, Duration::from_millis(200));
+        let trimmed = trims(&mut rig);
+        wait(&mut rig, Duration::from_secs(20));
+        if frames(&mut rig) == drawn {
+            assert_eq!((early, trimmed, trims(&mut rig)), (0, 1, 1));
+            break;
+        }
+    }
 }
 
 #[gpui_kit::test]

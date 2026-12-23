@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-#[derive(Clone, Debug, Serialize, Type)]
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NotebookOutputEvent {
     pub id: String,
@@ -277,6 +277,25 @@ impl NotebookService {
             .map_err(|_| IdeError::unavailable("notebook execution did not stop after kernel shutdown"))?
             .map_err(|_| IdeError::internal("notebook execution completion channel closed"))?;
         Ok(())
+    }
+
+    /// Takes a notebook another program changed on disk, as an editor reloads a file without
+    /// unsaved changes: only while nothing here is unsaved, running or in a lifecycle
+    /// transition, and without touching its kernel. `None` when there was nothing to take.
+    pub fn reload_external(&self, id: &str) -> IdeResult<Option<NotebookSnapshot>> {
+        let document = self.resolve(id)?;
+        let mut state = document.state.lock();
+        if state.closed
+            || state.transitioning
+            || state.active.is_some()
+            || state.document.is_dirty()
+            || !state.document.changed_on_disk()
+        {
+            return Ok(None);
+        }
+        let snapshot = state.document.reload()?;
+        self.changed(&document.path, &snapshot);
+        Ok(Some(snapshot))
     }
 
     pub async fn reload(&self, id: &str, restart: bool) -> IdeResult<NotebookSnapshot> {
@@ -865,6 +884,33 @@ mod tests {
     }
 
     #[test]
+    fn output_truncated_marker_is_delivered_without_revising_the_document() {
+        let (_dir, service, initial) = fixture();
+        let document = service.resolve(&initial.id).unwrap();
+        let cell = initial.cells[0].id.clone();
+        let admission = admit(document.clone(), vec![cell.clone()], CancellationToken::new()).unwrap();
+        let event = commit_output(
+            &document,
+            &admission.guard.batch,
+            admission.generation,
+            &cell,
+            output("output_truncated", json!({"reason": "messages"})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.kind, "output_truncated");
+        assert_eq!(event.content["reason"], "messages");
+        assert_eq!(event.msg_id, "actual-parent-request");
+        assert_eq!(event.version, initial.version);
+        assert!(!event.dirty);
+        assert!(event.changed_cells.is_empty());
+        let committed = service.get(&initial.id).unwrap();
+        assert_eq!(committed.version, initial.version);
+        assert!(!committed.dirty);
+        assert!(committed.cells[0].outputs.is_empty());
+    }
+
+    #[test]
     fn invalidated_or_completed_batches_cannot_commit_and_deleted_cells_stay_deleted() {
         let (_dir, service, initial) = fixture();
         let document = service.resolve(&initial.id).unwrap();
@@ -939,6 +985,51 @@ mod tests {
             if error.kind == ErrorKind::NotFound));
         drop(admission);
         service.shutdown().await;
+    }
+
+    #[test]
+    fn a_change_on_disk_reloads_only_a_notebook_without_unsaved_changes() {
+        let (dir, service, initial) = fixture();
+        let path = dir.path().join("session.ipynb");
+        // Nothing changed on disk, or only this notebook's own save: nothing to take.
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+        let external = |source: &str| {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+                    "cells": [
+                        {"id":"first","cell_type":"code","metadata":{},"source":source,"outputs":[
+                            {"output_type":"stream","name":"stdout","text":"ran elsewhere\n"}
+                        ],"execution_count":1},
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        external("x = 2");
+        let reloaded = service.reload_external(&initial.id).unwrap().expect("taken from disk");
+        assert_eq!(reloaded.id, initial.id);
+        assert!(reloaded.version > initial.version);
+        assert_eq!(reloaded.cells.len(), 1);
+        assert_eq!(reloaded.cells[0].source, "x = 2");
+        assert_eq!(reloaded.cells[0].execution_count, Some(1));
+        assert!(!reloaded.dirty);
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+
+        // Unsaved changes here win: the change on disk is left for Save to report.
+        let edited = service
+            .edit(
+                &reloaded.id,
+                reloaded.version,
+                NotebookEdit::SetSource { cell: "first".into(), source: "mine".into() },
+            )
+            .unwrap();
+        external("x = 3");
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+        assert_eq!(service.get(&initial.id).unwrap().cells[0].source, "mine");
+        assert_eq!(service.get(&initial.id).unwrap().version, edited.version);
     }
 
     #[test]

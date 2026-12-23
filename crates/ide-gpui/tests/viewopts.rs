@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Rig, rig_with};
-use gpui_kit::{Entity, TestAppContext, point, px};
+use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext, point, px};
 use ide_gpui::editor::DocView;
 
 fn open(rig: &mut Rig, name: &str, tabs: usize) -> Entity<DocView> {
@@ -124,4 +124,44 @@ fn code_vision_flips_in_the_project_that_turns_it_off(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_code_vision(cx)));
     let check = on.clone();
     rig.until("Code Vision off again", move |_| !check());
+}
+
+#[gpui_kit::test]
+fn the_inlay_hints_action_flips_the_setting(cx: &mut TestAppContext) {
+    use gpui_kit::Action as _;
+    let mut rig = rig_with(cx, &[("a.rs", b"fn main() {}\n")]);
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let on = move || ide_host::ops::project::settings_get(&backend.host, &backend.window).editor.inlay_hints;
+    assert!(on());
+    for want in [false, true] {
+        rig.cx.update(|window, cx| window.dispatch_action(ide_gpui::viewopts::ToggleInlayHints.boxed_clone(), cx));
+        let check = on.clone();
+        rig.until("the setting", move |_| check() == want);
+    }
+}
+
+#[gpui_kit::test]
+fn the_arrow_at_the_last_line_of_a_block_collapses_it(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::GutterColumn;
+    let mut rig = rig_with(cx, &[("a.rs", b"fn outer() {\n    if true {\n        one();\n    }\n}\n\nfn b() {}\n")]);
+    let view = open(&mut rig, "a.rs", 1);
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let s = state.clone();
+    rig.until("the folds", |cx| {
+        cx.update(|window, _| window.refresh());
+        s.read_with(cx, |s, _| s.fold_ending_at(3) == Some(1) && s.fold_ending_at(4) == Some(0))
+    });
+    assert_eq!(state.read_with(&rig.cx, |s, _| s.fold_ending_at(6)), None, "one line has nothing to collapse");
+    let at = state.read_with(&rig.cx, |s, _| {
+        let (x, width) = s.gutter_column_span(GutterColumn::FoldIcons).unwrap();
+        let last = s.text().to_string().find("\n}").unwrap() + 1;
+        point(x + width / 2., s.range_to_bounds(&(last..last)).unwrap().center().y)
+    });
+    rig.cx.simulate_mouse_move(at, None, Modifiers::none());
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    rig.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    assert_eq!(state.read_with(&rig.cx, |s, _| s.fold_ending_at(4)), None, "the block is collapsed");
+    assert!(state.read_with(&rig.cx, |s, _| s.display_map().is_folded_at(0)));
 }
