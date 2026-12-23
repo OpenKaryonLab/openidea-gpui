@@ -90,7 +90,7 @@ fn a_finished_run_shows_where_the_cpu_went() {
     assert!(!main.starts_with("Process"), "{main}");
 }
 
-/// Runs the program for 4 s, ends it with `stop` and returns the profile. `watch` takes the
+/// Records the program for 4 s, ends it with `stop` and returns the profile. `watch` takes the
 /// just-started tracer (as a run does, for a Windows job); a run still alive a minute later is
 /// killed before the test fails.
 fn stopped_with<W>(
@@ -104,6 +104,12 @@ fn stopped_with<W>(
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().unwrap();
     let watched = watch(&child);
+    // A slow machine takes a while to start the runtime: there is nothing to keep before the first bytes.
+    let trace = out.path().join("trace.nettrace");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::fs::metadata(&trace).map_or(0, |m| m.len()) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(stop(watched));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
