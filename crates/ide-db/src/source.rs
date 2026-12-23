@@ -1025,6 +1025,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sources_are_saved_and_read_at_the_same_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = DataSource { id: "a".into(), name: "a".into(), ..Default::default() };
+        save(tmp.path(), std::slice::from_ref(&source)).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (written, read) = std::thread::scope(|scope| {
+            let reader = || {
+                let mut failed = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    match load(tmp.path()) {
+                        Ok(sources) if sources.len() == 1 => {}
+                        other => failed.push(format!("{other:?}")),
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                failed
+            };
+            let readers = [scope.spawn(reader), scope.spawn(reader)];
+            let written: Vec<_> =
+                (0..200).filter_map(|_| save(tmp.path(), std::slice::from_ref(&source)).err()).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (written, readers.map(|r| r.join().unwrap()).concat())
+        });
+        assert!(
+            written.is_empty() && read.is_empty(),
+            "{} saves failed: {:?}; {} readings failed: {:?}",
+            written.len(),
+            written.first(),
+            read.len(),
+            read.first()
+        );
+    }
+
+    #[test]
     fn round_trips_without_passwords() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(load(tmp.path()).unwrap().is_empty());
