@@ -6907,7 +6907,7 @@ impl Render for Workspace {
                 .child(self.gitlab_snippet.clone())
                 .child(self.conflicts.clone())
                 .children(self.assistant_popup(cx))
-                .child(self.overlay.clone());
+                .child(over_dialogs(self.overlay.clone(), window, cx));
         }
         root.child(title)
             .children(banner)
@@ -6960,7 +6960,7 @@ impl Render for Workspace {
             .child(self.quick.clone())
             .child(self.everywhere.clone())
             .child(self.find_popup.clone())
-            .child(self.chooser.clone())
+            .child(over_dialogs(self.chooser.clone(), window, cx))
             .child(self.sync_dialog.clone())
             .child(self.gitlab_accounts.clone())
             .child(self.gitlab_clone.clone())
@@ -6971,7 +6971,7 @@ impl Render for Workspace {
             .children(self.trust_dialog.clone())
             .children(self.publish_order.clone())
             .children(self.assistant_popup(cx))
-            .child(self.overlay.clone())
+            .child(over_dialogs(self.overlay.clone(), window, cx))
             .children(self.trust_question.clone())
             .children(self.mcp_confirm.clone())
             .children(self.new_project.clone())
@@ -6979,6 +6979,16 @@ impl Render for Workspace {
             .when(window.is_window_active() && self.askpass.read(cx).current().is_some(), |d| {
                 d.child(self.askpass.clone())
             })
+    }
+}
+
+/// A question or a balloon, above an open dialog such as Settings, whose pages have actions that ask and tell.
+fn over_dialogs(layer: impl IntoElement, window: &mut Window, cx: &mut App) -> AnyElement {
+    // The kit draws its dialogs at 10 and their number.
+    const PRIORITY: usize = 100;
+    match window.has_active_dialog(cx) {
+        true => deferred(layer).with_priority(PRIORITY).into_any_element(),
+        false => layer.into_any_element(),
     }
 }
 

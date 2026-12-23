@@ -1133,3 +1133,51 @@ fn a_message_of_a_plugin_has_one_button_and_the_icon_of_its_level(cx: &mut TestA
         assert!(!overlay.read_with(&rig.cx, |o, _| o.is_open()), "{key} closes it");
     }
 }
+
+/// Settings covers the window, and an action of a page there asks and tells above it.
+#[gpui_kit::test]
+fn an_action_of_a_settings_page_asks_above_the_settings(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = extended_window_ui(
+        dir.path(),
+        r#"
+[contributes.settings]
+title = "Window UI"
+
+[[contributes.settings.pages]]
+id = "ask"
+title = "Ask"
+schema = "ask.json"
+
+[[contributes.settings.pages.actions]]
+title = "Pick"
+command = "pick"
+
+[[contributes.settings.pages.actions]]
+title = "Confirm"
+command = "confirm"
+"#,
+    );
+    let schema = r#"{"type":"object","properties":{"name":{"type":"string","title":"Name","default":""}}}"#;
+    std::fs::write(plugin.join("ask.json"), schema).unwrap();
+    let mut rig = with_plugin(cx, &[("a.txt", b"a\n")], plugin.to_str().unwrap());
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let mut page = None;
+    rig.until("the page", |cx| {
+        page = cx.update(|_, cx| ide_gpui::plugins::settings::page_id(PLUGIN, Some("ask"), false, cx));
+        page.is_some()
+    });
+    rig.cx.update(|window, cx| ide_gpui::settings::open(backend, page.as_deref(), window, cx));
+    settings_view(&mut rig);
+    let open = |rig: &mut Rig| rig.cx.update(|window, cx| window.has_active_dialog(cx));
+
+    choose(&mut rig, "plugin-settings-action-0");
+    choose(&mut rig, "chooser-row-1");
+    expect(&mut rig, "b");
+    assert!(open(&mut rig), "the Settings window stays");
+    choose(&mut rig, "plugin-settings-action-1");
+    choose(&mut rig, "prompt-choice-0");
+    expect(&mut rig, "yes");
+    assert!(open(&mut rig));
+}
