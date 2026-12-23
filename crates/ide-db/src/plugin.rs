@@ -27,7 +27,7 @@ fn update(root: &Path, remove: impl Fn(&DataSource) -> bool, add: Option<&DataSo
     {
         return Err(IdeError::invalid("data sources file is outside the project"));
     }
-    let text = match crate::local_settings::read_local(&path) {
+    let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),

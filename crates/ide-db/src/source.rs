@@ -888,7 +888,7 @@ pub fn import_global(dir: &Path, imported: Vec<DataSource>) -> IdeResult<u32> {
 }
 
 fn read(path: &Path) -> IdeResult<Vec<DataSource>> {
-    let text = match crate::local_settings::read_local(path) {
+    let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -944,7 +944,7 @@ fn folders_version() -> u32 {
 /// The project's data source folders and their members.
 pub fn load_folders(root: &Path) -> IdeResult<Vec<DbSourceFolder>> {
     let path = project_dir::path(root, FOLDERS_FILE);
-    let text = match crate::local_settings::read_local(&path) {
+    let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
