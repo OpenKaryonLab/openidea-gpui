@@ -2685,8 +2685,13 @@ impl Workspace {
         }
         let settings = self.deployment_settings();
         view.update(cx, |v, cx| v.set_servers(&settings, cx));
-        let ssh = self.ssh_configurations();
-        self.remote_host_panel().update(cx, |p, cx| p.set_settings(&settings, &ssh, cx));
+        self.sync_remote_host(cx);
+    }
+
+    /// Shows the servers and SSH configurations of the settings in Remote Host.
+    fn sync_remote_host(&mut self, cx: &mut Context<Self>) {
+        let (servers, ssh) = (self.deployment_settings(), self.ssh_configurations());
+        self.remote_host_panel().update(cx, |p, cx| p.set_settings(&servers, &ssh, cx));
     }
 
     /// Adds the server of the form once its password is stored, so that connecting to it finds the password.
@@ -4290,6 +4295,7 @@ impl Workspace {
                 self.backend.apply_recent_limit();
                 self.apply_settings(window, cx);
                 self.update_project_name(window, cx);
+                self.sync_remote_host(cx);
             }
             BackendEvent::Ide(IdeEvent::Askpass { id, prompt, kind, remember }) => {
                 let prompt =
@@ -4351,7 +4357,10 @@ impl Workspace {
                 };
                 self.notify(level, text, cx);
             }
-            BackendEvent::Ide(IdeEvent::SettingsChanged { .. }) => {
+            BackendEvent::Ide(IdeEvent::SettingsChanged { key }) => {
+                if key.starts_with("ssh.") || key.starts_with("deployment.") {
+                    self.sync_remote_host(cx);
+                }
                 self.post_plugin_event(ide_plugin::WorkbenchEvent::SettingsChanged(Vec::new()), cx)
             }
             BackendEvent::Ide(IdeEvent::VcsChanged { root, .. }) => {

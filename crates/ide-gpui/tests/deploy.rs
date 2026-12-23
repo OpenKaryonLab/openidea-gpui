@@ -247,6 +247,11 @@ fn remote_host_browses_an_ssh_configuration(cx: &mut TestAppContext) {
     rig.trust();
     let ws = rig.ws.clone();
     let host = ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    // Remote Host is open and empty: a configuration added in Settings appears in it.
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::RemoteHost, window, cx)));
+    let panel: Entity<RemoteHostPanel> = ws.read_with(&rig.cx, |w, _| w.remote_host_panel());
+    assert!(!on_screen(&mut rig, "rh-server-ssh:box"));
+    runtime.block_on(ide_host::ops::ssh::ssh_set_secret(&host, "main", "box".into(), Some("secret".into()), false));
     let configs = serde_json::json!([
         { "id": "box", "name": "Box", "host": "127.0.0.1", "port": port, "user": "dev", "auth": "password" }
     ]);
@@ -258,13 +263,10 @@ fn remote_host_browses_an_ssh_configuration(cx: &mut TestAppContext) {
         configs.to_string(),
     )
     .unwrap();
-    runtime.block_on(ide_host::ops::ssh::ssh_set_secret(&host, "main", "box".into(), Some("secret".into()), false));
 
-    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tool(ToolId::RemoteHost, window, cx)));
     let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.until("the host key question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Trust and Connect", window, cx)));
-    let panel: Entity<RemoteHostPanel> = ws.read_with(&rig.cx, |w, _| w.remote_host_panel());
     let listed = |rig: &mut common::Rig, path: &str| {
         rig.until(path, |cx| panel.read_with(cx, |p, _| p.entry(path).is_some()));
     };
