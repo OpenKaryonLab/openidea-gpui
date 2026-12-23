@@ -27,7 +27,8 @@ impl Fixture {
         let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "-q"]);
-        git(&root, &["config", "core.excludesFile", if cfg!(windows) { "NUL" } else { "/dev/null" }]);
+        // No excludes: a missing file, as Git for Windows refuses `NUL` here.
+        git(&root, &["config", "core.excludesFile", tmp.path().join("none").to_str().unwrap()]);
         Self { _tmp: tmp, root }
     }
     fn file(&self, name: &str) -> PathBuf {
