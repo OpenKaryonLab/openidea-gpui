@@ -1006,7 +1006,7 @@ mod tests {
         let diff = gofmt_diff(dir, "main.go", src);
         assert!(diff.is_empty(), "{diff}\n{src}");
         std::fs::write(dir.join("go.mod"), "module x\n\ngo 1.21\n").unwrap();
-        let out = go(dir, &["build", "-o", "/dev/null", "."]);
+        let out = go(dir, &["build", "-o", "built.exe", "."]);
         assert!(out.status.success(), "{}\n{src}", String::from_utf8_lossy(&out.stderr));
     }
 

@@ -449,12 +449,14 @@ impl UnitTestsPanel {
         {
             self.discover(refresh, cx);
         }
+        if !self.loaded {
+            cx.notify();
+        }
     }
 
     /// The window shows for the first time in this project: it lists the tests, once the project is trusted.
     fn list_once(&self, cx: &mut Context<Self>) {
-        let trusted = || self.backend.host.project(&self.backend.window).is_ok_and(|p| p.is_trusted());
-        if !self.loaded && !self.stopped && !self.discovering() && trusted() {
+        if !self.loaded && !self.stopped && !self.discovering() && self.run.read(cx).lists_trusted() {
             let panel = cx.weak_entity();
             cx.defer(move |cx| drop(panel.update(cx, |this, cx| this.discover(false, cx))));
         }
