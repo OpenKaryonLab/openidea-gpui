@@ -2475,6 +2475,7 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     click(a.cx(), "agent-automation-form-local");
     // The agent's model and effort are offered; its approval mode is not (Unattended permissions sets it).
     a.wait("the agent's settings", |p| p.automations_page.as_ref().unwrap().form.as_ref().unwrap().catalog.is_some());
+    rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), "agent-automation-form-config-model"));
     assert!(rig::shown(a.cx(), "agent-automation-form-config-effort"));
     assert!(!rig::shown(a.cx(), "agent-automation-form-config-mode"));
