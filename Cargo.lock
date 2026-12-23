@@ -6026,6 +6026,7 @@ dependencies = [
  "ide-http",
  "ide-sdk",
  "ide-ssh",
+ "ide-vfs",
  "libc",
  "notify 8.2.0",
  "open",
