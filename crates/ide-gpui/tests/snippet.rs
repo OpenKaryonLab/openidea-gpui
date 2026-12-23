@@ -15,6 +15,9 @@ fn open(rig: &mut Rig) -> Entity<EditorState> {
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    // One letter asks once, and a server that takes too long to start has no list for it.
+    let log = rig.dir.path().join("fake_ls.log");
+    rig.until_clocked("the document on the server", |_| common::asked_in(&log, "textDocument/didOpen") == 1);
     state
 }
 
