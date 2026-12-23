@@ -636,6 +636,8 @@ fn a_view_of_a_plugin_is_a_tool_window(cx: &mut TestAppContext) {
     press(&mut rig, "plugin-view-row-group:1", MouseButton::Right);
     assert!(rig.cx.debug_bounds("plugin-view-menu-100").is_none(), "nothing for a group");
     press(&mut rig, "plugin-view-row-leaf:2", MouseButton::Right);
+    // The view tells what is selected on its own: a command run at once can be answered before it.
+    expect(&mut rig, r#"outline Select("leaf:2")"#);
     click(&mut rig, "plugin-view-menu-100");
     expect(&mut rig, "about: leaf:2");
     click(&mut rig, "plugin-view-button-reset");
