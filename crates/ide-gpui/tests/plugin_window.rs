@@ -1134,6 +1134,22 @@ fn a_message_of_a_plugin_has_one_button_and_the_icon_of_its_level(cx: &mut TestA
     }
 }
 
+/// The window-ui fixture with more in its manifest, in `dir`: a path [`with_plugin`] takes for a fixture's.
+fn extended_window_ui(dir: &std::path::Path, more: &str) -> PathBuf {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/window-ui");
+    let copy = dir.join("window-ui");
+    for file in ["dist/plugin.wasm", "web/index.html"] {
+        std::fs::create_dir_all(copy.join(file).parent().unwrap()).unwrap();
+        std::fs::copy(fixture.join(file), copy.join(file)).unwrap();
+    }
+    let manifest = std::fs::read_to_string(fixture.join("plugin.toml")).unwrap();
+    let at = manifest.find("engines.openidea").unwrap();
+    let end = at + manifest[at..].find('\n').unwrap();
+    let manifest = format!("{}engines.openidea = \"^1.23\"{}{more}", &manifest[..at], &manifest[end..]);
+    std::fs::write(copy.join("plugin.toml"), manifest).unwrap();
+    copy
+}
+
 /// Settings covers the window, and an action of a page there asks and tells above it.
 #[gpui_kit::test]
 fn an_action_of_a_settings_page_asks_above_the_settings(cx: &mut TestAppContext) {
