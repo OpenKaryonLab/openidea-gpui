@@ -972,6 +972,151 @@ fn another_project_never_shows_or_saves_the_configurations_of_the_first(cx: &mut
     assert_eq!(run_toml(&rig), alpha);
 }
 
+/// Opens a file: only a project with open tabs keeps a session.
+fn open_tab(rig: &mut Rig, name: &str) {
+    let (file, ws) = (rig.project().join(name), rig.ws.clone());
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+}
+
+/// Saves the session of the project and reads the selected run configuration back from its file.
+fn session_run(ws: &Entity<ide_gpui::workspace::Workspace>, cx: &mut gpui_kit::App) -> Option<String> {
+    ws.update(cx, |w, cx| {
+        w.save_session(cx);
+        let session = ide_gpui::session::load(&w.backend().dirs.data, &w.project().unwrap().root);
+        session.expect("a session with the open tab").tools?.run_config
+    })
+}
+
+fn remembered(rig: &mut Rig) -> Option<String> {
+    let ws = rig.ws.clone();
+    rig.cx.update(|_, cx| session_run(&ws, cx))
+}
+
+fn switch_project(rig: &mut Rig, root: &std::path::Path) {
+    let (path, ws) = (root.to_path_buf(), rig.ws.clone());
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_project(path, None, window, cx)));
+    let name = root.file_name().unwrap();
+    rig.until("the project", |cx| ws.read_with(cx, |w, _| w.project().is_some_and(|p| p.root.ends_with(name))));
+}
+
+/// A start that cannot read `run.toml` selects nothing; the session keeps the selection until the file is repaired.
+#[gpui_kit::test]
+fn a_failed_detection_keeps_the_selection_of_the_session(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n")]);
+    rig.trust();
+    saved(&mut rig, sh("Alpha", "true"));
+    saved(&mut rig, sh("Beta", "true"));
+    open_tab(&mut rig, "a.txt");
+    let (first, other) = (rig.project(), rig.dir.path().join("other"));
+    std::fs::create_dir_all(&other).unwrap();
+    switch_project(&mut rig, &other);
+    rig.trust();
+    let (file, toml) = (first.join(".openidea/run.toml"), run_toml(&rig));
+    std::fs::write(&file, "[[configurations]\n").unwrap();
+    switch_project(&mut rig, &first);
+    let (run, ws) = (run(&rig), rig.ws.clone());
+    rig.until("the failed detection", |cx| {
+        run.read_with(cx, |r, _| r.lists_trusted() && r.loaded() && r.message().is_some())
+    });
+    rig.until("the restored tab", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some() && !w.editors().read(cx).restoring())
+    });
+    assert_eq!(remembered(&mut rig).as_deref(), Some("test:Beta"));
+
+    std::fs::write(&file, toml).unwrap();
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.reload(cx)));
+    rig.until("the repaired list", |cx| run.read_with(cx, |r, _| r.selected_config().is_some()));
+    assert_eq!(remembered(&mut rig).as_deref(), Some("test:Beta"));
+}
+
+/// Restricted mode selects nothing. The window knows of the new trust before the run bar asks for the list again, and
+/// a session saved in between must not take the empty selection for a deleted one.
+#[gpui_kit::test]
+fn a_project_trusted_again_gets_its_selection_back(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n")]);
+    rig.trust();
+    saved(&mut rig, sh("Alpha", "true"));
+    saved(&mut rig, sh("Beta", "true"));
+    open_tab(&mut rig, "a.txt");
+    assert_eq!(remembered(&mut rig).as_deref(), Some("test:Beta"));
+    let (run, ws) = (run(&rig), rig.ws.clone());
+    rig.cx.update(|_, cx| {
+        ws.update(cx, |w, cx| {
+            let root = w.project().unwrap().root.clone();
+            w.decide_trust(root, ide_gpui::trust::Decision::Restricted, cx)
+        })
+    });
+    rig.until("restricted mode", |cx| run.read_with(cx, |r, _| r.loaded() && !r.lists_trusted()));
+    // Every change of the workspace saves the session, the one that brings the trust first.
+    rig.cx.update(|_, cx| {
+        cx.observe(&ws, |ws, cx| assert_eq!(session_run(&ws, cx).as_deref(), Some("test:Beta"))).detach()
+    });
+    rig.trust();
+    rig.until("the list", |cx| run.read_with(cx, |r, _| r.selected_config().is_some()));
+    assert_eq!(remembered(&mut rig).as_deref(), Some("test:Beta"));
+}
+
+/// The session follows a configuration saved a moment ago, goes back when it could not be saved, and forgets a deleted
+/// one.
+#[gpui_kit::test]
+fn the_session_follows_saved_failed_and_deleted_configurations(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n")]);
+    rig.trust();
+    saved(&mut rig, sh("Alpha", "true"));
+    open_tab(&mut rig, "a.txt");
+    let run = run(&rig);
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(sh("Beta", "true"), cx)));
+    assert!(run.read_with(&rig.cx, |r, _| r.selected_config().is_none()), "the list does not hold it yet");
+    assert_eq!(remembered(&mut rig).as_deref(), Some("test:Beta"));
+    rig.until("the saved configuration", |cx| run.read_with(cx, |r, _| r.selected_config().is_some()));
+
+    // A folder in the place of a file that every save reads.
+    let blocked = rig.project().join(".openidea/run.local.toml");
+    std::fs::create_dir(&blocked).unwrap();
+    rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(sh("Gamma", "true"), cx)));
+    rig.until("the failed save", |cx| run.read_with(cx, |r, _| r.selected_id() == Some("test:Beta")));
+    assert_eq!(remembered(&mut rig).as_deref(), Some("test:Beta"));
+    std::fs::remove_dir(&blocked).unwrap();
+
+    for (id, left) in [("test:Beta", Some("test:Alpha")), ("test:Alpha", None)] {
+        rig.cx.update(|_, cx| run.update(cx, |r, cx| r.delete(id, cx)));
+        rig.until("the deletion", |cx| run.read_with(cx, |r, _| r.configs().iter().all(|c| c.id != id)));
+        assert_eq!(remembered(&mut rig).as_deref(), left);
+    }
+}
+
+/// An import selects its configuration before the list holds it, also when a reload asked earlier answers late.
+#[gpui_kit::test]
+fn an_import_is_never_erased_from_the_session_by_a_late_reload(cx: &mut TestAppContext) {
+    let xml = br#"<component name="ProjectRunConfigurationManager">
+        <configuration name="Serve" type="PythonConfigurationType" factoryName="Python">
+            <option name="SCRIPT_NAME" value="$PROJECT_DIR$/serve.py"/>
+        </configuration>
+    </component>"#;
+    let mut rig = common::rig_with(cx, &[("a.txt", b"hello\n"), (".run/Serve.run.xml", xml)]);
+    rig.trust();
+    saved(&mut rig, sh("Alpha", "true"));
+    open_tab(&mut rig, "a.txt");
+    let (run, ws) = (run(&rig), rig.ws.clone());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::menus::ImportIdeaRuns), cx));
+    rig.until("the import preview", |cx| {
+        overlay.read_with(cx, |o, _| o.title() == Some("Import JetBrains Run Configurations"))
+    });
+    rig.cx.update(|window, cx| {
+        cx.observe(&run, move |_, cx| assert!(session_run(&ws, cx).is_some(), "the selection was erased")).detach();
+        run.update(cx, |r, cx| r.reload(cx));
+        overlay.update(cx, |o, cx| o.choose("Import", window, cx));
+    });
+    rig.until("the imported configuration", |cx| {
+        run.read_with(cx, |r, _| r.selected_config().is_some_and(|c| c.name.starts_with("Serve")))
+    });
+    let imported = run.read_with(&rig.cx, |r, _| r.selected_id().map(str::to_owned));
+    assert_eq!(remembered(&mut rig), imported);
+}
+
 fn java(kind: &str, args: &[&str], params: &[(&str, &str)]) -> RunConfig {
     let mut config = sh("Jvm", "");
     config.kind = kind.into();

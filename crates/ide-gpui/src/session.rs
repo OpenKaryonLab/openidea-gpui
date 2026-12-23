@@ -59,9 +59,10 @@ pub struct Session {
     pub tools: Option<Tools>,
 }
 
-/// An early editor save must not erase the selection before configuration discovery returns.
-pub(super) fn remember_run(saved: &mut Option<String>, loaded: bool, selected: Option<&str>) {
-    if loaded {
+/// Follows the picked run configuration. Without one, only a project whose configurations were `listed` clears what was
+/// saved: an early save, a failed discovery and restricted mode cannot tell whether it is gone.
+pub(super) fn remember_run(saved: &mut Option<String>, listed: bool, selected: Option<&str>) {
+    if listed || selected.is_some() {
         *saved = selected.map(str::to_owned);
     }
 }
@@ -188,6 +189,9 @@ mod tests {
         assert_eq!(saved.as_deref(), Some("user:first"));
         remember_run(&mut saved, true, None);
         assert_eq!(saved, None);
+        // Imported, and the list that holds it is still to come.
+        remember_run(&mut saved, false, Some("user:imported"));
+        assert_eq!(saved.as_deref(), Some("user:imported"));
     }
 
     #[test]

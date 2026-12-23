@@ -294,6 +294,8 @@ pub struct Run {
     message: Option<String>,
     /// A detection has finished for the current project.
     loaded: bool,
+    /// A detection of the current project succeeded while it was trusted.
+    listed: bool,
     tabs: Vec<RunTab>,
     active: usize,
     serial: usize,
@@ -452,6 +454,7 @@ impl Run {
             selected: None,
             message: None,
             loaded: false,
+            listed: false,
             tabs: Vec::new(),
             active: 0,
             serial: 0,
@@ -625,6 +628,11 @@ impl Run {
         self.configs.iter().find(|c| &c.id == id)
     }
 
+    /// The id of the selection, also while the list does not hold it yet: it was just saved or imported.
+    pub fn selected_id(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
     pub fn configs(&self) -> &[RunConfig] {
         &self.configs
     }
@@ -691,6 +699,12 @@ impl Run {
 
     pub fn loaded(&self) -> bool {
         self.loaded
+    }
+
+    /// Whether the list was read, so that no selection means there is nothing to select. Unlike [`Self::loaded`], not
+    /// after a failed detection nor in restricted mode.
+    pub fn listed(&self) -> bool {
+        self.listed
     }
 
     pub fn tab_count(&self) -> usize {
@@ -1011,6 +1025,7 @@ impl Run {
         self.key = key;
         // The empty list of a restricted project is not that of the project just trusted.
         self.loaded = false;
+        self.listed = false;
         self.reset_devices();
         self.load_device_providers(cx);
         self.reset_ios(cx);
@@ -1041,6 +1056,7 @@ impl Run {
             self.selected = None;
             self.message = self.key.is_some().then(|| RESTRICTED.to_owned());
             self.loaded = true;
+            self.listed = false;
             cx.emit(());
             cx.notify();
             return;
@@ -1081,6 +1097,7 @@ impl Run {
                         }
                         this.clangd_db = database;
                         this.configs = configs;
+                        this.listed = true;
                         if this.flutter.list.status == ide_core::event::FlutterDaemonStatus::Stopped {
                             this.load_devices(false, cx);
                         }
@@ -1359,13 +1376,23 @@ impl Run {
             None => user.push(config.clone()),
         }
         let id = config.id;
-        self.selected = Some(id.clone());
+        let previous = self.selected.replace(id.clone());
         let asked = self.key.clone();
         let task = self
             .backend
             .call_trusted(cx, move |host, w| async move { ops::run::run_save_configs(&host, &w, user, None).await });
         cx.spawn(async move |this, cx| {
-            task.await?;
+            if let Err(e) = task.await {
+                // Not saved: the picker and the session go back to the selection before.
+                this.update(cx, |this, cx| {
+                    if this.key == asked && this.selected.as_ref() == Some(&id) {
+                        this.selected = previous;
+                        cx.notify();
+                    }
+                })
+                .ok();
+                return Err(e);
+            }
             this.update(cx, |this, cx| {
                 // A reload asked before the save answers without this configuration and selects another one.
                 if this.key == asked {

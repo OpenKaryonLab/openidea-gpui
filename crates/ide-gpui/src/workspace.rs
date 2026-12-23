@@ -3817,8 +3817,7 @@ impl Workspace {
         let sizes = self.sizes;
         let run = self.run_bar.read(cx).run().read(cx);
         if run.root() == Some(root.as_path()) && self.project.as_ref().is_some_and(|p| p.trusted) {
-            let selected = run.selected_config().map(|c| c.id.as_str());
-            crate::session::remember_run(&mut self.session_run_config, run.loaded(), selected);
+            crate::session::remember_run(&mut self.session_run_config, run.listed(), run.selected_id());
         }
         let session = self.editors.read(cx).snapshot(cx).map(|mut s| {
             s.tools = Some(crate::session::Tools {
