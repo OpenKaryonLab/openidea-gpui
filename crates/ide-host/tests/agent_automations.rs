@@ -2822,7 +2822,19 @@ async fn scheduled_runs_cannot_recursively_mutate_automations_via_mcp_stdio_whil
     })
     .await;
 
-    let interactive_mcp_entries = agent_entries(&host, "main", tid.clone(), None).await.unwrap();
+    // The agent reports its tools after the calls: until then, the last report is the scheduled run's.
+    let reports = |entries: &[ide_agent::AgentEntry]| {
+        let report = |e: &&ide_agent::AgentEntry| matches!(e, ide_agent::AgentEntry::Agent { text, .. } if text.contains("MCP_TOOLS="));
+        entries.iter().filter(report).count()
+    };
+    let mut interactive_mcp_entries = agent_entries(&host, "main", tid.clone(), None).await.unwrap();
+    for _ in 0..400 {
+        if reports(&interactive_mcp_entries) > reports(&entries) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        interactive_mcp_entries = agent_entries(&host, "main", tid.clone(), None).await.unwrap();
+    }
     let interactive_tools_text = interactive_mcp_entries
         .iter()
         .rev()
