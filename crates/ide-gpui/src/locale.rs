@@ -156,7 +156,7 @@ mod tests {
         #[rustfmt::skip]
         const SAME_IN_RUSSIAN: &[&str] = &[
             ".NET", "Subversion", "OpenIDEA GPUI", "CMake", "Flutter", "Flutter Doctor", "Git", "GitHub Actions", "GitLab", "Logcat",
-            "Pub Get", "Pub Outdated", "Pub Upgrade", "TODO", "Unity", "Vim",
+            "Pod Install", "Pod Update", "Pub Get", "Pub Outdated", "Pub Upgrade", "TODO", "Unity", "Vim", "Xcode",
         ];
         fn labels(menu: &Menu, out: &mut Vec<String>) {
             out.push(menu.name.to_string());
