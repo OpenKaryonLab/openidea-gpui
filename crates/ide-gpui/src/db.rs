@@ -940,6 +940,8 @@ pub struct DatabasePanel {
     loaded: bool,
     /// Bumped by [`Self::reset`]: an answer to a request of the previous project is dropped.
     generation: u64,
+    /// Bumped by each reading of the sources and each change to them: an older reading is dropped.
+    listing: u64,
     focus: FocusHandle,
 }
 
@@ -962,6 +964,7 @@ impl DatabasePanel {
             error: None,
             loaded: false,
             generation: 0,
+            listing: 0,
             focus: cx.focus_handle(),
         }
     }
@@ -982,11 +985,12 @@ impl DatabasePanel {
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.loaded = true;
         let task = self.backend.call(cx, |host, w| async move { ops::db::db_sources(&host, &w) });
-        let generation = self.generation;
+        self.listing += 1;
+        let (generation, listing) = (self.generation, self.listing);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.generation != generation || this.listing != listing {
                     return;
                 }
                 match result {
@@ -1016,6 +1020,7 @@ impl DatabasePanel {
             this.update(cx, |this, cx| match result {
                 _ if this.generation != generation => {}
                 Ok((sources, source)) => {
+                    this.listing += 1;
                     this.sources = sources;
                     this.selected = Some(Node::Source(source.id.clone()));
                     this.toggle(Node::Source(source.id), cx)
@@ -1051,6 +1056,7 @@ impl DatabasePanel {
     /// Removes the selected data source from the project (its file stays).
     pub fn remove_selected(&mut self, cx: &mut Context<Self>) {
         let Some(Node::Source(id)) = self.selected.clone() else { return };
+        self.listing += 1;
         self.sources.retain(|s| s.id != id);
         self.selected = None;
         let task = self.backend.call_trusted(cx, move |host, w| async move {

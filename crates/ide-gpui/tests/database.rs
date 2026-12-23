@@ -968,6 +968,30 @@ fn export_starts_in_the_folder_of_the_last_export(cx: &mut TestAppContext) {
     assert_eq!(asked.borrow().as_deref(), Some(folder.as_path()));
 }
 
+/// The list read before a source was added and answered after it does not take the source away again.
+#[gpui_kit::test]
+fn a_source_added_while_the_list_is_read_stays(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"")]);
+    rig.trust();
+    let panel: Entity<DatabasePanel> = rig.ws.read_with(&rig.cx, |w, _| w.database_panel());
+    for n in 1..=10 {
+        let file = rig.project().join(format!("{n}.db"));
+        std::fs::write(&file, "").unwrap();
+        panel.update(&mut rig.cx, |p, cx| {
+            p.add_sqlite(file, cx);
+            // Enough of them for one to be read before the source is saved.
+            for _ in 0..20 {
+                p.load(cx);
+            }
+        });
+        // The window gets to the answers once all are there, the addition first.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let p = panel.clone();
+        rig.until("the connection", |cx| p.read_with(cx, |p, _| p.connected.len() == n));
+        assert_eq!(panel.read_with(&rig.cx, |p, _| p.sources.len()), n);
+    }
+}
+
 #[gpui_kit::test]
 fn sql_folds_statements_and_their_subqueries(cx: &mut TestAppContext) {
     let sql = "SELECT a\nFROM t\nWHERE x IN (\n  SELECT y FROM s\n  WHERE z > 1\n);\n\nINSERT INTO t (a)\nSELECT x\nFROM s;\n";
