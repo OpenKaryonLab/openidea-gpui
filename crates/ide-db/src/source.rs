@@ -944,7 +944,7 @@ fn folders_version() -> u32 {
 /// The project's data source folders and their members.
 pub fn load_folders(root: &Path) -> IdeResult<Vec<DbSourceFolder>> {
     let path = project_dir::path(root, FOLDERS_FILE);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::local_settings::read_local(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),

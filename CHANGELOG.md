@@ -110,6 +110,7 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 - .NET: the Unit Tests window lists the tests of a project that was just trusted.
 - Remote Host shows an SSH configuration as soon as it is added.
 - Database: a data source added while the list is still being read no longer disappears from it.
+- Database, Windows: a data source is saved also while its file is being read.
 - Plugins: a question asked from a plugin's settings page appears above Settings.
 - Notebooks: a long output no longer stops the kernel, and a notebook changed on disk is reloaded.
 - Switching the GitHub account of a project twice in a row keeps the last choice.
