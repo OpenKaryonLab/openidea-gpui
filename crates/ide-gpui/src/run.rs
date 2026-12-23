@@ -684,6 +684,11 @@ impl Run {
         self.message.as_deref()
     }
 
+    /// Whether the list is, or is about to be, that of a trusted project.
+    pub fn lists_trusted(&self) -> bool {
+        self.key.as_ref().is_some_and(|k| k.1)
+    }
+
     pub fn loaded(&self) -> bool {
         self.loaded
     }
@@ -1004,6 +1009,8 @@ impl Run {
         }
         let project_changed = self.key.as_ref().map(|k| &k.0) != key.as_ref().map(|k| &k.0);
         self.key = key;
+        // The empty list of a restricted project is not that of the project just trusted.
+        self.loaded = false;
         self.reset_devices();
         self.load_device_providers(cx);
         self.reset_ios(cx);
@@ -1016,7 +1023,6 @@ impl Run {
             for pending in self.pending.drain(..).filter_map(|p| p.1.upgrade()) {
                 pending.borrow_mut().queue.clear();
             }
-            self.loaded = false;
             while !self.tabs.is_empty() {
                 self.close_tab(0, cx);
             }

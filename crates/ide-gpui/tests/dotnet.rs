@@ -308,6 +308,25 @@ fn a_migration_is_added_through_the_startup_project(cx: &mut TestAppContext) {
 
 /// The Unit Tests window lists the tests without running them, runs one from it and keeps its result; a nested
 /// `global.json` hands its project to Microsoft.Testing.Platform.
+/// The window that is open while the project is trusted lists its tests, not the empty list of a restricted project.
+#[gpui_kit::test]
+fn the_unit_tests_window_lists_a_project_that_was_just_trusted(cx: &mut TestAppContext) {
+    let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/dotnet-tests/Broken.Tests/Broken.Tests.csproj");
+    let mut rig = rig_with(cx, &[("Broken.Tests/Broken.Tests.csproj", &std::fs::read(project).unwrap())]);
+    rig.cx.dispatch_action(ide_gpui::unittests::ShowUnitTests);
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.unit_tests());
+    let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
+    rig.until("the restricted project", |cx| run.read_with(cx, |r, _| r.loaded()));
+    // The host knows first.
+    let host = rig.ws.read_with(&rig.cx, |w, _| w.backend().host.clone());
+    host.runtime.block_on(host.set_project_trust(&rig.project(), true, false)).unwrap();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    rig.trust();
+    rig.until("the test project", |cx| panel.read_with(cx, |p, _| p.projects().len() == 1));
+}
+
 #[gpui_kit::test]
 fn the_unit_tests_window_lists_and_runs_tests(cx: &mut TestAppContext) {
     if !std::process::Command::new("dotnet").arg("--version").output().is_ok_and(|o| o.status.success()) {
@@ -333,14 +352,8 @@ fn the_unit_tests_window_lists_and_runs_tests(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     let panel = rig.ws.read_with(&rig.cx, |w, _| w.unit_tests());
     let p = panel.clone();
-    let (started, mut last) = (std::time::Instant::now(), Vec::new());
     rig.until("the listed tests", |cx| {
         cx.update(|window, _| window.refresh());
-        let now = p.read_with(cx, |p, _| p.row_names());
-        if now != last {
-            eprintln!("after {:?}: {now:?}", started.elapsed());
-            last = now;
-        }
         p.read_with(cx, |p, _| p.projects().len() == 2 && !p.discovering())
     });
     let rows = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.row_names());
