@@ -987,7 +987,8 @@ fn a_source_added_while_the_list_is_read_stays(cx: &mut TestAppContext) {
         // The window gets to the answers once all are there, the addition first.
         std::thread::sleep(std::time::Duration::from_millis(100));
         let p = panel.clone();
-        rig.until("the connection", |cx| p.read_with(cx, |p, _| p.connected.len() == n));
+        rig.until("the connection", |cx| p.read_with(cx, |p, _| p.connected.len() == n || p.error.is_some()));
+        assert_eq!(panel.read_with(&rig.cx, |p, _| p.error.clone()), None, "source {n}");
         assert_eq!(panel.read_with(&rig.cx, |p, _| p.sources.len()), n);
     }
 }
