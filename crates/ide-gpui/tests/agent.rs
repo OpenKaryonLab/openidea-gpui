@@ -510,6 +510,11 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
         p.selected_task()
             .is_some_and(|t| t.config.iter().any(|o| o.id == "model" && o.current.as_deref() == Some("smart")))
     });
+    // The picker shows the choice before the agent has it.
+    let log = a.log.clone();
+    a.wait("the option at the agent", |_| {
+        std::fs::read_to_string(&log).unwrap_or_default().contains("session/set_config_option")
+    });
     let set = a.received("session/set_config_option");
     assert_eq!(set.last().unwrap()["params"]["value"], "smart", "{set:?}");
     assert!(rig::shown(a.cx(), "agent-config-model"));
