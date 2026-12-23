@@ -261,6 +261,8 @@ mod tests {
     }
 
     fn spec(dir: &Path) -> AdapterSpec {
+        // A server is kept for one environment: another test must not change it on the way.
+        crate::test_overlay();
         AdapterSpec {
             adapter: "lldb-dap".into(),
             command: "lldb-dap".into(),
