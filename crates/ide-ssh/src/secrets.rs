@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const SERVICE: &str = "ai.l0ng.openidea";
+/// The name of this product in the credential store, that of its profile. Entries of the product it derives from,
+/// and of builds that still used that product's name, are neither read nor changed.
+const SERVICE: &str = "org.openkaryon.karyoforge-gpui";
 
 /// Serialises read-modify-write of the index files (several stores may share one).
 static LOCK: Mutex<()> = Mutex::new(());
@@ -699,6 +701,28 @@ mod tests {
         vault.entries.lock().clear();
         assert_eq!(file.get("a"), None);
         assert_eq!(file.keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn entries_under_the_name_of_the_original_product_are_neither_read_nor_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("git-credentials.json");
+        std::fs::write(&path, r#"{"id": "same-id", "keys": ["a", "b"]}"#).unwrap();
+        let vault = Arc::new(FakeVault::default());
+        let original = |key: &str| ("ai.l0ng.openidea/same-id".to_owned(), key.to_owned());
+        for key in ["a", "b"] {
+            vault.entries.lock().insert(original(key), "theirs".into());
+        }
+
+        let file = with_fake(&path, &vault);
+        assert_eq!(file.get("a"), None, "asked for again");
+        file.set("a", "ours").unwrap();
+        assert_eq!(file.get("a").as_deref(), Some("ours"));
+        file.delete("a");
+        file.delete("b");
+        assert_eq!(file.keys(), Vec::<String>::new());
+        let theirs = ["a", "b"].map(|key| (original(key), "theirs".to_owned()));
+        assert_eq!(*vault.entries.lock(), HashMap::from(theirs));
     }
 
     #[test]

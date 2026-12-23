@@ -1,14 +1,17 @@
 //! Folders of this user in the system temporary folder.
 //!
-//! `/tmp` is shared by every user on Linux, so a fixed name there (`/tmp/openidea-gradle`) can be
+//! `/tmp` is shared by every user on Linux, so a fixed name there (`/tmp/karyoforge-gradle`) can be
 //! created first by another user, who then controls the scripts, argument files and binaries
-//! written into it. Everything goes under `<temp>/openidea-<uid>`, created owner-only; when that
+//! written into it. Everything goes under `<temp>/karyoforge-<uid>`, created owner-only; when that
 //! name belongs to someone else or is a symbolic link, under a folder of a random name instead.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// `<temp>/openidea-<uid>/<name>`, created when missing. `name` is a plain folder name.
+/// The product's own name, so that it shares no folder with the product it derives from.
+const NAME: &str = "karyoforge";
+
+/// `<temp>/karyoforge-<uid>/<name>`, created when missing. `name` is a plain folder name.
 pub fn dir(name: &str) -> io::Result<PathBuf> {
     debug_assert!(!name.is_empty() && !name.contains(['/', '\\']), "{name}");
     let dir = root()?.join(name);
@@ -42,7 +45,7 @@ fn root() -> io::Result<PathBuf> {
     }
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let uid = unsafe { libc::geteuid() };
-    let root = std::env::temp_dir().join(format!("openidea-{uid}"));
+    let root = std::env::temp_dir().join(format!("{NAME}-{uid}"));
     if !claim(&root)? {
         // Someone else took the name: a fresh folder of a random name for the rest of this run,
         // rather than no temporary files at all.
@@ -103,7 +106,7 @@ fn unique(root: &Path) -> io::Result<PathBuf> {
 /// The temporary folder is the user's own (`%LOCALAPPDATA%\Temp`).
 #[cfg(not(unix))]
 fn root() -> io::Result<PathBuf> {
-    Ok(std::env::temp_dir().join("openidea"))
+    Ok(std::env::temp_dir().join(NAME))
 }
 
 #[cfg(all(test, unix))]
@@ -119,6 +122,7 @@ mod tests {
         assert_eq!(meta.mode() & 0o777, 0o700);
         assert_eq!(meta.uid(), unsafe { libc::geteuid() });
         assert!(root.starts_with(std::env::temp_dir()));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("karyoforge-"), "{root:?}");
         assert!(made.is_dir());
         // A root left group- or world-accessible is narrowed again.
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -130,10 +134,10 @@ mod tests {
     #[test]
     fn a_taken_name_falls_back_to_a_fresh_owner_only_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let a = unique(&tmp.path().join("openidea-1")).unwrap();
-        let b = unique(&tmp.path().join("openidea-1")).unwrap();
+        let a = unique(&tmp.path().join("karyoforge-1")).unwrap();
+        let b = unique(&tmp.path().join("karyoforge-1")).unwrap();
         assert_ne!(a, b);
-        assert!(a.file_name().unwrap().to_string_lossy().starts_with("openidea-1-"));
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("karyoforge-1-"));
         assert_eq!(std::fs::symlink_metadata(&a).unwrap().mode() & 0o777, 0o700);
     }
 }
