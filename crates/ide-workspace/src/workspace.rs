@@ -316,19 +316,22 @@ mod tests {
             std::fs::write(dir.join(FILE), serde_json::to_vec(&workspace).unwrap()).unwrap();
         };
         let root = local.join("root");
+        // The refused folder is left out and the workspace still opens.
+        let refused = |projects: &[&Path]| {
+            let error = normalize_projects(&root, projects.iter().map(|p| p.to_path_buf()).collect()).unwrap_err();
+            assert!(error.message.starts_with(REFUSED), "{}", error.message);
+            write(&root, projects);
+            Workspace::load(&root).unwrap().unwrap().projects
+        };
 
         write(&root, &[&root, &local.join("member")]);
         assert_eq!(Workspace::load(&root).unwrap().unwrap().projects, [root.clone(), local.join("member")]);
 
-        write(&root, &[&root, &share.join("member")]);
-        let error = Workspace::load(&root).unwrap_err();
-        assert!(error.message.starts_with(REFUSED), "{}", error.message);
+        assert_eq!(refused(&[&root, &share.join("member")]), [root.clone()]);
 
         // A linked folder's own workspace file names its primary folder.
         write(&root.join("sub"), &[&share.join("member")]);
-        write(&root, &[&root, Path::new("sub")]);
-        let error = Workspace::load(&root).unwrap_err();
-        assert!(error.message.starts_with(REFUSED), "{}", error.message);
+        assert_eq!(refused(&[&root, Path::new("sub")]), [root.clone()]);
 
         // A workspace that is on the share links that share's folders.
         std::fs::remove_file(root.join("sub").join(FILE)).unwrap();

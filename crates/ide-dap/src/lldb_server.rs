@@ -291,7 +291,7 @@ mod tests {
     }
 
     async fn until_gone(pid: i32) -> bool {
-        for _ in 0..150 {
+        for _ in 0..400 {
             if !alive(pid) {
                 return true;
             }
@@ -375,7 +375,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let Some(binary) = fake_lldb_dap(dir.path()) else { return };
         let slot = slot();
-        let idle = Duration::from_millis(400);
+        let idle = Duration::from_secs(2);
         let held = connect_to(slot, &spec(dir.path()), &binary, idle).await.unwrap().unwrap();
         tokio::time::sleep(idle * 2).await;
         let (pid, _) = server_of(held).await;

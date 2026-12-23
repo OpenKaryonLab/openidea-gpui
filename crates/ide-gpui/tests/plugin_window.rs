@@ -1085,10 +1085,15 @@ fn a_plugin_reads_reloads_and_runs_the_maven_build(cx: &mut TestAppContext) {
 
     let runs = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
     maven_says(&mut rig, "save", Some("app/pom.xml"), "saved");
-    let saved = runs.read_with(&rig.cx, |r, _| {
-        r.configs().iter().find(|c| !c.detected && c.name == "Validate from the plugin").cloned()
+    // The window hears of the saved configuration on its own.
+    let mut saved = None;
+    rig.until("the configuration", |cx| {
+        saved = runs.read_with(cx, |r, _| {
+            r.configs().iter().find(|c| !c.detected && c.name == "Validate from the plugin").cloned()
+        });
+        saved.is_some()
     });
-    let saved = saved.expect("the configuration");
+    let saved = saved.unwrap();
     assert_eq!((saved.kind.as_str(), saved.args.as_slice()), ("maven", ["validate".to_owned()].as_slice()));
     assert_eq!(saved.cwd.unwrap().0, rig.project().join("app"));
 

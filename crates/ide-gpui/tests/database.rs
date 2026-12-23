@@ -980,7 +980,7 @@ fn sql_folds_statements_and_their_subqueries(cx: &mut TestAppContext) {
         view.map(|v| v.read_with(cx, |v, cx| v.state.read(cx).fold_candidates().iter().map(|f| f.start_line).collect()))
             .unwrap_or_default()
     };
-    // A parse over two milliseconds goes on in the background after a timer.
+    // A parse over its two milliseconds goes on in the background after a timer.
     rig.until_clocked("the folds", |cx| !starts(cx).is_empty());
     let starts = starts(&mut rig.cx);
     // The parentheses of `IN (`, and the INSERT with its SELECT.

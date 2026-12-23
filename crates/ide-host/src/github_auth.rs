@@ -232,26 +232,48 @@ pub fn global_status(configured_account: String) -> GhProjectAccountStatus {
 /// Applies the project's explicit `vcs.github.account` setting to [`ide_core::project_env`]
 /// without making any network requests. `Automatic` (`""`) clears any injected `GH_TOKEN` so
 /// processes use `gh`'s own behaviour.
+///
+/// Runs on several threads at once: every settings change starts one, and `gh` can take a while.
 pub fn apply_to_project(project: &Project) {
-    if project.light || !project.is_trusted() {
-        clear_project_env(project);
-        return;
-    }
-    let configured_account = project.settings.effective().vcs.github.account.trim().to_owned();
-    if configured_account.is_empty() {
-        set_project_account(project, None);
-        return;
-    }
-    let account = find_gh_executable().and_then(|program| {
-        let token = gh_token_for_account(&program, &configured_account)?;
-        Some((token, ide_vcs::github_credential_env(&program, &configured_account)))
-    });
-    if account.is_some() {
-        set_project_account(project, account);
-    } else {
-        let git: Vec<_> = ide_vcs::github_unavailable_env().into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        ide_core::project_env::set_github_unavailable(&project.root, git.clone());
-        ide_core::project_env::set_github_unavailable(project.agents.worktrees_dir(), git);
+    let configured = || {
+        (!project.light && project.is_trusted())
+            .then(|| project.settings.effective().vcs.github.account.trim().to_owned())
+    };
+    apply_latest(
+        configured,
+        |account| {
+            let login = account.as_deref().filter(|login| !login.is_empty())?;
+            let program = find_gh_executable()?;
+            let token = gh_token_for_account(&program, login)?;
+            Some((token, ide_vcs::github_credential_env(&program, login)))
+        },
+        |account, found| match (account.as_deref(), found) {
+            (None, _) => remove_project_env(project),
+            (Some(""), _) => set_project_account(project, None),
+            (Some(_), Some(found)) => set_project_account(project, Some(found)),
+            (Some(_), None) => {
+                let git: Vec<_> =
+                    ide_vcs::github_unavailable_env().into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+                ide_core::project_env::set_github_unavailable(&project.root, git.clone());
+                ide_core::project_env::set_github_unavailable(project.agents.worktrees_dir(), git);
+            }
+        },
+    );
+}
+
+/// Held while a project's account is stored.
+static APPLYING: Mutex<()> = Mutex::new(());
+
+/// Stores what `resolve` finds for the `configured` value, unless that changed in the meantime: a slow
+/// answer for the previous account must not replace the newer one.
+fn apply_latest<T: PartialEq, R>(configured: impl Fn() -> T, resolve: impl Fn(&T) -> R, store: impl Fn(&T, R)) {
+    loop {
+        let value = configured();
+        let found = resolve(&value);
+        let _applying = APPLYING.lock();
+        if configured() == value {
+            return store(&value, found);
+        }
     }
 }
 
@@ -303,6 +325,11 @@ fn set_project_account(project: &Project, account: Option<(String, Vec<(String, 
 }
 
 pub fn clear_project_env(project: &Project) {
+    let _applying = APPLYING.lock();
+    remove_project_env(project);
+}
+
+fn remove_project_env(project: &Project) {
     ide_core::project_env::remove_all(&project.root);
     ide_core::project_env::remove_all(project.agents.worktrees_dir());
 }
@@ -310,6 +337,22 @@ pub fn clear_project_env(project: &Project) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_answer_for_the_previous_account_is_not_stored() {
+        let setting = Mutex::new("bob");
+        let stored = Mutex::new(Vec::new());
+        apply_latest(
+            || *setting.lock(),
+            |account| {
+                // Back to alice while `gh` still looks for bob.
+                *setting.lock() = "alice";
+                format!("token of {account}")
+            },
+            |_, token| stored.lock().push(token),
+        );
+        assert_eq!(*stored.lock(), ["token of alice"]);
+    }
 
     #[test]
     fn parses_github_owner_repo_across_https_ssh_and_scp_remotes() {

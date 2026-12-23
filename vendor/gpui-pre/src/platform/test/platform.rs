@@ -44,6 +44,7 @@ pub(crate) struct TestPlatform {
     pub(crate) prompts: RefCell<TestPrompts>,
     screen_capture_sources: RefCell<Vec<TestScreenCaptureSource>>,
     pub opened_url: RefCell<Option<String>>,
+    // OpenIDEA: see `TestAppContext::opened_path`.
     pub opened_path: RefCell<Option<PathBuf>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
     pub text_system: Arc<dyn PlatformTextSystem>,
@@ -846,7 +847,7 @@ impl Platform for TestPlatform {
     }
 
     fn open_with_system(&self, path: &Path) {
-        *self.opened_path.borrow_mut() = Some(path.to_path_buf());
+        *self.opened_path.borrow_mut() = Some(path.to_path_buf())
     }
 }
 
