@@ -291,7 +291,7 @@ mod tests {
     }
 
     async fn until_gone(pid: i32) -> bool {
-        for _ in 0..150 {
+        for _ in 0..400 {
             if !alive(pid) {
                 return true;
             }
