@@ -98,7 +98,8 @@ fn a_commit_closes_the_diff_of_a_file_it_leaves_without_changes(cx: &mut TestApp
     std::fs::write(&b, "new\n").unwrap();
     git_cli(&dir, &["add", "b.txt"]);
     refresh(&mut rig, &git);
-    wait(&mut rig, &git, "two changes", |g| g.changes.len() == 2);
+    // A status read before the `add` has both changes too, but nothing to commit.
+    wait(&mut rig, &git, "two changes", |g| g.changes.len() == 2 && g.staged().len() == 1);
     let editors = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_diff(a.clone(), cx)));
 

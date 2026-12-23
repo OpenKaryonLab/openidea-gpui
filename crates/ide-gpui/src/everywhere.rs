@@ -298,6 +298,14 @@ pub fn action_titles() -> Vec<(String, &'static str)> {
     out
 }
 
+/// [`match_text`] for an action's title in the interface language, or else by its English name, with nothing to mark then.
+fn match_title(title: &str, query: &str) -> Option<(i32, Vec<usize>)> {
+    match_text(title, query).or_else(|| {
+        let english = crate::locale::sources(title).iter().filter_map(|t| match_text(t, query));
+        english.map(|(score, _)| score).max().map(|score| (score, Vec::new()))
+    })
+}
+
 /// The funnel of a tab: what it leaves out (file extensions of Files, symbol kinds of Classes and Symbols) and the Text file mask.
 #[derive(Default)]
 struct Filters {
@@ -732,7 +740,7 @@ impl Everywhere {
                 let mut hits: Vec<_> = action_titles()
                     .into_iter()
                     .filter_map(|(title, name)| {
-                        match_text(&title, &query).map(|(score, at)| {
+                        match_title(&title, &query).map(|(score, at)| {
                             (
                                 score,
                                 action_entry(
@@ -1221,7 +1229,7 @@ impl Render for Everywhere {
                             .items_center()
                             .text_size(metrics::fs_small())
                             .text_color(p.fg_secondary)
-                            .child(sec.title())
+                            .child(crate::locale::text(sec.title()))
                             .into_any_element(),
                         Row::More(_) => div()
                             .id(("more", i))
@@ -1372,8 +1380,19 @@ impl Render for Everywhere {
 
 #[cfg(test)]
 mod tests {
-    use super::{DoubleShift, Entry, Tab, file_entry, match_text, split_command, unit_marks};
+    use super::{DoubleShift, Entry, Tab, file_entry, match_text, match_title, split_command, unit_marks};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_action_is_found_by_its_russian_and_its_english_name() {
+        crate::locale::set("ru");
+        let title = crate::locale::text("Agent Settings").to_string();
+        let found = |query: &str| match_title(&title, query).map(|(_, marks)| marks.len());
+        let hits = (found("настройки"), found("agent sett"), found("nothing"));
+        crate::locale::set("en");
+        assert_eq!(hits, (Some(9), Some(0), None));
+        assert!(match_title(&title, "agent").is_none());
+    }
 
     #[test]
     fn commands_pick_a_tab() {

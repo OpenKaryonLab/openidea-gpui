@@ -603,7 +603,7 @@ impl AgentPanel {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(empty.map(|text| div().p_3().text_color(p.fg_muted).child(text)))
+                    .children(empty.map(|text| div().p_3().text_color(p.fg_muted).child(crate::locale::text(text))))
                     .children(rows),
             )
             .children(menu)

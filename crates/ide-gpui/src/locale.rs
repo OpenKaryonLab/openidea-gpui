@@ -30,6 +30,22 @@ pub fn text(source: &str) -> SharedString {
     source.to_owned().into()
 }
 
+/// The English texts shown as `translated`, so a search can find an action by its English name too.
+pub fn sources(translated: &str) -> &'static [String] {
+    static EN: OnceLock<BTreeMap<&'static str, Vec<String>>> = OnceLock::new();
+    if !RUSSIAN.get() {
+        return &[];
+    }
+    let english = EN.get_or_init(|| {
+        let mut by_text: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (source, value) in catalog() {
+            by_text.entry(value).or_default().push(source.clone());
+        }
+        by_text
+    });
+    english.get(translated).map_or(&[], Vec::as_slice)
+}
+
 /// Substitute only after translation. Braces and non-ASCII characters in the value are literal.
 pub fn message(source: &str, name: &str, value: &str) -> String {
     messages(source, &[(name, value)])
@@ -158,6 +174,21 @@ mod tests {
         set("ru");
         let missing: Vec<_> =
             all.iter().filter(|t| text(t).as_ref() == t.as_str() && !SAME_IN_RUSSIAN.contains(&t.as_str())).collect();
+        set("en");
+        assert!(missing.is_empty(), "add these to data/ru.json: {missing:?}");
+    }
+
+    #[test]
+    fn every_tool_window_and_search_tab_has_a_russian_title() {
+        const SAME_IN_RUSSIAN: &[&str] = &["Git", "TODO", "GitHub Actions", "Gradle", "Maven", "Cargo", "Logcat"];
+        set("ru");
+        let tools = crate::workspace::ToolId::ALL.into_iter().map(|t| (t.label(), t.title()));
+        let tabs = crate::everywhere::TABS.into_iter().map(|(_, label)| (label, text(label)));
+        let missing: Vec<_> = tools
+            .chain(tabs)
+            .filter(|(english, shown)| shown.as_ref() == *english && !SAME_IN_RUSSIAN.contains(english))
+            .map(|(english, _)| english)
+            .collect();
         set("en");
         assert!(missing.is_empty(), "add these to data/ru.json: {missing:?}");
     }

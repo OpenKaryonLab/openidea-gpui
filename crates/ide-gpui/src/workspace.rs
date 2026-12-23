@@ -252,6 +252,14 @@ impl ToolId {
         }
     }
 
+    /// The label as shown, in the interface language.
+    pub fn title(self) -> gpui_kit::SharedString {
+        match self {
+            ToolId::Plugin(t) => t.title.clone().into(),
+            _ => crate::locale::text_in_context("tool window", self.label()),
+        }
+    }
+
     /// What tells the tool window from the others: the title of a plugin's may be that of another one.
     pub fn name(self) -> &'static str {
         match self {
@@ -5908,8 +5916,8 @@ impl Workspace {
         let active = [self.left, self.left_low, self.right, self.bottom].contains(&Some(tool));
         let p = *theme::palette(cx);
         let tip = match tool.shortcut() {
-            Some(keys) => format!("{} ({keys})", tool.label()),
-            None => tool.label().to_string(),
+            Some(keys) => format!("{} ({keys})", tool.title()),
+            None => tool.title().to_string(),
         };
         div()
             .id(tool.name())
@@ -5983,7 +5991,7 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap(px(4.))
-            .child(tool.label())
+            .child(tool.title())
             .when(project, |d| {
                 let tree = tree.clone();
                 d.cursor_pointer()
@@ -6428,38 +6436,37 @@ impl Render for Workspace {
                 .child(self.overlay.clone())
                 .children(self.new_project.clone());
         };
-        let banner =
-            (!project.trusted && !project.banner_dismissed).then(|| {
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .mx(metrics::island_gap())
-                    .mb(metrics::island_gap())
-                    .px_3()
-                    .py_1()
-                    .rounded(metrics::island_radius())
-                    .border_1()
-                    .border_color(p.feedback_warning_border)
-                    .bg(p.feedback_warning)
-                    .child(div().flex_1().child(
-                        "Restricted mode: running, debugging and building are off until you trust this project.",
-                    ))
-                    .child(
-                        Button::new("trust")
-                            .primary()
-                            .small()
-                            .label("Trust project")
-                            .on_click(cx.listener(|this, _, _, cx| this.trust_project(cx))),
-                    )
-                    .child(
-                        Button::new("restricted")
-                            .small()
-                            .label("Stay restricted")
-                            .on_click(cx.listener(|this, _, _, cx| this.stay_restricted(cx))),
-                    )
-            });
+        let banner = (!project.trusted && !project.banner_dismissed).then(|| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .mx(metrics::island_gap())
+                .mb(metrics::island_gap())
+                .px_3()
+                .py_1()
+                .rounded(metrics::island_radius())
+                .border_1()
+                .border_color(p.feedback_warning_border)
+                .bg(p.feedback_warning)
+                .child(div().flex_1().child(crate::locale::text(
+                    "Restricted mode: running, debugging and building are off until you trust this project.",
+                )))
+                .child(
+                    Button::new("trust")
+                        .primary()
+                        .small()
+                        .label(crate::locale::text("Trust project"))
+                        .on_click(cx.listener(|this, _, _, cx| this.trust_project(cx))),
+                )
+                .child(
+                    Button::new("restricted")
+                        .small()
+                        .label(crate::locale::text("Stay restricted"))
+                        .on_click(cx.listener(|this, _, _, cx| this.stay_restricted(cx))),
+                )
+        });
         let lost = self.remote_banner(cx);
         let setting = cx.global::<theme::Setting>().clone();
         let layout = toolbar::layout(setting.main_toolbar.as_ref());
@@ -6521,7 +6528,7 @@ impl Render for Workspace {
                 .iter()
                 .map(|t| {
                     let at = tools.iter().position(|x| x == t).unwrap_or(0);
-                    crate::ctxpop::Row::item(at, t.label())
+                    crate::ctxpop::Row::item(at, t.title().to_string())
                 })
                 .collect();
             let (pick, close, listed) = (me.clone(), me.clone(), tools.clone());

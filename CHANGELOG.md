@@ -74,7 +74,7 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 
 ### Workbench and settings
 
-- The interface is available in Russian.
+- The main menu, settings, dialogs and tool windows are available in Russian.
 - Linux and Windows: Ctrl shortcuts for the actions that needed Super, and keymaps of other editors.
 - Switch between project windows, hide or maximize tool windows, Quick Lists, context menus that filter as you type, and contexts restored with the branch.
 - Find in Files: scopes, recent masks, import filter and export.
@@ -104,6 +104,9 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 - The usages list stays open when a replace finishes, tabs of files missing from a replaced folder close, and the merge resolver no longer shows an error in place of a conflict.
 - A background event that arrives while the app quits no longer crashes it.
 - Agents: imported sessions open with their history, and a hanging version check no longer stops the agents from loading.
+- Agents: the settings list of an agent no longer stays marked as refreshing when its answer arrives late.
+- Files the IDE compiles and scripts it writes are in a temporary folder only the current user can open; downloaded tools need HTTPS and a checksum.
+- Windows: Stop sends Ctrl+C before ending a console program, a cancelled Git command also ends what its hooks started, and Open in Associated Application works.
 
 ## [0.2.0] - 2026-12-08
 

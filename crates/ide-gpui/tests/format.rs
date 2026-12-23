@@ -193,7 +193,7 @@ fn reformat_formats_the_result_of_a_merge_as_the_file_it_goes_to(cx: &mut TestAp
     commit("3");
     assert!(git(&["checkout", "-q", "main"]));
     commit("4");
-    assert!(!git(&["merge", "side"]));
+    assert!(!git(&["-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "side"]));
     wait_for(&mut rig, "the editor to follow the merge", |r| text(r, &state).contains("<<<<<<<"));
     let model = rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).git().clone());
     rig.cx.update(|_, cx| model.update(cx, |g, cx| g.refresh(cx)));

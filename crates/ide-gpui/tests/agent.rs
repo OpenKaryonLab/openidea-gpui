@@ -581,8 +581,12 @@ fn a_model_the_agent_does_not_list_is_typed_in(cx: &mut TestAppContext) {
     a.update(|p, _, cx| {
         assert!(p.providers.iter().any(|p| p.id == "claude" && p.accepts_any_model));
         p.provider = Some("claude".into());
-        p.catalog.as_mut().unwrap().provider = "claude".into();
+        p.load_catalog(cx);
         cx.notify();
+    });
+    // Where its CLI is installed, a first answer is followed by the settings the CLI lists, which move the buttons.
+    a.wait("the settings of Claude Code", |p| {
+        p.catalog.as_ref().is_some_and(|c| c.provider == "claude" && !c.refreshing)
     });
     let model = |a: &rig::AgentRig| a.read(|p, _| p.new_config.get("model").cloned()).unwrap_or_default();
     let kept =
