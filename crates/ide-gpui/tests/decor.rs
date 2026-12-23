@@ -24,9 +24,8 @@ fn open(rig: &mut Rig, name: &str) -> Entity<DocView> {
 
 /// Like `Rig::until`, and the test clock moves on so that debounce timers fire.
 fn wait(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
-    let executor = rig.cx.executor();
-    rig.until(what, |cx| {
-        executor.advance_clock(std::time::Duration::from_millis(100));
+    // No faster than the wall clock: the editor asks for a while whether the host has its text.
+    rig.until_clocked(what, |cx| {
         cx.update(|window, _| window.refresh());
         done(cx)
     });

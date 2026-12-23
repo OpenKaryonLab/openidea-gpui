@@ -107,6 +107,8 @@ PHP, .NET and Unity support, remote development in a full window, the Agent wind
 - Agents: the settings list of an agent no longer stays marked as refreshing when its answer arrives late.
 - Agents: a rollback never writes through a symlink.
 - Database: scripts are split correctly around literals and routine bodies, a console keeps its transaction and temporary tables, and Stop cancels at once.
+- .NET: the Unit Tests window lists the tests of a project that was just trusted.
+- Remote Host shows an SSH configuration as soon as it is added.
 - Database: a data source added while the list is still being read no longer disappears from it.
 - Plugins: a question asked from a plugin's settings page appears above Settings.
 - Notebooks: a long output no longer stops the kernel, and a notebook changed on disk is reloaded.
