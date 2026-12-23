@@ -593,7 +593,9 @@ impl Render for Overlay {
         };
         let buttons = prompt.choices.iter().enumerate().map(|(i, c)| {
             let label = c.label;
-            let mut b = Button::new(("choice", i)).label(crate::locale::text(label));
+            let mut b = Button::new(("choice", i))
+                .debug_selector(move || format!("prompt-choice-{i}"))
+                .label(crate::locale::text(label));
             if c.primary {
                 b = b.primary();
             }
