@@ -181,7 +181,7 @@ async fn maven_launch_compiles_with_the_ides_java_build() {
         })
         .collect();
     // What Maven said tells why the build went back to it.
-    let said = events.lock().unwrap();
+    let said = events.lock().unwrap().clone();
     assert!(steps.iter().any(|s| s.starts_with("javac lib")), "{said:?}");
     assert!(steps.iter().any(|s| s.starts_with("javac app")), "{said:?}");
     assert!(!steps.iter().any(|s| s.contains("-am")), "{said:?}");
