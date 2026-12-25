@@ -40,8 +40,8 @@ use ide_core::ipc_path::to_ipc;
 use ide_extension::Capability;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, Linker, Resource, ResourceTable};
 use wasmtime::{Config, Engine, Store, UpdateDeadline};
@@ -831,27 +831,73 @@ pub trait HostApi: Send + Sync {
     fn write_bytes_file(&self, real: &Path, bytes: &[u8]) -> Result<(), HostError>;
 }
 
-/// Shared compilation engine plus an epoch ticker thread for wall-clock limits.
+/// A value made when first needed, once however many threads ask. A failure is not kept: the
+/// next need tries again.
+struct Lazy<T> {
+    value: OnceLock<T>,
+    making: Mutex<()>,
+}
+
+impl<T> Default for Lazy<T> {
+    fn default() -> Self {
+        Self { value: OnceLock::new(), making: Mutex::new(()) }
+    }
+}
+
+impl<T> Lazy<T> {
+    fn get(&self, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let _making = self.making.lock();
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let value = make()?;
+        Ok(self.value.get_or_init(|| value))
+    }
+}
+
+/// Shared compilation engine plus an epoch ticker thread for wall-clock limits. Costs nothing
+/// until a component is compiled, checked or run: most sessions have only data plugins.
+#[derive(Default)]
 pub struct PluginEngine {
     epoch_started: Mutex<bool>,
-    engine: Engine,
-    linker: Linker<StoreData>,
+    engine: Lazy<Engine>,
+    /// Every host function of the plugin API; needed to check or run a component, not to compile it.
+    linker: Lazy<Linker<StoreData>>,
 }
 
 impl PluginEngine {
-    pub fn new() -> Result<Self, String> {
-        let mut config = Config::new();
-        config.wasm_component_model(true).consume_fuel(true).epoch_interruption(true);
-        let engine = Engine::new(&config).map_err(|e| format!("wasm engine: {e}"))?;
-        let mut linker = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| e.to_string())?;
-        bindings::Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).map_err(|e| e.to_string())?;
-        // Cranelift caches fuel in a JIT local across `new_epoch` yields and only
-        // reloads `VMStoreContext::fuel_consumed` across host import calls, so
-        // `tasks` host calls refill `StoreContextMut::set_fuel` directly on return.
-        bind_task_fuel_refill(&mut linker).map_err(|e| e.to_string())?;
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-        Ok(Self { engine, linker, epoch_started: Mutex::new(false) })
+    pub fn engine(&self) -> Result<&Engine, String> {
+        self.engine.get(|| {
+            let mut config = Config::new();
+            config.wasm_component_model(true).consume_fuel(true).epoch_interruption(true);
+            Engine::new(&config).map_err(|e| format!("wasm engine: {e}"))
+        })
+    }
+
+    fn linker(&self) -> Result<&Linker<StoreData>, String> {
+        let engine = self.engine()?;
+        self.linker.get(|| {
+            let mut linker = Linker::new(engine);
+            wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| e.to_string())?;
+            bindings::Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).map_err(|e| e.to_string())?;
+            // Cranelift caches fuel in a JIT local across `new_epoch` yields and only
+            // reloads `VMStoreContext::fuel_consumed` across host import calls, so
+            // `tasks` host calls refill `StoreContextMut::set_fuel` directly on return.
+            bind_task_fuel_refill(&mut linker).map_err(|e| e.to_string())?;
+            Ok(linker)
+        })
+    }
+
+    /// Whether anything needed the engine yet.
+    pub fn is_created(&self) -> bool {
+        self.engine.value.get().is_some()
     }
 
     // Only a live Wasm store needs deadlines. Start before any guest code can execute,
@@ -861,7 +907,7 @@ impl PluginEngine {
         if *started {
             return Ok(());
         }
-        let weak = self.engine.weak();
+        let weak = self.engine()?.weak();
         std::thread::Builder::new()
             .name("plugin-epoch".into())
             .spawn(move || {
@@ -882,7 +928,7 @@ impl PluginEngine {
     }
 
     pub fn compile_bytes(&self, bytes: &[u8]) -> Result<Component, String> {
-        Component::new(&self.engine, bytes).map_err(|e| format!("not a valid plugin component: {e}"))
+        Component::new(self.engine()?, bytes).map_err(|e| format!("not a valid plugin component: {e}"))
     }
 
     /// Compiles `wasm`, or loads it precompiled from `cache_dir`: the key is the module's hash plus the engine's compatibility hash,
@@ -890,7 +936,7 @@ impl PluginEngine {
     /// cost the compilation.
     pub fn compile_cached(&self, wasm: &Path, cache_dir: &Path) -> Result<Component, String> {
         let bytes = std::fs::read(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
-        let file = cache_dir.join(format!("{}.cwasm", self.cache_key(&bytes)));
+        let file = cache_dir.join(format!("{}.cwasm", self.cache_key(&bytes)?));
         // Read into memory rather than `deserialize_file`: that maps the file and makes its pages
         // executable, which the hardened runtime of the signed macOS app refuses ("failed to make
         // memory executable"), so the cache never hit and every activation compiled again.
@@ -898,7 +944,7 @@ impl PluginEngine {
             // SAFETY: the cache directory belongs to the IDE (inside its plugins
             // directory) and is written only by `store_precompiled` below from
             // components this engine compiled; a corrupt file fails validation.
-            match unsafe { Component::deserialize(&self.engine, &precompiled) } {
+            match unsafe { Component::deserialize(self.engine()?, &precompiled) } {
                 Ok(component) => return Ok(component),
                 Err(e) => {
                     tracing::info!("discarding precompiled {}: {e}", file.display());
@@ -915,7 +961,7 @@ impl PluginEngine {
     /// cache file name, to keep it when pruning.
     pub fn precompile(&self, wasm: &Path, cache_dir: &Path) -> Result<String, String> {
         let bytes = std::fs::read(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
-        let name = format!("{}.cwasm", self.cache_key(&bytes));
+        let name = format!("{}.cwasm", self.cache_key(&bytes)?);
         let file = cache_dir.join(&name);
         if !file.is_file() {
             let component = self.compile_bytes(&bytes)?;
@@ -924,16 +970,12 @@ impl PluginEngine {
         Ok(name)
     }
 
-    fn cache_key(&self, bytes: &[u8]) -> String {
+    fn cache_key(&self, bytes: &[u8]) -> Result<String, String> {
         use std::hash::{Hash, Hasher};
         let mut engine = std::collections::hash_map::DefaultHasher::new();
-        self.engine.precompile_compatibility_hash().hash(&mut engine);
+        self.engine()?.precompile_compatibility_hash().hash(&mut engine);
         let module = blake3::hash(bytes).to_hex();
-        format!("{}-{:016x}", &module[..32], engine.finish())
-    }
-
-    pub fn engine(&self) -> &Engine {
-        &self.engine
+        Ok(format!("{}-{:016x}", &module[..32], engine.finish()))
     }
 
     /// Rejects a component this host can't run, with a message that says what
@@ -944,8 +986,8 @@ impl PluginEngine {
     /// missing plugin export. Returns the API version the component was built
     /// for (`None`: it uses no plugin interface).
     pub fn check_component(&self, component: &Component) -> Result<Option<semver::Version>, String> {
-        let ty = component.component_type();
-        let imports: Vec<String> = ty.imports(&self.engine).map(|(name, _)| name.to_owned()).collect();
+        let (ty, engine) = (component.component_type(), self.engine()?);
+        let imports: Vec<String> = ty.imports(engine).map(|(name, _)| name.to_owned()).collect();
         let foreign: Vec<&str> = imports
             .iter()
             .map(String::as_str)
@@ -954,12 +996,12 @@ impl PluginEngine {
         if !foreign.is_empty() {
             return Err(format!("the component imports interfaces the IDE does not provide: {}", foreign.join(", ")));
         }
-        let exports = ty.exports(&self.engine).map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
+        let exports = ty.exports(engine).map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
         let built_for = component_api(imports.iter().chain(&exports).map(String::as_str))?;
         if let Some(v) = &built_for {
             check_api(v, &host_api())?;
         }
-        let pre = self.linker.instantiate_pre(component).map_err(|e| link_error(&format!("{e:#}")))?;
+        let pre = self.linker()?.instantiate_pre(component).map_err(|e| link_error(&format!("{e:#}")))?;
         bindings::PluginIndices::new(&pre).map_err(|e| link_error(&format!("{e:#}")))?;
         Ok(built_for)
     }
@@ -1393,7 +1435,7 @@ impl Runtime {
             host_io_grace_used: false,
             active_fuel: setup.limits.fuel,
         };
-        let mut store = Store::new(&engine.engine, data);
+        let mut store = Store::new(engine.engine()?, data);
         store.limiter(|d| &mut d.limiter);
         // Checked every epoch tick: the per-call deadline and cancellation.
         store.epoch_deadline_callback(|ctx| {
@@ -1411,7 +1453,7 @@ impl Runtime {
             let msg = describe_trap(&e, &setup.limits, setup.limits.fuel);
             if msg.contains("openidea:plugin/") { link_error(&msg) } else { msg }
         };
-        let pre = engine.linker.instantiate_pre(component).map_err(api_hint)?;
+        let pre = engine.linker()?.instantiate_pre(component).map_err(api_hint)?;
         let plugin_indices = bindings::PluginIndices::new(&pre).map_err(api_hint)?;
         let syntax_indices = wit_syntax::GuestIndices::new(&pre).ok();
         let index_indices = wit_index::GuestIndices::new(&pre).ok();
@@ -3654,7 +3696,7 @@ mod tests {
 
     #[test]
     fn the_revision_comparison_import_links() {
-        let engine = PluginEngine::new().unwrap();
+        let engine = PluginEngine::new();
         let fixture = r#"(component
             (import "openidea:plugin/types@1.23.0" (instance $types
                 (type $error (variant (case "denied" string) (case "stale")
@@ -3671,7 +3713,7 @@ mod tests {
                 (export "open-revision-comparison" (func (param "comparison" $view-comparison)
                     (result (result (error $view-error))))))))"#;
         let component = engine.compile_bytes(&wat::parse_str(fixture).unwrap()).unwrap();
-        engine.linker.instantiate_pre(&component).unwrap();
+        engine.linker().unwrap().instantiate_pre(&component).unwrap();
     }
 
     #[test]
@@ -3690,7 +3732,7 @@ mod tests {
     /// writing it again (a failed load deletes and rewrites the file).
     #[test]
     fn a_precompiled_component_is_loaded_from_the_cache() {
-        let engine = PluginEngine::new().unwrap();
+        let engine = PluginEngine::new();
         let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello/dist/plugin.wasm");
         let cache = tempfile::tempdir().unwrap();
         engine.compile_cached(&wasm, cache.path()).unwrap();
@@ -3707,8 +3749,42 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_is_made_for_the_first_component_and_the_linker_to_check_it() {
+        let engine = PluginEngine::new();
+        // A missing file fails before anything is made.
+        assert!(engine.compile(Path::new("/nowhere/plugin.wasm")).unwrap_err().contains("plugin.wasm"));
+        assert!(!engine.is_created());
+
+        let component = engine.compile_bytes(&wat::parse_str("(component)").unwrap()).unwrap();
+        assert!(engine.is_created());
+        assert!(engine.linker.value.get().is_none(), "compiling needs no host functions");
+        assert!(engine.check_component(&component).is_err(), "it exports no plugin");
+        assert!(engine.linker.value.get().is_some());
+        assert!(!*engine.epoch_started.lock(), "nothing ran");
+    }
+
+    #[test]
+    fn a_lazy_value_is_made_once_and_a_failure_is_tried_again() {
+        let lazy = Lazy::default();
+        assert_eq!(lazy.get(|| Err::<u32, _>("no memory".into())), Err("no memory".into()));
+        let made = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let value = lazy.get(|| {
+                        made.fetch_add(1, Ordering::SeqCst);
+                        Ok(7)
+                    });
+                    assert_eq!(value, Ok(&7));
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn epoch_is_lazy_and_can_be_requested_concurrently() {
-        let engine = PluginEngine::new().unwrap();
+        let engine = PluginEngine::new();
         assert!(!*engine.epoch_started.lock());
         std::thread::scope(|scope| {
             for _ in 0..4 {

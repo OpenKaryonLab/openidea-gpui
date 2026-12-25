@@ -375,7 +375,7 @@ fn check(dir: &Path) -> Result<(), String> {
             );
         }
         if let Some(wasm) = &manifest.wasm {
-            let engine = PluginEngine::new()?;
+            let engine = PluginEngine::new();
             let component = engine.compile(&dir.join(wasm))?;
             let built_for = engine.check_component(&component)?;
             let size = std::fs::metadata(dir.join(wasm)).map(|m| m.len()).unwrap_or(0);
@@ -618,7 +618,7 @@ fn cmd_index(args: &[String]) -> Result<(), String> {
         .filter(|p| p.extension().is_some_and(|e| e == package::PACKAGE_EXTENSION))
         .collect();
     packages.sort();
-    let engine = PluginEngine::new()?;
+    let engine = PluginEngine::new();
     let mut added: Vec<IndexEntry> = Vec::new();
     for path in packages {
         let tmp = scratch_dir("index")?;

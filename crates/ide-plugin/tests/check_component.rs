@@ -6,7 +6,7 @@
 use ide_plugin::PluginEngine;
 
 fn check(wat: &str) -> Result<Option<semver::Version>, String> {
-    let engine = PluginEngine::new().unwrap();
+    let engine = PluginEngine::new();
     let component = engine.compile_bytes(&wat::parse_str(wat).unwrap()).unwrap();
     engine.check_component(&component)
 }

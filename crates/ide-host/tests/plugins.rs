@@ -1948,6 +1948,9 @@ fn contribution_only_plugins() {
     assert_eq!(f.host.languages()[0].id.as_str(), "toy");
     assert_eq!(f.host.languages()[0].block_comment, Some(("(*".into(), "*)".into())));
     assert!(f.run("language-toy", "x", None).unwrap_err().contains("no code"));
+    f.host.startup_finished();
+    f.host.warm_component_cache();
+    assert!(!f.host.wasm_engine_created(), "plugins without code need no Wasm engine");
 
     f.take_events();
     let active = f.host.set_theme(Some(("openidea.harbor-night", "harbor-night"))).unwrap().unwrap();
@@ -2088,6 +2091,9 @@ fn startup_loads_without_instantiating_wasm() {
     assert_eq!(again.ui_items(COMMANDS).len(), 2, "commands are shown without running code");
     again.startup_finished();
     assert_eq!(again.instances(), 0, "hello waits for its commands");
+    assert!(!again.wasm_engine_created());
+    let _ = again.run_command("hello", "word-count", None, Invocation::default());
+    assert!(again.wasm_engine_created(), "its first command makes the engine");
 
     // `on-startup-finished` plugins are activated then, not before.
     let tmp = tempfile::tempdir().unwrap();

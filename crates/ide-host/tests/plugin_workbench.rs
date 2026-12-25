@@ -780,7 +780,7 @@ async fn run_target_api15_overrides_and_frozen_api14_registration() {
     plugins.set_workspace(Some(Arc::new(f.workspace())));
     f.host.set_plugin_host(&plugins);
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures");
-    let engine = PluginEngine::new().unwrap();
+    let engine = PluginEngine::new();
     let legacy = engine.compile(&fixtures.join("run-target-api14/dist/plugin.wasm")).unwrap();
     assert_eq!(engine.check_component(&legacy).unwrap().unwrap().to_string(), "1.4.0");
     let tool = f.root.with_file_name("wrapper");

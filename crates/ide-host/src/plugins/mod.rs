@@ -570,7 +570,7 @@ impl PluginHost {
             downloads: RwLock::new(Default::default()),
             updates: Mutex::default(),
             project_policy: RwLock::new(Arc::new(|_| false)),
-            engine: PluginEngine::new().map_err(IdeError::internal)?,
+            engine: PluginEngine::new(),
             ledger,
             plugins_dir,
             owns_secrets: true,
@@ -731,6 +731,11 @@ impl PluginHost {
             let _ = self.ensure_active(&p, None);
         }
         self.changed();
+    }
+
+    /// Whether a plugin with code made the Wasm engine necessary yet.
+    pub fn wasm_engine_created(&self) -> bool {
+        self.engine.is_created()
     }
 
     /// Where compiled components are kept between runs.
