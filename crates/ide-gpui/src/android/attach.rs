@@ -117,7 +117,7 @@ pub fn choose(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
     if configs.is_empty() {
         return;
     }
-    let serial = ws.logcat().read(cx).android_serial().map(str::to_owned);
+    let serial = ws.android_serial(cx);
     let task = ws.backend().call_trusted(cx, move |_, _| async move {
         ops::blocking(move || {
             let serial = match serial {

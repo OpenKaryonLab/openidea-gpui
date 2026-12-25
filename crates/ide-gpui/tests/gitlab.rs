@@ -20,8 +20,8 @@ fn mock(setup: impl FnOnce(&MockServer)) -> Mock {
     Mock { server, _rt: rt }
 }
 
-fn dialog(rig: &Rig) -> Entity<AccountsDialog> {
-    rig.ws.read_with(&rig.cx, |w, _| w.gitlab_accounts().clone())
+fn dialog(rig: &mut Rig) -> Entity<AccountsDialog> {
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.gitlab_accounts(window, cx)))
 }
 
 fn add_token(rig: &mut Rig, d: &Entity<AccountsDialog>, server: &str, token: &str) {
@@ -41,7 +41,7 @@ fn add_token(rig: &mut Rig, d: &Entity<AccountsDialog>, server: &str, token: &st
 fn an_account_added_with_a_token_is_checked_and_can_be_removed(cx: &mut gpui_kit::TestAppContext) {
     let m = mock(|_| {});
     let mut rig = rig(cx);
-    let d = dialog(&rig);
+    let d = dialog(&mut rig);
     add_token(&mut rig, &d, &m.server.url, "glpat-secret-token");
     let gitlab = rig.ws.read_with(&rig.cx, |w, _| w.gitlab().clone());
     rig.until("the account", |cx| gitlab.read_with(cx, |g, _| g.list.accounts.len() == 1));
@@ -69,13 +69,62 @@ fn an_account_added_with_a_token_is_checked_and_can_be_removed(cx: &mut gpui_kit
 }
 
 #[gpui_kit::test]
+fn the_windows_and_dialogs_are_made_at_their_first_use(cx: &mut gpui_kit::TestAppContext) {
+    use ide_gpui::workspace::ToolId::{MergeRequests, Pipelines};
+    let _m = mock(|_| {});
+    let mut rig = rig(cx);
+    let made = |rig: &mut Rig| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.ws.read_with(&rig.cx, |w, _| (w.gitlab_dialogs_made(), w.has_panel(MergeRequests), w.has_panel(Pipelines)))
+    };
+    assert_eq!(made(&mut rig), (0, false, false), "nothing at the start");
+
+    // Shown the way a restored session or a plugin shows it: the next frame makes the content.
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(MergeRequests, cx)));
+    assert_eq!(made(&mut rig), (0, true, false));
+    assert!(rig.cx.debug_bounds("gitlab-mr-empty").is_some(), "the content is on screen");
+    let panel =
+        |rig: &mut Rig| rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx))).entity_id();
+    let first = panel(&mut rig);
+    for _ in 0..2 {
+        rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_tool(MergeRequests, cx)));
+        rig.cx.run_until_parked();
+    }
+    assert_eq!(panel(&mut rig), first, "hiding keeps it");
+
+    let accounts = dialog(&mut rig);
+    assert_eq!(made(&mut rig), (1, true, false), "only the dialog asked for");
+    assert_eq!(dialog(&mut rig).entity_id(), accounts.entity_id());
+}
+
+#[gpui_kit::test]
+fn merge_requests_are_read_when_their_window_is_first_shown(cx: &mut gpui_kit::TestAppContext) {
+    let m = mock(|_| {});
+    let mut rig = linked_rig(cx, &m);
+    rig.cx.run_until_parked();
+    let requested = || {
+        m.server.requests().iter().any(|r| {
+            r.method == "GET" && r.target.split('?').next().is_some_and(|path| path.ends_with("/merge_requests"))
+        })
+    };
+    assert!(!requested(), "no requests before the window opens");
+    rig.cx.update(|window, cx| {
+        rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::MergeRequests, window, cx))
+    });
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx)));
+    rig.until("the list", |cx| panel.read_with(cx, |p, _| p.merge_requests().len() == 3));
+    assert!(requested(), "showing the window fetched the list");
+}
+
+#[gpui_kit::test]
 fn a_refused_token_keeps_the_form_with_the_servers_answer(cx: &mut gpui_kit::TestAppContext) {
     let m = mock(|s| {
         s.on("GET", "/api/v4/personal_access_tokens/self", 401, r#"{"message":"401 Unauthorized"}"#);
         s.on("GET", "/api/v4/user", 401, r#"{"message":"401 Unauthorized"}"#);
     });
     let mut rig = rig(cx);
-    let d = dialog(&rig);
+    let d = dialog(&mut rig);
     add_token(&mut rig, &d, &m.server.url, "glpat-wrong");
     rig.until("the error", |cx| d.read_with(cx, |d, _| d.error().is_some()));
     d.read_with(&rig.cx, |d, _| {
@@ -113,13 +162,13 @@ fn clone_lists_searches_filters_and_clones_a_project(cx: &mut gpui_kit::TestAppC
         s.on("GET", "/api/v4/projects", 200, &project.to_string());
     });
     let mut rig = rig(cx);
-    let accounts = dialog(&rig);
+    let accounts = dialog(&mut rig);
     add_token(&mut rig, &accounts, &m.server.url, "glpat-clone");
     let gitlab = rig.ws.read_with(&rig.cx, |w, _| w.gitlab().clone());
     rig.until("the account", |cx| gitlab.read_with(cx, |g, _| g.list.accounts.len() == 1));
     rig.cx.update(|_, cx| accounts.update(cx, |d, cx| d.close(cx)));
 
-    let d = rig.ws.read_with(&rig.cx, |w, _| w.gitlab_clone().clone());
+    let d = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.gitlab_clone(window, cx)));
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.show_gitlab_clone(window, cx)));
     rig.until("the projects", |cx| d.read_with(cx, |d, _| !d.is_loading() && d.projects().len() == 1));
     assert_eq!(
@@ -189,13 +238,13 @@ fn share_creates_the_project_in_the_chosen_group_and_pushes(cx: &mut gpui_kit::T
         git(dir, &["config", &local, &repo_url]);
     });
     rig.trust();
-    let accounts = dialog(&rig);
+    let accounts = dialog(&mut rig);
     add_token(&mut rig, &accounts, &m.server.url, "glpat-share");
     let gitlab = rig.ws.read_with(&rig.cx, |w, _| w.gitlab().clone());
     rig.until("the account", |cx| gitlab.read_with(cx, |g, _| g.list.accounts.len() == 1));
     rig.cx.update(|_, cx| accounts.update(cx, |d, cx| d.close(cx)));
 
-    let d = rig.ws.read_with(&rig.cx, |w, _| w.gitlab_share().clone());
+    let d = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.gitlab_share(window, cx)));
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.show_gitlab_share(window, cx)));
     rig.until("the namespaces", |cx| d.read_with(cx, |d, _| d.namespaces().len() == 2));
     assert_eq!(d.read_with(&rig.cx, |d, cx| d.remote_input().read(cx).value().to_string()), "origin");
@@ -242,7 +291,7 @@ fn share_never_sends_a_group_of_one_server_to_another(cx: &mut gpui_kit::TestApp
         git(dir, &["commit", "-qm", "first"]);
     });
     rig.trust();
-    let accounts = dialog(&rig);
+    let accounts = dialog(&mut rig);
     let gitlab = rig.ws.read_with(&rig.cx, |w, _| w.gitlab().clone());
     add_token(&mut rig, &accounts, &first.server.url, "glpat-first");
     rig.until("the first account", |cx| gitlab.read_with(cx, |g, _| g.list.accounts.len() == 1));
@@ -253,7 +302,7 @@ fn share_never_sends_a_group_of_one_server_to_another(cx: &mut gpui_kit::TestApp
         gitlab.read_with(&rig.cx, |g, _| g.list.accounts.iter().map(|a| (a.id.clone(), a.server.clone())).collect());
     let id_of = |server: &str| ids.iter().find(|(_, s)| s == server).unwrap().0.clone();
 
-    let d = rig.ws.read_with(&rig.cx, |w, _| w.gitlab_share().clone());
+    let d = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.gitlab_share(window, cx)));
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.show_gitlab_share(window, cx)));
     let first_id = id_of(&first.server.url);
     rig.cx.update(|window, cx| d.update(cx, |d, cx| d.set_account(&first_id, window, cx)));
@@ -288,7 +337,7 @@ fn linked_rig(cx: &mut gpui_kit::TestAppContext, m: &Mock) -> Rig {
         git(dir, &["remote", "add", "origin", &url]);
     });
     rig.trust();
-    let accounts = dialog(&rig);
+    let accounts = dialog(&mut rig);
     add_token(&mut rig, &accounts, &m.server.url, "glpat-linked");
     rig.cx.update(|_, cx| accounts.update(cx, |d, cx| d.close(cx)));
     let gitlab = rig.ws.read_with(&rig.cx, |w, _| w.gitlab().clone());
@@ -300,7 +349,7 @@ fn linked_rig(cx: &mut gpui_kit::TestAppContext, m: &Mock) -> Rig {
 fn merge_requests_are_listed_filtered_and_shown_with_their_details(cx: &mut gpui_kit::TestAppContext) {
     let m = mock(|_| {});
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.merge_requests());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx)));
     rig.cx.update(|window, cx| {
         rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::MergeRequests, window, cx))
     });
@@ -347,7 +396,7 @@ fn review_threads_are_resolved_answered_and_new_comments_land_on_their_line(cx: 
         s.on("POST", &format!("{mr}/discussions"), 201, &format!(r#"{{"id":"new","notes":[{note}]}}"#));
     });
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.merge_requests());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx)));
     rig.cx.update(|_, cx| {
         panel.update(cx, |p, cx| {
             p.select(FIXTURE_MR, cx);
@@ -399,7 +448,7 @@ fn a_merge_request_that_fails_to_load_shows_the_error_and_a_retry(cx: &mut gpui_
         s.on("GET", &format!("{mr}/discussions"), 404, r#"{"message":"404 Merge Request Not Found"}"#);
     });
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.merge_requests());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx)));
     rig.cx.update(|window, cx| {
         rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::MergeRequests, window, cx))
     });
@@ -415,7 +464,7 @@ fn a_merge_request_that_fails_to_load_shows_the_error_and_a_retry(cx: &mut gpui_
 }
 
 fn selected_mr(rig: &mut Rig) -> Entity<ide_gpui::gitlab::mr::MrPanel> {
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.merge_requests());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx)));
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.select(ide_gitlab::mock::FIXTURE_MR, cx)));
     rig.until("the details", |cx| panel.read_with(cx, |p, _| p.details().is_some() && !p.is_loading()));
     panel
@@ -548,7 +597,7 @@ fn a_merge_request_is_created_from_the_current_branch_and_offered_after_a_push(c
     git(&rig.project(), &["checkout", "-qb", "other"]);
     rig.cx.update(|_, cx| git_entity.update(cx, |g, cx| g.refresh(cx)));
     rig.until("the other branch", |cx| git_entity.read_with(cx, |g, _| g.branch_name() == Some("other")));
-    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.gitlab_create_mr().clone());
+    let dialog = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.gitlab_create_mr(window, cx)));
     let create = rig.cx.update(|_, cx| {
         overlay.update(cx, |o, _| {
             let id = o.log().iter().rev().find(|e| e.text.contains("Create a merge request")).map(|e| e.id).unwrap();
@@ -578,7 +627,7 @@ fn a_merge_request_is_created_from_the_current_branch_and_offered_after_a_push(c
     assert_eq!(sent["title"], "Draft: Add login");
     assert_eq!(sent["reviewer_ids"], serde_json::json!([7]));
     assert_eq!(sent["labels"], "ui,auth");
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.merge_requests());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.merge_requests(window, cx)));
     rig.until("the new one shown", |cx| panel.read_with(cx, |p, _| p.details().is_some()));
 }
 
@@ -657,7 +706,7 @@ fn pipelines_show_their_jobs_and_coloured_logs_and_ask_before_a_retry_or_cancel(
         );
     });
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.pipelines(window, cx)));
     rig.cx.update(|window, cx| {
         rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::Pipelines, window, cx))
     });
@@ -741,7 +790,7 @@ fn a_reload_keeps_the_selected_pipeline_that_fell_off_the_list_and_its_open_job(
     use ide_gitlab::mock::FIXTURE_PIPELINE;
     let m = mock(|_| {});
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.pipelines(window, cx)));
     open_unlisted_pipeline(&mut rig, &m, &panel, "main");
     let job = 18712775489u64;
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.open_job(job, cx)));
@@ -785,7 +834,7 @@ fn a_selection_made_while_the_list_loads_is_kept_though_the_new_list_lacks_it(cx
     use ide_gitlab::mock::{FIXTURE_PIPELINE, fixture};
     let m = mock(|_| {});
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.pipelines(window, cx)));
     rig.cx.update(|window, cx| {
         rig.ws.update(cx, |w, cx| w.open_tool(ide_gpui::workspace::ToolId::Pipelines, window, cx))
     });
@@ -819,7 +868,7 @@ fn a_reload_for_another_branch_or_scope_selects_the_first_pipeline(cx: &mut gpui
     use ide_gpui::gitlab::pipelines::Scope;
     let m = mock(|_| {});
     let mut rig = linked_rig(cx, &m);
-    let panel = rig.ws.read_with(&rig.cx, |w, _| w.pipelines());
+    let panel = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.pipelines(window, cx)));
     open_unlisted_pipeline(&mut rig, &m, &panel, "main");
     let first = |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.pipelines().first().map(|l| l.id));
     let before = pipeline_reads(&m, FIXTURE_PIPELINE);
@@ -901,7 +950,7 @@ fn references_in_messages_link_to_gitlab_and_show_their_title_on_hover(cx: &mut 
     // The same reference under an account on another instance (same host, another port) is read
     // from that instance, not taken from the first one's cache.
     let other = mock(|_| {});
-    let accounts = dialog(&rig);
+    let accounts = dialog(&mut rig);
     add_token(&mut rig, &accounts, &other.server.url, "glpat-other");
     rig.until("the second account", |cx| gitlab.read_with(cx, |g, _| g.list.accounts.len() == 2));
     rig.cx.update(|_, cx| accounts.update(cx, |d, cx| d.close(cx)));
@@ -948,7 +997,7 @@ fn a_snippet_is_made_of_the_selected_lines_and_its_url_is_copied(cx: &mut gpui_k
         state.update(cx, |s, cx| s.set_selected_range(3..14, cx));
     });
 
-    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.gitlab_snippet().clone());
+    let dialog = rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.gitlab_snippet(window, cx)));
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.show_gitlab_snippet(window, cx)));
     dialog.read_with(&rig.cx, |d, cx| {
         assert!(d.is_open());

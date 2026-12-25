@@ -91,7 +91,7 @@ fn gone(pid: u32) {
 fn open(rig: &mut Rig) -> Entity<LogcatPanel> {
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_tool(ToolId::Logcat, window, cx)));
     rig.cx.run_until_parked();
-    rig.ws.read_with(&rig.cx, |w, _| w.logcat())
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.logcat(window, cx)))
 }
 
 fn line(n: usize) -> LogcatLine {
@@ -144,6 +144,25 @@ fn the_window_lists_the_devices_and_shows_the_log_of_the_first_online_one(cx: &m
     let calls = std::fs::read_to_string(fake().join("calls")).unwrap();
     assert!(calls.lines().any(|c| c == "devices -l"), "{calls}");
     assert!(calls.lines().any(|c| c == "-s emulator-5554 logcat -v threadtime -T 200"), "{calls}");
+}
+
+#[gpui_kit::test]
+fn logcat_is_made_when_it_is_first_shown_and_kept_after_that(cx: &mut TestAppContext) {
+    let _guard = lock();
+    let mut rig = rig(cx);
+    rig.cx.run_until_parked();
+    let state = |rig: &Rig| rig.ws.read_with(&rig.cx, |w, cx| (w.has_panel(ToolId::Logcat), w.android_serial(cx)));
+    assert_eq!(state(&rig), (false, None));
+    let calls = std::fs::read_to_string(fake().join("calls")).unwrap_or_default();
+    assert!(!calls.contains(" logcat "), "{calls}");
+
+    let panel = open(&mut rig);
+    let p = panel.clone();
+    rig.until("the device", move |cx| p.read_with(cx, |p, _| p.serial() == Some("0a1b2c3d")));
+    assert_eq!(state(&rig), (true, Some("0a1b2c3d".to_owned())));
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_tool(ToolId::Logcat, cx)));
+    rig.cx.run_until_parked();
+    assert_eq!(open(&mut rig).entity_id(), panel.entity_id(), "hiding keeps the lines and the device");
 }
 
 #[gpui_kit::test]

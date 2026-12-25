@@ -874,7 +874,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     });
     on!(true, LocalHistoryPutLabel, |this, window, cx| this.put_label(window, cx));
     on!(true, crate::gitlab::ShowAccounts, |this, window, cx| {
-        this.gitlab_accounts().update(cx, |d, cx| d.open(window, cx))
+        this.gitlab_accounts(window, cx).update(cx, |d, cx| d.open(window, cx))
     });
     on!(true, crate::gitlab::ShowMergeRequests, |this, window, cx| this.open_tool(ToolId::MergeRequests, window, cx));
     on!(true, crate::gitlab::ShowPipelines, |this, window, cx| this.open_tool(ToolId::Pipelines, window, cx));
