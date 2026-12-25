@@ -27,7 +27,6 @@ pub mod sql;
 pub mod tools;
 pub mod unsafe_sql;
 mod watch;
-pub use watch::SourcesWatch;
 pub mod workspace;
 pub mod workspace_input;
 
@@ -51,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -414,8 +413,9 @@ pub struct DbManager {
     history: Arc<HistoryStore>,
     /// What introspection read of each data source, kept between runs.
     catalogs: catalog::CatalogStore,
-    /// Records executed statements in the history off the async threads, in order.
-    recorder: std::sync::mpsc::Sender<(String, String, f64)>,
+    /// Records executed statements in the history off the async threads, in order; its thread
+    /// starts with the first statement.
+    recorder: OnceLock<mpsc::Sender<history::Statement>>,
     /// Passwords entered this session (not saved, or not yet), by credential key.
     session_passwords: Mutex<HashMap<String, String>>,
     /// Manual-commit data sources, each with the connection of its open
@@ -425,8 +425,19 @@ pub struct DbManager {
     cursors: conn::Cursors,
     workspace_run: tokio::sync::Mutex<()>,
     /// The data sources as last read from disk, for [`DbManager::reconcile_sources`]
-    /// (`None` until [`DbManager::watch_sources`]).
+    /// (`None` until the watch of [`DbManager::watch_sources`] starts).
     on_disk: Mutex<Option<Vec<DataSource>>>,
+    watch: Mutex<SourceFiles>,
+}
+
+/// The watch of the data source files ([`DbManager::watch_sources`]).
+#[derive(Default)]
+struct SourceFiles {
+    /// A subscriber arriving after the first read must also cover existing connections.
+    requested: bool,
+    /// Whom to tell about edits, until the first reading of the sources starts the watch.
+    waiting: Option<Box<dyn Fn() + Send>>,
+    running: Option<watch::SourcesWatch>,
 }
 
 use manual_session::Session;
@@ -658,26 +669,12 @@ impl DbManager {
         let catalogs = history.parent().unwrap_or(&root).join("db-catalogs");
         let catalogs = catalog::CatalogStore::new(catalogs, &root);
         let history = Arc::new(HistoryStore::new(history, &root));
-        let (recorder, statements) = std::sync::mpsc::channel::<(String, String, f64)>();
-        {
-            let history = history.clone();
-            let spawned = std::thread::Builder::new().name("openidea-db-history".into()).spawn(move || {
-                for (source, text, time) in statements {
-                    if let Err(e) = history.add(&source, &text, time) {
-                        tracing::warn!("{}", e.message);
-                    }
-                }
-            });
-            if let Err(e) = spawned {
-                tracing::warn!("query history recorder: {e}");
-            }
-        }
         Self {
             saved_passwords: Arc::new(SecretStore::new(passwords, &root)),
             global: None,
             history,
             catalogs,
-            recorder,
+            recorder: OnceLock::new(),
             root,
             pools: Mutex::default(),
             routes: Mutex::default(),
@@ -686,6 +683,7 @@ impl DbManager {
             jdbc_jdks: Arc::new(|| ide_sdk::java::installed_jdks().to_vec()),
             session_passwords: Mutex::default(),
             on_disk: Mutex::default(),
+            watch: Mutex::default(),
             sessions: Mutex::default(),
             cursors: conn::Cursors::default(),
             workspace_run: tokio::sync::Mutex::new(()),
@@ -710,7 +708,13 @@ impl DbManager {
     }
 
     /// The project's data sources, then the global ones (a project one wins on the same id).
+    /// The first call starts the watch of their files ([`DbManager::watch_sources`]).
     pub fn sources(&self) -> IdeResult<Vec<DataSource>> {
+        self.start_waiting_watch();
+        self.read_sources()
+    }
+
+    fn read_sources(&self) -> IdeResult<Vec<DataSource>> {
         let mut all = source::load(&self.root)?;
         let global: Vec<_> = self.global_sources().into_iter().filter(|g| all.iter().all(|s| s.id != g.id)).collect();
         all.extend(global);
@@ -856,7 +860,7 @@ impl DbManager {
         }
         // Our own write is not reported as an edit on disk.
         if let Some(known) = self.on_disk.lock().as_mut() {
-            *known = self.sources().unwrap_or(sources);
+            *known = self.read_sources().unwrap_or(sources);
         }
         Ok(())
     }
@@ -888,10 +892,37 @@ impl DbManager {
 
     /// Watches the data source files (the project's and the global one) for edits made
     /// outside the IDE; `on_change` runs on a background thread once they settle, and
-    /// should call [`DbManager::reconcile_sources`]. Stops when the result is dropped.
-    pub fn watch_sources(&self, on_change: Box<dyn Fn() + Send>) -> IdeResult<SourcesWatch> {
-        *self.on_disk.lock() = Some(self.sources().unwrap_or_default());
-        SourcesWatch::start(&self.root, self.global.as_ref().map(|(dir, _)| dir.as_path()), on_change)
+    /// should call [`DbManager::reconcile_sources`]. The watch starts when the sources are first
+    /// read ([`DbManager::sources`]), or immediately if they have already been read. It stops
+    /// with the manager, which `on_change` must therefore not keep alive.
+    pub fn watch_sources(&self, on_change: Box<dyn Fn() + Send>) {
+        let mut files = self.watch.lock();
+        files.waiting = Some(on_change);
+        if files.requested {
+            self.start_watch(&mut files);
+        }
+    }
+
+    /// Whether the data source files are being watched.
+    pub fn watches_sources(&self) -> bool {
+        self.watch.lock().running.is_some()
+    }
+
+    fn start_waiting_watch(&self) {
+        let mut files = self.watch.lock();
+        files.requested = true;
+        self.start_watch(&mut files);
+    }
+
+    fn start_watch(&self, files: &mut SourceFiles) {
+        let Some(on_change) = files.waiting.take() else { return };
+        let global = self.global.as_ref().map(|(dir, _)| dir.as_path());
+        match watch::SourcesWatch::start(&self.root, global, on_change) {
+            Ok(running) => files.running = Some(running),
+            Err(e) => tracing::warn!("{}", e.message),
+        }
+        // Read once the watch runs, so no edit falls between the two.
+        *self.on_disk.lock() = Some(self.read_sources().unwrap_or_default());
     }
 
     /// Re-reads the data sources after their files changed on disk and closes affected
@@ -2197,7 +2228,8 @@ impl DbManager {
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        let _ = self.recorder.send((split_target(id).0.to_owned(), statement.to_owned(), time));
+        let recorder = self.recorder.get_or_init(|| history::recorder(self.history.clone()));
+        let _ = recorder.send((split_target(id).0.to_owned(), statement.to_owned(), time));
     }
 
     /// The query history of data source `id`, newest first.

@@ -505,7 +505,8 @@ async fn data_sources_edited_on_disk_close_their_connections() -> IdeResult<()> 
     let (tmp, db) = setup().await;
     std::fs::File::create(tmp.path().join("other.db")).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let _watch = db.watch_sources(Box::new(move || _ = tx.send(())))?;
+    db.watch_sources(Box::new(move || _ = tx.send(())));
+    assert!(db.watches_sources(), "setup already opened a connection before the subscription");
     db.pool("s1").await?;
     assert_eq!(db.connected(), vec!["s1"]);
 

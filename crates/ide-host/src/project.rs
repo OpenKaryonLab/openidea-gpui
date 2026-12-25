@@ -144,8 +144,6 @@ pub struct Project {
     pub(crate) _scratch_watcher: Option<Watcher>,
     /// Git metadata of repositories whose git directory lies outside the project folder.
     pub(crate) git_metadata: Option<Arc<ide_vcs::MetadataWatch>>,
-    /// Picks up data sources edited on disk outside the Database tool window.
-    _db_sources_watch: Option<ide_db::SourcesWatch>,
     /// The Plots tool window's folder watch, started by the first Python run ([`crate::ops::plots`]).
     pub(crate) plots_watch: Mutex<Option<notify::RecommendedWatcher>>,
     /// Coalesces overlapping `run_configs` detections for this project.
@@ -1053,7 +1051,7 @@ impl Host {
         tracing::info!("opened {} in window {window} in {} ms {laps:?}", root.display(), started.elapsed().as_millis());
 
         let (db, http_history, agents) = self.project_services(&root, &project_key, &settings, &sink);
-        let db_sources_watch = db_sources_watch(&db, &sink, &self.runtime);
+        watch_db_sources(&db, &sink, &self.runtime);
         let notebooks = crate::notebook::NotebookService::new(
             self.local_data_dir.join("notebook-runtime").join(uuid::Uuid::new_v4().to_string()),
             sink.clone(),
@@ -1128,7 +1126,6 @@ impl Host {
             lsp_watchers: Mutex::default(),
             _scratch_watcher: scratch_watcher,
             git_metadata,
-            _db_sources_watch: db_sources_watch,
             plots_watch: Mutex::default(),
             run_configs_flight,
             vcs_status_flight,
@@ -1582,7 +1579,6 @@ impl Host {
             lsp_watchers: Mutex::default(),
             _scratch_watcher: None,
             git_metadata: None,
-            _db_sources_watch: None,
             plots_watch: Mutex::default(),
             run_configs_flight: Arc::default(),
             vcs_status_flight: Arc::default(),
@@ -1734,11 +1730,7 @@ fn framework_root(root: &Path, roots: &[PathBuf], path: &Path) -> PathBuf {
 /// Data sources edited on disk outside the Database tool window (by hand, by a coding
 /// agent): connections made with the old settings close and the tree re-reads them,
 /// without reopening the project.
-fn db_sources_watch(
-    db: &Arc<ide_db::DbManager>,
-    sink: &SharedSink,
-    runtime: &tokio::runtime::Handle,
-) -> Option<ide_db::SourcesWatch> {
+fn watch_db_sources(db: &Arc<ide_db::DbManager>, sink: &SharedSink, runtime: &tokio::runtime::Handle) {
     let (weak, sink, runtime) = (Arc::downgrade(db), sink.clone(), runtime.clone());
     db.watch_sources(Box::new(move || {
         let Some(db) = weak.upgrade() else { return };
@@ -1747,9 +1739,7 @@ fn db_sources_watch(
             db.reconcile_sources().await;
             sink.emit(IdeEvent::DbSourcesChanged);
         });
-    }))
-    .inspect_err(|e| tracing::warn!("{}", e.message))
-    .ok()
+    }));
 }
 
 fn light_watcher(

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 
 /// Statements kept per data source.
 pub const MAX_ENTRIES: usize = 500;
@@ -95,6 +96,25 @@ impl HistoryStore {
         std::fs::write(&tmp, bytes).map_err(err)?;
         std::fs::rename(&tmp, &self.path).map_err(err)
     }
+}
+
+/// A data source id, the statement it ran and when.
+pub(crate) type Statement = (String, String, f64);
+
+/// Records what is sent on a thread of its own, in order, until the sender is dropped.
+pub(crate) fn recorder(history: Arc<HistoryStore>) -> mpsc::Sender<Statement> {
+    let (recorder, statements) = mpsc::channel::<Statement>();
+    let spawned = std::thread::Builder::new().name("openidea-db-history".into()).spawn(move || {
+        for (source, text, time) in statements {
+            if let Err(e) = history.add(&source, &text, time) {
+                tracing::warn!("{}", e.message);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("query history recorder: {e}");
+    }
+    recorder
 }
 
 #[cfg(test)]
