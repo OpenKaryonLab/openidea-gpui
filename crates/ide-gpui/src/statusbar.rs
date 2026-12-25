@@ -23,7 +23,8 @@ use ide_core::{DocId, IdeEvent, TaskId};
 use ide_host::ops::yaml::SchemaChoice;
 use ide_lsp::{NO_SCHEMA_URL, YamlSchema};
 use ide_text::LineEnding;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const DONE_LINGER: Duration = Duration::from_millis(600);
@@ -34,6 +35,8 @@ const SCHEMA_RETRY: Duration = Duration::from_secs(2);
 const SCHEMA_TRIES: u32 = 30;
 /// Rows of the schema popup; the filter finds the rest.
 const SCHEMA_ROWS: usize = 60;
+/// Texts whose width is kept: many more than the bar shows at once, though each caret position is another one.
+const MAX_WIDTHS: usize = 128;
 const ENCODINGS: [(&str, &str); 12] = [
     ("utf-8", "UTF-8"),
     ("utf-16le", "UTF-16LE"),
@@ -215,6 +218,37 @@ fn schema_rows(info: &SchemaInfo, query: &str) -> (Vec<SchemaRow>, usize) {
     (rows, more)
 }
 
+/// Widths of the texts the bar showed, so a frame that changes none of them (scrolling) shapes none again.
+#[derive(Default)]
+struct Widths {
+    /// What they were measured in; the bar sets it with every frame.
+    font: Font,
+    size: Pixels,
+    known: HashMap<String, f32>,
+}
+
+impl Widths {
+    /// Forgets the widths measured in another font or size.
+    fn follow(&mut self, font: Font, size: Pixels) {
+        if self.font != font || self.size != size {
+            (self.font, self.size) = (font, size);
+            self.known.clear();
+        }
+    }
+
+    fn of(&mut self, text: &str, measure: impl FnOnce(Font, Pixels) -> f32) -> f32 {
+        if let Some(width) = self.known.get(text) {
+            return *width;
+        }
+        if self.known.len() >= MAX_WIDTHS {
+            self.known.clear();
+        }
+        let width = measure(self.font.clone(), self.size);
+        self.known.insert(text.to_owned(), width);
+        width
+    }
+}
+
 #[derive(Clone)]
 struct Task {
     id: TaskId,
@@ -263,6 +297,7 @@ pub struct StatusBar {
     pub background: Vec<ide_host::mcp::McpBackgroundProject>,
     background_menu: Option<Point<Pixels>>,
     pub(crate) plugins: crate::plugins::status::Items,
+    widths: RefCell<Widths>,
     _subscription: Subscription,
     /// The connection of a remote window.
     remote: Option<Entity<crate::remote::RemoteSession>>,
@@ -359,6 +394,7 @@ impl StatusBar {
             background: Vec::new(),
             background_menu: None,
             plugins: Default::default(),
+            widths: Default::default(),
             search,
             workspace,
             editors,
@@ -882,7 +918,12 @@ impl StatusBar {
         if info.behind > 0 {
             label.push_str(&format!(" \u{2193}{}", info.behind));
         }
-        text_width(window, &label) + 16. + 6. + f32::from(crate::theme::metrics::ICON)
+        self.text_width(&label, window) + 16. + 6. + f32::from(crate::theme::metrics::ICON)
+    }
+
+    /// The width the text takes in the font of the last frame.
+    fn text_width(&self, text: &str, window: &Window) -> f32 {
+        self.widths.borrow_mut().of(text, |font, size| text_width(window, text, font, size))
     }
 
     fn width(&self, item: Item, label: &str, window: &Window, cx: &App) -> f32 {
@@ -890,12 +931,12 @@ impl StatusBar {
             Item::ReadOnly | Item::Servers => 30.,
             Item::Branch => self.branch_width(window, cx),
             Item::Interpreter if self.python.read(cx).status().is_some_and(|s| s.warns()) => {
-                text_width(window, label) + 16. + 6. + 14.
+                self.text_width(label, window) + 16. + 6. + 14.
             }
             Item::Ruby if self.ruby.read(cx).status().is_some_and(|s| s.warns()) => {
-                text_width(window, label) + 16. + 6. + 14.
+                self.text_width(label, window) + 16. + 6. + 14.
             }
-            _ => text_width(window, label) + 16.,
+            _ => self.text_width(label, window) + 16.,
         }
     }
 
@@ -1605,18 +1646,16 @@ impl StatusBar {
     }
 }
 
-/// The width the text takes in the status bar font.
-pub fn text_width(window: &Window, text: &str) -> f32 {
-    let style = window.text_style();
+fn text_width(window: &Window, text: &str, font: Font, size: Pixels) -> f32 {
     let run = TextRun {
         len: text.len(),
-        font: style.font(),
-        color: style.color,
+        font,
+        color: Hsla::default(),
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    f32::from(window.text_system().shape_line(text.to_owned().into(), metrics::fs_ui(), &[run], None).width)
+    f32::from(window.text_system().shape_line(text.to_owned().into(), size, &[run], None).width)
 }
 
 fn progress(fraction: f32, width: Pixels, p: &theme::Palette) -> Div {
@@ -1648,7 +1687,8 @@ impl Render for StatusBar {
         self.python.update(cx, |py, cx| py.sync(root.as_deref(), !restricted, cx));
         self.ruby.update(cx, |r, cx| r.sync(root.as_deref(), !restricted, cx));
         let crumbs = view.as_ref().map(|v| crate::deco_ui::crumbs(v.read(cx), root.as_deref(), cx)).unwrap_or_default();
-        let crumb_width: f32 = crumbs.iter().map(|c| text_width(window, &c.label) + 36.).sum();
+        self.widths.borrow_mut().follow(window.text_style().font(), metrics::fs_ui());
+        let crumb_width: f32 = crumbs.iter().map(|c| self.text_width(&c.label, window) + 36.).sum();
         let last = crumbs.len().saturating_sub(1);
         let crumb_row = div().flex().flex_row().items_center().flex_none().gap(px(2.)).children(
             crumbs.into_iter().enumerate().map(|(i, c)| {
@@ -2037,6 +2077,30 @@ mod tests {
         assert_eq!(schema_label(&[]), "No JSON schema");
         assert_eq!(schema_label(&[schema("GitHub Workflow")]), "Schema: GitHub Workflow");
         assert_eq!(schema_label(&[schema("Kubernetes"), schema("Other")]), "Schema: Kubernetes +1");
+    }
+
+    #[test]
+    fn a_width_is_measured_once_until_the_font_or_its_size_changes() {
+        let mut widths = Widths::default();
+        let mut measured = 0.;
+        let mut ask = |widths: &mut Widths, text: &str| {
+            widths.of(text, |_, _| {
+                measured += 1.;
+                measured
+            })
+        };
+        widths.follow(font("A"), px(13.));
+        assert_eq!((ask(&mut widths, "UTF-8"), ask(&mut widths, "LF"), ask(&mut widths, "UTF-8")), (1., 2., 1.));
+        widths.follow(font("A"), px(13.));
+        assert_eq!(ask(&mut widths, "UTF-8"), 1., "the next frame in the same font");
+        widths.follow(font("A"), px(15.));
+        assert_eq!(ask(&mut widths, "UTF-8"), 3., "another size");
+        widths.follow(font("B"), px(15.));
+        assert_eq!(ask(&mut widths, "UTF-8"), 4., "another font");
+        for line in 0..MAX_WIDTHS * 3 {
+            ask(&mut widths, &format!("{line}:1"));
+            assert!(widths.known.len() <= MAX_WIDTHS);
+        }
     }
 
     #[test]

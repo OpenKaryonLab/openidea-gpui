@@ -277,7 +277,7 @@ impl Interpreters {
 
     /// Interpreters removed in Settings › Python › All Interpreters.
     pub fn hidden(&self) -> Vec<String> {
-        self.backend.effective().languages.python.hidden_interpreters
+        self.backend.read_effective(|s| s.languages.python.hidden_interpreters.clone())
     }
 
     /// Follows the window's project; called with every render of the status bar.

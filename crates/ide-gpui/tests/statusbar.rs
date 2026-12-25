@@ -42,6 +42,39 @@ fn the_indent_popup_changes_the_indent_of_the_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_measured_widths_follow_the_interface_font(cx: &mut TestAppContext) {
+    use ide_gpui::theme::{Setting, set_setting};
+    let (mut rig, _) = open(cx);
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
+    let width = |rig: &mut Rig| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, cx| bar.read(cx).branch_width(window, cx))
+    };
+    let before = width(&mut rig);
+    assert_eq!(width(&mut rig), before, "a frame that changes nothing");
+    let setting = rig.cx.update(|_, cx| cx.global::<Setting>().clone());
+    let (family, size) = setting.ui_font.clone();
+    let larger = Setting { ui_font: (family, size * 2.), ..setting.clone() };
+    rig.cx.update(|_, cx| set_setting(larger, false, cx));
+    assert!(width(&mut rig) > before, "a larger font takes more room at once");
+    rig.cx.update(|_, cx| set_setting(setting, false, cx));
+    assert_eq!(width(&mut rig), before);
+}
+
+#[gpui_kit::test]
+fn an_interpreter_hidden_in_the_settings_is_hidden_from_the_bar(cx: &mut TestAppContext) {
+    let (mut rig, _) = open(cx);
+    let python = rig.ws.read_with(&rig.cx, |w, cx| w.status_bar().read(cx).interpreters().clone());
+    assert!(python.read_with(&rig.cx, |p, _| p.hidden().is_empty()));
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let (key, value) = ("languages.python.hiddenInterpreters", r#"["/opt/old/bin/python"]"#);
+    let scope = ide_workspace::SettingsScope::Global;
+    ide_host::ops::project::settings_set(&backend.host, &backend.window, scope, key.into(), value.into()).unwrap();
+    rig.until("the setting", |cx| python.read_with(cx, |p, _| p.hidden() == ["/opt/old/bin/python"]));
+}
+
+#[gpui_kit::test]
 fn the_line_separator_popup_converts_the_file(cx: &mut TestAppContext) {
     let (mut rig, view) = open(cx);
     click(&mut rig, "status-line-ending");

@@ -340,7 +340,7 @@ pub fn reconfigured(view: &mut DocView, cx: &mut Context<DocView>) {
 }
 
 fn vision(view: &DocView) -> ide_core::editor_settings::InlayHintsSettings {
-    view.backend.effective().editor.inlay
+    view.backend.read_effective(|s| s.editor.inlay.clone())
 }
 
 fn clear(view: &mut DocView, cx: &mut Context<DocView>) {

@@ -564,7 +564,7 @@ impl Backend {
     /// The global appearance settings, or `None` before [`Backend::init`].
     pub fn appearance(cx: &App) -> Option<ide_core::settings::AppearanceSettings> {
         let shared = cx.try_global::<Shared>()?;
-        Some(shared.core.host.global_settings.effective().appearance)
+        Some(shared.core.host.global_settings.read_effective(|s| s.appearance.clone()))
     }
 
     /// The user settings in effect (defaults, then the app's `settings.toml`).
@@ -577,6 +577,14 @@ impl Backend {
     /// `settings_get` it leaves the proxy password out: that read goes to the OS credential store.
     pub fn effective(&self) -> ide_core::settings::Settings {
         effective_settings(&self.host, &self.window)
+    }
+
+    /// Reads part of [`Backend::effective`] without copying all of it: for what every frame asks.
+    pub fn read_effective<T>(&self, read: impl FnOnce(&ide_core::settings::Settings) -> T) -> T {
+        match self.host.project(&self.window) {
+            Ok(project) => project.settings.read_effective(read),
+            Err(_) => self.host.global_settings.read_effective(read),
+        }
     }
 
     /// The hard wrap column of `language` in `settings`: its Code Style override, else the general one.
