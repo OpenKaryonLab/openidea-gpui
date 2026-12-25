@@ -243,7 +243,8 @@ pub struct StatusBar {
     more: bool,
     /// The MCP server: listening port while it runs, or the reason it is not running though on.
     mcp: Option<Result<u16, String>>,
-    _mcp_poll: gpui_kit::Task<()>,
+    /// Asks for `mcp` every few seconds; `None` while the settings keep the server off.
+    mcp_poll: Option<gpui_kit::Task<()>>,
     venv: Option<Entity<crate::venv::VenvDialog>>,
     /// The memory indicator: shown, its last reading and the task that keeps reading.
     memory_shown: bool,
@@ -290,6 +291,7 @@ impl StatusBar {
                 if shown != this.memory_shown {
                     this.show_memory(shown, cx);
                 }
+                this.follow_mcp(cx);
             }
             // Diagnostics follow a schema the server just loaded or a changed choice.
             if let BackendEvent::Ide(IdeEvent::Diagnostics { path, .. }) = event
@@ -350,32 +352,10 @@ impl StatusBar {
             _ => {}
         })
         .detach();
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                let Ok(task) = this.update(cx, |this, cx| crate::mcp::status(&this.backend, cx)) else { break };
-                let shown = match task.await {
-                    Ok(s) if s.running => s.port.map(Ok),
-                    Ok(s) => s.error.map(Err),
-                    Err(_) => None,
-                };
-                if this
-                    .update(cx, |this, cx| {
-                        if this.mcp != shown {
-                            this.mcp = shown;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-            }
-        });
         cx.defer_in(window, |this: &mut Self, _, cx| this.load_background(cx));
         let mut bar = Self {
             mcp: None,
-            _mcp_poll: poll,
+            mcp_poll: None,
             background: Vec::new(),
             background_menu: None,
             plugins: Default::default(),
@@ -405,7 +385,53 @@ impl StatusBar {
             remote: None,
         };
         bar.show_memory(memory_shown(cx), cx);
+        bar.follow_mcp(cx);
         bar
+    }
+
+    /// Reads the MCP server's state while the settings turn it on. The host applies a setting before it reports the
+    /// change, so a server that is off has already stopped and has nothing to tell.
+    fn follow_mcp(&mut self, cx: &mut Context<Self>) {
+        if !crate::mcp::watched(&self.backend) {
+            self.mcp_poll = None;
+            if self.mcp.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        // Started anew when it already runs: another port or a failed start shows at once.
+        self.mcp_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(task) = this.update(cx, |this, cx| crate::mcp::status(&this.backend, cx)) else { break };
+                let shown = match task.await {
+                    Ok(s) if s.running => s.port.map(Ok),
+                    Ok(s) => s.error.map(Err),
+                    Err(_) => None,
+                };
+                if this
+                    .update(cx, |this, cx| {
+                        if this.mcp != shown {
+                            this.mcp = shown;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            }
+        }));
+    }
+
+    /// What the MCP widget shows: the port listened on, or why the server is not running though on.
+    pub fn mcp(&self) -> Option<&Result<u16, String>> {
+        self.mcp.as_ref()
+    }
+
+    /// Whether the MCP server's state is being read.
+    pub fn follows_mcp(&self) -> bool {
+        self.mcp_poll.is_some()
     }
 
     /// Shows or hides the memory indicator; while shown it reads the memory every few seconds.

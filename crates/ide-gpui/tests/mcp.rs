@@ -181,6 +181,49 @@ fn a_tool_call_asks_first_deny_fails_it_allow_runs_it_and_off_disconnects(cx: &m
     assert!(refused.is_err(), "{refused:?}");
 }
 
+/// The status bar asks for the server's state only while the settings turn it on, and follows every change of them.
+#[gpui_kit::test]
+fn the_status_bar_reads_the_server_only_while_it_is_on(cx: &mut TestAppContext) {
+    let _server = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rig = rig_with(cx, &[("a.txt", b"one\n")]);
+    rig.trust();
+    let bar = rig.ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let set = |key: &str, value: &str| {
+        let scope = ide_workspace::SettingsScope::Global;
+        ide_host::ops::project::settings_set(&backend.host, &backend.window, scope, key.into(), value.into()).unwrap();
+    };
+    assert!(!bar.read_with(&rig.cx, |b, _| b.follows_mcp()));
+    assert!(rig.cx.debug_bounds("status-mcp").is_none());
+
+    // A setting of something else does not start it.
+    set("console.softWrap", "true");
+    rig.settle(Duration::from_millis(300));
+    assert!(!bar.read_with(&rig.cx, |b, _| b.follows_mcp()));
+
+    serve(&mut rig);
+    let port = |cx: &mut gpui_kit::VisualTestContext| bar.read_with(cx, |b, _| b.mcp().cloned());
+    rig.until("the port in the status bar", |cx| matches!(port(cx), Some(Ok(_))));
+    let first = port(&mut rig.cx);
+
+    // Another port, picked by the system and free again, without waiting for the next read.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    set("mcpServer.port", &free.to_string());
+    set("mcpServer.fixedPort", "true");
+    rig.until("the new port", |cx| matches!(port(cx), Some(Ok(p)) if Some(Ok(p)) != first));
+
+    // On but not running: the reason stays in view.
+    set("mcpServer.address", "\"nowhere\"");
+    rig.until("the failure", |cx| matches!(port(cx), Some(Err(e)) if e.contains("nowhere")));
+    assert!(bar.read_with(&rig.cx, |b, _| b.follows_mcp()));
+
+    set("mcpServer.address", "\"127.0.0.1\"");
+    rig.until("the server again", |cx| matches!(port(cx), Some(Ok(_))));
+
+    stop(&mut rig);
+    rig.until("the status bar to let go", |cx| bar.read_with(cx, |b, _| b.mcp().is_none() && !b.follows_mcp()));
+}
+
 #[gpui_kit::test]
 fn run_configurations_breakpoints_and_open_editors_go_through_the_window(cx: &mut TestAppContext) {
     let _server = SERVER.lock().unwrap_or_else(|e| e.into_inner());

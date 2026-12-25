@@ -28,7 +28,13 @@ pub fn is_on() -> bool {
 
 /// Whether the IDE settings turn the server on.
 pub fn enabled(backend: &Backend) -> bool {
-    backend.host.global_settings.effective().mcp_server.enabled
+    backend.host.global_settings.read_effective(|s| s.mcp_server.enabled)
+}
+
+/// Whether the status bar has a server to ask about. The server of a remote window follows the settings of the
+/// other machine, which this one does not see.
+pub fn watched(backend: &Backend) -> bool {
+    backend.is_remote() || enabled(backend)
 }
 
 /// At start: the server follows the settings.
