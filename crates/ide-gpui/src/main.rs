@@ -13,6 +13,9 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod allocator;
+
 fn main() {
     // Started by the app itself to send Ctrl+C to the console of a run it stops.
     #[cfg(windows)]
@@ -76,6 +79,8 @@ fn main() {
         Claim::Primary(primary) => Some(primary),
         Claim::Alone => None,
     };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    allocator::configure();
     ide_tools::drop_moved_venvs(&dirs.data.join("tools"));
     let refresh_shell_path = ide_host::shell_env::inherit_login_shell_path(IDENTITY);
     ide_tools::extend_process_path(&dirs.data);

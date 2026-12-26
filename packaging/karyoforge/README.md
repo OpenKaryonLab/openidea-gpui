@@ -64,6 +64,19 @@ optimizations. Add KARYOFORGE_FULL_REDRAW=1 for a full-render reference.
 KARYOFORGE_TRACE_ROWS=1 emits layout hit/miss and capture/replay events to
 stderr without the text itself. Leave this unset for timed runs.
 
+### Optional client memory limit for glibc arenas
+
+On Linux with glibc, try `KARYOFORGE_GPUI_LOW_MEMORY=1 ./karyoforge-gpui`
+to cap the desktop client's allocator at two arenas. This can reduce
+retained heap memory on small systems. It does not cap total memory and
+can increase contention during parallel work. Quit the client completely
+before switching modes. Omit the variable to restore normal behaviour.
+
+Existing `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` settings in
+`GLIBC_TUNABLES` take priority. The client calls glibc directly, leaving
+allocator settings for language servers, terminals and run targets alone.
+This option is independent of the compact launcher's page policy.
+
 ### Optional compact launcher
 
 On Linux hosts using transparent huge pages in always mode, launch
