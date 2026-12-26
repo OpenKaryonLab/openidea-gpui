@@ -188,3 +188,29 @@ fn groups_and_the_default_are_edited_and_head_the_servers(cx: &mut TestAppContex
         "clearing the default keeps the server shown"
     );
 }
+
+#[gpui_kit::test]
+fn many_servers_are_filtered_by_name_or_group(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"a\n")]);
+    rig.trust();
+    let root = rig.dir.path().to_path_buf();
+    let servers = ["web", "db", "cache", "mail", "queue", "search"].map(|id| server(id, &root));
+    set(&mut rig, "deployment.servers", &servers[..5]);
+    let panel = remote_host(&mut rig);
+    assert!(!shows(&mut rig, "rh-filter"), "a short list needs no filter");
+
+    let group = DeploymentGroup { id: "g".into(), name: "Production".into(), servers: vec!["db".into()] };
+    set(&mut rig, "deployment.servers", servers);
+    set(&mut rig, "deployment.groups", [group]);
+    let p = panel.clone();
+    rig.until("the new server", |cx| p.read_with(cx, |p, _| p.targets.len() == 6 && p.groups.len() == 1));
+    click(&mut rig, "rh-filter");
+    rig.cx.simulate_input("SEA");
+    assert!(shows(&mut rig, "rh-server-search"));
+    assert!(!shows(&mut rig, "rh-server-web") && !shows(&mut rig, "rh-group-1"));
+    rig.cx.simulate_keystrokes("escape");
+    assert!(shows(&mut rig, "rh-server-web"));
+    click(&mut rig, "rh-filter");
+    rig.cx.simulate_input("prod");
+    assert!(shows(&mut rig, "rh-server-db") && !shows(&mut rig, "rh-server-web"), "a group's name finds its servers");
+}

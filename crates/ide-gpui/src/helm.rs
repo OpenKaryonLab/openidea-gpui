@@ -174,7 +174,7 @@ fn overlay<S: Clone>(
 
 /// `text` with every action blanked out (newlines kept), the actions' byte ranges, and
 /// the highlight names of their pieces (`""` for the spaces between them).
-fn split(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
+pub(crate) fn split(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
     let mut masked = text.as_bytes().to_vec();
     let (mut actions, mut tokens) = (Vec::new(), Vec::new());
     let mut from = 0;
@@ -195,7 +195,7 @@ fn split(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
 }
 
 /// The end of the action opened at `start`: after its `}}`, or the end of the text.
-fn action_end(text: &str, start: usize) -> usize {
+pub(crate) fn action_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let body = start + 2 + usize::from(bytes.get(start + 2) == Some(&b'-'));
     let rest = text[body..].trim_start();

@@ -217,7 +217,6 @@ fn apply_project(rig: &mut common::Rig, draft: &gpui_kit::Entity<Draft>, key: &s
 #[cfg(unix)]
 #[gpui_kit::test]
 fn the_ruby_page_sets_the_interpreter_the_status_bar_shows(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n"), ("Gemfile", b"source \"https://rubygems.org\"\n")]);
     rig.trust();
     let bin = rig.dir.path().join("fake-ruby/bin");
@@ -226,7 +225,7 @@ fn the_ruby_page_sets_the_interpreter_the_status_bar_shows(cx: &mut TestAppConte
     let script =
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruby 3.9.9 (2030-01-01 revision 0) [x86_64-linux]'; fi\n";
     std::fs::write(&ruby, script).unwrap();
-    std::fs::set_permissions(&ruby, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&ruby);
 
     let view = open_with_keys(&mut rig);
     let pages = rig.cx.update(|_, cx| settings::pages(cx));
@@ -272,13 +271,12 @@ fn language_and_region_changes_display_and_only_the_global_profile(cx: &mut Test
 #[cfg(unix)]
 #[gpui_kit::test]
 fn the_php_page_shows_the_interpreter_and_writes_the_formatter(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
     let mut rig = common::rig_with(cx, &[("a.txt", b"a\n"), ("index.php", b"<?php\n")]);
     rig.trust();
     let php = rig.dir.path().join("php");
     let probe = "#!/bin/sh\nprintf '8.3.7\\n3.4.1\\n'\n";
     std::fs::write(&php, probe).unwrap();
-    std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&php);
 
     let view = open_with_keys(&mut rig);
     view.update_in(&mut rig.cx, |v, window, cx| v.search("Laravel Pint", window, cx));

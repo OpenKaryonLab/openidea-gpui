@@ -97,16 +97,36 @@ async fn editor_ops_merge_the_fixture_format_selection_and_execute_owned_command
     std::fs::write(&toml_path, "k = 1\n").unwrap();
     let toml_doc = ops::doc::doc_open(&host, "main", toml_path).await.unwrap();
     assert_eq!(
-        ops::lsp::lsp_completion(&host, "main", RequestId(89), toml_doc.id, Pos::default(), None)
-            .await
-            .unwrap_err()
-            .kind,
+        ops::lsp::lsp_completion(
+            &host,
+            "main",
+            RequestId(89),
+            toml_doc.id,
+            Pos::default(),
+            None,
+            ops::Channel::new(|_| {})
+        )
+        .await
+        .unwrap_err()
+        .kind,
         ide_core::error::ErrorKind::Unavailable
     );
     let sql_path = root.join("q.sql");
     std::fs::write(&sql_path, "SELECT 1;").unwrap();
     let sql_doc = ops::doc::doc_open(&host, "main", sql_path).await.unwrap();
-    assert!(ops::lsp::lsp_completion(&host, "main", RequestId(90), sql_doc.id, Pos::default(), None).await.is_ok());
+    assert!(
+        ops::lsp::lsp_completion(
+            &host,
+            "main",
+            RequestId(90),
+            sql_doc.id,
+            Pos::default(),
+            None,
+            ops::Channel::new(|_| {})
+        )
+        .await
+        .is_ok()
+    );
     assert_eq!(
         ops::lsp::lsp_signature_help(&host, "main", doc.id, Pos::default()).await.unwrap().unwrap().signatures[0]
             .parameters,
@@ -247,6 +267,10 @@ fn formatting_uses_the_command_budget_while_editor_calls_can_expire() {
     );
     assert!(p.language_signature_help(&doc, Pos::default()).is_none());
     assert!(p.info_of(ID).unwrap().stats.slow_calls > 0);
+    // Navigation the user waits for isn't dropped with them; the gutter markers' requests are.
+    assert!(!p.language_implementation(&doc, Pos::default()).is_empty());
+    assert!(!p.language_type_definition(&doc, Pos::default()).is_empty());
+    assert!(p.language_implementation_markers(&doc, Pos::default()).is_empty());
 }
 
 // Same TCP fake-server pattern as plugin_refactoring; the real Wasm export supplies the range.
@@ -317,7 +341,10 @@ async fn injected_lsp(host: &Host, plugins: &PluginHost, root: &Path, remote: &i
     let path = root.join("injection.txt");
     std::fs::write(&path, "😀[[sql]] tail").unwrap();
     let doc = ops::doc::doc_open(host, "main", path.clone()).await.unwrap();
-    let items = ops::lsp::lsp_completion(host, "main", RequestId(91), doc.id, Pos::new(0, 5), None).await.unwrap();
+    let items =
+        ops::lsp::lsp_completion(host, "main", RequestId(91), doc.id, Pos::new(0, 5), None, ops::Channel::new(|_| {}))
+            .await
+            .unwrap();
     let item = items.items.into_iter().find(|i| i.label == "embedded-server").unwrap();
     assert_eq!(
         ops::lsp::lsp_resolve_completion(host, "main", doc.id, item).await.unwrap().detail.as_deref(),
@@ -329,7 +356,9 @@ async fn injected_lsp(host: &Host, plugins: &PluginHost, root: &Path, remote: &i
     let virtual_uri = opened.keys().next().unwrap().clone();
     assert!(!ide_lsp::uri_to_path(&virtual_uri).unwrap().exists());
     let before = fake.requests.lock().iter().filter(|(m, _)| m == "textDocument/completion").count();
-    ops::lsp::lsp_completion(host, "main", RequestId(92), doc.id, Pos::new(0, 2), None).await.unwrap();
+    ops::lsp::lsp_completion(host, "main", RequestId(92), doc.id, Pos::new(0, 2), None, ops::Channel::new(|_| {}))
+        .await
+        .unwrap();
     assert_eq!(fake.requests.lock().iter().filter(|(m, _)| m == "textDocument/completion").count(), before);
     let defs = ops::lsp::lsp_goto(host, "main", doc.id, Pos::new(0, 5), ide_lsp::types::GotoKind::Declaration).await;
     // Declaration isn't advertised; definition exercises mapping without a plugin definition provider.
@@ -356,7 +385,9 @@ async fn injected_lsp(host: &Host, plugins: &PluginHost, root: &Path, remote: &i
     )
     .await
     .unwrap();
-    ops::lsp::lsp_completion(host, "main", RequestId(94), doc.id, Pos::new(0, 5), None).await.unwrap();
+    ops::lsp::lsp_completion(host, "main", RequestId(94), doc.id, Pos::new(0, 5), None, ops::Channel::new(|_| {}))
+        .await
+        .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while fake.docs.lock().get(&virtual_uri).is_none_or(|s| s != "    SQL       ") {
         assert!(tokio::time::Instant::now() < deadline);

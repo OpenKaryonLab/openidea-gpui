@@ -3,7 +3,15 @@ title: "Android and Logcat"
 description: "Watch the log of a connected Android device or emulator in the Logcat tool window."
 ---
 
-OpenIDEA's Android support is the **Logcat** tool window: it streams the log of a connected device or emulator through `adb`, with level and text filters. It does not build, install or run Android apps, manage emulators or edit Android resources.
+The **Logcat** tool window streams the log of a connected device or emulator through `adb`, with level and text filters. **Android App** run configurations build an app module with Gradle, install it and start it.
+
+## Build variants
+
+Reloading the Gradle projects reads each Android module's build types, product flavors and source sets. **Select Build Variant…** in the main menu, next to **Rebuild Project**, or in Find Action lists the variants: the ones several modules share can be chosen for all of them at once. The source, test and resource folders of the selected variant become the project's roots, and the module's **Android App** configuration builds that variant and starts its application id. The choice is kept in the project settings (`languages.android.buildVariants`); without one a module uses its first `debug` variant.
+
+## Android SDK
+
+**Settings › Languages & Frameworks › Android › Android SDK location** sets the SDK. Left empty, it is `sdk.dir` of `local.properties`, else `ANDROID_HOME` or `ANDROID_SDK_ROOT`, else the default folder. Gradle, runs and new terminals of a trusted Android project get it as `ANDROID_HOME` with its `platform-tools` on `PATH`.
 
 ## Set up adb
 
@@ -15,8 +23,9 @@ Logcat drives the `adb` command from the Android SDK platform-tools. OpenIDEA do
 4. `adb` on `PATH`, then a few common install paths such as `/opt/homebrew/bin/adb` or `C:\platform-tools\adb.exe`.
 
 <Note>
-  On macOS, an app started from the Dock does not see variables exported in your shell profile. If you rely on
-  `ANDROID_HOME`, install the SDK in the default location or start OpenIDEA from a terminal.
+  On macOS, an app started from the Dock does not see variables exported in your
+  shell profile. If you rely on `ANDROID_HOME`, install the SDK in the default
+  location or start OpenIDEA from a terminal.
 </Note>
 
 ## Open Logcat
@@ -46,21 +55,28 @@ The status line shows whether the stream is running, `Paused` while paused, the 
 
 The filter box takes expressions in the same shape as Android Studio's Logcat:
 
-| Expression                                   | Matches                                             |
-| -------------------------------------------- | --------------------------------------------------- |
-| `tag:glide`                                  | Tag contains `glide`                                |
-| `message:boom` (or `msg:`)                   | Message contains `boom`                             |
-| `pid:4242`                                   | Process or thread id is 4242                        |
-| `level:error`, `level:warn,error`, `level:e` | Level is one of those (names or letters)            |
-| `-tag:chatty`                                | Excludes matching lines (`!` works too)             |
-| `a b`                                        | Both (`&` works too)                                |
-| `a\|b`                                       | Either                                              |
-| `(a\|b) -c`                                  | Grouping                                            |
-| `message~:^Tile.*`                           | Case-insensitive regular expression                 |
-| `message:"two words"`                        | Quoted value                                        |
-| `glide`                                      | A bare word matches the tag, the message, or `#pid` |
+| Expression                         | Matches                                             |
+| ---------------------------------- | --------------------------------------------------- |
+| `tag:glide`                        | Tag contains `glide`                                |
+| `message:boom` (or `msg:`)         | Message contains `boom`                             |
+| `pid:4242`                         | Process or thread id is 4242                        |
+| `level:error`, `level:e`           | That level or a more severe one (names or letters)  |
+| `level:warn,error`, `level:error,` | Exactly the levels listed                           |
+| `age:5m`                           | Logged in the last 5 minutes (`s`, `m`, `h` or `d`) |
+| `is:crash`                         | Lines of an app crash, Java or native               |
+| `is:stacktrace`                    | Lines of a Java stack trace, at any level           |
+| `-tag:chatty`                      | Excludes matching lines (`!` works too)             |
+| `a b`                              | Both (`&` works too)                                |
+| `tag:a tag:b`                      | Either: a field repeated without an operator        |
+| `a\|b`                             | Either                                              |
+| `(a\|b) -c`                        | Grouping                                            |
+| `message~:^Tile.*`                 | Case-insensitive regular expression                 |
+| `message:"two words"`              | Quoted value                                        |
+| `glide`                            | A bare word matches the tag, the message, or `#pid` |
 
 Text matching is case-insensitive. Press `Enter` to save the filter to the history, and `↑` / `↓` in the filter box to step through earlier filters. The history keeps the last 20 filters.
+
+`age:` counts back from the moment the filter is applied, and lines already shown stay as they get older; press `Enter` to count from now. Times are compared with this computer's clock, so a device set to another time or time zone gives wrong results.
 
 ## Limits
 

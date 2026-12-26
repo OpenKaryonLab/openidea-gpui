@@ -36,3 +36,15 @@ fn other_files_copy_the_path_and_line(cx: &mut TestAppContext) {
     let copied = copied_at(&mut rig, "src/notes.txt", ide_core::Pos::new(2, 1));
     assert_eq!(copied.as_deref(), Some("src/notes.txt:3"));
 }
+
+#[gpui_kit::test]
+fn json_copies_the_key_path_and_the_pointer(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.json", b"{\n  \"a/b\": [1, {\"c\": 2}],\n  \"d\": {\"e\": 3}\n}\n")]);
+    assert_eq!(copied_at(&mut rig, "a.json", ide_core::Pos::new(2, 9)).as_deref(), Some("d.e"));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.goto(ide_core::Pos::new(1, 15), window, cx)));
+    rig.cx.update(|window, cx| window.dispatch_action(ide_gpui::actions::CopyJsonPointer.boxed_clone(), cx));
+    rig.cx.run_until_parked();
+    let copied = rig.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied.as_deref(), Some("/a~1b/1/c"));
+}

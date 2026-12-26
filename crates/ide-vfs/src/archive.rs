@@ -85,6 +85,12 @@ pub fn is_archive_path(path: &Path) -> bool {
     split_archive_path(path).is_some()
 }
 
+/// What the file manager of the system can show for `path`: the archive of a path inside one,
+/// any other path as it is.
+pub fn file_manager_path(path: &Path) -> PathBuf {
+    split_archive_path(path).map_or_else(|| path.to_path_buf(), |(archive, _)| archive)
+}
+
 /// The root of `archive` as a browsable folder: `<archive>!`.
 pub fn archive_root(archive: &Path) -> PathBuf {
     let mut s = archive.as_os_str().to_owned();
@@ -458,6 +464,16 @@ pub(crate) mod tests {
             b.append_data(&mut header, name, text.as_bytes()).unwrap();
         }
         b.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn the_file_manager_shows_the_archive_of_a_path_inside_it() {
+        for inside in ["/lib/guava.jar!", "/lib/guava.jar!/", "/lib/guava.jar!/com/google/A.class"] {
+            assert_eq!(file_manager_path(Path::new(inside)), Path::new("/lib/guava.jar"), "{inside}");
+        }
+        for plain in ["/lib/guava.jar", "/src/wow!/a.rs", "/src/note!.txt"] {
+            assert_eq!(file_manager_path(Path::new(plain)), Path::new(plain));
+        }
     }
 
     #[test]

@@ -4,6 +4,8 @@
 
 use crate::quick::{QuickClose, QuickDown, QuickUp, TickRow};
 use crate::theme::{self, metrics};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -79,6 +81,28 @@ pub enum Picked {
     /// The ticked rows of a list that takes several, in the list's order.
     Many(Vec<usize>),
     Text(String),
+    /// The keys of the picked rows of a list opened with [`Chooser::show_paged`].
+    Keys(Vec<String>),
+}
+
+/// One page a search of [`Chooser::show_paged`] found: rows with their keys, and what asks for the next page.
+#[derive(Default)]
+pub struct Page {
+    pub rows: Vec<(Item, String)>,
+    pub next: Option<String>,
+}
+
+/// Searches for a text; with a cursor, the page it stands for. Dropping the task gives the search up.
+type Search = Rc<dyn Fn(String, Option<String>, &mut App) -> Task<Result<Page, String>>>;
+
+/// The search behind a list whose rows stay as more are found.
+struct Paged {
+    search: Search,
+    query: String,
+    /// The rows the search for `query` found: they show even when the text does not match them.
+    found: BTreeSet<usize>,
+    next: Option<String>,
+    error: Option<String>,
 }
 
 type OnPick = Rc<dyn Fn(Picked, &mut Window, &mut App)>;
@@ -143,7 +167,8 @@ pub struct Chooser {
     open: bool,
     on_pick: Option<OnPick>,
     fetch: Option<Fetch>,
-    /// What the rows of a fetched list are picked as.
+    paged: Option<Paged>,
+    /// What the rows of a fetched or paged list are picked as.
     values: Vec<String>,
     fetching: Option<Task<()>>,
     restore: Option<FocusHandle>,
@@ -171,6 +196,7 @@ impl Chooser {
             open: false,
             on_pick: None,
             fetch: None,
+            paged: None,
             values: Vec::new(),
             fetching: None,
             restore: None,
@@ -198,6 +224,7 @@ impl Chooser {
         self.ticked = None;
         self.anchor = None;
         self.fetch = None;
+        self.paged = None;
         self.values = Vec::new();
         self.fetching = None;
         self.on_pick = Some(Rc::new(on_pick));
@@ -224,6 +251,106 @@ impl Chooser {
         self.show(title, placeholder, Vec::new(), false, on_pick, window, cx);
         self.fetch = Some(Rc::new(fetch));
         self.refilter(cx);
+    }
+
+    /// Opens a list of `rows` that `search` adds to for the typed text, page by page; `on_pick` gets keys.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_paged(
+        &mut self,
+        title: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        rows: Vec<(Item, String)>,
+        search: impl Fn(String, Option<String>, &mut App) -> Task<Result<Page, String>> + 'static,
+        on_pick: impl Fn(Picked, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show(title, placeholder, Vec::new(), false, on_pick, window, cx);
+        self.add(rows);
+        self.paged = Some(Paged {
+            search: Rc::new(search),
+            query: String::new(),
+            found: BTreeSet::new(),
+            next: None,
+            error: None,
+        });
+        self.refilter(cx);
+    }
+
+    /// Adds rows, or replaces those with the same key; returns where they are.
+    fn add(&mut self, rows: Vec<(Item, String)>) -> Vec<usize> {
+        let at = |values: &[String], key: &str| values.iter().position(|v| v == key);
+        rows.into_iter()
+            .map(|(item, key)| match at(&self.values, &key) {
+                Some(i) => {
+                    self.items[i] = item;
+                    i
+                }
+                None => {
+                    self.items.push(item);
+                    self.values.push(key);
+                    self.items.len() - 1
+                }
+            })
+            .collect()
+    }
+
+    /// Asks for the next page of the search, or again for the one that failed.
+    pub fn load_more(&mut self, cx: &mut Context<Self>) {
+        self.load_page(std::time::Duration::ZERO, cx);
+    }
+
+    fn can_load_more(&self) -> bool {
+        self.fetching.is_none() && self.paged.as_ref().is_some_and(|p| p.next.is_some() || p.error.is_some())
+    }
+
+    fn load_page(&mut self, after: std::time::Duration, cx: &mut Context<Self>) {
+        let Some(paged) = &mut self.paged else { return };
+        paged.error = None;
+        let (search, query, cursor) = (paged.search.clone(), paged.query.clone(), paged.next.clone());
+        self.fetching = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let page = cx.update(|cx| search(query, cursor, cx)).await;
+            this.update(cx, |this, cx| {
+                this.fetching = None;
+                let selected = this.shown.get(this.selected).copied();
+                let found = match page {
+                    Ok(page) => {
+                        let found = this.add(page.rows);
+                        if let Some(paged) = &mut this.paged {
+                            paged.next = page.next;
+                        }
+                        found
+                    }
+                    Err(e) => {
+                        if let Some(paged) = &mut this.paged {
+                            paged.error = Some(e);
+                        }
+                        Vec::new()
+                    }
+                };
+                if let Some(paged) = &mut this.paged {
+                    paged.found.extend(found);
+                }
+                this.show_matches();
+                this.selected = selected.and_then(|i| this.shown.iter().position(|s| *s == i)).unwrap_or(0);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// The rows the text matches, then the others its search found.
+    fn show_matches(&mut self) {
+        let Some(paged) = &self.paged else { return };
+        self.shown = filter(&self.items, &paged.query, self.per_section);
+        self.shown.extend(paged.found.iter().filter(|i| !self.shown.contains(i)).copied().collect::<Vec<_>>());
+    }
+
+    /// The failure of the last search.
+    pub fn error(&self) -> Option<&str> {
+        self.paged.as_ref()?.error.as_deref()
     }
 
     fn search(&mut self, fetch: Fetch, cx: &mut Context<Self>) {
@@ -307,6 +434,22 @@ impl Chooser {
         if let Some(fetch) = self.fetch.clone() {
             return self.search(fetch, cx);
         }
+        if let Some(paged) = &mut self.paged {
+            let query = self.input.read(cx).value().trim().to_owned();
+            let changed = paged.query != query;
+            if changed {
+                paged.query = query.clone();
+                (paged.next, paged.error) = (None, None);
+                paged.found.clear();
+                self.selected = 0;
+                self.fetching = None;
+            }
+            self.show_matches();
+            if changed && !query.is_empty() {
+                self.load_page(FETCH_AFTER, cx);
+            }
+            return cx.notify();
+        }
         let query = self.input.read(cx).value().to_string();
         self.shown = filter(&self.items, &query, self.per_section);
         self.selected = match (self.free_text, query.trim()) {
@@ -317,6 +460,10 @@ impl Chooser {
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        // Down on the last row of a page asks for more.
+        if by > 0 && self.can_load_more() && self.selected + 1 >= self.shown.len() {
+            return self.load_more(cx);
+        }
         if self.shown.is_empty() {
             return;
         }
@@ -336,6 +483,7 @@ impl Chooser {
         self.open = false;
         self.on_pick = None;
         self.fetch = None;
+        self.paged = None;
         self.fetching = None;
         if let Some(handle) = self.restore.take() {
             window.focus(&handle, cx);
@@ -361,6 +509,10 @@ impl Chooser {
     fn choose(&mut self, picked: Picked, window: &mut Window, cx: &mut Context<Self>) {
         let picked = match picked {
             // The rows on screen may answer an earlier query: no pick until the search is over.
+            Picked::Item(i) if self.paged.is_some() => Picked::Keys(vec![self.values[i].clone()]),
+            Picked::Many(rows) if self.paged.is_some() => {
+                Picked::Keys(rows.into_iter().map(|i| self.values[i].clone()).collect())
+            }
             Picked::Item(_) if self.fetching.is_some() => return,
             Picked::Item(i) if self.fetch.is_some() => Picked::Text(self.values[i].clone()),
             other => other,
@@ -447,12 +599,41 @@ impl Render for Chooser {
             };
             div().px_2().py_1().text_color(p.fg_muted).child(text)
         });
-        let hint = self.ticked.is_some().then(|| {
+        let empty = empty.filter(|_| self.error().is_none());
+        let status = self.paged.as_ref().filter(|p| !self.shown.is_empty() || p.error.is_some() || p.next.is_some());
+        let status = status.and_then(|paged| {
+            let button = |label: &'static str| {
+                Button::new("chooser-more")
+                    .small()
+                    .label(crate::locale::text(label))
+                    .debug_selector(|| "chooser-more".into())
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
+            };
+            let row = div().px_1().flex().items_center().gap_2().text_size(metrics::fs_small()).text_color(p.fg_muted);
+            Some(match (&paged.error, &paged.next) {
+                _ if self.fetching.is_some() => row.child(crate::locale::text("Searching\u{2026}")),
+                (Some(e), _) => {
+                    let text = div().flex_1().min_w_0().truncate().text_color(p.danger).child(e.clone());
+                    row.child(text).child(button("Retry"))
+                }
+                (None, Some(_)) => row.justify_end().child(button("Load more")),
+                (None, None) => return None,
+            })
+        });
+        let hint = self.ticked.as_ref().map(|ticked| {
             div()
                 .px_1()
                 .text_size(metrics::fs_small())
                 .text_color(p.fg_muted)
+                .flex()
+                .justify_between()
                 .child(crate::locale::text("Tab ticks a row, Enter confirms"))
+                // Ticked rows of an earlier search are not on screen.
+                .children(
+                    self.paged
+                        .as_ref()
+                        .map(|_| crate::locale::message("{count} selected", "count", &ticked.len().to_string())),
+                )
         });
         let list = div()
             .key_context(if self.ticked.is_some() { "QuickOpen TickList" } else { "QuickOpen" })
@@ -488,6 +669,7 @@ impl Render for Chooser {
                             .children(rows)
                             .children(empty),
                     )
+                    .children(status)
                     .children(hint),
             );
         match self.anchor {

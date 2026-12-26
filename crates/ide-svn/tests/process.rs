@@ -293,7 +293,6 @@ fn server_certificate_prompts() {
 #[cfg(unix)]
 #[test]
 fn client_certificate_and_plaintext_prompts() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(dir.path()).unwrap();
     let fake = base.join("svn");
@@ -309,7 +308,7 @@ printf '<?xml version="1.0"?><info><entry kind="dir" path="." revision="1"><url>
 echo "$file|$pass|$store" > answers.txt
 "#;
     std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&fake);
     std::fs::create_dir(base.join(".svn")).unwrap();
     let handler = Answers::new(&[Some("/certs/me.p12"), Some("pass phrase"), Some("no")]);
     let ctx = std::sync::Arc::new(ide_svn::SvnContext::new(ide_svn::Settings {
@@ -344,7 +343,6 @@ echo "$file|$pass|$store" > answers.txt
 #[cfg(unix)]
 #[test]
 fn svn_over_ssh_asks_the_askpass_program() {
-    use std::os::unix::fs::PermissionsExt;
     if !have(&["svnserve"]) {
         return;
     }
@@ -352,7 +350,7 @@ fn svn_over_ssh_asks_the_askpass_program() {
     let exe = |name: &str, text: String| {
         let path = repo.base.join(name);
         std::fs::write(&path, text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&path);
         path
     };
     let asked = repo.base.join("asked.txt");
@@ -396,7 +394,6 @@ fn svn_over_ssh_asks_the_askpass_program() {
 #[cfg(unix)]
 #[test]
 fn an_old_or_missing_svn() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(dir.path()).unwrap();
     let old = base.join("svn");
@@ -409,7 +406,7 @@ fn an_old_or_missing_svn() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&old);
     std::fs::create_dir(base.join(".svn")).unwrap();
     let with = |exe: std::path::PathBuf| {
         std::sync::Arc::new(ide_svn::SvnContext::new(ide_svn::Settings { executable: Some(exe), ..Default::default() }))

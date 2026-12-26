@@ -172,6 +172,8 @@ pub fn can_install(form: &InstallForm) -> bool {
 /// The commands a plugin runs when active, for its consent prompt.
 fn capability_lines(cap: &AgentPluginCapabilities) -> Vec<String> {
     let mut lines: Vec<String> = cap.stdio_commands.iter().map(|c| format!("MCP: {c}")).collect();
+    lines.extend(cap.lsp_commands.iter().map(|c| format!("LSP: {c}")));
+    lines.extend(cap.monitor_commands.iter().map(|c| format!("Monitor: {c}")));
     lines.extend(cap.hook_files.iter().map(|h| format!("Hook: {h}")));
     lines
 }
@@ -304,8 +306,8 @@ impl AgentPanel {
         let prompt = Prompt {
             title: crate::locale::message("Approve Plugin Capabilities \u{2014} {name}", "name", &plugin.display_name),
             body: crate::locale::message(
-                "This agent plugin declares local MCP processes or lifecycle hooks that execute commands when \
-                 active. Review its capabilities before enabling:\n\n{capabilities}",
+                "This agent plugin declares local MCP processes, language servers, background monitors or \
+                 lifecycle hooks that execute commands when active. Review its capabilities before enabling:\n\n{capabilities}",
                 "capabilities",
                 &capability_lines(&plugin.capabilities).join("\n"),
             ),
@@ -711,7 +713,8 @@ impl AgentPanel {
                             div()
                                 .px_1()
                                 .rounded(metrics::control_radius())
-                                .bg(p.counter_bg)
+                                .border_1()
+                                .border_color(p.border)
                                 .text_size(metrics::fs_tiny())
                                 .text_color(p.fg_secondary)
                                 .child(items.len().to_string()),
@@ -861,7 +864,8 @@ impl AgentPanel {
             div()
                 .px_1()
                 .rounded(metrics::control_radius())
-                .bg(p.counter_bg)
+                .border_1()
+                .border_color(p.border)
                 .text_size(metrics::fs_tiny())
                 .text_color(p.fg_secondary)
                 .child(text)
@@ -921,6 +925,7 @@ impl AgentPanel {
                 .child(div().flex_1().min_w_0().text_color(p.fg_secondary).child(value))
         };
         let cap = &plugin.capabilities;
+        let runs = capability_lines(cap);
         let projected: Vec<String> = [
             (cap.skill_count, "skills \u{2192} Skills"),
             (cap.mcp_count, "MCP servers \u{2192} MCP Servers"),
@@ -974,9 +979,7 @@ impl AgentPanel {
             .when(!also_in.is_empty(), |d| d.child(row("Also linked in", also_in.join(" \u{b7} "))))
             .when_some(plugin.author.clone(), |d, a| d.child(row("Author", a)))
             .when(!projected.is_empty(), |d| d.child(row("Projected items", projected.join(" \u{b7} "))))
-            .when(!cap.stdio_commands.is_empty() || !cap.hook_files.is_empty(), |d| {
-                d.child(row("Runs", capability_lines(cap).join("\n")))
-            })
+            .when(!runs.is_empty(), |d| d.child(row("Runs", runs.join("\n"))))
             .when(!plugin.warnings.is_empty(), |d| d.child(row("Validation", plugin.warnings.join("; "))))
             .child(div().text_color(p.fg_muted).child(format!("{harness} reads this bundle natively.")))
             .child(div().flex().flex_row().flex_wrap().gap_1().children(readme).children(manifest))
@@ -1498,7 +1501,7 @@ impl AgentPanel {
             out.push(
                 checkbox(
                     "agent-plugins-install-approve",
-                    "Approve bundled MCP server and lifecycle hook execution".into(),
+                    "Approve bundled MCP server, language server, monitor and lifecycle hook execution".into(),
                     form.approve,
                     |f| f.approve = !f.approve,
                 )
@@ -1548,7 +1551,10 @@ impl AgentPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentPluginCapabilities, AgentPluginSource, McpScope, component_summary, group_key, group_path};
+    use super::{
+        AgentPluginCapabilities, AgentPluginSource, McpScope, capability_lines, component_summary, group_key,
+        group_path,
+    };
     use core::prelude::v1::test;
 
     #[test]
@@ -1558,6 +1564,26 @@ mod tests {
         cap.hook_files = vec!["hooks/hooks.json".into()];
         assert_eq!(component_summary(&cap), "2 skills \u{b7} 1 MCP \u{b7} 1 hooks");
         assert_eq!(component_summary(&AgentPluginCapabilities::default()), "");
+    }
+
+    #[test]
+    fn every_command_a_plugin_runs_is_listed() {
+        let cap = AgentPluginCapabilities {
+            stdio_commands: vec!["db: npx db-mcp".into()],
+            lsp_commands: vec!["go: gopls serve".into()],
+            monitor_commands: vec!["status: tail -F app.log".into()],
+            hook_files: vec!["hooks/hooks.json".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            capability_lines(&cap),
+            [
+                "MCP: db: npx db-mcp",
+                "LSP: go: gopls serve",
+                "Monitor: status: tail -F app.log",
+                "Hook: hooks/hooks.json"
+            ]
+        );
     }
 
     #[test]

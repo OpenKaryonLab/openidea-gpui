@@ -10,7 +10,7 @@ use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::{
@@ -28,6 +28,7 @@ pub const IDE_SERVER: &str = "openidea";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Agents,
+    Providers,
     Skills,
     Memory,
     Plugins,
@@ -422,6 +423,7 @@ impl AgentPanel {
                 self.load_mcp(cx);
             }
             SettingsTab::Agents => self.open_agents_page(window, cx),
+            SettingsTab::Providers => self.open_providers_page(cx),
             SettingsTab::Skills => self.open_skills_page(window, cx),
             SettingsTab::Memory => self.open_memory_page(window, cx),
             SettingsTab::Plugins => self.open_plugins_page(window, cx),
@@ -971,8 +973,8 @@ impl AgentPanel {
             Button::new(id)
                 .debug_selector(move || id.into())
                 .small()
-                .when(tab == this, |b| b.primary())
-                .when(tab != this, |b| b.ghost())
+                .ghost()
+                .selected(tab == this)
                 .label(label)
                 .on_click(cx.listener(move |panel, _, window, cx| panel.open_settings(this, window, cx)))
         };
@@ -984,6 +986,7 @@ impl AgentPanel {
             .px_3()
             .pt_2()
             .child(tab_button("agent-settings-tab-agents", "Agents", SettingsTab::Agents, cx))
+            .child(tab_button("agent-settings-tab-providers", "Providers", SettingsTab::Providers, cx))
             .child(tab_button("agent-settings-tab-skills", "Skills", SettingsTab::Skills, cx))
             .child(tab_button("agent-settings-tab-memory", "Memory", SettingsTab::Memory, cx))
             .child(tab_button("agent-settings-tab-plugins", "Plugins", SettingsTab::Plugins, cx))
@@ -991,6 +994,7 @@ impl AgentPanel {
             .child(tab_button("agent-settings-tab-rules", "Command Rules", SettingsTab::Rules, cx));
         let body = match tab {
             SettingsTab::Agents => self.agents_view(window, cx),
+            SettingsTab::Providers => self.providers_view(cx),
             SettingsTab::Skills => self.skills_view(window, cx),
             SettingsTab::Memory => self.memory_view(window, cx),
             SettingsTab::Plugins => self.plugins_view(window, cx),
@@ -1362,7 +1366,8 @@ impl AgentPanel {
                         div()
                             .px_1()
                             .rounded(metrics::control_radius())
-                            .bg(p.counter_bg)
+                            .border_1()
+                            .border_color(p.border)
                             .text_size(metrics::fs_tiny())
                             .text_color(p.fg_secondary)
                             .child(pill)

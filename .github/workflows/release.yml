@@ -168,9 +168,38 @@ jobs:
           path: dist/openidea-server-*
           if-no-files-found: error
 
+  server-windows:
+    name: Remote server Windows
+    needs: version
+    # Windows SSH hosts; the app itself is built by windows.yml.
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-server-windows
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build --release --locked -p ide-host --bin openidea-server
+      - name: Remote server
+        run: |
+          target/release/openidea-server.exe --version
+          packaging/server.sh windows x86_64 target/release/openidea-server.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-windows-x86_64
+          path: dist/openidea-server-*
+          if-no-files-found: error
+
   publish:
     name: GitHub Release
-    needs: [version, macos, linux, server-linux-arm64]
+    needs: [version, macos, linux, server-linux-arm64, server-windows]
     if: github.event_name == 'push' || inputs.release_tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -40,6 +40,8 @@ pub struct SignatureCard {
     pub kotlin: bool,
     /// A Python function: rows are name and default value, the annotation is shown but not edited.
     pub python: bool,
+    /// A Go function: gopls only reorders and removes parameters, so nothing is typed.
+    pub go: bool,
     /// The project-wide changes of a Python signature, shown before they are applied.
     pub preview: Option<Preview>,
     /// The Python preview takes the keyboard: Enter applies, Escape closes.
@@ -88,6 +90,7 @@ pub struct InterfaceCard {
     pub superclass: bool,
     pub name: Entity<InputState>,
     pub package: usize,
+    scroll: ScrollHandle,
     pub checked: Vec<bool>,
     pub error: Option<String>,
     pub busy: bool,
@@ -108,6 +111,24 @@ fn package_label(pkg: &str) -> String {
         .find(|name| !name.trim().is_empty())
         .unwrap_or("(default package)")
         .to_owned()
+}
+
+/// The folder of a package whose name another source folder has too.
+fn package_folder(packages: &[String], i: usize) -> Option<String> {
+    let label = package_label(&packages[i]);
+    if packages.iter().filter(|p| package_label(p) == label).count() < 2 {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(&packages[i]).ok()?;
+    Some(value.get("path")?.as_str()?.to_owned())
+}
+
+/// The package of the class itself, as jdtls marks it.
+fn own_package(packages: &[String]) -> usize {
+    let own = |pkg: &String| {
+        serde_json::from_str::<serde_json::Value>(pkg).is_ok_and(|v| v["isParentOfSelectedFile"] == true)
+    };
+    packages.iter().position(own).unwrap_or(0)
 }
 
 fn is_name(s: &str) -> bool {
@@ -131,15 +152,21 @@ impl SignatureCard {
             })
             .collect();
         let name = input(&info.method_name, window, cx);
-        name.update(cx, |s, cx| s.focus(window, cx));
+        let (go, focus) = (info.method_identifier == "go", cx.focus_handle());
+        if go {
+            window.focus(&focus, cx);
+        } else {
+            name.update(cx, |s, cx| s.focus(window, cx));
+        }
         Self {
             name,
             returns: input(&info.return_type, window, cx),
             params,
             kotlin: info.method_identifier == "kotlin",
             python: info.method_identifier == "python",
+            go,
             preview: None,
-            focus: cx.focus_handle(),
+            focus,
             info,
             delegate: false,
             error: None,
@@ -157,6 +184,10 @@ impl SignatureCard {
         }
         if self.python {
             return self.python_signature(name, cx);
+        }
+        if self.go {
+            let kept = self.params.iter().filter_map(|p| self.info.parameters.get(usize::try_from(p.original).ok()?));
+            return Ok(MethodSignature { parameters: kept.cloned().collect(), ..self.info.clone() });
         }
         if returns.is_empty() {
             return Err("Return type is not specified".into());
@@ -220,6 +251,7 @@ impl SignatureCard {
                 match (self.kotlin, default.is_empty()) {
                     (true, true) => format!("{name}: {kind}"),
                     (true, false) => format!("{name}: {kind} = {default}"),
+                    (false, _) if self.go => format!("{name} {kind}"),
                     (false, _) => format!("{kind} {name}"),
                 }
             })
@@ -244,6 +276,9 @@ impl SignatureCard {
                 returns => format!(" -> {returns}"),
             };
             return format!("def {name}({}){arrow}:", params.join(", "));
+        }
+        if self.go {
+            return format!("func {name}({}) {returns}", params.join(", ")).trim_end().to_owned();
         }
         if self.kotlin {
             let returns = if returns.is_empty() || returns == "Unit" { String::new() } else { format!(": {returns}") };
@@ -308,11 +343,14 @@ impl InterfaceCard {
         let name = if superclass { format!("Abstract{}", info.class_name) } else { format!("I{}", info.class_name) };
         let name = input(&name, window, cx);
         name.update(cx, |s, cx| s.focus(window, cx));
+        let (package, scroll) = (own_package(&info.packages), ScrollHandle::new());
+        scroll.scroll_to_item(package);
         Self {
             name,
             superclass,
             checked: vec![false; info.members.len()],
-            package: 0,
+            package,
+            scroll,
             info,
             error: None,
             busy: false,
@@ -717,7 +755,7 @@ impl DocView {
                 .small()
                 .label("Cancel")
                 .disabled(applying)
-                .on_click(cx.listener(|this, _, window, cx| this.close_python_card(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.close_card(window, cx))),
         );
         let error = c.error.clone().map(|e| div().text_color(p.danger).child(e));
         let one_line = |text: String| {
@@ -751,7 +789,7 @@ impl DocView {
                         let own = this.sig.as_ref().is_some_and(|c| c.focus.is_focused(window));
                         match event.keystroke.key.as_str() {
                             "enter" if own => this.preview_apply(window, cx),
-                            "escape" => this.close_python_card(window, cx),
+                            "escape" => this.close_card(window, cx),
                             _ => return,
                         }
                         cx.stop_propagation();
@@ -881,12 +919,126 @@ impl DocView {
         )
     }
 
+    /// The Go Change Signature card: its parameters move and go, nothing else can change.
+    fn go_card(&self, p: theme::Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = self.sig.as_ref()?;
+        let count = c.params.len();
+        let rows = c.params.iter().enumerate().filter_map(|(i, r)| {
+            let original = c.info.parameters.get(usize::try_from(r.original).ok()?)?;
+            let up = cx.listener(move |this, e: &ClickEvent, window, cx| {
+                this.move_param(i, true, e.is_keyboard(), window, cx)
+            });
+            let down = cx.listener(move |this, e: &ClickEvent, window, cx| {
+                this.move_param(i, false, e.is_keyboard(), window, cx)
+            });
+            let remove = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(c) = this.sig.as_mut().filter(|c| i < c.params.len()) {
+                    c.params.remove(i);
+                }
+                cx.notify();
+            });
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme::CODE_FONT)
+                            .child(format!("{} {}", original.name, original.type_name)),
+                    )
+                    .child(row_button(
+                        ("sig-up", i),
+                        format!("sig-up-{i}"),
+                        "arrow-up",
+                        "Move Up",
+                        i > 0,
+                        &r.up,
+                        up,
+                        cx,
+                    ))
+                    .child(row_button(
+                        ("sig-down", i),
+                        format!("sig-down-{i}"),
+                        "arrow-down",
+                        "Move Down",
+                        i + 1 < count,
+                        &r.down,
+                        down,
+                        cx,
+                    ))
+                    .child(div().debug_selector(move || format!("sig-remove-{i}")).child(
+                        Button::new(("sig-remove", i)).small().tooltip("Remove").label("\u{d7}").on_click(remove),
+                    )),
+            )
+        });
+        Some(
+            card_shell("sig-card", &p)
+                .track_focus(&c.focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let own = this.sig.as_ref().is_some_and(|c| c.focus.is_focused(window));
+                    if own && event.keystroke.key == "enter" {
+                        this.signature_submit(None, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("Change Signature of '{}'", c.info.method_name)),
+                )
+                .child(div().id("sig-params").flex().flex_col().gap_1().overflow_y_scroll().children(rows))
+                .child(
+                    div()
+                        .debug_selector(|| "sig-preview".to_owned())
+                        .text_color(p.fg_secondary)
+                        .font_family(theme::CODE_FONT)
+                        .truncate()
+                        .child(c.preview(cx)),
+                )
+                .child(
+                    div()
+                        .text_color(p.fg_secondary)
+                        .child(crate::locale::text("Go supports reordering and removing parameters only")),
+                )
+                .children(c.error.clone().map(|e| div().text_color(p.danger).child(e)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div().debug_selector(|| "sig-ok".to_owned()).child(
+                                Button::new("sig-ok").small().primary().label("Refactor").disabled(c.busy).on_click(
+                                    cx.listener(|this, _, window, cx| this.signature_submit(None, window, cx)),
+                                ),
+                            ),
+                        )
+                        .child(
+                            div().debug_selector(|| "sig-cancel".to_owned()).child(
+                                Button::new("sig-cancel")
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_card(window, cx))),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn card_apply(&mut self, edit: ide_core::WorkspaceEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.ask(
             move |host, w, _, _, _| async move { Ok(ide_host::ops::lsp::apply_workspace_edit(&host, &w, edit).await) },
             |this, applied, window, cx| match applied {
                 Ok(()) => {
                     (this.sig, this.iface, this.intro) = (None, None, None);
+                    this.state.update(cx, |s, cx| s.focus(window, cx));
                     cx.notify();
                 }
                 Err(e) => {
@@ -944,17 +1096,21 @@ impl DocView {
     /// The name field of the signature card has the keyboard, so Enter cannot reach the source file.
     fn focus_signature_name(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(card) = self.sig.as_ref() {
-            let handle = card.name.read(cx).focus_handle(cx);
+            let handle = if card.go { card.focus.clone() } else { card.name.read(cx).focus_handle(cx) };
             window.focus(&handle, cx);
         }
     }
 
-    /// Closes the Python card, cancelling what it asked the host, and gives the keyboard back to the editor.
-    pub(crate) fn close_python_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sig.as_ref().is_none_or(|c| c.busy && c.preview.is_some()) {
+    pub(crate) fn has_card(&self) -> bool {
+        self.hier.is_some() || self.sig.is_some() || self.iface.is_some() || self.intro.is_some()
+    }
+
+    /// Closes the open card, cancelling what it asked the host, and gives the keyboard back to the editor.
+    pub(crate) fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_card() || self.sig.as_ref().is_some_and(|c| c.busy && c.preview.is_some()) {
             return;
         }
-        self.sig = None;
+        (self.hier, self.sig, self.iface, self.intro) = (None, None, None, None);
         if let Some(provider) = &self.provider {
             provider.cancel_action();
         }
@@ -970,7 +1126,29 @@ impl DocView {
         self.card_apply(edit, window, cx);
     }
 
+    /// The card, whose fields take Enter for its default button.
     pub(crate) fn java_card_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = self.card_view(cx)?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Enter, window, cx| {
+                    cx.stop_propagation();
+                    if this.sig.is_some() {
+                        this.signature_submit(None, window, cx)
+                    } else if this.intro.is_some() {
+                        this.introduce_submit(window, cx)
+                    } else {
+                        this.interface_submit(None, window, cx)
+                    }
+                }))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn card_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = *theme::palette(cx);
         let shell = |id: &'static str| card_shell(id, &p);
         let buttons = |ok: &'static str, cancel: &'static str, ready: bool, cx: &mut Context<Self>| {
@@ -988,12 +1166,14 @@ impl DocView {
                         },
                     )),
                 ))
-                .child(div().debug_selector(move || cancel.to_owned()).child(
-                    Button::new(cancel).small().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
-                        (this.sig, this.iface, this.intro) = (None, None, None);
-                        cx.notify();
-                    })),
-                ))
+                .child(
+                    div().debug_selector(move || cancel.to_owned()).child(
+                        Button::new(cancel)
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.close_card(window, cx))),
+                    ),
+                )
         };
         if let Some(c) = self.intro.as_ref() {
             let title = if c.property { "Introduce Property" } else { "Introduce Parameter" };
@@ -1022,7 +1202,12 @@ impl DocView {
                             .child(div().flex_1().child(Input::new(&c.name)))
                             .child(div().w(px(150.)).child(Input::new(&c.kind))),
                     )
-                    .child(div().text_color(p.fg_secondary).child("Name and type; leave the type empty to infer it"))
+                    .child(div().text_color(p.fg_secondary).child(if c.property {
+                        "Name and type; leave the type empty to infer it"
+                    } else {
+                        // Kotlin infers no parameter's type.
+                        "Name and type"
+                    }))
                     .children(
                         c.refused().or(c.error.as_deref()).map(|e| div().text_color(p.danger).child(e.to_owned())),
                     )
@@ -1032,6 +1217,9 @@ impl DocView {
         }
         if self.sig.as_ref().is_some_and(|c| c.python) {
             return self.python_card(p, cx);
+        }
+        if self.sig.as_ref().is_some_and(|c| c.go) {
+            return self.go_card(p, cx);
         }
         if let Some(c) = self.sig.as_ref() {
             let count = c.params.len();
@@ -1147,7 +1335,19 @@ impl DocView {
                                         }
                                         cx.notify();
                                     }),
-                                ),
+                                )
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        cx.stop_propagation();
+                                        this.signature_submit(None, window, cx)
+                                    } else if event.keystroke.key == "space"
+                                        && let Some(c) = this.sig.as_mut()
+                                    {
+                                        c.delegate = !c.delegate;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                })),
                         )
                     })
                     .children(c.error.clone().map(|e| div().text_color(p.danger).child(e)))
@@ -1176,6 +1376,18 @@ impl DocView {
                         cx.notify();
                     }),
                 )
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "enter" {
+                        cx.stop_propagation();
+                        this.interface_submit(None, window, cx)
+                    } else if event.keystroke.key == "space"
+                        && let Some(c) = this.iface.as_mut()
+                    {
+                        c.checked[i] = !c.checked[i];
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
         });
         let packages = c.info.packages.iter().enumerate().map(|(i, pkg)| {
             let name = package_label(pkg);
@@ -1183,12 +1395,15 @@ impl DocView {
                 .id(("iface-package", i))
                 .debug_selector(move || format!("iface-package-{i}"))
                 .h(px(24.))
+                .flex_none()
                 .px_2()
                 .flex()
                 .items_center()
+                .gap_2()
                 .cursor_pointer()
                 .when(c.package == i, |r| r.bg(p.selected))
                 .child(name)
+                .children(package_folder(&c.info.packages, i).map(|f| div().text_color(p.fg_secondary).child(f)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -1210,8 +1425,16 @@ impl DocView {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{title} from '{}'", c.info.class_name)))
                 .child(Input::new(&c.name))
                 .when(!c.superclass, |d| {
-                    d.child(div().text_color(p.fg_secondary).child("Package:"))
-                        .child(div().flex().flex_col().max_h(px(90.)).overflow_hidden().children(packages))
+                    d.child(div().text_color(p.fg_secondary).child("Package:")).child(
+                        div()
+                            .id("iface-packages")
+                            .flex()
+                            .flex_col()
+                            .max_h(px(90.))
+                            .overflow_y_scroll()
+                            .track_scroll(&c.scroll)
+                            .children(packages),
+                    )
                 })
                 .child(div().text_color(p.fg_secondary).child(members_label))
                 .child(div().id("iface-members").flex().flex_col().overflow_y_scroll().children(members))
@@ -1288,6 +1511,7 @@ pub(crate) fn card_shell(id: &'static str, p: &theme::Palette) -> Stateful<Div> 
         .right_0()
         .mx_auto()
         .w(px(560.))
+        .max_w_full()
         .max_h(px(480.))
         .p_3()
         .flex()
@@ -1329,7 +1553,7 @@ fn row_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{Next, changed_lines, excerpt, next, package_label};
+    use super::{Next, changed_lines, excerpt, next, own_package, package_folder, package_label};
     use ide_core::{Pos, Range, TextEdit};
     use ide_lsp::types::{ProblemSeverity, RefactoringProblem, ServerRefactored};
 
@@ -1367,6 +1591,19 @@ mod tests {
     fn two_edits_on_one_line_are_one_changed_line() {
         let found = changed_lines("f(a, b)\n", &[edit(0, 2, 3, "b"), edit(0, 5, 6, "a")]);
         assert_eq!((found.len(), found[0].new.as_str()), (1, "f(b, a)"));
+    }
+
+    #[test]
+    fn the_package_of_the_class_is_chosen_and_equal_names_show_their_folder() {
+        let pkg = |name: &str, root: &str, own: bool| {
+            serde_json::json!({ "displayName": name, "path": format!("/app/{root}"), "isParentOfSelectedFile": own })
+                .to_string()
+        };
+        let packages = [pkg("a", "main", false), pkg("a.b", "main", true), pkg("a.b", "test", false)];
+        assert_eq!(own_package(&packages), 1);
+        assert_eq!(package_folder(&packages, 0), None);
+        assert_eq!(package_folder(&packages, 2).as_deref(), Some("/app/test"));
+        assert_eq!(own_package(&["{\"name\":\"shop\"}".to_owned()]), 0);
     }
 
     #[test]

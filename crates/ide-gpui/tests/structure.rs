@@ -120,8 +120,14 @@ fn the_problems_button_carries_the_error_count(cx: &mut TestAppContext) {
     assert_eq!(badge(&rig).as_deref(), Some("1"));
 }
 
-const MENU: [&str; 5] =
-    ["structure-menu-0", "structure-menu-1", "structure-menu-2", "structure-menu-3", "structure-menu-4"];
+const MENU: [&str; 6] = [
+    "structure-menu-0",
+    "structure-menu-1",
+    "structure-menu-2",
+    "structure-menu-3",
+    "structure-menu-4",
+    "structure-menu-5",
+];
 
 fn pick(rig: &mut Rig, row: usize) {
     rig.cx.update(|window, _| window.refresh());
@@ -180,6 +186,13 @@ fn show_inherited_lists_the_members_of_the_supertype_after_the_own_ones(cx: &mut
     pick(&mut rig, 4);
     wait(&mut rig, "the inherited member", |cx| panel.read_with(cx, |p, cx| p.rows(cx).len() == 5));
     assert_eq!(rows(&rig), ["Base", "run", "Derived", "other", "run"]);
+    pick(&mut rig, 5);
+    assert_eq!(rows(&rig), ["Base", "run", "Derived", "other", "Base", "run"]);
+    rig.cx.update(|window, _| window.refresh());
+    let owner = rig.cx.debug_bounds("structure-owner-Base").expect("the row of the defining type");
+    rig.cx.simulate_click(owner.center(), Modifiers::default());
+    rig.cx.run_until_parked();
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.cursor(cx).line), 0);
     pick(&mut rig, 4);
     assert_eq!(rows(&rig), ["Base", "run", "Derived", "other"]);
 }

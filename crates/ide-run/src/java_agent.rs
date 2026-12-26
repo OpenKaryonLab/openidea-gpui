@@ -293,8 +293,7 @@ mod tests {
         let home = root.join(name);
         std::fs::create_dir_all(home.join("bin")).unwrap();
         std::fs::write(home.join("bin/java"), "#!/bin/sh\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(home.join("bin/java"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&home.join("bin/java"));
         std::fs::write(home.join("release"), format!("JAVA_VERSION=\"21\"\nIMPLEMENTOR=\"{implementor}\"\n")).unwrap();
         home
     }
@@ -302,7 +301,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_bare_java_is_the_one_the_launch_finds() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let jbr = jdk(dir.path(), "jbr", "JetBrains s.r.o.");
         let openjdk = jdk(dir.path(), "openjdk", "Eclipse Adoptium");
@@ -314,7 +312,7 @@ mod tests {
         let stub = dir.path().join("usr/bin");
         std::fs::create_dir_all(&stub).unwrap();
         std::fs::write(stub.join("java"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(stub.join("java"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&stub.join("java"));
         let search = std::env::join_paths([stub]).unwrap();
         let java = launched_java("java", &search, Some(&jbr)).unwrap();
         assert!(jdk_allows(Some(&java), Some("jetbrains")));

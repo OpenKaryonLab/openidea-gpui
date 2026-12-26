@@ -607,7 +607,7 @@ mod tests {
             let name = if cfg!(windows) { "jdtls.cmd" } else { "jdtls" };
             std::fs::write(dir.join(name), text).unwrap();
             #[cfg(unix)]
-            std::fs::set_permissions(dir.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&dir.join(name));
             dir.join(name)
         };
         // opencode's wrapper (#6062), then a release script.
@@ -664,7 +664,7 @@ mod tests {
         }
         let script = home.join("bin/jdtls");
         std::fs::write(&script, "#!/usr/bin/env python3\n").unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&script);
         let jdk = dir.path().join("jdk-25");
         std::fs::create_dir_all(jdk.join("bin")).unwrap();
         std::fs::write(
@@ -704,7 +704,7 @@ mod tests {
 
         let alternate = jdk.join("bin/alternate-java");
         std::fs::write(&alternate, "#!/bin/sh\nexit 126\n").unwrap();
-        std::fs::set_permissions(&alternate, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&alternate);
         let mut overridden = cfg("jdtls");
         overridden.args.push(format!("--java-executable={}", alternate.display()));
         launch_directly(&mut overridden);
@@ -723,8 +723,7 @@ mod tests {
 
         // Someone's own wrapper, or no usable JDK: the command is kept.
         std::fs::write(home.join("bin/my-jdtls"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(home.join("bin/my-jdtls"), std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        ide_core::script::make_executable(&home.join("bin/my-jdtls"));
         let mut own = cfg("my-jdtls");
         launch_directly(&mut own);
         assert_eq!(own.command, "my-jdtls");

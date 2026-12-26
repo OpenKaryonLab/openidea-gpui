@@ -4,18 +4,21 @@
 //! runs one on a remote machine and serves it over JSON-RPC ([`rpc`]).
 
 pub mod agent_secrets;
+pub mod android_env;
 pub mod automations;
 pub mod catalogue;
-#[cfg(unix)]
+pub mod coalesce;
 pub mod daemon;
 pub mod data_dirs;
 pub mod devcontainer;
+pub mod devcontainer_built;
 pub mod diagnostics_store;
 mod direnv;
 pub mod environment;
 mod formatter;
 pub mod github_auth;
 pub mod gitlab;
+mod go_signature;
 mod java_runtime;
 mod kotlin_bridge;
 pub mod mcp;
@@ -110,7 +113,7 @@ pub struct Host {
     pub(crate) subversion: Option<bool>,
     pub(crate) mcp_executable: Arc<RwLock<Option<PathBuf>>>,
     pub mcp: mcp::McpService,
-    plugin_host: RwLock<std::sync::Weak<plugins::PluginHost>>,
+    plugin_host: Arc<RwLock<std::sync::Weak<plugins::PluginHost>>>,
     /// Every `Diagnostics` event the host ever emitted, per file and producer:
     /// the snapshot plugins read (`problems`), independent of windows and reports.
     pub diagnostics: Arc<diagnostics_store::DiagnosticsStore>,
@@ -304,6 +307,8 @@ impl Host {
         let diagnostics: Arc<diagnostics_store::DiagnosticsStore> = Arc::default();
         let sink_for: SinkFactory = diagnostics_store::recording_sink_factory(diagnostics.clone(), sink_for);
         let global_settings = SettingsStore::load(&config_dir, None);
+        // Before anything looks for tools: an install cut short by a crash left its previous copy aside.
+        ide_tools::recover_interrupted_installs(&ide_tools::tools_dir(&local_data_dir));
         let ssh = Arc::new(ide_ssh::SshManager::new(data_dir.join("ssh-passwords.json")));
         let migration = ssh.clone();
         runtime.spawn_blocking(move || migration.start_password_migration());
@@ -312,7 +317,7 @@ impl Host {
         let automations = automations::AutomationService::new(&data_dir, boot_override);
         let host = Self {
             remote_link: None,
-            plugin_host: RwLock::default(),
+            plugin_host: Arc::default(),
             local_desktop: false,
             instance: uuid::Uuid::new_v4().to_string(),
             local_database_tunnels: false,
@@ -355,7 +360,9 @@ impl Host {
             heap_windows: Mutex::default(),
             heap_requests: Default::default(),
             rebase_editors: Default::default(),
-            java_build: Default::default(),
+            java_build: Arc::new(ide_build::jbuild::JavaBuildService::new(|| {
+                ide_sdk::java::installed_jdks().iter().map(|jdk| jdk.home.clone()).collect()
+            })),
             java_build_coordinator: Arc::default(),
             metrics_sampler: Default::default(),
             languages,
@@ -552,6 +559,7 @@ impl Host {
             self.environment.project_closed();
             if self.windows_for_root(&project.root).is_empty() {
                 self.environment.direnv_closed(&project.root);
+                crate::android_env::project_closed(&project);
                 crate::github_auth::clear_project_env(&project);
             }
         }
@@ -1036,6 +1044,19 @@ mod tests {
         assert!(project.upgrade().is_none(), "the closed project is dropped");
         host.open_project("main", &root).unwrap();
         host.close_project("main");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_tool_install_is_recovered_at_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let config = HostConfig { local_data_dir: base.join("local"), ..HostConfig::for_test(&base) };
+        let tools = ide_tools::tools_dir(&config.local_data_dir);
+        std::fs::create_dir_all(tools.join(".previous-gopls")).unwrap();
+        std::fs::write(tools.join(".previous-gopls/.openidea-tool.json"), "{}").unwrap();
+        let _host = Host::new(config);
+        assert!(tools.join("gopls/.openidea-tool.json").is_file());
+        assert!(!tools.join(".previous-gopls").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

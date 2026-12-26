@@ -399,8 +399,16 @@ async fn kotlin_lsp_answers_implementations_usages_and_completion_after_the_jdk_
         .await;
         let refs_ms = t.elapsed().as_millis();
         let t = Instant::now();
-        let comp =
-            ops::lsp::lsp_completion(&host, WINDOW, ide_core::RequestId::next(), DocId(main.id.0), in_main, None).await;
+        let comp = ops::lsp::lsp_completion(
+            &host,
+            WINDOW,
+            ide_core::RequestId::next(),
+            DocId(main.id.0),
+            in_main,
+            None,
+            ops::Channel::new(|_| {}),
+        )
+        .await;
         let comp_ms = t.elapsed().as_millis();
         let names = |l: &[ide_core::Location]| {
             l.iter().map(|l| l.path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()

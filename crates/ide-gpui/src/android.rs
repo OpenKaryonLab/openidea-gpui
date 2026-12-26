@@ -5,9 +5,17 @@
 pub mod apk;
 pub mod attach;
 
+use crate::chooser::{Item, Picked};
+use crate::prompt::Level;
+use crate::workspace::Workspace;
+use gpui_kit::{App, Context, Window, actions};
+use ide_build::android::AndroidModule;
+use ide_host::ops;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+actions!(android, [SelectBuildVariant]);
 
 /// Folders never holding a module of the project.
 const SKIPPED: [&str; 7] = ["build", ".gradle", ".git", ".idea", "node_modules", ".cxx", ".kotlin"];
@@ -21,6 +29,8 @@ pub struct AppModule {
     pub path: String,
     pub application_id: Option<String>,
     pub namespace: Option<String>,
+    /// The build variant selected for the module; the scripts alone say nothing about it.
+    pub variant: Option<String>,
 }
 
 impl AppModule {
@@ -92,7 +102,13 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<AppModule>) {
             if let Some((application_id, namespace)) = read_script(&text) {
                 let rel = dir.strip_prefix(gradle_root(dir, root)).unwrap_or(dir);
                 let path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(":");
-                out.push(AppModule { dir: dir.to_path_buf(), path: format!(":{path}"), application_id, namespace });
+                out.push(AppModule {
+                    dir: dir.to_path_buf(),
+                    path: format!(":{path}"),
+                    application_id,
+                    namespace,
+                    variant: None,
+                });
             }
             break;
         }
@@ -120,7 +136,7 @@ pub fn run_config(root: &Path, module: &AppModule) -> Option<ide_run::RunConfig>
     let mut params = crate::runtypes::Params::new();
     params.insert("module".into(), module.path.clone());
     params.insert("package".into(), package.to_owned());
-    params.insert("variant".into(), "debug".into());
+    params.insert("variant".into(), module.variant.clone().unwrap_or_else(|| "debug".into()));
     params.insert("launch".into(), "default".into());
     let gradle = gradle_root(&module.dir, root);
     if gradle != root {
@@ -145,9 +161,100 @@ pub fn run_config(root: &Path, module: &AppModule) -> Option<ide_run::RunConfig>
     Some(crate::runtypes::type_for("android")?.apply(config, params))
 }
 
-/// The detected configurations of the app modules under `root`.
-pub fn run_configs(root: &Path) -> Vec<ide_run::RunConfig> {
-    app_modules(root).iter().filter_map(|m| run_config(root, m)).collect()
+/// The detected configurations of the app modules under `root`. What the last Gradle sync reported (`synced`) wins over
+/// the scripts: the selected variant with its application id, and modules whose plugin a convention plugin applies.
+pub fn run_configs(root: &Path, synced: &[AndroidModule]) -> Vec<ide_run::RunConfig> {
+    let mut modules = app_modules(root);
+    for reported in synced.iter().filter(|m| m.kind == "application") {
+        let dir = PathBuf::from(&reported.dir);
+        let at = modules.iter().position(|m| m.dir == dir).unwrap_or_else(|| {
+            let (application_id, namespace) = (None, reported.namespace.clone());
+            modules.push(AppModule { dir, path: reported.path.clone(), application_id, namespace, variant: None });
+            modules.len() - 1
+        });
+        let module = &mut modules[at];
+        module.application_id = reported.application_id.clone().or(module.application_id.take());
+        module.variant = Some(reported.selected.clone()).filter(|v| !v.is_empty());
+    }
+    modules.iter().filter_map(|m| run_config(root, m)).collect()
+}
+
+/// A row of Select Build Variant: the variant and the modules (Gradle paths) it is chosen for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Choice {
+    variant: String,
+    modules: Vec<String>,
+    /// Every one of them uses it now.
+    selected: bool,
+}
+
+/// The variants several modules have, for all of them at once, then the variants of each module.
+fn choices(modules: &[AndroidModule]) -> Vec<Choice> {
+    let choice = |variant: &str, of: Vec<&AndroidModule>| Choice {
+        variant: variant.to_owned(),
+        selected: of.iter().all(|m| m.selected == variant),
+        modules: of.iter().map(|m| m.path.clone()).collect(),
+    };
+    let mut out: Vec<Choice> = Vec::new();
+    for variant in modules.iter().flat_map(|m| &m.variants) {
+        let having: Vec<_> = modules.iter().filter(|m| m.variants.iter().any(|v| v.name == variant.name)).collect();
+        if having.len() > 1 && !out.iter().any(|c| c.variant == variant.name) {
+            out.push(choice(&variant.name, having));
+        }
+    }
+    out.extend(modules.iter().flat_map(|m| m.variants.iter().map(move |v| choice(&v.name, vec![m]))));
+    out
+}
+
+/// Select Build Variant: a list of the variants the last Gradle sync reported. The choice is kept in the project's
+/// settings, which marks that variant's source folders and gives the run configurations its task and application id.
+pub fn select_variant(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let task = ws.backend().call(cx, |host, w| async move { ops::build::android_modules(&host, &w).await });
+    cx.spawn_in(window, async move |this, cx| {
+        let modules = task.await;
+        this.update_in(cx, |ws, window, cx| {
+            let choices = choices(&modules.unwrap_or_default());
+            if choices.is_empty() {
+                let text = "No Android build variants. Reload the Gradle projects to read them.";
+                return ws.notify(Level::Info, crate::locale::text(text).to_string(), cx);
+            }
+            let items = choices.iter().map(|c| {
+                let section = match &c.modules[..] {
+                    [module] => module.clone(),
+                    _ => crate::locale::text("All modules").to_string(),
+                };
+                let item = Item::new(c.variant.clone()).section(section).any_case();
+                if c.selected { item.icon("check").detail(crate::locale::text("Selected")) } else { item }
+            });
+            let (items, me) = (items.collect(), cx.weak_entity());
+            let pick = move |picked, _: &mut Window, cx: &mut App| {
+                let Picked::Item(i) = picked else { return };
+                me.update(cx, |ws, cx| save_variant(ws, choices[i].clone(), cx)).ok();
+            };
+            ws.chooser().clone().update(cx, |c, cx| {
+                let (title, hint) = (crate::locale::text("Select Build Variant"), crate::locale::text("Build variant"));
+                c.show(title, hint, items, false, pick, window, cx)
+            });
+        })
+        .ok();
+    })
+    .detach();
+}
+
+fn save_variant(ws: &mut Workspace, choice: Choice, cx: &mut Context<Workspace>) {
+    let task = ws.backend().call(cx, move |host, w| async move {
+        let mut chosen = host.project(&w)?.settings.effective().languages.android.build_variants;
+        chosen.extend(choice.modules.into_iter().map(|m| (m, choice.variant.clone())));
+        let value = serde_json::to_string(&chosen).map_err(|e| ide_core::IdeError::internal(e.to_string()))?;
+        let scope = ide_workspace::SettingsScope::Project;
+        ops::project::settings_set(&host, &w, scope, "languages.android.buildVariants".into(), value).map(drop)
+    });
+    cx.spawn(async move |this, cx| {
+        if let Err(e) = task.await {
+            this.update(cx, |ws, cx| ws.notify(Level::Error, e.message, cx)).ok();
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]
@@ -175,6 +282,58 @@ android {
         let library = r#"plugins { id("com.android.library") }
 android { namespace = "com.example.lib" }"#;
         assert_eq!(read_script(library), None, "a library is not an app");
+    }
+
+    fn synced(path: &str, dir: &Path, variants: &[&str], selected: &str, id: Option<&str>) -> AndroidModule {
+        let variants: Vec<_> =
+            variants.iter().map(|v| serde_json::json!({ "name": v, "buildType": "debug", "flavors": [] })).collect();
+        serde_json::from_value(serde_json::json!({
+            "path": path, "dir": dir, "kind": if id.is_some() { "application" } else { "library" },
+            "variants": variants, "selected": selected, "applicationId": id,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_synced_module_runs_its_selected_variant_under_its_application_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let script = "plugins { id 'com.android.application' }\nandroid { defaultConfig { applicationId 'org.demo' } }";
+        std::fs::write(app.join("build.gradle"), script).unwrap();
+        let read = |modules: &[AndroidModule]| -> Vec<(String, String, String)> {
+            let configs = run_configs(dir.path(), modules);
+            let param = |c: &ide_run::RunConfig, key: &str| c.extras.params.get(key).cloned().unwrap_or_default();
+            configs.iter().map(|c| (c.id.clone(), param(c, "variant"), param(c, "package"))).collect()
+        };
+        let row = |id: &str, variant: &str, package: &str| (id.to_owned(), variant.to_owned(), package.to_owned());
+        assert_eq!(read(&[]), [row("android::app", "debug", "org.demo")]);
+        let modules = [
+            synced(":app", &app, &["freeDebug", "paidDebug"], "paidDebug", Some("org.demo.paid")),
+            synced(":wear", &dir.path().join("wear"), &["debug"], "debug", Some("org.demo.wear")),
+            synced(":core", &dir.path().join("core"), &["debug"], "debug", None),
+        ];
+        let expected =
+            [row("android::app", "paidDebug", "org.demo.paid"), row("android::wear", "debug", "org.demo.wear")];
+        assert_eq!(read(&modules), expected);
+    }
+
+    #[test]
+    fn variants_several_modules_have_are_offered_for_all_of_them_first() {
+        let dir = Path::new("/p");
+        let modules = [
+            synced(":app", dir, &["freeDebug", "debug"], "freeDebug", Some("a")),
+            synced(":core", dir, &["debug"], "debug", None),
+        ];
+        let rows = choices(&modules);
+        let rows: Vec<_> = rows.iter().map(|c| (c.variant.as_str(), c.modules.join(" "), c.selected)).collect();
+        let expected = [
+            ("debug", ":app :core".to_owned(), false),
+            ("freeDebug", ":app".to_owned(), true),
+            ("debug", ":app".to_owned(), false),
+            ("debug", ":core".to_owned(), true),
+        ];
+        assert_eq!(rows, expected);
     }
 
     #[test]

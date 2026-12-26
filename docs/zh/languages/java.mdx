@@ -85,14 +85,22 @@ jdtls 的工作区保存在 IDE 的数据目录（`lsp/jdtls/`）中，不在项
 
 项目用到 Lombok 时（在构建文件、继承的父 POM 或 Gradle 构建中声明，或源码里有相关 import），OpenIDEA 会给 jdtls 加上 Lombok agent。默认使用 **语言服务器** 页面里的那个，也就是内置的版本；没有时会退回到 Maven 或 Gradle 缓存里最新的 Lombok。你在 **JVM 选项** 里自己写的 `-javaagent` 优先。项目自身的 Lombok 依赖不会被改动。
 
+## 项目工具窗口中的软件包
+
+项目工具窗口的 **⋮ › 扁平化软件包** 会把源代码根和测试根下的每个软件包单独列为一行，显示完整名称（`com.acme.orders.api`），与父软件包并列，而不是嵌套在其中。同一菜单中的 **压缩中间软件包** 会省略只包含其他软件包的软件包；关闭后这些软件包也会列出。名称不能作为软件包名的文件夹（如 `META-INF`）仍显示为文件夹。只有属于 Maven 或 Gradle 模块的源代码根，或文件夹名为 `java`、`kotlin`、`scala` 或 `groovy` 的源代码根才会扁平化。
+
+扁平化只作用于内置的 **项目** 视图。软件包行仍对应它的文件夹：删除或移动它时，子软件包会一并处理。
+
 ## 构建工具
 
 jdtls 会自动导入 Maven 和 Gradle 项目（包括 Gradle wrapper）。没有构建文件的目录会作为普通 Java 项目打开，`lib/` 下的 jar 会加入类路径。OpenIDEA 还提供 **Maven** 和 **Gradle** 工具窗口，用来执行目标和任务、重新加载、切换 profile 以及分析依赖。相关设置在 **设置 › 构建、执行、部署 › Maven** 和 **Gradle**：
 
-- Maven：**将 IDE 构建/运行操作委托给 Maven**（运行和调试时用 Maven 的 `javac` 而不是 jdtls 构建）、**JRE**、**Maven 主路径**（默认用项目的 `mvnw`，没有则用 `PATH` 上的 `mvn`）、**用户设置文件**、**Toolchains 文件**、**本地仓库**、**活动 profiles**、**线程数** 和 **使用 Maven Daemon (mvnd)**。在 Maven 工具窗口里选的 profile 也会传给 jdtls，编辑器看到的依赖与该 profile 一致。
+- Maven：**将 IDE 构建/运行操作委托给 Maven**（运行、调试和 HotSwap 改由 Maven 构建，不用 IDE 自己的 Java 构建）、**JRE**、**Maven 主路径**（默认用项目的 `mvnw`，没有则用 `PATH` 上的 `mvn`）、**用户设置文件**、**Toolchains 文件**、**本地仓库**、**活动 profiles**、**线程数** 和 **使用 Maven Daemon (mvnd)**。在 Maven 工具窗口里选的 profile 也会传给 jdtls，编辑器看到的依赖与该 profile 一致。
 - Gradle：**构建和运行使用**（Gradle 或 OpenIDEA）、**Gradle 使用的 JVM**、**分发**（Gradle 包装器或本地安装）、**Gradle 主路径** 和 **Gradle 用户主目录**。
 
 IDE 会把代理设置传给 jdtls，所以在代理环境下也能解析依赖。工具窗口的用法见[构建工具](/zh/guide/build-tools)。
+
+IDE 内置 `javac` 编译服务的 JVM 选项填在 **设置 › 构建、执行、部署 › 编译器 › Java 编译器** 的 **Java 构建进程 VM 选项** 中。它们追加在 `.mvn/jvm.config` 的选项之后；其中的堆上限或垃圾回收器会取代该文件中的对应选项，堆大小设置则优先于两者。例如 `-XX:ActiveProcessorCount=4` 限制同时构建多个模块时占用的 CPU 核心数，代价是构建时间变长。JDK 8 从 8u191 起支持该选项。
 
 ### Maven 项目中的 Kotlin
 
@@ -143,6 +151,14 @@ main 方法、测试类和测试方法旁的边栏图标会创建这些配置；
 
 另见[运行配置](/zh/guide/run)和[测试](/zh/guide/testing)。
 
+### 生成 Javadoc
+
+**工具 › 生成 Javadoc…** 会用模块 JDK 自带的 `javadoc` 为 Java 模块的源文件生成文档。在对话框中选择模块（默认是当前文件所在的模块）、输出目录和可见性级别，即要写入文档的最低可见性，默认为 **受保护**。**包含测试源文件** 会加入模块的测试文件夹；**Additional arguments** 可填写其他任意 `javadoc` 选项，例如注释通不过检查时用 `-Xdoclint:none`，需要更多内存时用 `-J-Xmx2g`。生成前会先构建模块，以便找到生成的类和所依赖的模块；编译错误不会中止生成。输出显示在“运行”工具窗口中，`javadoc` 成功后会在浏览器中打开首页。新增或重命名文件后，请从对话框重新生成：“运行”工具窗口中的 **重新运行** 会重复同一条命令。对话框会按项目记住这些选项。每次只为一个模块生成文档；要为整个多模块构建生成文档，请运行构建工具自己的任务，例如 Maven 的 `javadoc:aggregate`。
+
+### JShell 控制台
+
+**工具 › JShell 控制台** 会在 Run 窗口中运行模块 JDK 自带的 `jshell`，并使用该模块的运行时类路径：编译后的类、所依赖的模块和库。导入项目中的类即可直接调用；`Tab` 补全名称，`/exit` 结束会话。模块取自当前文件，无法确定时 OpenIDEA 会询问使用哪个模块。启动前会像“应用程序”配置一样先构建，构建失败则不打开控制台。`/exit` 之后标签页会保留，点击其中的 **Rerun** 可重新启动 `jshell`。修改代码后，请打开新的控制台：它会构建模块并加载新的类。测试类不在类路径中，且 JDK 版本必须为 9 或更高。
+
 ## 调试
 
 Java 调试使用 jdtls 内的 Microsoft java-debug，Kotlin 调试使用 Kotlin Debug Adapter。可以调试：
@@ -151,7 +167,7 @@ Java 调试使用 jdtls 内的 Microsoft java-debug，Kotlin 调试使用 Kotlin
 - 会启动 JVM 的 Maven 和 Gradle 配置（测试、`spring-boot:run`、`bootRun`、`run`）：IDE 会加上 JDWP agent，等 JVM 就绪后自动附加，输出和测试树仍留在运行工具窗口里。
 - 在别处启动的进程：使用 **远程 JVM 调试** 配置。
 
-**运行 › 调试操作 › 重新加载已更改的类**（HotSwap）会编译你的修改并加载到正在运行的会话中。Spring Boot 和 Tomcat 配置还支持 **运行 › 更新应用**（`⌘F10` / `Ctrl+F10`），行为由 **执行“更新”操作时** 选项决定。
+**运行 › 调试操作 › 重新加载已更改的类**（HotSwap）会编译你的修改并加载到正在运行的会话中。模块的编译方式与启动会话时相同：由 IDE 的 Java 构建完成；如果运行委托给了 Maven 或 Gradle，则由它们完成。只重新加载内容有变化的类。Spring Boot 和 Tomcat 配置还支持 **运行 › 更新应用**（`⌘F10` / `Ctrl+F10`），行为由 **执行“更新”操作时** 选项决定。
 
 另见[调试](/zh/guide/debugging)。
 
@@ -161,10 +177,15 @@ Java 调试使用 jdtls 内的 Microsoft java-debug，Kotlin 调试使用 Kotlin
 
 - **Spring Boot 运行配置**：根据 `@SpringBootApplication` 类创建，默认显示在 **服务** 工具窗口中。
 - **配置导航**：在 `application.yml` 或 `.properties` 的键上转到定义，会打开绑定到它的 Java 成员（`@ConfigurationProperties`、`@Value`、`Environment.getProperty`）；反过来，从 Java、YAML、properties 或 Spring XML 里的 `${…}` 占位符也能跳到配置键。依赖中 `spring-configuration-metadata.json` 描述的键会跳到对应的源类。对配置键执行 **查找用法**，会同时列出配置声明和 Java 中的使用处。
+- **配置补全**：Java 服务器为 java-analyzer 时，`application*.yml` 和 `bootstrap*.yml`（或 `.yaml`）中的键会根据项目的 `@ConfigurationProperties` 类和依赖中的元数据补全，未知或已弃用的键会标出。
 - **Thymeleaf 模板**：项目中有 `src/main/resources/templates` 时，`.html` 文件里 `th:*` 和 `data-th-*` 的值按 Thymeleaf 表达式高亮，输入 `th:` 后补全属性名。在片段表达式（`~{fragments/nav :: menu}`，或 `th:replace` / `th:insert` 中不带 `~{}` 的写法）上转到声明，打开对应模板或其 `th:fragment`；在消息键（`#{home.title}`）上转到声明，列出 `spring.messages.basename` 所设消息包中每个 `messages*.properties` 里的该键。片段表达式指向模板中没有的片段（没有同名的 `th:fragment`、`th:ref` 或元素；同名 `id` 也放过）时以警告标出，单模块项目中指向不存在的模板也会标出；`application.properties` / `.yml` 设置了 `spring.thymeleaf.prefix` 或 `suffix`，或写成 `~{…} ?: …` 回退时不检查。
 - **Spring Web 端点**：Java 和 Kotlin 控制器中的请求映射旁有边栏图标，还有 **在 HTTP 客户端中生成请求** 和 **为控制器生成请求** 两个操作，会把请求写进一个临时 `.http` 文件。随处搜索的 **全部** 标签页可以按请求路径搜索。见 [HTTP Client](/zh/guide/http-client)。
 - **由 Kotlin 控制器生成 TypeScript 客户端**：光标位于 `@RestController` 的处理方法中时，**代码 › 生成 TypeScript 客户端…** 会预览一个通过你提供的 `Transport` 调用它的 `export async function`，以及它用到的 DTO 的 `export interface`（不会发送 HTTP 请求，也不会启动服务器）。类和方法的路径会拼接，路径变量经过 `encodeURIComponent`，`@RequestParam`、`@RequestHeader` 和 `@RequestBody` 成为参数。可空属性为 `T | null`，列表为 `T[]`，枚举为字符串联合。泛型、sealed 或 open 类、递归或有歧义的 DTO、名称冲突、返回 `Flow`/`Mono`，以及多个路径或方法，都会先列为问题，之后才能复制或插入；不会出现 `any`。DTO 按包和导入在项目的 Kotlin 文件（已打开的文件以编辑器中的文本为准）中查找。**插入** 会把代码追加到你指定的 `.ts` 文件（新建或已有）末尾，是一次可撤销的编辑，不会替换已有文本；文件里已有相同的 interface 时会复用，不同的则会阻止插入。
 - **Facet**：在 **项目结构**（`⌘;` / `Ctrl+Alt+Shift+S`）里记录模块使用的框架（Web、Spring、JPA）。添加 Web Facet 还会把其中的 `WEB-INF/lib/*.jar` 加入 jdtls 的类路径。
+
+### XML 中的 Java 名称
+
+在 XML 文件的类名上转到声明会打开该类；在包名的某一段上则会在项目工具窗口中选中对应的包。支持 Spring Bean 文件、`web.xml`、CDI `beans.xml`、Logback 和 Log4j 配置（包括 logger 名称）、`persistence.xml`、`orm.xml`、Hibernate 配置和 `*.hbm.xml` 映射、`faces-config.xml`、`struts.xml` 以及 TestNG 套件。文件按根元素识别。名称必须带包名：相对于映射文件 `package` 的类名不会解析。
 
 ### MyBatis
 

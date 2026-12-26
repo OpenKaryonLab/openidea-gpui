@@ -12,11 +12,12 @@ use ide_agent::{
     AgentMemoryMode, AgentMemoryOverrides, AgentMemorySettings, AgentModelCatalog, AgentPluginCatalog,
     AgentPluginPreview, AgentPluginSettings, AgentProbe, AgentPrompt, AgentProvider, AgentProviderMemoryPolicy,
     AgentQueued, AgentRecoveryReport, AgentSkillMode, AgentSkillPolicy, AgentSkillState, AgentTask, AutoMemoryMode,
-    AutomationRun, AutomationRunsPage, AutomationSnapshot, AutomationTrigger, AutomationWorkspace, CopilotAuthStatus,
-    CreateAgentMemoryInput, CreateSessionScheduleInput, CustomAgentInput, ExternalSession, InstallAgentPluginRequest,
-    InstallRemoteSkillRequest, Isolation, LoginLaunch, McpExternalSource, McpImportSelection, McpProbeResult, McpScope,
-    McpServer, McpServerInput, McpTransport, NewAgentTask, PromoteAgentMemoryInput, RemoteSkillBrowseResult,
-    RemoteSkillPreview, SaveAutomationInput, SessionSchedule, SkillsPolicy,
+    AutomationRun, AutomationRunsPage, AutomationSnapshot, AutomationTrigger, AutomationWorkspace, ClaudeAuthStatus,
+    CopilotAuthStatus, CreateAgentMemoryInput, CreateSessionScheduleInput, CustomAgentInput, ExternalSession,
+    InstallAgentPluginRequest, InstallRemoteSkillRequest, Isolation, LoginLaunch, McpExternalSource,
+    McpImportSelection, McpProbeResult, McpScope, McpServer, McpServerInput, McpTransport, NewAgentTask,
+    PromoteAgentMemoryInput, RemoteSkillBrowseResult, RemoteSkillPreview, SaveAutomationInput, SessionSchedule,
+    SkillsPolicy,
 };
 use ide_command::command;
 use ide_core::error::ErrorKind;
@@ -93,6 +94,34 @@ pub async fn agent_providers(host: &Host, window: &str) -> IdeResult<Vec<AgentPr
     .await
 }
 
+/// Shared model service profiles. Saved API keys never leave the project host.
+#[command(trust = trusted)]
+pub async fn agent_model_services(host: &Host, window: &str) -> IdeResult<ide_ai::AiCatalog> {
+    host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.model_services()).await
+}
+
+#[command(trust = trusted)]
+pub async fn agent_set_model_services(
+    host: &Host,
+    window: &str,
+    services: ide_ai::AiCatalog,
+) -> IdeResult<ide_ai::AiCatalog> {
+    host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.set_model_services(services)).await
+}
+
+/// Lists models without sending a prompt or saving edits.
+#[command(trust = trusted)]
+pub async fn agent_test_model_service(host: &Host, window: &str, service: ide_ai::AiService) -> IdeResult<Vec<String>> {
+    host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    let resolved = host.blocking(move || agents.resolve_model_service(service)).await?;
+    resolved.list_models().await
+}
+
 /// Hermes Agent profiles on this machine (`default` first); empty without Hermes.
 #[command(trust = trusted)]
 pub async fn agent_hermes_profiles(host: &Host, window: &str) -> IdeResult<Vec<ide_agent::hermes::HermesProfile>> {
@@ -131,12 +160,20 @@ pub async fn agent_preview_copilot_models(
     agents.preview_copilot_models(&account, model.as_deref()).await
 }
 
+fn clear_provider_limits_across_projects(host: &Host, provider: &str) {
+    for project in host.projects() {
+        project.agents.clear_usage_limits(provider);
+    }
+}
+
 /// Overrides built-in agent `id`'s command with `command` (its agent file keeps the
 /// built-in's driver and arguments), or returns it to auto-detection with `None`.
 #[command(trust = trusted)]
 pub fn agent_set_command(host: &Host, window: &str, id: String, command: Option<String>) -> IdeResult<()> {
     host.require_trust(window)?;
-    host.project(window)?.agents.set_builtin_command(&id, command)
+    host.project(window)?.agents.set_builtin_command(&id, command)?;
+    clear_provider_limits_across_projects(host, &id);
+    Ok(())
 }
 
 /// The installs agent `id`'s Executable setting can choose, with their versions, and the
@@ -165,7 +202,9 @@ pub fn agent_set_env(
     env: std::collections::BTreeMap<String, String>,
 ) -> IdeResult<()> {
     host.require_trust(window)?;
-    host.project(window)?.agents.set_builtin_env(&id, env)
+    host.project(window)?.agents.set_builtin_env(&id, env)?;
+    clear_provider_limits_across_projects(host, &id);
+    Ok(())
 }
 
 /// Default Copilot CLI sign-in status alongside authenticated `github.com` accounts in `gh`.
@@ -180,6 +219,23 @@ pub async fn agent_copilot_auth_status(host: &Host, window: &str) -> IdeResult<C
             Ok(ide_agent::copilot_auth_status_with(Some(&custom_dir), None, &cwd).await)
         }
     }
+}
+
+/// The account Claude Code agent `id` is signed in to; `None` when unknown.
+#[command(trust = outside_restricted)]
+pub async fn agent_claude_auth_status(host: &Host, window: &str, id: String) -> IdeResult<Option<ClaudeAuthStatus>> {
+    host.require_trust_if_project(window)?;
+    if let Ok(project) = host.project(window) {
+        let agents = project.agents.clone();
+        return host.blocking(move || Ok(agents.claude_auth_status(&id))).await;
+    }
+    let custom_dir = host.config_dir.join("agents");
+    let secrets = host.agent_secrets.clone();
+    let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+    host.blocking(move || {
+        Ok(ide_agent::claude_auth_status_without_project(Some(&custom_dir), Some(secrets.as_ref()), &cwd, &id))
+    })
+    .await
 }
 
 const REMOTE_SESSION_ENV_VARS: [&str; 5] =
@@ -311,6 +367,7 @@ pub async fn agent_login_spawn(
 ) -> IdeResult<ide_terminal::TerminalInfo> {
     host.require_trust_if_project(window)?;
     let (cwd, mut launch, base) = resolve_login_launch(host, window, &id).await?;
+    clear_provider_limits_across_projects(host, &id);
     apply_remote_login_env(host, &cwd, false, &mut launch);
     use_device_auth(host.environment.is_remote(), &base, &mut launch.args);
     spawn_login_pty(host, window, cwd, launch, cols, rows, on_event)
@@ -341,8 +398,11 @@ pub async fn agent_gh_login_spawn(
 #[command(trust = trusted)]
 pub async fn agent_custom_save(host: &Host, window: &str, input: CustomAgentInput) -> IdeResult<()> {
     host.require_trust(window)?;
+    let id = input.id.clone();
     let agents = host.project(window)?.agents.clone();
-    host.blocking(move || agents.save_custom_agent(input)).await
+    host.blocking(move || agents.save_custom_agent(input)).await?;
+    clear_provider_limits_across_projects(host, &id);
+    Ok(())
 }
 
 /// Removes a custom agent's file (registry installs go through `agent_registry_remove`).
@@ -350,7 +410,10 @@ pub async fn agent_custom_save(host: &Host, window: &str, input: CustomAgentInpu
 pub async fn agent_custom_remove(host: &Host, window: &str, id: String) -> IdeResult<()> {
     host.require_trust(window)?;
     let agents = host.project(window)?.agents.clone();
-    host.blocking(move || agents.remove_custom_agent(&id)).await
+    let remove_id = id.clone();
+    host.blocking(move || agents.remove_custom_agent(&remove_id)).await?;
+    clear_provider_limits_across_projects(host, &id);
+    Ok(())
 }
 
 /// Imports a JetBrains `acp.json` file's `agent_servers` entries as custom agents.
@@ -3178,8 +3241,7 @@ mod tests {
         std::fs::write(&bin, if cfg!(windows) { "@echo off\r\n" } else { "#!/bin/sh\n" }).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&bin);
         }
         let agents_dir = host.config_dir.join("agents");
         std::fs::create_dir_all(&agents_dir).unwrap();
@@ -3222,6 +3284,7 @@ ide_command::domain!(
     agent_automation_save,
     agent_automation_set_enabled,
     agent_automation_snapshot,
+    agent_claude_auth_status,
     agent_cli_update_check,
     agent_commands,
     agent_copilot_auth_status,
@@ -3274,6 +3337,9 @@ ide_command::domain!(
     agent_probe,
     agent_prompt,
     agent_providers,
+    agent_model_services,
+    agent_set_model_services,
+    agent_test_model_service,
     agent_reconcile_interrupted,
     agent_refresh_models,
     agent_registry_install,

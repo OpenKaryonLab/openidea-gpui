@@ -61,7 +61,6 @@ fn github_helper_env(helper: String) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::process::{Command, Stdio};
 
     /// A fake `gh` that knows two accounts, and a global helper that answers as alice.
@@ -76,7 +75,7 @@ mod tests {
              *) exit 1 ;;\nesac\n",
         )
         .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&gh);
         let config = dir.join("gitconfig");
         let stored = dir.join("stored");
         std::fs::write(
@@ -138,7 +137,7 @@ mod tests {
             let mut env = env;
             let askpass = dir.path().join("askpass");
             std::fs::write(&askpass, "#!/bin/sh\necho other\n").unwrap();
-            std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&askpass);
             env.push(("GIT_ASKPASS".into(), askpass.to_string_lossy().into_owned()));
             assert!(fill(dir.path(), &config, &env, "github.com").is_empty());
             assert!(fill(dir.path(), &config, &env, "gitlab.example.com").contains("password=gho_alice"));

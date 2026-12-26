@@ -272,6 +272,7 @@ fn an_app_that_is_only_installed_has_nothing_to_debug() {
             path: ":app".into(),
             application_id: Some("com.example.app".into()),
             namespace: None,
+            variant: None,
         },
     )
     .unwrap();

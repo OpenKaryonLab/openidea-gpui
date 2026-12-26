@@ -1397,10 +1397,31 @@ impl DiffState {
         range
     }
 
+    /// OpenIDEA: whether a change follows, or precedes, the viewport, so that a move there does not start over.
+    pub fn has_change(&self, forward: bool) -> bool {
+        self.change_row(forward).is_some()
+    }
+
     fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let groups = &self.change_rows;
+        let wrapped = if forward {
+            groups.first()
+        } else {
+            groups.last()
+        };
+        if let Some(ix) = self.change_row(forward).or(wrapped.copied()) {
+            self.list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    fn change_row(&self, forward: bool) -> Option<usize> {
         let top = self.list.logical_scroll_top().item_ix;
         let groups = &self.change_rows;
-        let target = if forward {
+        if forward {
             // Scrolled to the end, the list clamps any later change below the
             // top, so the top never passes it and the key would stop there.
             // The last row's bounds answer even when the rows above the
@@ -1415,21 +1436,12 @@ impl DiffState {
                 .get(groups.partition_point(|ix| *ix <= top))
                 .copied()
                 .filter(|_| !at_end)
-                .or(groups.first().copied())
         } else {
             groups
                 .partition_point(|ix| *ix < top)
                 .checked_sub(1)
                 .and_then(|ix| groups.get(ix))
                 .copied()
-                .or(groups.last().copied())
-        };
-        if let Some(ix) = target {
-            self.list.scroll_to(ListOffset {
-                item_ix: ix,
-                offset_in_item: px(0.),
-            });
-            cx.notify();
         }
     }
 

@@ -186,7 +186,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prefers_project_local_tools_then_search_path() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("app");
         let local = project.join("node_modules/.bin");
@@ -196,7 +195,7 @@ mod tests {
         std::fs::create_dir_all(&global).unwrap();
         for p in [local.join("tsx"), global.join("tsx"), global.join("ruby")] {
             std::fs::write(&p, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&p);
         }
         let file = project.join("src/main.ts");
         std::fs::write(&file, "").unwrap();

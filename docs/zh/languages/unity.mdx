@@ -123,6 +123,15 @@ Unity 项目的主工具栏会在运行组件旁显示这些控件：
 
 如果正在运行的编辑器还提供 Unity 的 `com.unity.pipeline` 服务，Unity 图标的菜单和提示会显示编辑器的状态（播放模式、正在编译、正在重新加载脚本）；**重新编译脚本**（Recompile Scripts）会保存所有文件，让 Unity 编译脚本，并在 Problems 工具窗口中列出编译错误，可以在状态栏中取消。IDE 使用 Unity 写入 `Library/Pipeline` 的令牌，通过本机回环接口访问该服务，并且只在受信任的项目中访问。
 
+### 测试运行器和控制台
+
+它们使用同一个 `com.unity.pipeline` 服务，是 Unity 项目的运行配置，显示在运行控件和 **Run** 工具窗口中。工作由编辑器完成，IDE 不启动进程。
+
+- **Unity EditMode Tests** 和 **Unity PlayMode Tests** 在打开的编辑器中运行测试，并在测试树中显示结果、失败信息、堆栈和源代码行。停止会取消运行。重新运行失败的测试，以及 C# 文件中 `[Test]` 或 `[UnityTest]` 旁的运行图标，只运行相应的测试。
+- **Unity Console** 跟随编辑器控制台的输出：错误为红色，警告为黄色。点击堆栈帧可打开源代码。
+
+这些操作以及 **Filter Unity Tests…** 和 **Clear Unity Test Filter** 位于 Unity 图标的菜单、**Run › Unity** 和 **查找操作…** 中。不能用调试启动测试：请先把调试器附加到编辑器，再运行测试。
+
 ## 调试
 
 OpenIDEA 根据 `ProjectSettings/ProjectVersion.txt` 中的编辑器版本选择调试器：

@@ -326,6 +326,7 @@ fn thread_dump_of_a_real_jvm_lists_every_thread_with_its_stack(cx: &mut TestAppC
     let (_jvm, result) = real_dump(&rig.project(), &classes);
     let dbg = jvm_session(&mut rig, &source);
 
+    let first = result.clone();
     rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.dump_taken(Ok(result), cx)));
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("dbg-tab-dump").is_some(), "a Thread Dump tab");
@@ -373,6 +374,34 @@ fn thread_dump_of_a_real_jvm_lists_every_thread_with_its_stack(cx: &mut TestAppC
     let lines = dbg.read_with(&rig.cx, |d, _| d.dump().unwrap().threads[d.dump().unwrap().selected].lines.clone());
     assert!(lines.iter().any(|l| l.contains("shop.Sleeper.lambda$main$0(Sleeper.java:7)")), "{lines:?}");
 
+    // The filter looks into the stacks, and the list keeps to the threads it shows.
+    click(&mut rig, "dump-filter");
+    rig.cx.simulate_input("shop.sleeper.lambda");
+    rig.cx.run_until_parked();
+    let rows = |rig: &common::Rig| dbg.read_with(&rig.cx, |d, _| d.dump_rows());
+    assert_eq!(rows(&rig), (vec![vec![worker]], Some(0)));
+    assert!(rig.cx.debug_bounds("dump-thread-0").is_none());
+    click(&mut rig, "dump-filter");
+    rig.cx.simulate_keystrokes("ctrl-a backspace");
+    rig.cx.run_until_parked();
+    assert_eq!(rows(&rig).0.len(), names.len());
+
+    // Two threads doing the same are one row once merged.
+    let twice = "\"a\" #1\n   java.lang.Thread.State: RUNNABLE\n\tat x.Y.z(Y.java:1)\n\n\"b\" #2\n   java.lang.Thread.State: RUNNABLE\n\tat x.Y.z(Y.java:1)\n";
+    let mut result = first.clone();
+    let JvmThreadsResult::Ready { dump } = &mut result else { unreachable!() };
+    dump.text = twice.into();
+    dump.virtual_json = None;
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.dump_taken(Ok(result), cx)));
+    rig.cx.run_until_parked();
+    assert_eq!(rows(&rig).0, [[0], [1]]);
+    click(&mut rig, "dump-merge");
+    assert_eq!(rows(&rig).0, [[0, 1]]);
+    assert!(rig.cx.debug_bounds("dump-similar-0").is_some());
+    click(&mut rig, "dump-merge");
+
+    rig.cx.update(|_, cx| dbg.update(cx, |d, cx| d.dump_taken(Ok(first), cx)));
+    rig.cx.run_until_parked();
     click(&mut rig, "dump-copy");
     let copied = rig.cx.read_from_clipboard().and_then(|c: ClipboardItem| c.text()).unwrap_or_default();
     assert!(copied.contains("Full thread dump") && copied.contains("\"worker\""));

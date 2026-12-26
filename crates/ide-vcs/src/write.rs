@@ -1094,6 +1094,7 @@ pub(crate) fn fill_commit_index(
     cli::run_paths_env(r.root(), &["--literal-pathspecs", "add", "-A", "-f", "--"], &rels, None, env)?;
     for file in &options.partial {
         let rel = r.rel_path(&file.path.0)?;
+        require_unfiltered(r, &rel)?;
         let encoding = encoding(&file.path.0)?;
         let (text, bom) = partial_commit_text(r, &rel, file, encoding)?;
         cli::run_env(r.root(), &["--literal-pathspecs", "reset", "-q", "HEAD", "--", &rel], None, env)?;
@@ -1710,6 +1711,15 @@ pub(crate) fn create_branch(
     };
     if expected_tip.is_some() && previous_tip.as_deref() != expected_tip {
         return Err(branch_creation_changed(name));
+    }
+    // Git before 2.44 lets `switch -C` move a branch another worktree has checked out.
+    if previous_tip.is_some()
+        && checkout.is_some_and(|o| !o.ignore_other_worktrees)
+        && r.branch_info()?.head.as_deref() != Some(name)
+        && let Some(tree) = r.worktrees()?.into_iter().find(|t| t.branch.as_deref() == Some(name) && !t.prunable)
+    {
+        let checkout = CheckoutOutcome::CheckedOutInWorktree { branch: name.to_owned(), path: tree.path.0 };
+        return Ok(BranchCreationOutcome { checkout, created: None });
     }
     let no_track = previous_tip.is_some() || start.is_some_and(|s| renamed_remote_start(r, name, s));
     let mut args = match (checkout.is_some(), overwrite) {
@@ -3023,6 +3033,29 @@ pub(crate) fn write_index_blob(
     Ok(id.trim().to_owned())
 }
 
+/// Refuses to stage a part of a file that has a clean filter (git-crypt, Git LFS): the part goes
+/// into the index as it is, without the filter, so an encrypted file would be committed readable.
+pub(crate) fn require_unfiltered(r: &Repo, rel: &str) -> IdeResult<()> {
+    let repo = r.gix()?;
+    let index = repo.index_or_empty().map_err(gx)?;
+    let mut attributes = repo
+        .attributes_only(&index, gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping)
+        .map_err(gx)?;
+    let mut matches = attributes.selected_attribute_matches(["filter"]);
+    attributes.at_path(rel, None).map_err(gx)?.matching_attributes(&mut matches);
+    let filter = matches.iter_selected().find_map(|m| m.assignment.state.as_bstr().map(ToString::to_string));
+    let Some(filter) = filter else { return Ok(()) };
+    for command in ["clean", "process"] {
+        let out = cli::run_raw(r.root(), &["config", "--get", &format!("filter.{filter}.{command}")], None)?;
+        if out.code == Some(0) && !out.stdout_str().trim().is_empty() {
+            return Err(IdeError::invalid(format!(
+                "{rel} goes through the Git filter `{filter}`, which staging a part of it would skip. Stage or commit the whole file"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn stage_hunks(
     r: &Repo,
     path: &Path,
@@ -3034,6 +3067,7 @@ pub(crate) fn stage_hunks(
         return Ok(());
     }
     let rel = r.rel_path(path)?;
+    require_unfiltered(r, &rel)?;
     let repo = r.gix()?;
     let staged = crate::staged_text::index_entry(&repo, &rel)?;
     let base = match staged {

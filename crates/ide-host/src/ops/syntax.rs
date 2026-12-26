@@ -12,8 +12,8 @@ use ide_command::command;
 
 use super::blocking;
 use ide_core::{
-    CancellationToken, DocId, FileEdit, IdeError, IdeResult, IpcPath, LanguageId, Pos, Range, RequestId, TextEdit,
-    WorkspaceEdit,
+    CancellationToken, DocId, FileEdit, IdeError, IdeResult, IpcPath, LanguageId, OutlineItem, Pos, Range, RequestId,
+    SymbolKind, TextEdit, WorkspaceEdit,
 };
 use ide_language::{JavaToKotlin, Syntax, TsClient, TsDeclared, TsPlanItem, insertion_text, plan_insertion};
 use ide_syntax::{
@@ -146,6 +146,46 @@ pub async fn syntax_identifiers_in_files(
     .await;
     host.end_request(request);
     result
+}
+
+/// A function or method of a file and its whole extent.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct FunctionExtent {
+    pub name: String,
+    pub range: Range,
+}
+
+/// The functions, methods and constructors `path` declares, an enclosing one before those nested in
+/// it, from the syntax tree: which function a search result is in. An open buffer wins over disk;
+/// a file without a grammar, or too large to parse, has none.
+#[command(trust = always)]
+pub async fn syntax_functions(host: &Host, window: &str, path: PathBuf) -> IdeResult<Vec<FunctionExtent>> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let mut found = Vec::new();
+        if let Some(doc) = project.documents.by_path(&path) {
+            let snap = project.documents.text_snapshot(doc)?;
+            if !snap.large {
+                push_functions(&project.syntax.outline(doc, &snap.language, snap.version, &snap.text), &mut found);
+            }
+        } else if std::fs::metadata(&path)?.len() <= project.documents.max_code_insight_bytes() {
+            let text = project.text_of(&path)?;
+            let language = project.languages.detect(&path, text.lines().next());
+            push_functions(&syntax.outline(&language, &text), &mut found);
+        }
+        Ok(found)
+    })
+    .await
+}
+
+fn push_functions(items: &[OutlineItem], found: &mut Vec<FunctionExtent>) {
+    for item in items {
+        if matches!(item.kind, SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor) {
+            found.push(FunctionExtent { name: item.name.clone(), range: item.range });
+        }
+        push_functions(&item.children, found);
+    }
 }
 
 /// Extend Selection chain plus statement / declaration ranges at `pos`
@@ -420,10 +460,11 @@ ide_command::domain!(
     syntax:
     syntax_errors,
     syntax_expression_at,
-    syntax_java_file_to_kotlin,
-    syntax_java_fragment_to_kotlin,
+    syntax_functions,
     syntax_identifiers,
     syntax_identifiers_in_files,
+    syntax_java_file_to_kotlin,
+    syntax_java_fragment_to_kotlin,
     syntax_kotlin_ts_client,
     syntax_kotlin_ts_handler,
     syntax_kotlin_ts_insert,

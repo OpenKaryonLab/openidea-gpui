@@ -18,3 +18,6 @@ which = "8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
+
+[dev-dependencies]
+ide-core = { workspace = true, features = ["testing"] }

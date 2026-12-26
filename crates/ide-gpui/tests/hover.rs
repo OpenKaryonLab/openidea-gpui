@@ -36,6 +36,28 @@ fn hover_is_asked_after_half_a_second(cx: &mut TestAppContext) {
     assert_eq!(rig.asked("textDocument/hover"), 1);
 }
 
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_file_opened_through_a_link_to_the_project_is_the_projects_file_to_its_language_server(cx: &mut TestAppContext) {
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n")]);
+    let link = rig.dir.path().join("link");
+    std::os::unix::fs::symlink(rig.project(), &link).unwrap();
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(link.join("a.fk"), None, window, cx)));
+    let log = rig.dir.path().join("fake_ls.log");
+    rig.until_clocked("the server to be asked", |_| common::asked_in(&log, "textDocument/inlayHint") > 0);
+    // rust-analyzer gives nothing for a file outside the crate it loaded from the project's real folder.
+    let asked = std::fs::read_to_string(&log).unwrap();
+    let real = std::fs::canonicalize(rig.project()).unwrap().join("a.fk");
+    let hints = asked.lines().find(|l| l.starts_with("textDocument/inlayHint")).unwrap();
+    assert!(hints.contains(&format!("file://{}", real.display())), "{hints}");
+
+    let file = rig.project().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.settle(Duration::from_millis(300));
+    let tabs = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tabs().len());
+    assert_eq!(tabs, 1, "one tab by either path");
+}
+
 fn type_paren_after_setting(cx: &mut TestAppContext, key: &str, value: &str) -> Rig {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"run\n")]);
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
@@ -71,8 +93,7 @@ fn the_parameter_info_delay_setting_sets_when_the_popup_is_asked(cx: &mut TestAp
     rig.cx.run_until_parked();
     assert_eq!(rig.asked("textDocument/signatureHelp"), 0);
     let log = rig.dir.path().join("fake_ls.log");
-    rig.until("the signature help request", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(50));
+    rig.until_clocked("the signature help request", |_| {
         std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.starts_with("textDocument/signatureHelp"))
     });
     assert_eq!(rig.asked("textDocument/signatureHelp"), 1);

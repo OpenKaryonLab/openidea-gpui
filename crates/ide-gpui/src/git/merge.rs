@@ -152,6 +152,10 @@ pub struct ConflictsDialog {
     resolve_imports: bool,
     /// What Reformat Code said last.
     notice: Option<String>,
+    /// The name and command of the plugin that resolves the selected file, when Settings chooses one.
+    plugin: Option<(String, crate::plugins::ui::RunCommand)>,
+    /// The file a plugin marked resolved; the dialog comes back for the rest once the status says so.
+    resolved: Option<PathBuf>,
 }
 
 /// The language of the file, which the kit takes from its extension.
@@ -197,6 +201,8 @@ impl ConflictsDialog {
             kept: HashMap::new(),
             resolve_imports,
             notice: None,
+            plugin: None,
+            resolved: None,
         }
     }
 
@@ -274,6 +280,11 @@ impl ConflictsDialog {
         self.error = None;
         self.notice = None;
         self.generation += 1;
+        self.plugin = crate::plugins::merge::editor_of(&path, self.git.read(cx).backend(), cx);
+        if self.plugin.is_some() {
+            self.task = None;
+            return cx.notify();
+        }
         let generation = self.generation;
         let task = self.git.read(cx).backend.call_trusted(cx, {
             let path = path.clone();
@@ -365,6 +376,36 @@ impl ConflictsDialog {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Has the chosen plugin resolve the selected file, in a view of its own.
+    pub fn merge_in_plugin(&mut self, cx: &mut Context<Self>) {
+        let Some((_, run)) = self.plugin.take() else { return };
+        let workspace = self.git.read(cx).workspace.clone();
+        self.close(cx);
+        cx.defer(move |cx| {
+            workspace.update(cx, |w, cx| w.run_plugin(run, cx)).ok();
+        });
+    }
+
+    /// A plugin's merge editor marked `path` resolved: as after Apply, the files that are left come up.
+    pub fn resolved_by_plugin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.kept.remove(&path);
+        self.resolved = Some(path);
+        self.git.update(cx, |g, cx| g.refresh(cx));
+        cx.notify();
+    }
+
+    fn show_rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = &self.resolved else { return };
+        let left = Self::conflicted(self.git.read(cx));
+        if left.iter().any(|f| &f.0 == path) {
+            return;
+        }
+        self.resolved = None;
+        if !self.open && !left.is_empty() {
+            self.show(window, cx);
+        }
     }
 
     fn text(&self, cx: &App) -> String {
@@ -532,6 +573,7 @@ impl ConflictsDialog {
 
 impl Render for ConflictsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.show_rest(window, cx);
         if !self.open || self.git.read(cx).repo != RepoState::Repo {
             return div().into_any_element();
         }
@@ -659,6 +701,20 @@ impl Render for ConflictsDialog {
                             .child(self.pane("conflict-theirs-pane", theirs, &l.theirs, true, cx)),
                     )
             }
+            None if let Some((name, _)) = &self.plugin => div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .child(crate::locale::message("{name} resolves the conflicts of this file.", "name", name))
+                .child(
+                    div().debug_selector(|| "conflict-plugin".to_owned()).child(
+                        Button::new("conflict-plugin")
+                            .label(crate::locale::text("Merge\u{2026}"))
+                            .on_click(cx.listener(|this, _, _, cx| this.merge_in_plugin(cx))),
+                    ),
+                ),
             None => div().p_3().text_color(p.fg_muted).child(
                 self.error.as_deref().map(|e| crate::locale::text(e).to_string()).unwrap_or_else(|| {
                     if files.is_empty() {
@@ -687,10 +743,10 @@ impl Render for ConflictsDialog {
             .track_focus(&self.focus)
             .occlude()
             .on_action(cx.listener(|this, _: &crate::lsp::FormatDocument, window, cx| this.format(window, cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close(cx);
-                }
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
+                "escape" => this.close(cx),
+                "enter" if this.plugin.is_some() => this.merge_in_plugin(cx),
+                _ => {}
             }))
             .child(
                 div()

@@ -6,7 +6,6 @@ mod common;
 
 use common::rig_fake_with;
 use gpui_kit::{Modifiers, MouseButton, TestAppContext, point, px};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const TEST: &str = "core/model/src/test/kotlin/shop/core/model/MoneyTest.kt";
@@ -27,7 +26,7 @@ fn gshop_layout(project: &Path) {
         "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10-bin.zip\n",
     );
     write("gradlew", "#!/bin/sh\necho \"GRADLEW $*\"\n");
-    std::fs::set_permissions(project.join("gradlew"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&project.join("gradlew"));
     write(TEST, "package shop.core.model\n\nclass MoneyTest {\n    @Test\n    fun addsCents() {\n    }\n}\n");
 }
 
@@ -39,7 +38,7 @@ fn the_gutter_run_of_a_module_test_goes_through_the_wrapper_of_the_build(cx: &mu
     std::fs::create_dir_all(home.join("bin")).unwrap();
     std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
     std::fs::write(home.join("bin/java"), "#!/bin/sh\necho 'openjdk version \"21.0.1\"' >&2\n").unwrap();
-    std::fs::set_permissions(home.join("bin/java"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&home.join("bin/java"));
     ide_sdk::java::rescan_jdks();
     let file = rig.project().join(TEST);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));

@@ -1768,8 +1768,6 @@ mod hatch_tests {
     #[cfg(unix)]
     #[test]
     fn sdk_detection_uses_hatch_find_for_existing_custom_environments() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("shop");
         std::fs::create_dir(&project).unwrap();
@@ -1790,7 +1788,7 @@ mod hatch_tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&hatch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hatch);
         let sdks = python(Some(&project), |tool| (tool == "hatch").then(|| hatch.clone()));
         let sdk = sdks.iter().find(|sdk| &*sdk.path == docs.as_path()).unwrap();
         assert_eq!((sdk.name.as_str(), sdk.source.as_str()), ("Python 3.12 (Hatch: shop:docs)", "hatch"));

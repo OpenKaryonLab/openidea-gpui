@@ -186,6 +186,17 @@ fn into_kotlin_lsp(mut launch: LaunchConfig, port: u16) -> LaunchConfig {
     launch
 }
 
+/// The Java module a session debugs, and which compiler's classes its program runs: HotSwap builds it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Module {
+    /// Relative to the project root.
+    pub dir: String,
+    /// The program runs the test classes too.
+    pub test: bool,
+    /// The IDE's Java build (or the build tool) compiled it, not jdtls.
+    pub own_build: bool,
+}
+
 pub struct Facts<'a> {
     pub config: &'a RunConfig,
     pub parsed: &'a JavaArgs,
@@ -193,6 +204,8 @@ pub struct Facts<'a> {
     pub module: &'a str,
     pub class_paths: Vec<String>,
     pub module_paths: Vec<String>,
+    /// The class folders the launch's build wrote; empty when jdtls compiled the module.
+    pub output_dirs: Vec<String>,
     pub java_exec: &'a str,
     pub shorten: Option<&'a str>,
 }
@@ -247,6 +260,10 @@ pub fn java_launch_config(f: &Facts, port: u16, project: Option<String>) -> Laun
     extra.insert("mainClass".into(), json!(f.parsed.main_class));
     extra.insert("classPaths".into(), json!(f.class_paths));
     extra.insert("modulePaths".into(), json!(f.module_paths));
+    if !f.output_dirs.is_empty() {
+        // HotSwap reloads what changes in them; the host takes them out before java-debug sees the request.
+        extra.insert("outputDirs".into(), json!(f.output_dirs));
+    }
     if let Some(project) = project {
         extra.insert("projectName".into(), json!(project));
     }
@@ -263,19 +280,19 @@ pub fn java_launch_config(f: &Facts, port: u16, project: Option<String>) -> Laun
     base(f, JAVA_ADAPTER, extra)
 }
 
-/// The debug launch of `config` and its module: the module is built and its classpath resolved first.
+/// The debug launch of `config` and its module: the module is built and its classpath resolved first, as a run does.
 pub async fn java_launch(
     host: &Host,
     window: &str,
     root: &Path,
     config: RunConfig,
     kotlin_breakpoint: bool,
-) -> IdeResult<(LaunchConfig, String)> {
+) -> IdeResult<(LaunchConfig, Module)> {
     let parsed = javarun::parse_java_args(&config.args);
     if parsed.main_class.is_none() {
         return Err(IdeError::invalid(format!("No main class in '{}'", config.name)));
     }
-    let resolved = javarun::resolve(host, window, root, config.clone(), true).await?.map_err(IdeError::unavailable)?;
+    let resolved = javarun::resolve(host, window, root, config.clone()).await?.map_err(IdeError::unavailable)?;
     let module = resolved.module;
     let info = resolved.info;
     let root_text = root.to_string_lossy().into_owned();
@@ -291,14 +308,20 @@ pub async fn java_launch(
         module: &module,
         class_paths,
         module_paths: info.module_paths.clone(),
+        output_dirs: info.output_dirs.clone(),
         java_exec: &java_exec,
         shorten: info.shorten_command_line.as_deref(),
     };
     let module_dir = root.join(&module);
+    let built = Module {
+        dir: module.clone(),
+        test: javarun::main_class(&config.args).1 == Some(true),
+        own_build: !info.output_dirs.is_empty(),
+    };
     let explicit = config.debug_adapter.as_deref() == Some(KOTLIN_ADAPTER);
     match debugger_for(host, window, &module_dir, explicit, kotlin_breakpoint).await {
-        Debugger::Kotlin => return Ok((kotlin_launch(&facts), module)),
-        Debugger::KotlinLsp(port) => return Ok((into_kotlin_lsp(kotlin_launch(&facts), port), module)),
+        Debugger::Kotlin => return Ok((kotlin_launch(&facts), built)),
+        Debugger::KotlinLsp(port) => return Ok((into_kotlin_lsp(kotlin_launch(&facts), port), built)),
         Debugger::Java => {}
     }
     if ops::java::java_debug_adapter(host, window, PathBuf::from(&module)).await? == JAVA_ANALYZER {
@@ -312,7 +335,7 @@ pub async fn java_launch(
         true => None,
         false => Some(imported_name(host, window, &project_root, facts.parsed.main_class.as_deref()).await),
     };
-    Ok((java_launch_config(&facts, port, project), module))
+    Ok((java_launch_config(&facts, port, project), built))
 }
 
 /// The Java project an attach evaluates in. jdtls names a Gradle project per module, and java-debug finds none for an
@@ -364,7 +387,7 @@ fn attach_project_dir(dir: &Path, config: &RunConfig) -> Option<PathBuf> {
 
 /// The module of a build tool run, relative to the project root: its working directory.
 pub fn run_module(root: &Path, config: &RunConfig) -> String {
-    let cwd = config.cwd.as_ref().map(|c| root.join(&c.0)).unwrap_or_else(|| root.to_owned());
+    let cwd = config.cwd.as_ref().map(|c| ide_core::host_path::join(root, &c.0)).unwrap_or_else(|| root.to_owned());
     cwd.strip_prefix(root)
         .map(|m| m.to_string_lossy().into_owned())
         .unwrap_or_else(|_| cwd.to_string_lossy().into_owned())
@@ -478,6 +501,7 @@ mod tests {
             module: "app",
             class_paths: vec!["/p/app/build/classes".into()],
             module_paths: vec![],
+            output_dirs: vec![],
             java_exec: exec,
             shorten: None,
         }
@@ -502,6 +526,8 @@ mod tests {
         let l = java_launch_config(&facts(&c, &p, "/jdk/bin/java"), 1, None);
         assert_eq!(extra(&l)["javaExec"], "/jdk/bin/java");
         assert!(extra(&l).get("projectName").is_none());
+        let built = Facts { output_dirs: vec!["/p/app/target/classes".into()], ..facts(&c, &p, "java") };
+        assert_eq!(extra(&java_launch_config(&built, 1, None))["outputDirs"], json!(["/p/app/target/classes"]));
     }
 
     #[test]

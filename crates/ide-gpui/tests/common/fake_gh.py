@@ -149,6 +149,9 @@ def main():
                           "clone_url": bare, "ssh_url": bare, "html_url": f"https://github.com/{full}"}))
     elif endpoint.startswith("search/issues"):
         search_issues(state, me, endpoint)
+    elif endpoint.startswith("repos/") and endpoint.partition("?")[0].endswith(("/labels", "/assignees")):
+        path = endpoint.partition("?")[0]
+        print(json.dumps(state.get("choices", {}).get(path.rsplit("/", 1)[1], [])))
     elif endpoint.startswith("repos/") and "/issues" in endpoint:
         issues(state, me, endpoint, method, fields)
     elif "/pulls/" in endpoint:
@@ -172,7 +175,8 @@ def main():
 def search_issues(state, me, endpoint):
     from urllib.parse import parse_qs
     params = {k: v[0] for k, v in parse_qs(endpoint.partition("?")[2]).items()}
-    words = params.get("q", "").split()
+    import shlex
+    words = shlex.split(params.get("q", ""))
     qualifiers = dict(w.split(":", 1) for w in words if ":" in w)
     terms = [w.lower() for w in words if ":" not in w]
     full = qualifiers.get("repo", "")
@@ -189,6 +193,10 @@ def search_issues(state, me, endpoint):
              and (assignee is None or assignee in [a["login"] for a in i.get("assignees", [])])
              and (wanted is None or i.get("state", "open") == wanted)
              and all(t in (i.get("title", "") + " " + i.get("body", "")).lower() for t in terms)]
+    label = qualifiers.get("label")
+    found = [i for i in found if label is None or label in [n["name"] for n in i.get("labels", [])]]
+    if params.get("sort") == "comments":
+        found.sort(key=lambda i: i.get("comments", 0), reverse=params.get("order") == "desc")
     page = int(params.get("page", 1))
     print(json.dumps({"total_count": len(found), "items": found[(page - 1) * 100:page * 100]}))
 

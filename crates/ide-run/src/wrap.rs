@@ -130,7 +130,7 @@ pub fn probe_output(argv: &[String], dir: &Path, config: &RunConfig) -> Option<S
 }
 
 /// `program` as spawnable: bare names through the configuration's search path.
-fn resolve(program: &str, config: &RunConfig, dir: &Path) -> PathBuf {
+pub fn resolve(program: &str, config: &RunConfig, dir: &Path) -> PathBuf {
     let p = Path::new(program);
     if p.components().count() == 1
         && let Some(found) = ide_core::process::find_executable(program, &search_path_in(config, dir))

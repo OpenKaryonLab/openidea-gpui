@@ -3,6 +3,7 @@
 mod table;
 use super::*;
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Redo, Undo};
 use table::Table;
@@ -161,8 +162,9 @@ impl DocView {
                 Button::new(label)
                     .debug_selector(move || format!("delimited-{label}"))
                     .small()
+                    .ghost()
                     .label(label)
-                    .when(self.delimited.data == data, |b| b.primary())
+                    .selected(self.delimited.data == data)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.delimited.data = data;
                         crate::session::ui_store(&this.backend.dirs.data, &pref(&this.path), &data);

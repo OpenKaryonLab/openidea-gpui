@@ -5,7 +5,6 @@
 use ide_core::settings::Settings;
 use ide_run::RunConfig;
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 fn write(path: &Path, text: &str) {
@@ -15,7 +14,7 @@ fn write(path: &Path, text: &str) {
 
 fn node(path: &Path, version: &str) {
     write(path, &format!("#!/bin/sh\necho 'node {version}'\n"));
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(path);
 }
 
 fn run(config: &RunConfig, project: &Path) -> String {

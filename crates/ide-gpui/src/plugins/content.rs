@@ -5,7 +5,7 @@ use crate::editor::TabMark;
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, RopeExt as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,6 +15,60 @@ use std::path::PathBuf;
 /// The editor tab key of content tab `key` of `plugin`.
 pub fn tab_key(plugin: &str, key: &str) -> String {
     format!("plugin-content:{plugin}/{key}")
+}
+
+/// The key of the tab of an output channel, apart from the keys a plugin gives its own tabs.
+fn output_key(channel: &str) -> String {
+    format!("\u{1f}output/{channel}")
+}
+
+/// The host's bound on an output channel; a full one drops its start.
+const OUTPUT_MAX: usize = 1 << 20;
+/// How much of a full channel's text finds where the text on screen goes on.
+const OUTPUT_ANCHOR: usize = 1024;
+/// Identical lines match everywhere; past this, writing the text anew is cheaper than searching.
+const OUTPUT_ATTEMPTS: usize = 32;
+
+/// What turns an output that shows `shown` into one that shows `next`: the bytes gone from its start and what follows
+/// its end. `None` when it is another text.
+fn output_change<'a>(shown: &str, next: &'a str) -> Option<(usize, &'a str)> {
+    if let Some(tail) = next.strip_prefix(shown) {
+        return Some((0, tail));
+    }
+    if next.len() < OUTPUT_MAX - 4 {
+        return None;
+    }
+    let anchor = &next[..next.floor_char_boundary(OUTPUT_ANCHOR)];
+    let found = shown.match_indices(anchor).take(OUTPUT_ATTEMPTS);
+    found.into_iter().find_map(|(at, _)| Some((at, next.strip_prefix(&shown[at..])?)))
+}
+
+const OUTPUT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Writes only what changed of an output, so the selection and the lines on screen stay.
+fn write_output(e: &mut EditorState, shown: &str, next: String, window: &mut Window, cx: &mut Context<EditorState>) {
+    let change = output_change(shown, &next).filter(|_| e.text() == shown);
+    let Some((gone, tail)) = change else { return e.set_value(next, window, cx) };
+    let mut edits = Vec::new();
+    if !tail.is_empty() {
+        edits.push((shown.len()..shown.len(), tail.to_owned()));
+    }
+    if gone > 0 {
+        edits.push((0..gone, String::new()));
+    }
+    let after: Vec<_> = e
+        .selections()
+        .into_iter()
+        .map(|(r, reversed)| (r.start.saturating_sub(gone)..r.end.saturating_sub(gone), reversed))
+        .collect();
+    let (y, rows) = (e.scroll_y_f64(), e.display_map().display_row_count());
+    let added = tail.matches('\n').count();
+    e.set_readonly(false, cx);
+    e.edit_atomic(&edits, &after, window, cx);
+    e.set_readonly(true, cx);
+    e.clear_history();
+    let dropped = if gone > 0 { (rows + added).saturating_sub(e.display_map().display_row_count()) } else { 0 };
+    e.set_scroll_y_f64((y + dropped as f64 * f64::from(crate::viewopts::code_line_height())).min(0.), cx);
 }
 
 pub struct ContentView {
@@ -34,6 +88,8 @@ pub struct ContentView {
     serial: u64,
     status: String,
     error: String,
+    /// The text of an output channel that is not on screen yet.
+    output: Option<String>,
     _changes: Subscription,
 }
 
@@ -82,6 +138,7 @@ impl ContentView {
             serial: 0,
             status: String::new(),
             error: String::new(),
+            output: None,
             _changes: changes,
         }
     }
@@ -101,14 +158,59 @@ impl ContentView {
     /// The plugin opened the tab again: its new text replaces a text the user has not changed.
     fn reopen(&mut self, tab: ContentTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_dirty(cx) {
+            let shown = &self.clean;
             self.editor.update(cx, |e, cx| {
-                e.set_value(tab.content.clone(), window, cx);
+                if tab.read_only {
+                    write_output(e, shown, tab.content.clone(), window, cx);
+                } else {
+                    e.set_value(tab.content.clone(), window, cx);
+                }
                 e.set_readonly(tab.read_only, cx);
             });
             (self.clean, self.read_only) = (tab.content, tab.read_only);
         }
         (self.title, self.file_name, self.actions) = (tab.title, tab.file_name, tab.actions);
         cx.notify();
+    }
+
+    /// Shows what an output channel holds now, with its end if that was on screen; a burst of writes shows once.
+    fn set_output(&mut self, text: String, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        if self.output.replace(text).is_some() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OUTPUT_PAUSE).await;
+            window
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        let Some(text) = this.output.take() else { return };
+                        let end = this.shows_end(cx);
+                        let shown = std::mem::replace(&mut this.clean, text.clone());
+                        this.editor.update(cx, |e, cx| write_output(e, &shown, text, window, cx));
+                        if end {
+                            this.scroll_to_end(cx);
+                        }
+                    })
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn shows_end(&self, cx: &App) -> bool {
+        let e = self.editor.read(cx);
+        let (count, line) = (e.display_map().display_row_count(), f64::from(crate::viewopts::code_line_height()));
+        // A scroll that is not on screen yet counts too.
+        let below = |rows: usize| rows as f64 - e.scroll_y_f64() / line >= count as f64;
+        e.visible_row_range().is_none_or(|rows| rows.end >= count || below(rows.len()))
+    }
+
+    fn scroll_to_end(&self, cx: &mut App) {
+        self.editor.update(cx, |e, cx| {
+            // The rows are laid out with the first frame; until then the lines count.
+            let rows = e.display_map().display_row_count().max(e.text().lines_len()) as f64;
+            e.set_scroll_y_f64(-rows * f64::from(crate::viewopts::code_line_height()), cx)
+        });
     }
 
     fn mark(&self, cx: &mut Context<Self>) {
@@ -248,6 +350,47 @@ impl Render for ContentView {
 }
 
 impl Workspace {
+    /// Shows an output channel of a plugin in a tab of its own, at its end; an open one that was scrolled up stays
+    /// where it is.
+    pub(super) fn reveal_plugin_output(
+        &mut self,
+        plugin: &str,
+        channel: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = ContentTab {
+            key: output_key(channel),
+            title: crate::locale::message("Output: {channel}", "channel", channel),
+            file_name: None,
+            language: Some("plaintext".into()),
+            content: text.to_owned(),
+            read_only: true,
+            actions: Vec::new(),
+        };
+        let key = tab_key(plugin, &output_key(channel));
+        let end = self.plugin_content(&key, cx).is_none_or(|v| v.read(cx).shows_end(cx));
+        self.open_plugin_content(plugin, tab, window, cx);
+        if let Some(view) = self.plugin_content(&key, cx).filter(|_| end) {
+            view.update(cx, |v, cx| v.scroll_to_end(cx));
+        }
+    }
+
+    pub(super) fn plugin_output_changed(
+        &mut self,
+        plugin: &str,
+        channel: &str,
+        text: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window = window.window_handle();
+        if let Some(view) = self.plugin_content(&tab_key(plugin, &output_key(channel)), cx) {
+            view.update(cx, |v, cx| v.set_output(text.to_owned(), window, cx));
+        }
+    }
+
     pub(super) fn open_plugin_content(
         &mut self,
         plugin: &str,
@@ -298,31 +441,76 @@ impl Workspace {
             let (name, title) = (view.read(cx).file_name.clone(), view.read(cx).title.clone());
             view.update(cx, |v, cx| v.reply(request, reply, window, cx));
             if let Some(diff) = &reply.diff {
-                self.plugin_diff(
-                    name.unwrap_or_else(|| title.clone()),
-                    (Some(diff.left.clone()), Some(diff.right.clone())),
-                    (diff.left_label.clone(), diff.right_label.clone()),
-                    cx,
-                );
+                let shown = ide_plugin::FileDiff {
+                    left: Some(diff.left.clone()),
+                    right: Some(diff.right.clone()),
+                    left_label: diff.left_label.clone(),
+                    right_label: diff.right_label.clone(),
+                    title: None,
+                };
+                self.plugin_diff(&shown, &name.unwrap_or_else(|| title.clone()), None, cx);
             }
             return;
         }
     }
 
-    /// A plugin's two texts in the diff viewer; `name` picks the highlighting and is no file of the disk.
+    /// A plugin's two texts in the diff viewer, scrolled to `at`; `name` picks the highlighting and is no file of the
+    /// disk.
     pub(super) fn plugin_diff(
         &mut self,
-        name: String,
-        (left, right): (Option<String>, Option<String>),
-        (left_label, right_label): (Option<String>, Option<String>),
+        diff: &ide_plugin::FileDiff,
+        name: &str,
+        at: Option<ide_plugin::DiffPosition>,
         cx: &mut Context<Self>,
-    ) {
-        let base = name.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("diff").to_owned();
-        let names = (
-            left_label.unwrap_or_else(|| crate::locale::text("Before").into()),
-            right_label.unwrap_or_else(|| crate::locale::text("After").into()),
-        );
-        let sides = (left.unwrap_or_default(), right.unwrap_or_default());
-        self.open_texts_diff(PathBuf::from(base), sides, names, cx);
+    ) -> Entity<crate::difftab::DiffTab> {
+        let (base, sides, names) = diff_parts(diff, name);
+        let (git, weak) = (self.git(cx), cx.weak_entity());
+        let tab = cx.new(|cx| crate::difftab::DiffTab::texts(git, weak, PathBuf::from(base), sides, names, cx));
+        self.editors().clone().update(cx, |a, cx| a.open_diff(tab.clone(), cx));
+        if let Some(at) = at {
+            let side = super::change_review::side(at.side);
+            tab.update(cx, |t, cx| t.show_line(side, at.line as usize + 1, cx));
+        }
+        tab
+    }
+}
+
+/// The file name, the two texts and the names of the sides the diff viewer shows for a plugin's diff.
+pub(super) fn diff_parts(diff: &ide_plugin::FileDiff, name: &str) -> (String, (String, String), (String, String)) {
+    let base = name.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("diff").to_owned();
+    let names = (
+        diff.left_label.clone().unwrap_or_else(|| crate::locale::text("Before").into()),
+        diff.right_label.clone().unwrap_or_else(|| crate::locale::text("After").into()),
+    );
+    let sides = (diff.left.clone().unwrap_or_default(), diff.right.clone().unwrap_or_default());
+    (base, sides, names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn an_output_changes_only_where_it_was_written() {
+        assert_eq!(output_change("one\n", "one\ntwo"), Some((0, "two")));
+        assert_eq!(output_change("one", "one"), Some((0, "")));
+        assert_eq!(output_change("one", "two"), None, "cleared and written again");
+        let line = |i: usize| format!("line {i} of the output\n");
+        let mut shown: String = (0..)
+            .map(line)
+            .scan(0, |n, l| {
+                *n += l.len();
+                (*n < OUTPUT_MAX).then_some(l)
+            })
+            .collect();
+        shown.push_str(&"y".repeat(OUTPUT_MAX - shown.len()));
+        let gone = line(0).len() + line(1).len();
+        let next = format!("{}{}", &shown[gone..], "x".repeat(gone));
+        assert_eq!(output_change(&shown, &next), Some((gone, "x".repeat(gone).as_str())));
+        shown = "same\n".repeat(OUTPUT_MAX / 5);
+        let next = format!("{}end", &shown[5..]);
+        let (gone, tail) = output_change(&shown, &next).unwrap();
+        assert_eq!(format!("{}{tail}", &shown[gone..]), next, "identical lines");
     }
 }

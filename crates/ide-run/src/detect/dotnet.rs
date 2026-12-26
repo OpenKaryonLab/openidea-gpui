@@ -36,8 +36,19 @@ fn is_skipped_dir(name: &str) -> bool {
 
 /// The .NET project files below `root` and those its solutions name.
 pub fn project_files(root: &Path) -> BTreeSet<PathBuf> {
+    let (solutions, mut projects) = files(root);
+    for (path, src) in solutions {
+        let xml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("slnx"));
+        projects.extend(solution_projects(&src, xml).into_iter().filter_map(|p| Some(path.parent()?.join(p))));
+    }
+    projects.into_iter().filter_map(|p| dunce::canonicalize(p).ok()).collect()
+}
+
+/// The solutions below `root` with their text, and the project files.
+pub fn files(root: &Path) -> (BTreeMap<PathBuf, String>, BTreeSet<PathBuf>) {
     let mut dirs = vec![root.to_path_buf()];
     let mut projects = BTreeSet::new();
+    let mut solutions = BTreeMap::new();
     while let Some(dir) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -59,14 +70,12 @@ pub fn project_files(root: &Path) -> BTreeSet<PathBuf> {
                 if (ext.eq_ignore_ascii_case("sln") || ext.eq_ignore_ascii_case("slnx"))
                     && let Ok(src) = fs::read_to_string(entry.path())
                 {
-                    for project in solution_projects(&src, ext.eq_ignore_ascii_case("slnx")) {
-                        projects.insert(dir.join(project));
-                    }
+                    solutions.insert(entry.path(), src);
                 }
             }
         }
     }
-    projects.into_iter().filter_map(|p| dunce::canonicalize(p).ok()).collect()
+    (solutions, projects)
 }
 
 pub(crate) fn detect(root: &Path, out: &mut Vec<RunConfig>) {

@@ -28,7 +28,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-actions!(notebook, [RunCell, RunCellAndSelectBelow, RunAllCells, InterruptKernel, RestartKernel, ShowJupyterVariables]);
+mod cells;
+
+actions!(
+    notebook,
+    [
+        RunCell,
+        RunCellAndSelectBelow,
+        RunAllCells,
+        RunAboveCells,
+        RunCellAndBelow,
+        SplitCell,
+        MergeCellAbove,
+        MergeCellBelow,
+        InterruptKernel,
+        RestartKernel,
+        ShowJupyterVariables
+    ]
+);
 
 /// Whether `path` opens in the notebook editor.
 pub fn is_notebook(path: &Path) -> bool {
@@ -214,6 +231,8 @@ pub struct NotebookView {
     _events: Option<Task<()>>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// Where the menu of the selected cell stands.
+    menu: Option<Point<Pixels>>,
     _intel: Subscription,
 }
 
@@ -280,6 +299,7 @@ impl NotebookView {
             _events: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            menu: None,
         };
         this.load(window, cx);
         this
@@ -1000,7 +1020,9 @@ impl NotebookView {
             String::new()
         };
         let id = cell.id.clone();
+        let on_menu = cell.id.clone();
         let editor = self.editors.get(&cell.id).cloned();
+        let view = cx.weak_entity();
         let outputs: Vec<AnyElement> =
             outputs(&cell.outputs).into_iter().enumerate().map(|(i, o)| output(&cell.id, i, o, cx)).collect();
         let has_outputs = !outputs.is_empty();
@@ -1031,6 +1053,14 @@ impl NotebookView {
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
             .child(
                 div()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.select(on_menu.clone(), cx);
+                            this.open_menu(e.position, cx);
+                        }),
+                    )
+                    .debug_selector(move || format!("nb-prompt-{at}"))
                     .w(px(40.))
                     .flex_none()
                     .pt_1()
@@ -1053,6 +1083,7 @@ impl NotebookView {
                         let height = cell_height(&e, cx);
                         div().child(
                             Editor::new(&e)
+                                .context_menu(cells::editor_menu(view, e.clone()))
                                 .small()
                                 .h(height)
                                 .bordered(false)
@@ -1218,6 +1249,15 @@ impl Render for NotebookView {
                     .disabled(!loaded || running || self.selected.is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.delete_cell(window, cx))),
             )
+            .child(
+                Button::new("nb-more")
+                    .debug_selector(|| "nb-more".into())
+                    .small()
+                    .label(crate::locale::text("More"))
+                    .tooltip(crate::locale::text("Split, merge and run several cells"))
+                    .disabled(!loaded || running || self.selected.is_none())
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| this.open_menu(e.position(), cx))),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -1264,6 +1304,11 @@ impl Render for NotebookView {
             .on_action(cx.listener(|this, _: &RunCell, window, cx| this.run_selected(window, cx)))
             .on_action(cx.listener(|this, _: &RunCellAndSelectBelow, window, cx| this.run_and_select_below(window, cx)))
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| this.run_all(window, cx)))
+            .on_action(cx.listener(|this, _: &RunAboveCells, window, cx| this.run_above(window, cx)))
+            .on_action(cx.listener(|this, _: &RunCellAndBelow, window, cx| this.run_below(window, cx)))
+            .on_action(cx.listener(|this, _: &SplitCell, window, cx| this.split_cell(window, cx)))
+            .on_action(cx.listener(|this, _: &MergeCellAbove, window, cx| this.merge_cell(false, window, cx)))
+            .on_action(cx.listener(|this, _: &MergeCellBelow, window, cx| this.merge_cell(true, window, cx)))
             .on_action(cx.listener(|this, _: &InterruptKernel, _, cx| this.interrupt(cx)))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| this.restart(window, cx)))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
@@ -1283,6 +1328,7 @@ impl Render for NotebookView {
                     .child(e)
             }))
             .child(body)
+            .children(self.cell_menu(cx))
     }
 }
 

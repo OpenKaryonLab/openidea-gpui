@@ -182,7 +182,6 @@ fn a_link_to_a_folder_can_be_added_committed_and_rolled_back() {
 
 #[test]
 fn a_refused_rollback_leaves_the_link_in_place() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(r) = common::repo() else { return };
     let wc = r.checkout("wc");
     let file = common::write(&wc, "lib/x.txt", "base\n");
@@ -204,7 +203,7 @@ fn a_refused_rollback_leaves_the_link_in_place() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     let ctx = Arc::new(ide_svn::SvnContext::new(ide_svn::Settings {
         executable: Some(wrapper),
         config_dir: Some(config_dir().to_path_buf()),

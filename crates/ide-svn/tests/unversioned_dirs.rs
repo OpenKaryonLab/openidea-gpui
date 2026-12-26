@@ -193,7 +193,6 @@ fn discarding_the_files_of_a_new_folder_removes_the_folders_left_empty() {
 #[cfg(unix)]
 #[test]
 fn a_status_of_changed_paths_starts_few_svn_processes() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(r) = common::repo() else { return };
     let checkout = r.checkout("wc");
     let deep = common::write(&checkout, "src/main/java/com/x/y/Z.java", "x");
@@ -208,7 +207,7 @@ fn a_status_of_changed_paths_starts_few_svn_processes() {
     let svn = common::which("svn").unwrap();
     let text = format!("#!/bin/sh\necho \"$@\" >> '{}'\nexec '{}' \"$@\"\n", log.display(), svn.display());
     std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&script);
     let settings = Settings {
         executable: Some(script),
         config_dir: Some(common::config_dir().to_path_buf()),

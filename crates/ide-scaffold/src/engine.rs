@@ -2,7 +2,7 @@
 //! directory next to the target, then one rename. After publication only unmodified staged
 //! files can be rolled back. Files written by external tools or users stay in place.
 
-use crate::catalog::def;
+use crate::catalog::{def_entry, plugin_policy};
 use crate::model::{
     ArgDef, CreateRequest, Cwd, Def, Field, Provider, RequireDef, Requirement, ScaffoldEvent, StepDef, Values,
 };
@@ -64,13 +64,17 @@ fn project_folder(def: &Def, name: &str, values: &Values) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-/// The fields a project service adds to the form (its metadata); empty for other generators.
+/// The fields a project service or remote-fields adds to the form; empty for other generators.
 pub fn options(id: &str, values: &Values, cancel: &CancellationToken) -> IdeResult<Vec<Field>> {
-    let def = def(id).ok_or_else(|| unknown(id))?;
-    match &def.service {
-        Some(service) => providers::fields(service.provider, values, cancel),
-        None => Ok(Vec::new()),
+    let (owner, def) = def_entry(id).ok_or_else(|| unknown(id))?;
+    let mut out = match &def.service {
+        Some(service) => providers::fields(service.provider, values, cancel)?,
+        None => Vec::new(),
+    };
+    if !def.remote_fields.is_empty() {
+        out.extend(providers::remote_fields(&def.remote_fields, owner.as_deref(), cancel)?);
     }
+    Ok(out)
 }
 
 /// `a` ≥ `b`, comparing the numeric parts of dotted versions.
@@ -90,10 +94,29 @@ pub fn version_at_least(a: &str, b: &str) -> bool {
     true
 }
 
-fn requirement(r: &RequireDef, values: &Values, search: &OsString) -> Requirement {
+fn resolve_executable(program: &str, search: &OsString, owner: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(plugin_id) = owner {
+        let policy =
+            plugin_policy().ok_or_else(|| format!("`process:{program}` is not authorized for plugin `{plugin_id}`"))?;
+        return policy.resolve_program(plugin_id, program);
+    }
+    ide_core::process::find_executable(program, search).ok_or_else(|| format!("`{program}` is not installed"))
+}
+
+fn check_requirement(
+    r: &RequireDef,
+    values: &Values,
+    search: &OsString,
+    owner: Option<&str>,
+) -> (Requirement, Option<String>) {
     let program = render(&r.program, values);
     let min = r.min.clone();
-    let found_path = ide_core::process::find_executable(&program, search);
+    let resolved = resolve_executable(&program, search, owner);
+    let (found_path, denied) = match resolved {
+        Ok(path) => (Some(path), None),
+        Err(reason) if owner.is_some() => (None, Some(reason)),
+        Err(_) => (None, None),
+    };
     let found = found_path.as_ref().and_then(|path| {
         if r.version_args.is_empty() {
             return Some(String::new());
@@ -109,7 +132,8 @@ fn requirement(r: &RequireDef, values: &Values, search: &OsString) -> Requiremen
         (Some(_), None) => true,
         (Some(v), Some(min)) => !v.is_empty() && version_at_least(v, min),
     };
-    Requirement { program, min, found: found.filter(|v| !v.is_empty()), satisfied, hint: r.hint.clone() }
+    let hint = denied.clone().unwrap_or_else(|| r.hint.clone());
+    (Requirement { program, min, found: found.filter(|v| !v.is_empty()), satisfied, hint }, denied)
 }
 
 /// The programs `id` needs for `values`, and whether this machine has them.
@@ -119,20 +143,20 @@ pub fn requirements(id: &str, values: &Values) -> IdeResult<Vec<Requirement>> {
 
 /// Whether generator `id` runs `program` for `values`.
 pub fn needs_program(id: &str, values: &Values, program: &str) -> bool {
-    def(id).is_some_and(|def| {
-        let values = with_defaults(def, "app", values);
+    def_entry(id).is_some_and(|(_, def)| {
+        let values = with_defaults(&def, "app", values);
         def.requires.iter().any(|r| matches(&r.when, &values) && render(&r.program, &values) == program)
     })
 }
 
 /// [`requirements`], looking in `tool_dirs` before `PATH` as [`create`] does with [`CreateRequest::tool_dirs`].
 pub fn requirements_in(id: &str, values: &Values, tool_dirs: &[PathBuf]) -> IdeResult<Vec<Requirement>> {
-    let def = def(id).ok_or_else(|| unknown(id))?;
-    let values = with_defaults(def, "app", values);
+    let (owner, def) = def_entry(id).ok_or_else(|| unknown(id))?;
+    let values = with_defaults(&def, "app", values);
     let search = search_path_with(tool_dirs);
     let mut out: Vec<Requirement> = Vec::new();
     for r in def.requires.iter().filter(|r| matches(&r.when, &values)) {
-        let req = requirement(r, &values, &search);
+        let (req, _) = check_requirement(r, &values, &search, owner.as_deref());
         if !out.iter().any(|o| o.program == req.program) {
             out.push(req);
         }
@@ -242,17 +266,28 @@ fn run_step(
     values: &Values,
     project: &Path,
     search: &OsString,
+    owner: Option<&str>,
     cancel: &CancellationToken,
     emit: Emit,
 ) -> IdeResult<()> {
     let argv = argv(step, values);
     emit(ScaffoldEvent::Step { text: step.label.clone() });
-    let Some(program) = ide_core::process::find_executable(&argv[0], search) else {
-        if step.optional {
-            emit(ScaffoldEvent::Line { text: format!("`{}` is not installed; skipped", argv[0]) });
-            return Ok(());
+    let program = match resolve_executable(&argv[0], search, owner) {
+        Ok(path) => path,
+        Err(reason) if owner.is_some() => {
+            if step.optional {
+                emit(ScaffoldEvent::Line { text: format!("{reason}; skipped") });
+                return Ok(());
+            }
+            return Err(IdeError::new(ErrorKind::PermissionDenied, reason));
         }
-        return Err(IdeError::unavailable(format!("`{}` is not installed", argv[0])));
+        Err(_) => {
+            if step.optional {
+                emit(ScaffoldEvent::Line { text: format!("`{}` is not installed; skipped", argv[0]) });
+                return Ok(());
+            }
+            return Err(IdeError::unavailable(format!("`{}` is not installed", argv[0])));
+        }
     };
     let cwd = match step.cwd {
         Cwd::Project => project.to_path_buf(),
@@ -421,12 +456,23 @@ fn download_service(
 
 /// Creates the project `req` describes and returns its directory.
 pub fn create(req: &CreateRequest, cancel: &CancellationToken, emit: Emit) -> IdeResult<PathBuf> {
-    let def = def(&req.generator).ok_or_else(|| unknown(&req.generator))?;
-    create_with(def, req, cancel, emit)
+    let (owner, def) = def_entry(&req.generator).ok_or_else(|| unknown(&req.generator))?;
+    create_with_owner(&def, owner.as_deref(), req, cancel, emit)
 }
 
+#[cfg(test)]
 pub(crate) fn create_with(
     def: &Def,
+    req: &CreateRequest,
+    cancel: &CancellationToken,
+    emit: Emit,
+) -> IdeResult<PathBuf> {
+    create_with_owner(def, None, req, cancel, emit)
+}
+
+pub(crate) fn create_with_owner(
+    def: &Def,
+    owner: Option<&str>,
     req: &CreateRequest,
     cancel: &CancellationToken,
     emit: Emit,
@@ -464,9 +510,12 @@ pub(crate) fn create_with(
         .requires
         .iter()
         .filter(|r| matches(&r.when, &values))
-        .map(|r| requirement(r, &values, &search))
-        .filter(|r| !r.satisfied);
-    if let Some(r) = missing.next() {
+        .map(|r| check_requirement(r, &values, &search, owner))
+        .filter(|(r, _)| !r.satisfied);
+    if let Some((r, denied)) = missing.next() {
+        if let Some(reason) = denied {
+            return Err(IdeError::new(ErrorKind::PermissionDenied, reason));
+        }
         let need = r.min.as_ref().map(|m| format!(" {m} or later")).unwrap_or_default();
         return Err(IdeError::unavailable(format!("`{}`{need} is required to create this project", r.program)));
     }
@@ -486,7 +535,7 @@ pub(crate) fn create_with(
         if step.cwd == Cwd::Project {
             std::fs::create_dir_all(&project)?;
         }
-        run_step(step, &values, &project, &search, cancel, emit)?;
+        run_step(step, &values, &project, &search, owner, cancel, emit)?;
     }
     if !project.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return Err(IdeError::internal(format!("the generator did not create {}", project.display())));
@@ -517,7 +566,7 @@ pub(crate) fn create_with(
         }
         return Err(error.into());
     }
-    if let Err(mut error) = finish(def, req, &values, &target, &search, cancel, emit) {
+    if let Err(mut error) = finish(def, owner, req, &values, &target, &search, cancel, emit) {
         if let Some(kept) = staged.rollback(&target, was_empty_folder) {
             // The dialog hides progress once creation has stopped. Keep the recovery path visible there.
             let text = format!("Kept new or changed files in {}", kept.display());
@@ -530,8 +579,10 @@ pub(crate) fn create_with(
 }
 
 /// The `after` steps and the Git repository, in the project's final folder.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     def: &Def,
+    owner: Option<&str>,
     req: &CreateRequest,
     values: &Values,
     project: &Path,
@@ -543,7 +594,7 @@ fn finish(
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
-        run_step(step, values, project, search, cancel, emit)?;
+        run_step(step, values, project, search, owner, cancel, emit)?;
     }
     if req.git && def.git && !project.join(".git").exists() {
         emit(ScaffoldEvent::Step { text: "Creating Git repository".into() });

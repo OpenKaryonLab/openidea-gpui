@@ -49,6 +49,8 @@ pub struct Options {
     pub show_fields: bool,
     pub show_non_public: bool,
     pub show_inherited: bool,
+    /// The inherited members under a row for the type that defines them.
+    pub by_defining_type: bool,
 }
 
 impl Default for Options {
@@ -59,6 +61,7 @@ impl Default for Options {
             show_fields: true,
             show_non_public: true,
             show_inherited: false,
+            by_defining_type: false,
         }
     }
 }
@@ -89,12 +92,16 @@ pub struct Inherited {
     pub path: PathBuf,
     pub at: Pos,
     pub owner: String,
+    pub owner_kind: SymbolKind,
+    pub owner_at: Pos,
 }
 
 #[derive(Clone, Copy)]
 enum Shown {
     Node(usize),
     Inherited(usize, usize),
+    /// The type that defines the inherited member `(type, member)` and those after it.
+    Owner(usize, usize),
 }
 
 pub struct StructurePanel {
@@ -212,7 +219,19 @@ fn shown(
         if opts.alphabetical {
             members.sort_by_cached_key(|&k| inherited[&t][k].name.to_lowercase());
         }
-        out.extend(members.into_iter().map(|k| Shown::Inherited(t, k)));
+        if !opts.by_defining_type {
+            out.extend(members.into_iter().map(|k| Shown::Inherited(t, k)));
+            return;
+        }
+        let owner = |k: usize| (&inherited[&t][k].path, inherited[&t][k].owner_at);
+        // The types in the order they are found, nearest first, whatever the order of the members.
+        for first in (0..inherited[&t].len()).filter(|&k| (0..k).all(|j| owner(j) != owner(k))) {
+            let mut own = members.iter().filter(|&&k| owner(k) == owner(first)).peekable();
+            if own.peek().is_some() {
+                out.push(Shown::Owner(t, first));
+                out.extend(own.map(|&k| Shown::Inherited(t, k)));
+            }
+        }
     };
     for i in rows {
         let d = depth(outline, i);
@@ -300,7 +319,9 @@ async fn inherited_members(
                         };
                         outlines.insert(sp.clone(), items.unwrap_or_default());
                     }
-                    let declared: Vec<_> = type_at(&outlines[&sp], line)
+                    let declaration = type_at(&outlines[&sp], line);
+                    let owner_kind = declaration.map_or(SymbolKind::Class, |t| t.kind);
+                    let declared: Vec<_> = declaration
                         .map(|t| t.children.as_slice())
                         .unwrap_or_default()
                         .iter()
@@ -315,6 +336,8 @@ async fn inherited_members(
                         path: sp.clone(),
                         at: m.selection_range.start,
                         owner: base_name(&s.name).to_owned(),
+                        owner_kind,
+                        owner_at: s.selection_range.start,
                     }));
                     taken.extend(names);
                 }
@@ -390,6 +413,7 @@ impl StructurePanel {
             .map(|r| match r {
                 Shown::Node(i) => outline.node(i).name.clone(),
                 Shown::Inherited(t, k) => self.inherited[&t][k].name.clone(),
+                Shown::Owner(t, k) => self.inherited[&t][k].owner.clone(),
             })
             .collect()
     }
@@ -446,17 +470,21 @@ impl StructurePanel {
         });
     }
 
-    fn inherited_row(&self, t: usize, k: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// An inherited member, or (`owner`) the type that defines it.
+    fn inherited_row(&self, t: usize, k: usize, owner: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = *theme::palette(cx);
         let Some(m) = self.inherited.get(&t).and_then(|l| l.get(k)).cloned() else { return div().into_any_element() };
         let editors = self.editors.clone();
-        let (path, at) = (m.path.clone(), m.at);
+        let (kind, name, at) = if owner { (m.owner_kind, m.owner.clone(), m.owner_at) } else { (m.kind, m.name, m.at) };
+        let path = m.path;
+        let under_owner = self.options.by_defining_type && !owner;
         let depth = self.editors.read(cx).active().map_or(0, |v| depth(&v.read(cx).decor.outline, t) + 1);
+        let depth = depth + usize::from(under_owner);
         div()
-            .id(("structure-inherited-row", t * 10_000 + k))
+            .id((if owner { "structure-owner-row" } else { "structure-inherited-row" }, t * 10_000 + k))
             .debug_selector({
-                let name = m.name.clone();
-                move || format!("structure-inherited-{name}")
+                let name = name.clone();
+                move || format!("structure-{}-{name}", if owner { "owner" } else { "inherited" })
             })
             .w_full()
             .h(metrics::row())
@@ -471,9 +499,11 @@ impl StructurePanel {
             .cursor_pointer()
             .text_color(p.fg_muted)
             .hover(|d| d.bg(p.hover))
-            .child(icons::icon(symbol_icon(m.kind), metrics::ICON, cx))
-            .child(div().truncate().child(m.name))
-            .child(div().truncate().text_size(metrics::fs_small()).child(format!("\u{2191}{}", m.owner)))
+            .child(icons::icon(symbol_icon(kind), metrics::ICON, cx))
+            .child(div().truncate().child(name))
+            .when(!owner && !under_owner, |d| {
+                d.child(div().truncate().text_size(metrics::fs_small()).child(format!("\u{2191}{}", m.owner)))
+            })
             .on_click(move |_, window, cx| {
                 editors.update(cx, |e, cx| e.open(path.clone(), Some(at), window, cx));
             })
@@ -490,6 +520,7 @@ impl StructurePanel {
     ) -> AnyElement {
         let p = *theme::palette(cx);
         let v = view.read(cx);
+        let changed = self.editors.read(cx).mark(view, cx).0.map(|kind| crate::tree::status_colour(kind, &p));
         let outline = &v.decor.outline;
         let node = outline.node(i).clone();
         let has_children = i + 1 < outline.len() && outline.parent(i + 1) == Some(i);
@@ -538,6 +569,7 @@ impl StructurePanel {
                 div()
                     .when(!test, |d| d.flex_none())
                     .when(test, |d| d.min_w_0().truncate())
+                    .when_some(changed, |d, colour| d.text_color(colour))
                     .debug_selector({
                         let name = node.name.clone();
                         move || format!("structure-name-{name}")
@@ -618,6 +650,7 @@ impl Render for StructurePanel {
                 Row::item(2, "Show Fields").active(o.show_fields),
                 Row::item(3, "Show Non-Public").active(o.show_non_public),
                 Row::item(4, "Show Inherited").active(o.show_inherited),
+                Row::item(5, "Methods by Defining Type").active(o.by_defining_type),
             ];
             let (pick, close) = (cx.entity(), cx.entity());
             ctxpop::menu(
@@ -634,7 +667,8 @@ impl Render for StructurePanel {
                                 1 => o.by_visibility = !o.by_visibility,
                                 2 => o.show_fields = !o.show_fields,
                                 3 => o.show_non_public = !o.show_non_public,
-                                _ => o.show_inherited = !o.show_inherited,
+                                4 => o.show_inherited = !o.show_inherited,
+                                _ => o.by_defining_type = !o.by_defining_type,
                             }
                             this.menu = None;
                             this.set_options(o, cx);
@@ -659,7 +693,8 @@ impl Render for StructurePanel {
                 range
                     .map(|n| match rows[n] {
                         Shown::Node(i) => this.row(&view, i, current, folded.contains(&i), cx),
-                        Shown::Inherited(t, k) => this.inherited_row(t, k, cx),
+                        Shown::Inherited(t, k) => this.inherited_row(t, k, false, cx),
+                        Shown::Owner(t, k) => this.inherited_row(t, k, true, cx),
                     })
                     .collect()
             }),
@@ -737,6 +772,41 @@ mod tests {
         let after = tree(&["it_new"]);
         assert_eq!(folded(&after, &collapsed), HashSet::from([3]));
         assert_eq!(visible(&after, "", &folded(&after, &collapsed), &Options::default()), vec![0, 1, 2, 3, 5, 6]);
+    }
+
+    #[test]
+    fn inherited_members_are_grouped_by_the_type_that_defines_them() {
+        let member = |name: &str, owner: &str, line| Inherited {
+            name: name.into(),
+            kind: SymbolKind::Method,
+            detail: None,
+            path: "/p/a.java".into(),
+            at: Pos::new(line + 1, 0),
+            owner: owner.into(),
+            owner_kind: SymbolKind::Class,
+            owner_at: Pos::new(line, 0),
+        };
+        let mut class = item("Derived", vec![item("own", vec![])]);
+        class.kind = SymbolKind::Class;
+        let outline = Outline::new(&[class, item("last", vec![])]);
+        let inherited =
+            HashMap::from([(0, vec![member("zoom", "Near", 10), member("run", "Far", 20), member("add", "Near", 10)])]);
+        let rows = |query: &str, opts: Options| -> Vec<String> {
+            shown(&outline, query, &HashSet::new(), &opts, &inherited)
+                .into_iter()
+                .map(|r| match r {
+                    Shown::Node(i) => outline.node(i).name.clone(),
+                    Shown::Inherited(t, k) => inherited[&t][k].name.clone(),
+                    Shown::Owner(t, k) => format!("<{}>", inherited[&t][k].owner),
+                })
+                .collect()
+        };
+        let all = Options { show_inherited: true, ..Options::default() };
+        assert_eq!(rows("", all), ["Derived", "own", "zoom", "run", "add", "last"]);
+        let grouped = Options { by_defining_type: true, ..all };
+        assert_eq!(rows("", grouped), ["Derived", "own", "<Near>", "zoom", "add", "<Far>", "run", "last"]);
+        let sorted = Options { alphabetical: true, ..grouped };
+        assert_eq!(rows("", sorted), ["Derived", "own", "<Near>", "add", "zoom", "<Far>", "run", "last"]);
     }
 
     #[test]

@@ -99,6 +99,40 @@ mod method {
         Some((owner?, found?))
     }
 
+    /// Whether `at` is on the name `method` is declared with.
+    pub(super) fn names(method: &OutlineItem, at: Pos) -> bool {
+        let r = method.selection_range;
+        (r.start.line, r.start.col) <= (at.line, at.col) && (at.line, at.col) <= (r.end.line, r.end.col)
+    }
+
+    /// The hierarchy of the method called at `at`, with its signature: the class that declares it may be in another
+    /// file. `None` when the caret is on no call or no server knows.
+    pub(super) async fn called(
+        host: &Host,
+        w: &str,
+        doc: DocId,
+        at: Pos,
+        direction: HierarchyDirection,
+    ) -> Option<((Option<HierarchyItem>, Vec<HierarchyItem>), Option<String>)> {
+        let found = lsp::lsp_goto(host, w, doc, at, ide_lsp::types::GotoKind::Definition).await.ok()?;
+        let target = found.into_iter().next().filter(|t| t.uri.is_none())?;
+        let path = target.path.to_path_buf();
+        let opened = docs::doc_open(host, w, path.clone()).await.ok()?;
+        let found = async {
+            let outline = docs::doc_outline(host, w, opened.id).await.ok()?;
+            let (owner, method) = self::at(&outline, target.range.start)?;
+            if !names(method, target.range.start) {
+                return None;
+            }
+            let at = owner.selection_range.start;
+            let related = query(host, w, opened.id, &path, at, Mode::Method, direction).await.ok()?;
+            Some((related, Some(signature(method))))
+        }
+        .await;
+        docs::doc_close(host, w, opened.id).await.ok();
+        found
+    }
+
     /// `beta(int)` (jdtls) and `beta` name the same method.
     pub(super) fn base_name(name: &str) -> &str {
         name.split(['(', '<']).next().unwrap_or(name).split(" :").next().unwrap_or(name).trim()
@@ -224,7 +258,13 @@ pub struct HierarchyPanel {
     options: Options,
     scope: String,
     scope_menu: Option<Point<Pixels>>,
+    /// Expand All, while it loads levels.
+    expanding: Option<Task<()>>,
 }
+
+/// The most levels one Expand All loads, and how many at a time.
+const MAX_EXPAND_LOADS: usize = 500;
+const EXPAND_AT_ONCE: usize = 4;
 
 fn key(item: &HierarchyItem) -> (PathBuf, u32, u32, String) {
     let p = item.selection_range.start;
@@ -321,6 +361,132 @@ mod python {
         }
     }
 
+    fn place(c: &ClassInheritance) -> (PathBuf, u32, u32) {
+        (c.path.to_path_buf(), c.line, c.col)
+    }
+
+    /// What each name of the file's `from` imports is bound to: the module and the name declared there. A base
+    /// written through a plain `import a.b` keeps its qualifier, which the inheritance graph does not store.
+    pub(super) fn import_bindings(text: &str) -> HashMap<String, (String, String)> {
+        let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let code = |line: &str| line.split('#').next().unwrap_or_default().to_owned();
+        let mut out = HashMap::new();
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            let line = code(line);
+            let Some((module, names)) = line.trim_start().strip_prefix("from ").and_then(|r| r.split_once(" import"))
+            else {
+                continue;
+            };
+            let mut names = names.trim().to_owned();
+            if let Some(first) = names.strip_prefix('(') {
+                names = first.to_owned();
+                while !names.contains(')') {
+                    let Some(next) = lines.next() else { break };
+                    names.push(' ');
+                    names.push_str(&code(next));
+                }
+                names.truncate(names.find(')').unwrap_or(names.len()));
+            }
+            for part in names.split(',') {
+                let mut words = part.split_whitespace();
+                let Some(declared) = words.next().filter(|n| word(n)) else { continue };
+                let local = match (words.next(), words.next()) {
+                    (Some("as"), Some(alias)) if word(alias) => alias,
+                    (None, _) => declared,
+                    _ => continue,
+                };
+                out.insert(local.to_owned(), (module.trim().to_owned(), declared.to_owned()));
+            }
+        }
+        out
+    }
+
+    /// The class `name` stands for in the file `from`: declared there, or imported from the project, an installed
+    /// package or the standard library, through at most `HOPS` files that only pass it on.
+    async fn declared(host: &Host, w: &str, name: &str, from: &Path) -> Option<ClassInheritance> {
+        const HOPS: usize = 6;
+        let (mut name, mut from) = (name.to_owned(), from.to_path_buf());
+        for _ in 0..=HOPS {
+            let here = nav::nav_python_file_classes(host, w, from.clone().into()).await.ok()?;
+            if let Some(found) = here.into_iter().find(|c| c.name == name) {
+                return Some(found);
+            }
+            let text = ide_host::ops::fs::fs_read_text(host, w, from.clone()).await.ok()?;
+            let (module, declared) = import_bindings(&text).remove(&name)?;
+            // `from . import X` names the package itself.
+            let own = module.chars().all(|c| c == '.');
+            let module = if own { format!("{module}__init__") } else { module };
+            let file = nav::nav_python_library_module(host, w, module, from.clone().into()).await.ok()??;
+            if *file == *from {
+                return None;
+            }
+            (name, from) = (declared, file.to_path_buf());
+        }
+        None
+    }
+
+    /// Every ancestor of `class`, following the bases the project does not declare into the installed packages and
+    /// the standard library.
+    async fn ancestors(
+        host: &Host,
+        w: &str,
+        classes: &[ClassInheritance],
+        class: &ClassInheritance,
+    ) -> Vec<ClassInheritance> {
+        const DEPTH: usize = 12;
+        let own: HashSet<&str> = classes.iter().map(|c| c.name.as_str()).collect();
+        let in_project: HashSet<&Path> = classes.iter().map(|c| &*c.path).collect();
+        let mut out = related(classes, class, HierarchyDirection::Incoming);
+        let mut seen: HashSet<_> = out.iter().chain([class]).map(place).collect();
+        let mut level: Vec<ClassInheritance> = [class.clone()].into_iter().chain(out.iter().cloned()).collect();
+        for _ in 0..DEPTH {
+            let mut next = Vec::new();
+            for c in &level {
+                for base in &c.bases {
+                    if in_project.contains(&*c.path) && own.contains(base.as_str()) {
+                        continue;
+                    }
+                    let Some(found) = declared(host, w, base, &c.path).await else { continue };
+                    if seen.insert(place(&found)) {
+                        next.push(found);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            out.extend(next.iter().cloned());
+            level = next;
+        }
+        out
+    }
+
+    /// The class at `at` of the library file `path` with its direct subclasses in the project and the installed
+    /// packages; none when no class is declared there.
+    async fn library_subtypes(
+        host: &Host,
+        w: &str,
+        classes: &[ClassInheritance],
+        path: &Path,
+        at: Pos,
+    ) -> IdeResult<Option<(ClassInheritance, Vec<ClassInheritance>)>> {
+        let found = nav::nav_python_library_classes(host, w, path.to_path_buf().into(), at, RequestId::next()).await?;
+        let Some(class) = found.iter().find(|c| &*c.path == path && c.line == at.line).cloned() else {
+            return Ok(None);
+        };
+        let mut seen: HashSet<_> = HashSet::from([place(&class)]);
+        let mut out = Vec::new();
+        for c in classes.iter().chain(&found).filter(|c| c.bases.contains(&class.name)) {
+            if seen.insert(place(c))
+                && declared(host, w, &class.name, &c.path).await.is_some_and(|base| place(&base) == place(&class))
+            {
+                out.push(c.clone());
+            }
+        }
+        Ok(Some((class, out)))
+    }
+
     /// The declarations a base name written in `class` stands for: the one in its own file, else every one.
     fn resolve<'a>(
         by_name: &HashMap<&str, Vec<&'a ClassInheritance>>,
@@ -339,23 +505,22 @@ mod python {
         classes: &[ClassInheritance],
         class: &ClassInheritance,
         direction: HierarchyDirection,
-    ) -> Vec<HierarchyItem> {
-        let key = |c: &ClassInheritance| (c.path.to_path_buf(), c.line, c.col);
+    ) -> Vec<ClassInheritance> {
         let mut by_name: HashMap<&str, Vec<&ClassInheritance>> = HashMap::new();
         for c in classes {
             by_name.entry(c.name.as_str()).or_default().push(c);
         }
         match direction {
             HierarchyDirection::Incoming => {
-                let mut seen = HashSet::from([key(class)]);
+                let mut seen = HashSet::from([place(class)]);
                 let (mut out, mut level) = (Vec::new(), vec![class]);
                 while !level.is_empty() {
                     let mut next = Vec::new();
                     for c in level {
                         for base in &c.bases {
                             for found in resolve(&by_name, c, base) {
-                                if seen.insert(key(found)) {
-                                    out.push(item(found));
+                                if seen.insert(place(found)) {
+                                    out.push(found.clone());
                                     next.push(found);
                                 }
                             }
@@ -367,13 +532,13 @@ mod python {
             }
             HierarchyDirection::Outgoing => classes
                 .iter()
-                .filter(|c| key(c) != key(class))
+                .filter(|c| place(c) != place(class))
                 .filter(|c| {
                     c.bases
                         .iter()
-                        .any(|b| *b == class.name && resolve(&by_name, c, b).iter().any(|r| key(r) == key(class)))
+                        .any(|b| *b == class.name && resolve(&by_name, c, b).iter().any(|r| place(r) == place(class)))
                 })
-                .map(item)
+                .cloned()
                 .collect(),
         }
     }
@@ -390,13 +555,35 @@ mod python {
         let Some(decl) = enclosing_class(&outline, at) else { return Ok((None, Vec::new())) };
         let at = decl.selection_range.start;
         let classes = nav::nav_inheritance(host, w).await?;
-        let class = classes.iter().find(|c| &*c.path == path && c.line == at.line && c.name == decl.name);
-        let Some(class) = class else { return Ok((None, Vec::new())) };
+        let own = classes.iter().find(|c| &*c.path == path && c.line == at.line && c.name == decl.name).cloned();
+        let (class, graph) = match (own, direction) {
+            (Some(class), HierarchyDirection::Outgoing) => {
+                let found = related(&classes, &class, direction);
+                (class, found)
+            }
+            (Some(class), HierarchyDirection::Incoming) => {
+                let found = ancestors(host, w, &classes, &class).await;
+                (class, found)
+            }
+            // A class of an installed package or the standard library, which the project's graph does not hold.
+            (None, HierarchyDirection::Outgoing) => match library_subtypes(host, w, &classes, path, at).await? {
+                Some(found) => found,
+                None => return Ok((None, Vec::new())),
+            },
+            (None, HierarchyDirection::Incoming) => {
+                let declared = nav::nav_python_file_classes(host, w, path.to_path_buf().into()).await?;
+                let Some(class) = declared.into_iter().find(|c| c.line == at.line) else {
+                    return Ok((None, Vec::new()));
+                };
+                let found = ancestors(host, w, &classes, &class).await;
+                (class, found)
+            }
+        };
         let mut items =
             lsp::lsp_type_hierarchy(host, w, ide_core::RequestId::next(), doc, at, direction).await.unwrap_or_default();
         let served: HashSet<_> = items.iter().map(key).collect();
-        items.extend(related(&classes, class, direction).into_iter().filter(|i| !served.contains(&key(i))));
-        Ok((Some(item(class)), items))
+        items.extend(graph.iter().map(item).filter(|i| !served.contains(&key(i))));
+        Ok((Some(item(&class)), items))
     }
 }
 
@@ -435,6 +622,7 @@ impl HierarchyPanel {
             options,
             scope: String::new(),
             scope_menu: None,
+            expanding: None,
         }
     }
 
@@ -616,6 +804,7 @@ impl HierarchyPanel {
     fn reload(&mut self, view: &Entity<DocView>, window: &mut Window, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
+        self.expanding = None;
         self.nodes.clear();
         self.selected = None;
         self.loading = true;
@@ -630,7 +819,13 @@ impl HierarchyPanel {
                         return Ok((query(&host, &w, doc, &path, at, mode, direction).await?, None));
                     }
                     let outline = docs::doc_outline(&host, &w, doc).await?;
-                    let Some((owner, found)) = method::at(&outline, at) else { return Ok(((None, Vec::new()), None)) };
+                    let around = method::at(&outline, at);
+                    if !around.is_some_and(|(_, found)| method::names(found, at))
+                        && let Some(called) = method::called(&host, &w, doc, at, direction).await
+                    {
+                        return Ok(called);
+                    }
+                    let Some((owner, found)) = around else { return Ok(((None, Vec::new()), None)) };
                     let at = owner.selection_range.start;
                     Ok((query(&host, &w, doc, &path, at, mode, direction).await?, Some(method::signature(found))))
                 },
@@ -699,30 +894,86 @@ impl HierarchyPanel {
         }
         n.open = !n.open;
         if n.open && n.load == Load::Idle {
-            n.load = Load::Loading;
-            let (id, item, generation) = (n.id, n.item.clone(), self.generation);
-            let (mode, direction) = (self.mode, self.direction);
-            let task = self.backend_call(item, mode, direction, cx);
-            cx.spawn(async move |this, cx| {
-                let found = task.await;
-                this.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return;
-                    }
-                    if let Some(i) = this.nodes.iter().position(|n| n.id == id) {
-                        match found {
-                            Ok(items) => {
-                                this.insert_children(i, items);
-                                this.mark(i, cx);
-                            }
-                            Err(_) => this.nodes[i].load = Load::Failed,
+            self.load(i, cx).detach();
+        }
+        cx.notify();
+    }
+
+    /// Loads the level below node `i`.
+    fn load(&mut self, i: usize, cx: &mut Context<Self>) -> Task<()> {
+        let n = &mut self.nodes[i];
+        n.load = Load::Loading;
+        let (id, item, generation) = (n.id, n.item.clone(), self.generation);
+        let task = self.backend_call(item, self.mode, self.direction, cx);
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if let Some(i) = this.nodes.iter().position(|n| n.id == id) {
+                    match found {
+                        Ok(items) => {
+                            this.insert_children(i, items);
+                            this.mark(i, cx);
                         }
+                        Err(_) => this.nodes[i].load = Load::Failed,
                     }
-                    cx.notify();
-                })
-                .ok();
+                }
+                cx.notify();
             })
-            .detach();
+            .ok();
+        })
+    }
+
+    /// Opens every level, loading the ones not asked for yet, the nearest to the root first.
+    pub fn expand_all(&mut self, cx: &mut Context<Self>) {
+        if self.expanding.is_some() || self.nodes.is_empty() {
+            return;
+        }
+        for n in &mut self.nodes {
+            n.open |= !n.recursion && matches!(n.load, Load::Done(1..));
+        }
+        self.expanding = Some(cx.spawn(async move |this, cx| {
+            for _ in 0..MAX_EXPAND_LOADS / EXPAND_AT_ONCE {
+                let Ok(loads) = this.update(cx, |this, cx| {
+                    let mut idle = this.visible(cx);
+                    idle.retain(|i| !this.nodes[*i].recursion && this.nodes[*i].load == Load::Idle);
+                    idle.sort_by_key(|i| this.nodes[*i].depth);
+                    idle.truncate(EXPAND_AT_ONCE);
+                    let loads: Vec<_> = idle
+                        .into_iter()
+                        .map(|i| {
+                            this.nodes[i].open = true;
+                            this.load(i, cx)
+                        })
+                        .collect();
+                    cx.notify();
+                    loads
+                }) else {
+                    return;
+                };
+                if loads.is_empty() {
+                    break;
+                }
+                for load in loads {
+                    load.await;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.expanding = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Closes every level; the root stays.
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.expanding = None;
+        for n in &mut self.nodes {
+            n.open = false;
         }
         cx.notify();
     }
@@ -942,6 +1193,14 @@ impl Render for HierarchyPanel {
                     .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
             )
             .child(
+                button("hierarchy-expand", "expand-all", "Expand All", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.expand_all(cx))),
+            )
+            .child(
+                button("hierarchy-collapse", "collapse-all", "Collapse All", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+            )
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -1054,7 +1313,7 @@ mod tests {
             class("b.py", 3, "Child", &["Base"]),
             class("c.py", 0, "Other", &["Base"]),
         ];
-        let names = |items: Vec<HierarchyItem>| {
+        let names = |items: Vec<ClassInheritance>| {
             items.into_iter().map(|i| format!("{}:{}", i.path.display(), i.name)).collect::<Vec<_>>()
         };
         let up = |c: &ClassInheritance| names(python::related(&classes, c, HierarchyDirection::Incoming));
@@ -1063,5 +1322,18 @@ mod tests {
         let down = |c: &ClassInheritance| names(python::related(&classes, c, HierarchyDirection::Outgoing));
         assert_eq!(down(&classes[0]), ["c.py:Other"]);
         assert_eq!(down(&classes[1]), ["b.py:Child", "c.py:Other"]);
+    }
+
+    #[test]
+    fn from_imports_bind_names_to_their_modules() {
+        let found = python::import_bindings(
+            "import os\nfrom a.b import X as Y, Z  # W\nfrom . import (\n    One,  # first\n    Two as Three,\n)\nfrom c import *\n",
+        );
+        let of = |name: &str| found.get(name).map(|(m, n)| (m.as_str(), n.as_str()));
+        assert_eq!(of("Y"), Some(("a.b", "X")));
+        assert_eq!(of("Z"), Some(("a.b", "Z")));
+        assert_eq!(of("One"), Some((".", "One")));
+        assert_eq!(of("Three"), Some((".", "Two")));
+        assert_eq!(found.len(), 4);
     }
 }

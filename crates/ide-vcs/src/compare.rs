@@ -547,14 +547,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restricted_comparison_does_not_execute_repository_commands() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let root = normalized(temp.path());
         init(&root, "main");
         let script = root.join(".git/marker.sh");
         let marker = root.join(".git/executed");
         std::fs::write(&script, "#!/bin/sh\ntouch .git/executed\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&script);
         let script = script.to_str().unwrap();
         for key in [
             "core.fsmonitor",
@@ -781,8 +780,7 @@ mod tests {
         .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&script);
         }
         (marker, script.to_str().unwrap().replace('\\', "/"))
     }

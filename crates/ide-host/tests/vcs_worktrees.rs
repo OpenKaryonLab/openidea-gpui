@@ -68,8 +68,7 @@ fn setup_script(root: &std::path::Path, unix: &str, windows: &str) -> PathBuf {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&file);
     }
     file
 }

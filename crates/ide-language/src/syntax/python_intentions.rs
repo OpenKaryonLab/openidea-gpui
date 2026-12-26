@@ -15,6 +15,8 @@ pub struct PythonIntention {
     pub title: String,
     pub edits: Vec<(Range<usize>, String)>,
     pub select: Range<usize>,
+    /// A second selection, where the same new name is written once more.
+    pub also: Option<Range<usize>>,
 }
 
 /// Unresolved-name codes of basedpyright / pyright, Ruff, ty and pyrefly.
@@ -42,30 +44,31 @@ impl Syntax {
             out.extend(docstring_stub(tree, text, caret, format, unit));
             out.extend(type_hints(tree, text, caret));
             out.extend(convert_quotes(tree, text, caret));
+            out.extend(super::python_rewrites::rewrites(tree, text, caret, unit));
             Some(out)
         })
         .unwrap_or_default()
     }
 }
 
-fn slice<'a>(text: &'a str, node: Node) -> &'a str {
+pub(super) fn slice<'a>(text: &'a str, node: Node) -> &'a str {
     &text[node.byte_range()]
 }
 
-fn line_start(text: &str, at: usize) -> usize {
+pub(super) fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
-fn line_end(text: &str, at: usize) -> usize {
+pub(super) fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |i| at + i)
 }
 
-fn indent_at(text: &str, at: usize) -> &str {
+pub(super) fn indent_at(text: &str, at: usize) -> &str {
     let line = &text[line_start(text, at)..];
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
-fn each<'t>(node: Node<'t>, f: &mut impl FnMut(Node<'t>) -> bool) {
+pub(super) fn each<'t>(node: Node<'t>, f: &mut impl FnMut(Node<'t>) -> bool) {
     if !f(node) {
         return;
     }
@@ -115,7 +118,7 @@ fn is_docstring(statement: Node, text: &str) -> bool {
     }
 }
 
-fn first_statement(body: Node) -> Option<Node> {
+pub(super) fn first_statement(body: Node) -> Option<Node> {
     let mut cursor = body.walk();
     body.named_children(&mut cursor).find(|n| n.kind() != "comment")
 }
@@ -253,6 +256,7 @@ fn docstring_stub(tree: &Tree, text: &str, at: usize, format: &str, unit: &str) 
         title: "Insert a documentation string stub".into(),
         edits: vec![(range, insert)],
         select: caret..caret,
+        also: None,
     })
 }
 
@@ -372,6 +376,7 @@ fn create_from_usage(tree: &Tree, text: &str, at: usize, unit: &str) -> Vec<Pyth
             title: format!("Create function '{name}'"),
             edits: vec![(at..at, format!("{head}{pass}{gap}"))],
             select: body..body + pass.len(),
+            also: None,
         });
     }
     let init = params_for(args, text, Some("self"));
@@ -385,6 +390,7 @@ fn create_from_usage(tree: &Tree, text: &str, at: usize, unit: &str) -> Vec<Pyth
         title: format!("Create class '{name}'"),
         edits: vec![(at..at, format!("{head}{pass}{gap}"))],
         select: body..body + pass.len(),
+        also: None,
     });
     out
 }
@@ -445,7 +451,12 @@ fn type_hints(tree: &Tree, text: &str, at: usize) -> Option<PythonIntention> {
     let grown: isize =
         edits.iter().filter(|(r, _)| r.end <= at).map(|(r, t)| t.len() as isize - r.len() as isize).sum();
     let caret = at.saturating_add_signed(grown);
-    Some(PythonIntention { title: format!("Add type hints for function '{name}'"), edits, select: caret..caret })
+    Some(PythonIntention {
+        title: format!("Add type hints for function '{name}'"),
+        edits,
+        select: caret..caret,
+        also: None,
+    })
 }
 
 // Convert single-quoted string to double-quoted string, and back.
@@ -594,7 +605,7 @@ fn convert_quotes(tree: &Tree, text: &str, caret: usize) -> Option<PythonIntenti
         _ => "Convert double-quoted string to single-quoted string",
     };
     let edits = parts.iter().map(|p| (p.byte_range(), converted(text, *p, quote, p.end_byte()))).collect();
-    Some(PythonIntention { title: title.into(), edits, select: at..at })
+    Some(PythonIntention { title: title.into(), edits, select: at..at, also: None })
 }
 
 #[cfg(test)]
@@ -643,6 +654,12 @@ mod tests {
             ("x = \"a\" 'b|'\n", "x = \"a\" \"b|\"\n"),
             ("x = f'{d[\"k\"]} |é'\n", "x = f\"{d['k']} |é\"\n"),
             ("def f():\n    return 'a|'\n", "def f():\n    return \"a|\"\n"),
+            // Template strings of Python 3.14, whose fields may hold any quote.
+            ("x = t'<a href=\"{url}\">{n:>{w}}|</a>'\n", "x = t\"<a href=\\\"{url}\\\">{n:>{w}}|</a>\"\n"),
+            ("x = Rt'\\d{y}|'\n", "x = Rt\"\\d{y}|\"\n"),
+            ("x = t'{d[\"k\"]} |b'\n", "x = t\"{d['k']} |b\"\n"),
+            ("x = t'{d['k']} |b'\n", "x = t\"{d[\"k\"]} |b\"\n"),
+            ("f(t'{d[\"k\"]}', 'b|')\n", "f(t'{d[\"k\"]}', \"b|\")\n"),
         ] {
             assert_eq!(quotes(from).as_deref(), Some(to), "{from}");
         }

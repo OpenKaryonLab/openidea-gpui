@@ -347,6 +347,28 @@ fn protocol(error: impl std::fmt::Display) -> IdeError {
     IdeError::new(ide_core::error::ErrorKind::Protocol, format!("Jupyter protocol: {error}"))
 }
 
+/// Connects again when the connection was reset: a program started on another thread meanwhile holds the
+/// listeners that reserved the kernel's ports until its exec, so a connection can be accepted before the kernel
+/// listens and is reset then. ZeroMQ itself only waits out a refused one. The startup timeout ends this.
+async fn connected<T, F>(mut connect: impl FnMut() -> F) -> jupyter_zmq_client::Result<T>
+where
+    F: Future<Output = jupyter_zmq_client::Result<T>>,
+{
+    loop {
+        match connect().await {
+            Err(error) if was_reset(&error) => tokio::time::sleep(Duration::from_millis(20)).await,
+            result => return result,
+        }
+    }
+}
+
+fn was_reset(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    std::iter::successors(Some(error), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe))
+}
+
 /// How messages reach the kernel: ZeroMQ to a process the IDE owns, or a Jupyter server.
 #[expect(clippy::large_enum_variant, reason = "one per running kernel")]
 enum Link {
@@ -415,9 +437,11 @@ impl Session {
         let session = Uuid::new_v4().to_string();
         let identity = jupyter_zmq_client::peer_identity_for_session(&session).map_err(protocol)?;
         let (iopub, shell, control) = tokio::try_join!(
-            jupyter_zmq_client::create_client_iopub_connection(&info, "", &session),
-            jupyter_zmq_client::create_client_shell_connection_with_identity(&info, &session, identity),
-            jupyter_zmq_client::create_client_control_connection(&info, &session),
+            connected(|| jupyter_zmq_client::create_client_iopub_connection(&info, "", &session)),
+            connected(|| {
+                jupyter_zmq_client::create_client_shell_connection_with_identity(&info, &session, identity.clone())
+            }),
+            connected(|| jupyter_zmq_client::create_client_control_connection(&info, &session)),
         )
         .map_err(protocol)?;
         let (shell, shell_recv) = shell.split();

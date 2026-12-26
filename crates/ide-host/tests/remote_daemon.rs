@@ -456,8 +456,6 @@ async fn stopping_the_backend_terminates_an_agent_mid_turn() {
 }
 
 async fn agent_roundtrip(stop_during_turn: bool) {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("h");
     let project = home.join("agent-demo");
@@ -505,7 +503,7 @@ while True:
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&agent_script);
     std::fs::write(
         agents_dir.join("mock-agent.toml"),
         format!("name = \"Mock Agent\"\ncommand = \"{}\"\nargs = []\n", agent_script.display()),

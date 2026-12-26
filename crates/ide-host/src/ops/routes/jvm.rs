@@ -1,11 +1,13 @@
 //! Java and Kotlin: Spring's request mappings, JAX-RS resources and the HTTP clients that call them. Mappings a
 //! class takes from its interface or base class are followed, and so are string constants of other files.
 
-use super::source::{Lang, Source, is_word};
+use super::source::{Lang, Source, is_word, resolved};
 use super::{Endpoint, RouteSource, join_url, same_route};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+
+mod micronaut;
 
 struct Annotation {
     name: String,
@@ -35,6 +37,9 @@ enum Kind {
 struct Type {
     name: String,
     kind: Kind,
+    is_abstract: bool,
+    /// Its type parameters: `ID` and `T` of `class Crud<ID, T extends Item<ID>>`.
+    variables: Vec<String>,
     annotations: Vec<Annotation>,
     supers: Vec<String>,
     methods: Vec<Method>,
@@ -45,6 +50,8 @@ struct File<'a> {
     path: &'a Path,
     src: Source<'a>,
     types: Vec<Type>,
+    /// `a.b.C`, `a.b.*`, also of static imports.
+    imports: Vec<String>,
 }
 
 fn simple(name: &str) -> &str {
@@ -78,7 +85,17 @@ impl<'a> File<'a> {
         let src = Source::new(text, Lang::Jvm);
         let kotlin = path.extension().is_some_and(|e| e != "java");
         let types = parse(&src, kotlin);
-        File { path, src, types }
+        let imports = src.words("import").filter_map(|at| {
+            let mut from = src.skip_space(at + "import".len());
+            if src.word(from, false) == "static" {
+                from = src.skip_space(from + "static".len());
+            }
+            let name = src.word(from, true);
+            let star = name.ends_with('.') && src.bytes().get(from + name.len()) == Some(&b'*');
+            (!name.is_empty()).then(|| format!("{name}{}", if star { "*" } else { "" }))
+        });
+        let imports = imports.collect();
+        File { path, imports, src, types }
     }
 }
 
@@ -115,6 +132,49 @@ fn annotation(src: &Source, at: usize) -> (Annotation, usize) {
     let args = src.bytes().get(open) == Some(&b'(');
     let next = if args { src.close(open).map_or(src.code.len(), |c| c + 1) } else { end.max(at + 1) };
     (Annotation { name: simple(name).to_owned(), at, open: args.then_some(open) }, next)
+}
+
+/// The type parameters listed at `at`, after a type's name.
+fn type_variables(src: &Source, at: usize) -> Vec<String> {
+    let start = src.skip_space(at);
+    if src.bytes().get(start) != Some(&b'<') {
+        return Vec::new();
+    }
+    let (mut out, mut depth, mut expected) = (Vec::new(), 0, false);
+    let mut i = start;
+    let end = after_generics(src, start);
+    while i < end {
+        match src.bytes()[i] {
+            b'<' => {
+                depth += 1;
+                expected = depth == 1;
+            }
+            b'>' => depth -= 1,
+            b',' => expected |= depth == 1,
+            c if is_word(c) => {
+                let word = src.word(i, false);
+                // Kotlin's variance comes first.
+                if expected && word != "in" && word != "out" {
+                    out.push(word.to_owned());
+                    expected = false;
+                }
+                i += word.len() - 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A type as its overrides may write it: `long`, `Long` and Kotlin's `Long?` are the same.
+fn comparable(ty: &str) -> String {
+    let plain = ty.split('<').next().unwrap_or(ty).trim().trim_end_matches('?').replace("...", "[]");
+    match simple(&plain).to_lowercase().as_str() {
+        "int" => "integer".to_owned(),
+        "char" => "character".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 fn parse(src: &Source, kotlin: bool) -> Vec<Type> {
@@ -160,11 +220,16 @@ fn parse(src: &Source, kotlin: bool) -> Vec<Type> {
                 let name = src.word(next, false);
                 if TYPE_WORDS.contains(&word) && !member && !name.is_empty() && !TYPE_WORDS.contains(&name) {
                     let kind = if word == "interface" { Kind::Interface } else { Kind::Class };
+                    let variables = type_variables(src, next + name.len());
+                    let modifiers = src.code[..i].rsplit([';', '{', '}', ')']).next().unwrap_or_default();
+                    let is_abstract = modifiers.split_whitespace().any(|w| w == "abstract");
                     let (supers, body) = header(src, next + name.len());
                     i = body.start;
                     types.push(Type {
                         name: name.to_owned(),
                         kind,
+                        is_abstract,
+                        variables,
                         annotations: std::mem::take(&mut pending),
                         supers,
                         methods: Vec::new(),
@@ -320,6 +385,10 @@ impl<'a> Jvm<'a> {
     }
 
     fn resolve(&self, file: usize, name: &str, depth: usize) -> Option<String> {
+        // `${api.base:/api}`, a property with a default.
+        if name.contains(':') {
+            return resolved(&format!("${{{name}}}"));
+        }
         let mut parts = name.rsplit('.');
         let last = parts.next()?;
         let holder = parts.find(|p| *p != "Companion");
@@ -353,9 +422,32 @@ impl<'a> Jvm<'a> {
         self.argument(file, a, names).into_iter().flat_map(|r| self.strings(file, r)).collect()
     }
 
+    /// The type a name stands for in a file; of several with that name the imported one, else the nearest.
     fn find_type(&self, from: usize, name: &str) -> Option<(usize, usize)> {
         let known = self.types.get(name)?;
-        known.iter().find(|t| t.0 == from).or_else(|| known.first()).copied()
+        if known.len() == 1 {
+            return known.first().copied();
+        }
+        let importer = &self.files[from];
+        let folder =
+            |f: usize| self.files[f].path.parent().unwrap_or(Path::new("")).to_string_lossy().replace('\\', "/");
+        let imported = |f: usize, import: &str| folder(f).ends_with(&import.replace('.', "/"));
+        let explicit = importer.imports.iter().find_map(|i| i.strip_suffix(name)?.strip_suffix('.'));
+        let rank = |&&(f, _): &&(usize, usize)| {
+            let shared = self.files[f].path.components().zip(importer.path.components());
+            let shared = shared.take_while(|(a, b)| a == b).count();
+            let scope = if explicit.is_some_and(|i| imported(f, i)) {
+                4
+            } else if f == from {
+                3
+            } else if folder(f) == folder(from) {
+                2
+            } else {
+                usize::from(importer.imports.iter().any(|i| i.strip_suffix(".*").is_some_and(|i| imported(f, i))))
+            };
+            (scope, shared)
+        };
+        known.iter().rev().max_by_key(rank).copied()
     }
 
     fn ty(&self, at: (usize, usize)) -> &Type {
@@ -391,8 +483,18 @@ impl<'a> Jvm<'a> {
         let supers = self.supers(of);
         let mut out = Vec::new();
         let arity = |f: usize, m: &Method| self.files[f].src.split(m.params.clone(), b',').len();
-        let same =
-            |a: (usize, &Method), b: (usize, &Method)| a.1.name == b.1.name && arity(a.0, a.1) == arity(b.0, b.1);
+        let overloaded = |f: usize, m: &Method| {
+            let owner = self.files[f].types.iter().find(|t| t.methods.iter().any(|o| o.at == m.at));
+            owner.is_some_and(|t| {
+                t.methods.iter().filter(|o| o.name == m.name && arity(f, o) == arity(f, m)).count() > 1
+            })
+        };
+        // Overloads are told apart by the types of their parameters.
+        let same = |a: (usize, &Method), b: (usize, &Method)| {
+            a.1.name == b.1.name
+                && arity(a.0, a.1) == arity(b.0, b.1)
+                && (self.overrides(a, b) || !overloaded(a.0, a.1) && !overloaded(b.0, b.1))
+        };
         let classes = supers.iter().filter(|t| self.ty(**t).kind == Kind::Class);
         let mut seen: Vec<(usize, &Method)> = Vec::new();
         for &(f, t) in std::iter::once(&of).chain(classes) {
@@ -416,6 +518,35 @@ impl<'a> Jvm<'a> {
             }
         }
         out
+    }
+
+    /// The type of a parameter, as written.
+    fn parameter_type(&self, f: usize, param: Range<usize>) -> &str {
+        let src = &self.files[f].src;
+        let mut at = src.skip_space(param.start);
+        while at < param.end && src.bytes()[at] == b'@' {
+            at = src.skip_space(annotation(src, at).1);
+        }
+        let text = src.code[at.min(param.end)..param.end].trim();
+        if self.files[f].path.extension().is_some_and(|e| e != "java") {
+            return text.split_once(':').map_or("", |(_, ty)| ty.split('=').next().unwrap_or(ty).trim());
+        }
+        let ty = text.rfind(char::is_whitespace).map_or("", |n| text[..n].trim());
+        ty.strip_prefix("final ").unwrap_or(ty).trim()
+    }
+
+    /// Whether a method overrides `declared`, whose parameters may be of a type variable (`ID id`).
+    fn overrides(&self, method: (usize, &Method), declared: (usize, &Method)) -> bool {
+        let params = |(f, m): (usize, &Method)| -> Vec<&str> {
+            self.files[f].src.split(m.params.clone(), b',').into_iter().map(|p| self.parameter_type(f, p)).collect()
+        };
+        let (own, theirs) = (params(method), params(declared));
+        let owner = self.files[declared.0].types.iter().filter(|t| t.body.contains(&declared.1.at));
+        let owner = owner.min_by_key(|t| t.body.len());
+        let open = |ty: &str| owner.is_some_and(|t| t.variables.iter().any(|v| comparable(v) == comparable(ty)));
+        method.1.name == declared.1.name
+            && own.len() == theirs.len()
+            && own.iter().zip(&theirs).all(|(a, b)| b.is_empty() || open(b) || comparable(a) == comparable(b))
     }
 
     fn mapping(&self, file: usize, annotations: &[Annotation]) -> Option<Mapping> {
@@ -615,15 +746,25 @@ impl<'a> Jvm<'a> {
     pub fn callers(&self, method: &str, url: &str) -> Vec<Caller> {
         let mut out = Vec::new();
         for (f, file) in self.files.iter().enumerate() {
-            for ty in &file.types {
+            for (t, ty) in file.types.iter().enumerate() {
                 let Some(client) = ty.annotations.iter().find(|a| a.name == "FeignClient") else { continue };
                 let service = self.argument_strings(f, client, &["value", "name", "serviceId"]).into_iter().next();
                 let mut prefix = self.argument_strings(f, client, &["path"]).into_iter().next().unwrap_or_default();
-                if let Some(first) = self.mapping(f, &ty.annotations).and_then(|m| m.paths.into_iter().next()) {
+                // The mappings may all be on an interface the client shares with the controller.
+                let types: Vec<(usize, usize)> = std::iter::once((f, t)).chain(self.supers((f, t))).collect();
+                let class = types.iter().find_map(|&at| self.mapping(at.0, &self.ty(at).annotations));
+                if let Some(first) = class.and_then(|m| m.paths.into_iter().next()) {
                     prefix = join_url(&prefix, &first);
                 }
-                for m in &ty.methods {
+                let methods =
+                    types.iter().flat_map(|&(f, t)| self.files[f].types[t].methods.iter().map(move |m| (f, m)));
+                let mut seen: Vec<(usize, &Method)> = Vec::new();
+                for (f, m) in methods {
+                    if seen.iter().any(|&s| self.overrides(s, (f, m))) {
+                        continue;
+                    }
                     let Some(found) = self.mapping(f, &m.annotations) else { continue };
+                    seen.push((f, m));
                     let paths = if found.paths.is_empty() { vec![String::new()] } else { found.paths };
                     let verb = found.methods.first().map_or("GET", String::as_str);
                     let Some(path) = paths.iter().map(|p| join_url(&prefix, p)).find(|p| same_route(p, url)) else {
@@ -632,9 +773,9 @@ impl<'a> Jvm<'a> {
                     if method != "ANY" && verb != method {
                         continue;
                     }
-                    let (line, col) = file.src.position(m.at);
+                    let (line, col) = self.files[f].src.position(m.at);
                     out.push(Caller {
-                        path: file.path.to_path_buf(),
+                        path: self.files[f].path.to_path_buf(),
                         line,
                         col,
                         name: format!("{}.{}", ty.name, m.name),
@@ -879,6 +1020,60 @@ mod tests {
         assert!(found[0].path.0.ends_with("OwnerController.java"));
         assert_eq!(found[0].line, 2);
         assert!(found[1].body);
+    }
+
+    #[test]
+    fn overloads_take_the_mapping_of_the_same_parameter_types() {
+        let api = "package api;\n@RequestMapping(\"/api\") public interface Api {\n @GetMapping(\"/id\") String get(Long id);\n @GetMapping(\"/tags\") String get(java.util.List<String> tags);\n String get(int n);\n}";
+        let controller = "package svc;\nimport api.Api;\n@RestController class C implements Api {\n public String get(List<String> t) { return \"\"; }\n public String get(final Long id) { return \"\"; }\n public String get(int n) { return \"\"; }\n}";
+        let files = sources(&[("/p/api/Api.java", api), ("/p/svc/C.java", controller)]);
+        assert_eq!(listed(&Jvm::new(&files).spring()), ["GET /api/tags C.get", "GET /api/id C.get"]);
+        let any = "package api;\npublic interface Api { @GetMapping(\"/t\") String get(T id); }";
+        let one = "package svc;\nimport api.Api;\n@RestController class C implements Api { public String get(Long id) { return \"\"; } }";
+        let files = sources(&[("/p/api/Api.java", any), ("/p/svc/C.java", one)]);
+        assert_eq!(listed(&Jvm::new(&files).spring()), ["GET /t C.get"]);
+    }
+
+    #[test]
+    fn an_interface_is_the_imported_or_the_nearest_one() {
+        let api = |package: &str, path: &str| {
+            format!("package {package};\npublic interface Api {{ @GetMapping(\"{path}\") String get(); }}")
+        };
+        let controller = |import: &str| {
+            format!(
+                "package svc;\n{import}\n@RestController class C implements Api {{ public String get() {{ return \"\"; }} }}"
+            )
+        };
+        let urls = |files: &[(&str, &str)]| -> Vec<String> {
+            Jvm::new(&sources(files)).spring().into_iter().map(|e| e.url).collect()
+        };
+        let (own, other) = (api("api", "/own"), api("other", "/other"));
+        let files = [("/p/api/Api.java", own.as_str()), ("/p/other/Api.java", other.as_str())];
+        assert_eq!(urls(&[files[0], files[1], ("/p/svc/C.java", &controller("import api.Api;"))]), ["/own"]);
+        assert_eq!(urls(&[files[0], files[1], ("/p/svc/C.java", &controller("import other.*;"))]), ["/other"]);
+        let (a, b) = (api("api", "/a"), api("api", "/b"));
+        let both = [("/p/a/api/Api.java", a.as_str()), ("/p/b/api/Api.java", b.as_str())];
+        assert_eq!(urls(&[both[0], both[1], ("/p/b/svc/C.java", &controller("import api.Api;"))]), ["/b"]);
+    }
+
+    #[test]
+    fn a_feign_client_has_the_mappings_of_the_interface_it_extends() {
+        let files = sources(&[
+            (
+                "Api.java",
+                "@RequestMapping(\"/api\") public interface Api { @GetMapping(\"/{id}\") String get(Long id); }",
+            ),
+            (
+                "Client.java",
+                "@FeignClient(\"orders\") interface OrdersClient extends Api { @PostMapping(\"/new\") void add(); }",
+            ),
+        ]);
+        let jvm = Jvm::new(&files);
+        let names = |method: &str, url: &str| -> Vec<String> {
+            jvm.callers(method, url).into_iter().map(|c| format!("{} {}", c.name, c.url)).collect()
+        };
+        assert_eq!(names("GET", "/api/{id}"), ["OrdersClient.get /api/{id}"]);
+        assert_eq!(names("POST", "/api/new"), ["OrdersClient.add /api/new"]);
     }
 
     #[test]

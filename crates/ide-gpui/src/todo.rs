@@ -198,9 +198,56 @@ struct Preview {
     lines: Vec<String>,
 }
 
+/// A comment opener that counts right after code: what may stand before it, and the end of its comment.
+struct Opener {
+    text: &'static str,
+    before: fn(Option<char>) -> bool,
+    /// The opener needs a space or the keyword after it.
+    spaced: bool,
+    end: Option<&'static str>,
+}
+
+/// Openers glued to code: `foo();//TODO`, JSX `{/* TODO */}`, `</div><!-- TODO -->`. What may stand before them drops
+/// `${a}//${b}` and `(//|#)`.
+const GLUED: [Opener; 3] = [
+    Opener { text: "//", before: |c| c.is_some_and(|c| ";,(){}".contains(c)), spaced: true, end: None },
+    Opener { text: "/*", before: |c| c.is_some_and(|c| ";,({[".contains(c)), spaced: true, end: Some("*/") },
+    Opener { text: "<!--", before: |c| c == Some('>'), spaced: false, end: Some("-->") },
+];
+
+/// Comments of template languages: Jinja, Razor, ERB, JSP, FreeMarker and Blade. A `{` before `{#` is Handlebars.
+const TEMPLATE: [Opener; 8] = [
+    Opener { text: "{# ", before: |c| c != Some('{'), spaced: false, end: Some("#}") },
+    Opener { text: "{#- ", before: |c| c != Some('{'), spaced: false, end: Some("#}") },
+    Opener { text: "@*", before: |_| true, spaced: true, end: Some("*@") },
+    Opener { text: "<%#", before: |_| true, spaced: true, end: Some("%>") },
+    Opener { text: "<%-#", before: |_| true, spaced: true, end: Some("%>") },
+    Opener { text: "<%--", before: |_| true, spaced: true, end: Some("--%>") },
+    Opener { text: "<#--", before: |_| true, spaced: true, end: Some("-->") },
+    Opener { text: "{{--", before: |_| true, spaced: true, end: Some("--}}") },
+];
+
+impl Opener {
+    /// Whether `prefix` ends inside a comment this opener started.
+    fn open_in(&self, prefix: &str) -> bool {
+        prefix.match_indices(self.text).any(|(i, _)| {
+            let rest = &prefix[i + self.text.len()..];
+            let next = rest.chars().next();
+            (self.before)(prefix[..i].chars().next_back())
+                && (!self.spaced || next.is_none_or(|c| c.is_whitespace() || (self.text == "/*" && c == '*')))
+                && !self.end.is_some_and(|end| rest.contains(end))
+        })
+    }
+}
+
+fn in_template_comment(prefix: &str) -> bool {
+    TEMPLATE.iter().any(|o| o.open_in(prefix))
+}
+
 /// Whether the text before a keyword has a comment opener: `//`, `/*`, `<!--`, `#`, `--`, `{-`, `(*` at the start or
-/// after a space, or `*`, `;`, `%`, `"""`, `'''` at the line start. A line the search cut starts at any opener.
-fn in_comment(prefix: &str, cut: bool) -> bool {
+/// after a space, one of [`GLUED`] or [`TEMPLATE`], or `*`, `;`, `%`, `"""`, `'''` at the line start. A line the
+/// search cut starts at any opener.
+fn has_opener(prefix: &str, cut: bool) -> bool {
     const ANY: [&str; 8] = ["//", "/*", "<!--", "#", "--", "{-", "(*", "*"];
     if cut {
         return ANY.iter().chain(&[";", "%", "\"\"\"", "'''"]).any(|m| prefix.contains(m));
@@ -208,14 +255,35 @@ fn in_comment(prefix: &str, cut: bool) -> bool {
     let after_space =
         |m: &str| prefix.match_indices(m).any(|(i, _)| i == 0 || prefix[..i].ends_with(char::is_whitespace));
     let lead = prefix.trim_start();
-    ANY[..7].iter().any(|m| after_space(m)) || [";", "%", "*", "\"\"\"", "'''"].iter().any(|m| lead.starts_with(m))
+    ANY[..7].iter().any(|m| after_space(m))
+        || GLUED.iter().any(|o| o.open_in(prefix))
+        || in_template_comment(prefix)
+        || [";", "%", "*", "\"\"\"", "'''"].iter().any(|m| lead.starts_with(m))
 }
 
-fn clean(text: &str) -> String {
-    let text = text.trim_end();
-    for end in ["*/", "-->", "-}", "*)", "\"\"\"", "'''"] {
-        if let Some(rest) = text.strip_suffix(end) {
-            return rest.trim_end().to_owned();
+/// Whether the match at `from..to` of `text` stands in a comment. It may bring the opener itself: `#TODO`, `//@todo`.
+fn in_comment(text: &str, from: usize, to: usize, cut: bool) -> bool {
+    let punctuation = |c: &char| !c.is_alphanumeric() && !c.is_whitespace();
+    let mut end = from;
+    std::iter::once(0).chain(text[from..to].chars().take_while(punctuation).map(char::len_utf8)).any(|len| {
+        end += len;
+        has_opener(&text[..end], cut)
+    })
+}
+
+/// The comment from the keyword on, without its end; brackets and separators may follow `*/`.
+fn clean(text: &str, prefix: &str) -> String {
+    let mut text = text.trim_end();
+    let code = |c: char| c.is_whitespace() || ")]};,".contains(c);
+    if let Some(rest) = text.trim_end_matches(code).strip_suffix("*/") {
+        text = rest.trim_end();
+    } else if let Some(rest) = ["-->", "-}", "*)", "\"\"\"", "'''"].iter().find_map(|end| text.strip_suffix(end)) {
+        text = rest.trim_end();
+    }
+    if in_template_comment(prefix) {
+        let ends = ["-#}", "#}", "*@", "--}}", "--%>", "-%>", "%>"];
+        if let Some(rest) = ends.iter().find_map(|end| text.strip_suffix(end)) {
+            text = rest.trim_end();
         }
     }
     text.to_owned()
@@ -235,7 +303,7 @@ fn items_of(lines: &[SearchLine], patterns: &[Pattern]) -> Vec<Item> {
     for (line, text, ranges, offset) in lines {
         for &(from, to) in ranges {
             let (a, b) = (lsp::utf16_to_byte(text, from), lsp::utf16_to_byte(text, to));
-            if !in_comment(&text[..a], *offset > 0) {
+            if !in_comment(text, a, b, *offset > 0) {
                 continue;
             }
             let col = offset + from;
@@ -246,7 +314,7 @@ fn items_of(lines: &[SearchLine], patterns: &[Pattern]) -> Vec<Item> {
             let pattern = Pattern::of(patterns, matched);
             let keyword = pattern.and_then(|p| p.label.as_deref()).unwrap_or(matched).to_owned();
             let icon = pattern.map_or_else(String::new, |p| p.icon.clone());
-            out.push(Item { line: *line, col, keyword, text: clean(&text[a..]), icon });
+            out.push(Item { line: *line, col, keyword, text: clean(&text[a..], &text[..a]), icon });
         }
     }
     out.sort_by_key(|i| (i.line, i.col));
@@ -743,7 +811,8 @@ impl TodoPanel {
         let mut rows = vec![ctxpop::Row::item(MENU_JUMP, "Jump to Source").hint("F4")];
         if menu.copy {
             rows.push(ctxpop::Row::Sep);
-            rows.push(ctxpop::Row::item(MENU_COPY, "Copy").hint("\u{2318}C"));
+            let copy = if cfg!(target_os = "macos") { "\u{2318}C" } else { "Ctrl+C" };
+            rows.push(ctxpop::Row::item(MENU_COPY, "Copy").hint(copy));
             rows.push(ctxpop::Row::item(MENU_COPY_LOCATION, "Copy Location"));
         }
         let (pick, close) = (cx.entity(), cx.entity());
@@ -1080,6 +1149,78 @@ mod tests {
         assert!(one("see http://x/TODO", 13, 17, 0).is_empty());
         assert_eq!(one(" * HACK around", 3, 7, 0).len(), 1);
         assert_eq!(one("TODO", 0, 4, 12).len(), 0);
+    }
+
+    fn texts(line: &str, patterns: &[&str]) -> Vec<String> {
+        let patterns =
+            patterns.iter().map(|p| ide_core::settings::TodoPattern { pattern: (*p).into(), icon: "".into() });
+        let patterns = Pattern::all(&ide_core::settings::TodoSettings { patterns: patterns.collect() });
+        let regex = regex::Regex::new(&Pattern::query(&patterns).unwrap()).unwrap();
+        let units = |byte: usize| line[..byte].encode_utf16().count() as u32;
+        let ranges = regex.find_iter(line).map(|m| (units(m.start()), units(m.end()))).collect();
+        items_of(&[(0, line.to_owned(), ranges, 0)], &patterns).into_iter().map(|i| i.text).collect()
+    }
+
+    #[test]
+    fn a_comment_right_after_code_and_a_template_comment_have_items() {
+        for (line, text) in [
+            ("{/* TODO: a */}", "TODO: a"),
+            ("foo();//TODO", "TODO"),
+            ("if (a) {// TODO", "TODO"),
+            ("f(a,/*TODO*/ b)", "TODO*/ b)"),
+            ("{{/* TODO: b */}}", "TODO: b"),
+            ("f(/* a */ b, /* TODO: c */);", "TODO: c"),
+            ("</div><!-- TODO -->", "TODO"),
+            ("<p>{# TODO: a #}", "TODO: a"),
+            ("{#- TODO: b -#}", "TODO: b"),
+            ("{# a #}{# TODO #}", "TODO"),
+            ("@* TODO: c *@", "TODO: c"),
+            ("<%-- TODO: d --%>", "TODO: d"),
+            ("<#-- TODO: e -->", "TODO: e"),
+            ("{{-- TODO: f --}}", "TODO: f"),
+            ("<%# TODO: g %>", "TODO: g"),
+            ("<%-# TODO: h -%>", "TODO: h"),
+            ("// TODO: drop <%= name %>", "TODO: drop <%= name %>"),
+            ("# TODO: strip ${v%%#}", "TODO: strip ${v%%#}"),
+        ] {
+            assert_eq!(texts(line, &[r"\bTODO\b"]), [text], "{line}");
+        }
+        for line in [
+            "get(\"https://example.com\"); TODO",
+            "glob(\"{src,test}/**/*.ts\"); TODO",
+            "out=(\"${lines[@]//TODO/DONE}\")",
+            "setState(/*status=*/Status.TODO)",
+            "{/* label */}<Tab>TODO</Tab>",
+            "<p><!--label--><b>TODO</b></p>",
+            "new URL(`${scheme}//${host}/TODO`)",
+            "url(//cdn.example.com/TODO.png)",
+            "grep -E '(//|#)TODO'",
+            "html.startsWith(\"<!-- TODO\")",
+            "color(#fff); TODO",
+            "{#if ready}TODO{/if}",
+            "echo ${#TODO}",
+            "class A {#TODO = 1}",
+            "{{# TODO}}x{{/TODO}}",
+            "{#- label -#}TODO",
+            "<%-- label--%>TODO",
+            "<#-- label-->TODO",
+            "{{-- label--}}TODO",
+            "@* label *@TODO",
+            "<%# label %>TODO",
+            "import x from \"npm:pkg@*\"; TODO",
+        ] {
+            assert!(texts(line, &[r"\bTODO\b"]).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_may_bring_its_own_comment_opener() {
+        let patterns = [r"#TODO\b", r"//FIXME\b", r"//@todo\b"];
+        assert_eq!(texts("    #TODO a", &patterns), ["#TODO a"]);
+        assert_eq!(texts("f() //FIXME b", &patterns), ["//FIXME b"]);
+        assert_eq!(texts("foo();//@todo x", &patterns), ["//@todo x"]);
+        assert!(texts("x = \"#TODO c\"", &patterns).is_empty());
+        assert!(texts("http://FIXME", &patterns).is_empty());
     }
 
     #[test]

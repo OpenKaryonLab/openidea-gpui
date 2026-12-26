@@ -10,7 +10,7 @@ use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::Pos;
+use ide_core::{Pos, host_path};
 use ide_run::RunConfig;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -91,7 +91,7 @@ fn packages(configs: &[RunConfig], root: &Path, root_name: &str) -> Vec<Package>
     for c in configs {
         let Some(script) = script_of(c) else { continue };
         let key = folder_of(c, root);
-        let attached = Path::new(&key).is_absolute();
+        let attached = host_path::is_absolute(&key, root);
         let at = out.iter().position(|p| p.key == key).unwrap_or_else(|| {
             let title = if key.is_empty() { root_name.to_owned() } else { key.clone() };
             let titled = key.is_empty();
@@ -109,7 +109,7 @@ fn packages(configs: &[RunConfig], root: &Path, root_name: &str) -> Vec<Package>
         let label = if c.detected { script.to_owned() } else { c.name.clone() };
         package.scripts.push((c.id.clone(), label));
     }
-    out.sort_by(|a, b| (Path::new(&a.key).is_absolute(), &a.key).cmp(&(Path::new(&b.key).is_absolute(), &b.key)));
+    out.sort_by_cached_key(|p| (host_path::is_absolute(&p.key, root), p.key.clone()));
     out
 }
 

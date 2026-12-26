@@ -2093,7 +2093,32 @@ static XCODE: Type = Type {
     },
 };
 
-pub static TYPES: [&Type; 28 + cfg!(target_os = "macos") as usize] = [
+/// Tests the running Unity Editor runs (`run::unity`): there is no command line.
+static UNITY_TEST: Type = Type {
+    id: crate::run::unity::TEST,
+    label: "Unity Tests",
+    owns_cwd: false,
+    defaults: &[("mode", "editMode")],
+    fields: &[
+        sel("mode", "Test mode", &[("editMode", "EditMode"), ("playMode", "PlayMode")]),
+        f("filter", "Test name filter"),
+    ],
+    line: |_| line("", Vec::new()),
+    from: |_| None,
+};
+
+/// What the running Unity Editor writes to its Console.
+static UNITY_CONSOLE: Type = Type {
+    id: crate::run::unity::CONSOLE,
+    label: "Unity Console",
+    owns_cwd: false,
+    defaults: &[],
+    fields: &[],
+    line: |_| line("", Vec::new()),
+    from: |_| Some(Params::new()),
+};
+
+pub static TYPES: [&Type; 30 + cfg!(target_os = "macos") as usize] = [
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -2124,6 +2149,8 @@ pub static TYPES: [&Type; 28 + cfg!(target_os = "macos") as usize] = [
     &REMOTE_DEBUG,
     &CORE_DUMP,
     &NODE_ATTACH,
+    &UNITY_TEST,
+    &UNITY_CONSOLE,
 ];
 
 pub fn type_for(kind: &str) -> Option<&'static Type> {
@@ -2192,7 +2219,7 @@ impl Type {
         }
         let had_backtrace = self.form_params(&config).is_some_and(|q| !p(&q, "backtrace").is_empty());
         config.extras.params = params;
-        if self.id == "junit" {
+        if matches!(self.id, "junit" | crate::run::unity::TEST) {
             config.is_test = true;
         }
         if self.id == "rustc" {

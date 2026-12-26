@@ -83,6 +83,21 @@ fn an_outdated_crate_is_a_problem_and_alt_enter_updates_it(cx: &mut TestAppConte
     // Problems lists it with the rest of the project's problems.
     assert!(intel.read_with(&rig.cx, |i, _| i.files()).iter().any(|(p, list)| p == &path && !list.is_empty()));
 
+    // A second view of the file: closing it leaves the hint, the first view still shows the file.
+    let ws = rig.ws.clone();
+    let views = |n: usize| {
+        let ws = ws.clone();
+        move |cx: &mut VisualTestContext| ws.read_with(cx, |w, cx| w.editors().read(cx).shown().len() == n)
+    };
+    rig.cx.update(|_, cx| {
+        rig.ws.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.split(ide_gpui::groups::Dir::Row, false, cx)))
+    });
+    rig.until("the second view", views(2));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.editors().update(cx, |a, cx| a.close_active(window, cx))));
+    rig.until("the view closed", views(1));
+    rig.cx.run_until_parked();
+    assert_eq!(hints(&rig, &path).len(), 1, "the other view keeps the hint");
+
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {
         s.focus(window, cx);

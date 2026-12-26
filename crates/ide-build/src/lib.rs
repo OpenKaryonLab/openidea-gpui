@@ -5,6 +5,7 @@
 //! and merges what the last sync ([`sync_maven`] / [`sync_gradle`], which run
 //! Maven / Gradle in the background) cached for the project.
 
+pub mod android;
 pub mod application_update;
 pub mod bytecode;
 pub mod compile;
@@ -32,7 +33,7 @@ pub use maven::{MavenDependency, MavenModel, MavenPlugin, MavenProfile, MavenPro
 pub use sbt::{SbtBuild, SbtProject};
 pub use sync::{
     SyncOptions, SyncProgress, maven_offline, maven_profiles, save_maven_offline, save_maven_profiles, sync_gradle,
-    sync_gradle_model, sync_maven, sync_maven_skipping,
+    sync_gradle_model, sync_maven, sync_maven_skipping, sync_sbt,
 };
 
 use serde::{Deserialize, Serialize};
@@ -129,7 +130,15 @@ pub fn load_linked_with_jdk(
             g
         })
         .collect();
-    BuildModel { maven, gradle, sbt: sbt::load(root) }
+    let mut sbt: Vec<_> = sbt::load(root)
+        .into_iter()
+        .map(|mut b| {
+            sync::apply_sbt_cache(root, cache_dir, &mut b);
+            b
+        })
+        .collect();
+    sync::apply_sbt_dependencies(cache_dir, &mut sbt);
+    BuildModel { maven, gradle, sbt }
 }
 
 /// Gradle project folders outside `root` as of the last sync (`includeFlat` siblings):
@@ -155,9 +164,9 @@ pub fn gradle_external_roots(
     gradle::external_roots(root, dirs.iter().map(String::as_str))
 }
 
-/// Directories outside `root`, outermost only, of Maven POMs linked from there and, in a
-/// trusted project, of the modules its reactor lists there (`<module>../service-a</module>`):
-/// extra content roots, as IDEA imports such modules with content roots of their own.
+/// Directories outside `root`, outermost only, of Maven POMs linked from there and of the modules
+/// its reactor lists there (`<module>../service-a</module>`): extra content roots, as IDEA imports
+/// such modules with content roots of their own. None in a project that isn't trusted.
 /// Linked POMs are read as explicit paths; the reactor's POMs are parsed, but not their
 /// parents, and nothing walks directories. `cache_dir` holds the profiles chosen at the last sync.
 pub fn maven_external_roots(
@@ -166,27 +175,89 @@ pub fn maven_external_roots(
     settings: &ide_core::settings::MavenSettings,
     trusted: bool,
 ) -> Vec<PathBuf> {
-    let mut dirs = maven::external_pom_dirs(root, &settings.linked_projects);
-    if trusted {
-        let activation = maven::ProfileActivation::new(root, settings, &sync::maven_profiles(cache_dir), None);
-        dirs.extend(maven::reactor_external_dirs(root, &activation, &settings.unlinked_projects));
+    if !trusted {
+        return Vec::new();
     }
+    let mut dirs = maven::external_pom_dirs(root, &settings.linked_projects);
+    let activation = maven::ProfileActivation::new(root, settings, &sync::maven_profiles(cache_dir), None);
+    dirs.extend(maven::reactor_external_dirs(root, &activation, &settings.unlinked_projects));
     let owned: Vec<String> = dirs.iter().map(|dir| dir.to_string_lossy().into_owned()).collect();
     gradle::external_roots(root, owned.iter().map(String::as_str))
 }
 
 /// Source, resource and build folders of the last Gradle sync, with the folder of the
-/// project reporting each; all absolute.
+/// project reporting each; all absolute. Android modules give the folders of the build variant
+/// `variants` maps their Gradle path to (else their first `debug` one).
 pub fn gradle_source_roots(
     root: &Path,
     cache_dir: &Path,
     settings: &ide_core::settings::GradleSettings,
+    variants: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(PathBuf, gradle::ReportedRoot, PathBuf)> {
-    let reported = gradle::linked_dirs_cached(root, settings)
+    gradle::reported_source_roots(&reported_gradle_projects(root, cache_dir, settings), variants)
+}
+
+/// The projects every linked Gradle build reported at its last sync.
+pub fn reported_gradle_projects(
+    root: &Path,
+    cache_dir: &Path,
+    settings: &ide_core::settings::GradleSettings,
+) -> Vec<gradle::ReportedProject> {
+    gradle::linked_dirs_cached(root, settings)
         .iter()
         .flat_map(|dir| sync::reported_gradle_projects(&gradle::cache_dir(cache_dir, dir)).as_ref().clone())
+        .collect()
+}
+
+/// Whether the linked Gradle build `dir` of `root` is an Android build: its last sync reported an
+/// Android module or, when that sync can't tell or `trust_sync` is off (a build script may have
+/// changed since: before a sync), one of its scripts names an Android plugin.
+pub fn gradle_build_is_android(root: &Path, cache_dir: &Path, dir: &str, trust_sync: bool) -> bool {
+    match sync::reported_android(&gradle::cache_dir(cache_dir, dir)) {
+        Some(true) => true,
+        Some(false) if trust_sync => false,
+        _ => android::build_names_android_plugin(&root.join(dir)),
+    }
+}
+
+/// The `android-<level>` platform folders the Android modules of the last Gradle sync compile
+/// against. Reads no manifest, unlike [`android_modules`].
+pub fn android_compile_platforms(
+    root: &Path,
+    cache_dir: &Path,
+    settings: &ide_core::settings::GradleSettings,
+) -> Vec<String> {
+    let mut platforms: Vec<String> = Vec::new();
+    for p in reported_gradle_projects(root, cache_dir, settings) {
+        if let Some(platform) = p.android.as_ref().and_then(|a| a.compile_sdk.as_deref()).map(android::platform_dir)
+            && !platforms.contains(&platform)
+        {
+            platforms.push(platform);
+        }
+    }
+    platforms
+}
+
+/// The Android modules of the last Gradle sync, with their selected build variants.
+pub fn android_modules(
+    root: &Path,
+    cache_dir: &Path,
+    settings: &ide_core::settings::Settings,
+) -> Vec<android::AndroidModule> {
+    android::modules(
+        &reported_gradle_projects(root, cache_dir, &settings.languages.java.gradle),
+        &settings.languages.android.build_variants,
+    )
+}
+
+/// Source, resource and build folders of the last sbt sync of every build under `root`,
+/// with the folder of the project reporting each; all absolute.
+pub fn sbt_source_roots(root: &Path, cache_dir: &Path) -> Vec<(PathBuf, gradle::ReportedRoot, PathBuf)> {
+    let reported = sbt::load(root)
+        .iter()
+        .flat_map(|b| sync::reported_sbt_projects(&sbt::cache_dir(cache_dir, &b.dir)).as_ref().clone())
         .collect::<Vec<_>>();
-    gradle::reported_source_roots(&reported)
+    sbt::reported_source_roots(&reported)
 }
 
 /// A library the project depends on, as `groupId:artifactId:version`.

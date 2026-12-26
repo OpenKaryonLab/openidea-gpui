@@ -174,7 +174,7 @@ fn cache_in(var: impl Fn(&str) -> Option<String>, home: Option<PathBuf>) -> Opti
 /// `dir/to` with its `.` and `..` resolved by name (a replace target need not exist yet).
 pub fn local(dir: &Path, to: &str) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in dir.join(to).components() {
+    for c in ide_core::host_path::join(dir, to).components() {
         match c {
             std::path::Component::ParentDir => {
                 out.pop();
@@ -186,8 +186,8 @@ pub fn local(dir: &Path, to: &str) -> PathBuf {
     out
 }
 
-fn is_local(path: &str) -> bool {
-    path.starts_with("./") || path.starts_with("../") || Path::new(path).is_absolute()
+fn is_local(dir: &Path, path: &str) -> bool {
+    path.starts_with("./") || path.starts_with("../") || ide_core::host_path::is_absolute(path, dir)
 }
 
 /// The tokens of a `go.mod` line before its comment: each one's value (quotes removed) and byte span.
@@ -272,7 +272,7 @@ pub fn go_mod_target(text: &str, row: usize, col: usize, path: &Path, cache: &Pa
         .collect();
     let replaced_by = |right: &[Token]| -> Option<PathBuf> {
         let to = &right.first()?.0;
-        if is_local(to) { Some(local(dir, to)) } else { Some(module_cache_dir(cache, to, &right.get(1)?.0)) }
+        if is_local(dir, to) { Some(local(dir, to)) } else { Some(module_cache_dir(cache, to, &right.get(1)?.0)) }
     };
     // As Go does: a replacement of this version wins over one of every version.
     let target = |module: &str, version: Option<&str>| -> Option<PathBuf> {

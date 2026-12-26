@@ -449,3 +449,87 @@ fn a_running_program_shows_its_counters_and_heap(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.stop(r.active_tab(), cx)));
     rig.until("the program to end", |cx| target(cx).is_none());
 }
+
+/// The Solution pane regroups the projects by the solution's folders; Add New Project opens the .NET form beside it.
+#[gpui_kit::test]
+fn the_solution_pane_shows_folders_projects_and_their_files(cx: &mut TestAppContext) {
+    const SOLUTION: &[u8] = b"<Solution><Folder Name=\"/libs/\"><File Path=\"notes.md\" /><Project Path=\"src/Core/Core.csproj\" /></Folder><Project Path=\"App/App.csproj\" /></Solution>";
+    const APP: &[u8] = b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Dapper\" Version=\"2.1\" /></ItemGroup></Project>";
+    let files: [(&str, &[u8]); 6] = [
+        ("All.slnx", SOLUTION),
+        ("notes.md", b"notes\n"),
+        ("README.md", b"read\n"),
+        ("App/App.csproj", APP),
+        ("App/Program.cs", b"class P {}\n"),
+        ("src/Core/Core.csproj", b"<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+    ];
+    let mut rig = rig_with(cx, &files);
+    rig.trust();
+    let tree = rig.ws.read_with(&rig.cx, |w, _| w.tree().clone());
+    let shown = {
+        let tree = tree.clone();
+        move |rig: &mut Rig, rows: &[&str]| {
+            let t = tree.clone();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            rig.until(&format!("{rows:?}"), |cx| {
+                t.read_with(cx, |t, _| t.visible() == rows) || std::time::Instant::now() > end
+            });
+            assert_eq!(t.read_with(&rig.cx, |t, _| t.visible()), rows);
+        }
+    };
+    shown(&mut rig, &["App", "src/Core", "All.slnx", "notes.md", "README.md"]);
+    let t = tree.clone();
+    rig.until("the pane", |cx| {
+        t.update(cx, |t, cx| t.choose_solution_pane(cx));
+        t.read_with(cx, |t, _| t.is_solution_pane())
+    });
+    shown(&mut rig, &["All", "libs", "App"]);
+
+    // Keyboard: open the project, then its dependencies.
+    let open = |rig: &mut Rig, name: &str| {
+        let rows = tree.read_with(&rig.cx, |t, _| t.visible());
+        let index = rows.iter().position(|n| n == name).unwrap();
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(format!("tree-row-{index}").leak()).unwrap().center();
+        rig.cx.simulate_click(at, Modifiers::none());
+        rig.cx.run_until_parked();
+        index
+    };
+    open(&mut rig, "App");
+    rig.cx.simulate_keystrokes("right");
+    shown(&mut rig, &["All", "libs", "App", "Dependencies", "App.csproj", "Program.cs"]);
+    open(&mut rig, "Dependencies");
+    rig.cx.simulate_keystrokes("right");
+    shown(&mut rig, &["All", "libs", "App", "Dependencies", "Dapper", "App.csproj", "Program.cs"]);
+    assert!(tree.read_with(&rig.cx, |t, _| t.selection().is_empty()), "a row that is no file is not acted on as one");
+
+    // A file is shown under its project, a solution item under its folder.
+    let note = dunce::canonicalize(rig.project()).unwrap().join("notes.md");
+    tree.update_in(&mut rig.cx, |t, window, cx| t.select_opened(&note, window, cx));
+    rig.cx.run_until_parked();
+    let rows = tree.read_with(&rig.cx, |t, _| t.visible());
+    assert_eq!(rows[..4], ["All", "libs", "Core", "notes.md"]);
+    assert_eq!(tree.read_with(&rig.cx, |t, _| t.selection()), [note]);
+
+    let index = open(&mut rig, "libs");
+    let at = rig.cx.debug_bounds(format!("tree-row-{index}").leak()).unwrap().center();
+    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    rig.cx.run_until_parked();
+    click(&mut rig, format!("tree-menu-{}", ide_gpui::tree::cmd::ADD_DOTNET_PROJECT).leak());
+    let ws = rig.ws.clone();
+    rig.until("the form", |cx| ws.read_with(cx, |w, _| w.new_project_dialog().is_some()));
+    let form = rig.ws.read_with(&rig.cx, |w, _| w.new_project_dialog().cloned()).unwrap();
+    let values = form.read_with(&rig.cx, |f, cx| f.collect_shown(cx));
+    assert_eq!(values.get("solution").map(String::as_str), Some("existing"));
+    assert_eq!(form.read_with(&rig.cx, |f, _| f.generator().id.clone()), "dotnet");
+
+    // The Project pane is one command away.
+    rig.cx.update(|window, cx| {
+        tree.update(cx, |t, cx| t.run_command(ide_gpui::tree::cmd::PANE, window, cx));
+    });
+    rig.cx.run_until_parked();
+    assert!(!tree.read_with(&rig.cx, |t, _| t.is_solution_pane()));
+    assert!(tree.read_with(&rig.cx, |t, _| t.visible()).contains(&"README.md".to_owned()));
+}

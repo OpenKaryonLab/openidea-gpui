@@ -2,18 +2,14 @@
 //! for the adapters this front end supports: native programs and cargo (lldb-dap, codelldb, gdb), debugpy,
 //! js-debug (Node), delve and rdbg (Ruby). Everything else answers with a message instead of a guess.
 
+use ide_core::host_path::is_absolute_anywhere;
 use ide_dap::LaunchConfig;
 use ide_run::RunConfig;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
-fn is_absolute(p: &str) -> bool {
-    let b = p.as_bytes();
-    p.starts_with('/') || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
-}
-
 pub(crate) fn join(base: &str, p: &str) -> String {
-    if is_absolute(p) {
+    if is_absolute_anywhere(p) {
         return p.to_owned();
     }
     let rel = p.strip_prefix("./").unwrap_or(p);
@@ -248,6 +244,10 @@ fn native_launch(rc: &RunConfig, cwd: &str, adapter: &str) -> LaunchConfig {
         {
             extra.insert("sourceMap".into(), json!([[from, to]]));
         }
+    }
+    // The host refuses a target built in a container: nothing debugs there yet.
+    if let Some(toolchain) = rc.extras.params.get("cmakeToolchain") {
+        extra.insert(ide_host::ops::debug::CMAKE_TOOLCHAIN.into(), json!(toolchain));
     }
     if let Some(spm) = swiftpm {
         extra.insert("swiftpm".into(), spm);
@@ -533,7 +533,11 @@ fn delve_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
         (Vec::new(), Vec::new(), Vec::<String>::new(), Vec::new());
     let mut i = 0;
     while i < rest.len() {
-        let a = &rest[i];
+        // Go takes a flag with one dash or two.
+        let a = &match rest[i].strip_prefix("--") {
+            Some(name) if !name.is_empty() => format!("-{name}"),
+            _ => rest[i].clone(),
+        };
         i += 1;
         if a == "--" || (test && a == "-args") {
             program_args = rest[i..].to_vec();
@@ -545,7 +549,7 @@ fn delve_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
             None => (b, None),
         });
         if test
-            && matches!(name, "short" | "failfast" | "benchmem" | "fullpath" | "v")
+            && matches!(name, "short" | "failfast" | "benchmem" | "fullpath" | "artifacts" | "v")
             && value.is_none_or(|_| a.contains('='))
         {
             test_flags.push(if a.starts_with("-test.") { a.clone() } else { a.replacen('-', "-test.", 1) });
@@ -593,7 +597,7 @@ fn delve_launch(rc: &RunConfig, cwd: &str) -> LaunchConfig {
         }
     }
     let target = targets.first().cloned().unwrap_or_else(|| ".".into());
-    out.program = Some(if !target.starts_with('.') && !is_absolute(&target) && !target.ends_with(".go") {
+    out.program = Some(if !target.starts_with('.') && !is_absolute_anywhere(&target) && !target.ends_with(".go") {
         target
     } else {
         join(cwd, &target)
@@ -1319,6 +1323,9 @@ mod tests {
             extra(&launch(&config)),
             json!({ "env": [], "__adapterCommand": "/opt/gcc/bin/gdb", "sourceMap": [["/home/me/link", "/data/src"]] })
         );
+        config.extras.params.insert("cmakeToolchain".into(), "Ubuntu".into());
+        assert_eq!(extra(&launch(&config))["__cmakeToolchain"], "Ubuntu");
+        config.extras.params.remove("cmakeToolchain");
         // The same root, or no profile debugger: nothing is added.
         let params = &mut config.extras.params;
         params.insert("cmakeCanonicalSourceRoot".into(), "/home/me/link".into());
@@ -1548,6 +1555,12 @@ mod tests {
         let f = launch_config(&file, "/p").unwrap();
         assert_eq!((&extra(&f)["mode"], &extra(&f)["__goTargets"]), (&json!("test"), &json!(["calc/calc_test.go"])));
         assert_eq!(f.args, ["-test.run", "^TestA$"]);
+
+        let dashes =
+            rc("go", "go", &["test", "--race", "--run", "^TestA$", "./calc", "--args", "--port"], Some("delve"));
+        let d = launch(&dashes);
+        assert_eq!((&extra(&d)["__goToolArgs"], &extra(&d)["__goTargets"]), (&json!(["-race"]), &json!(["./calc"])));
+        assert_eq!(d.args, ["-test.run", "^TestA$", "--port"]);
     }
 
     #[test]

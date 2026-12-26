@@ -137,3 +137,37 @@ fn an_action_that_fails_says_why(cx: &mut TestAppContext) {
         })
     });
 }
+
+/// WebStorm's intentions sit among the servers' actions and use the file's own indentation.
+#[gpui_kit::test]
+fn alt_enter_on_an_if_offers_the_javascript_intentions(cx: &mut TestAppContext) {
+    let source = "function f(a) {\n    if (a && b) {\n        x();\n    }\n}\n";
+    let mut rig = common::rig_with(cx, &[("a.ts", source.as_bytes())]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = rig.project().join("a.ts");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let caret = source.find("&&").unwrap();
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_selected_range(caret..caret, cx);
+        s.focus(window, cx);
+    });
+    rig.cx.simulate_keystrokes("alt-enter");
+    let titles = |cx: &gpui_kit::VisualTestContext| -> Vec<String> {
+        state.read_with(cx, |s, _| s.code_action_menu_state().items.iter().map(|i| i.action.title.clone()).collect())
+    };
+    let wanted = "Split into 2 'if' statements";
+    rig.until("the intentions", |cx| titles(cx).iter().any(|t| t == wanted));
+    assert!(titles(&rig.cx).iter().any(|t| t == "Replace '&&' with '||'"), "{:?}", titles(&rig.cx));
+    for _ in 0..titles(&rig.cx).iter().position(|t| t == wanted).unwrap() {
+        rig.cx.simulate_keystrokes("down");
+    }
+    rig.cx.simulate_keystrokes("enter");
+    let expected = "function f(a) {\n    if (a) {\n        if (b) {\n            x();\n        }\n    }\n}\n";
+    rig.until("the split", |cx| view.read_with(cx, |v, cx| v.text(cx)) == expected);
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until("the undo", |cx| view.read_with(cx, |v, cx| v.text(cx)) == source);
+}

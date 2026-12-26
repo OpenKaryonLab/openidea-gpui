@@ -57,6 +57,42 @@ pub async fn run_dotnet_project_options(
     host.blocking(move || ide_run::dotnet::project_options(&project.root, &file)).await
 }
 
+/// The .NET solutions of the project with their folders and projects, for the Solution pane.
+#[command(trust = always)]
+pub async fn run_dotnet_workspace(host: &Host, window: &str) -> IdeResult<ide_run::solution::Workspace> {
+    let project = host.project(window)?;
+    host.blocking(move || Ok(ide_run::solution::workspace(&project.root))).await
+}
+
+/// Adds the project a template just wrote into `dir` to `solution`, in the solution folder `folder` (empty for the top
+/// level), without the solution files the template brought.
+#[command(trust = trusted)]
+pub async fn run_dotnet_add_created(
+    host: &Host,
+    window: &str,
+    solution: std::path::PathBuf,
+    folder: Vec<String>,
+    dir: std::path::PathBuf,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    host.blocking(move || {
+        let (projects, solutions) = ide_run::solution::created(&dir);
+        if projects.is_empty() {
+            return Err(IdeError::invalid(format!("no project file in {}", dir.display())));
+        }
+        ide_sdk::dotnet::run(
+            solution.parent().unwrap_or(&dir),
+            &ide_run::solution::add_args(&solution, &folder, &projects),
+        )
+        .map_err(IdeError::invalid)?;
+        for own in solutions.iter().filter(|s| **s != solution) {
+            std::fs::remove_file(own).map_err(|e| IdeError::internal(e.to_string()))?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The solutions in the project folder and the .NET project files below it.
 #[command(trust = always)]
 pub async fn run_dotnet_projects(host: &Host, window: &str) -> IdeResult<Vec<ide_core::IpcPath>> {
@@ -352,6 +388,7 @@ fn build_project_war(
             jdk,
             language_level: &settings.languages.java.language_level,
             javac_heap_mb: settings.build.javac_heap_mb,
+            javac_vm_options: &ide_run::import::split_args(&settings.build.javac_vm_options),
             cache,
             jar: &jar,
             service,
@@ -669,11 +706,13 @@ ide_command::domain!(
     run_commands:
     run_application_build,
     run_application_publish,
+    run_dotnet_add_created,
     run_dotnet_discover_tests,
     run_dotnet_migration,
     run_dotnet_project_options,
     run_dotnet_projects,
     run_dotnet_resolve,
+    run_dotnet_workspace,
     run_xcode_test_results,
     run_env_files,
     run_gradle_init_script,

@@ -10,7 +10,6 @@ mod common;
 use common::{Rig, rig_with};
 use gpui_kit::TestAppContext;
 use ide_core::{Pos, Range, Severity};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 const A: &str = "package shop\n\nfun foo() = 42 + 1\n";
@@ -63,7 +62,7 @@ fn install(rig: &Rig) -> PathBuf {
     std::fs::create_dir_all(&bin).unwrap();
     let fake = bin.join("detekt");
     std::fs::write(&fake, FAKE).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&fake);
     // SAFETY: `ONE` is held, so no other test reads the environment meanwhile.
     unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
     bin

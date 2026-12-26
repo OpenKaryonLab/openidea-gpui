@@ -54,8 +54,7 @@ impl Fixture {
         .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&wrapper);
         }
         // Windows starts no `#!` script: a batch file hands it to Git's `sh`.
         #[cfg(windows)]

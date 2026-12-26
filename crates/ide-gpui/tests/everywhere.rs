@@ -53,6 +53,33 @@ fn find_action_lists_extract_interface_and_extract_superclass(cx: &mut TestAppCo
     });
 }
 
+/// No menu of the menu bar has them; they are offered when the editor had the keyboard.
+#[gpui_kit::test]
+fn find_action_lists_the_refactorings_of_the_editor(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"x\n")]);
+    let found = |rig: &mut Rig| {
+        let e = show(rig);
+        ["Pull Members Up", "Push Members Down", "Safe Delete", "Inline"].map(|name| {
+            rig.cx.update(|window, cx| {
+                e.update(cx, |e, cx| e.input().clone().update(cx, |i, cx| i.set_value("", window, cx)))
+            });
+            rig.cx.simulate_input(&format!("/actions {name}"));
+            rig.cx.run_until_parked();
+            e.read_with(&rig.cx, |e, _| e.entries(Sec::Actions).iter().any(|a| a.label == name))
+        })
+    };
+    assert_eq!(found(&mut rig), [false; 4], "nothing to refactor");
+    let e = rig.ws.read_with(&rig.cx, |w, _| w.everywhere().clone());
+    rig.cx.update(|window, cx| e.update(cx, |e, cx| e.close(window, cx)));
+
+    let file = rig.project().join("a.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.run_until_parked();
+    assert_eq!(found(&mut rig), [true; 4]);
+}
+
 #[gpui_kit::test]
 fn a_slash_lists_commands_and_choosing_one_switches_the_tab(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("needle.txt", b"x\n")]);
@@ -262,4 +289,18 @@ fn a_file_with_a_line_and_column_opens_there(cx: &mut TestAppContext) {
         let at = ws.read_with(cx, |w, cx| w.active_editor(cx).map(|v| v.read(cx).cursor(cx)));
         at.is_some_and(|p| (p.line, p.character) == (1, 2))
     });
+}
+
+#[gpui_kit::test]
+fn an_arithmetic_query_shows_its_result_first_and_enter_copies_it(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"x\n")]);
+    let e = show(&mut rig);
+    rig.cx.simulate_input("1024 * 4");
+    rig.cx.run_until_parked();
+    assert_eq!(e.read_with(&rig.cx, |e, _| e.result().map(str::to_owned)).as_deref(), Some("4096"));
+    assert!(rig.cx.debug_bounds("calculator-result").is_some());
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(rig.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("4096"));
+    assert!(!e.read_with(&rig.cx, |e, _| e.is_open()));
 }

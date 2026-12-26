@@ -129,9 +129,9 @@ pub fn linked_text(
     let shown = link.key();
     let (gitlab, titles) = (gitlab.clone(), gitlab.read(cx).titles.clone());
     InteractiveText::new(id, styled)
-        .on_click(ranges, move |i, _, cx| {
+        .on_click(ranges, move |i, window, cx| {
             if let Some(url) = urls.get(i) {
-                cx.open_url(url);
+                gpui_kit::component::open_link(url, window, cx);
             }
         })
         .tooltip(move |at, _, cx| {

@@ -159,6 +159,7 @@ impl Core {
             }
             crate::android::attach::close_all();
             crate::daemons::stop_owned();
+            core.host.web.remove_html();
             done.send(()).ok();
         });
         finished.await.ok();
@@ -536,6 +537,14 @@ impl Backend {
     /// The plugin host every window shares; `None` when it could not start.
     pub fn plugins(&self) -> Option<Arc<ide_host::plugins::PluginHost>> {
         self.core.plugins()
+    }
+
+    /// The folder whose plugin enablement this window follows; a project on another machine follows the app's.
+    pub fn plugin_project(&self) -> Option<PathBuf> {
+        if self.is_remote() {
+            return None;
+        }
+        self.host.project(&self.window).ok().map(|p| p.root.clone())
     }
 
     pub fn store(cx: &App) -> Arc<Store> {

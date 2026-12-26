@@ -1,6 +1,7 @@
 //! The Bookmarks tool window and the bookmark keys, as `search/bookmarks`: line bookmarks in named lists (one is the
 //! default), each with an optional digit mnemonic (unique), kept per project in the data folder.
 
+use crate::breakpoints::{Bp, Breakpoints};
 use crate::editor::EditorArea;
 use crate::prompt::{Choice, Level, Overlay, Prompt};
 use crate::theme::{self, metrics};
@@ -9,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::Pos;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,6 +63,14 @@ pub struct Bookmark {
     /// Id of its list; empty until the store puts it in the default list.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub list: String,
+    /// Its line went away in a reload: the hash of the text that had it. It is back at `line` when the file
+    /// has that text again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone: Option<String>,
+}
+
+fn text_hash(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex()[..16].to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,6 +118,10 @@ struct Stored {
 }
 
 impl Bookmark {
+    fn is_at(&self, path: &Path, line: u32) -> bool {
+        self.gone.is_none() && self.path == path && self.line == line
+    }
+
     pub fn label(&self) -> String {
         let text = self.description.as_deref().unwrap_or(&self.text).trim();
         if text.is_empty() { "(empty line)".into() } else { text.to_owned() }
@@ -126,7 +139,7 @@ fn clip(text: &str) -> String {
 
 /// F3: removes the line's bookmark or adds one.
 pub fn toggle(mut list: Vec<Bookmark>, path: &Path, line: u32, text: &str) -> Vec<Bookmark> {
-    match list.iter().position(|b| b.path == path && b.line == line) {
+    match list.iter().position(|b| b.is_at(path, line)) {
         Some(i) => {
             list.remove(i);
             list
@@ -139,6 +152,7 @@ pub fn toggle(mut list: Vec<Bookmark>, path: &Path, line: u32, text: &str) -> Ve
                 mnemonic: None,
                 description: None,
                 list: String::new(),
+                gone: None,
             });
             sorted(list)
         }
@@ -147,14 +161,14 @@ pub fn toggle(mut list: Vec<Bookmark>, path: &Path, line: u32, text: &str) -> Ve
 
 /// Ctrl+Shift+digit: a line that has `mnemonic` loses its bookmark; otherwise the line gets it, taking it from any other.
 pub fn toggle_mnemonic(mut list: Vec<Bookmark>, path: &Path, line: u32, text: &str, mnemonic: char) -> Vec<Bookmark> {
-    if list.iter().any(|b| b.path == path && b.line == line && b.mnemonic == Some(mnemonic)) {
-        list.retain(|b| !(b.path == path && b.line == line));
+    if list.iter().any(|b| b.is_at(path, line) && b.mnemonic == Some(mnemonic)) {
+        list.retain(|b| !b.is_at(path, line));
         return list;
     }
     for b in list.iter_mut().filter(|b| b.mnemonic == Some(mnemonic)) {
         b.mnemonic = None;
     }
-    match list.iter_mut().find(|b| b.path == path && b.line == line) {
+    match list.iter_mut().find(|b| b.is_at(path, line)) {
         Some(b) => b.mnemonic = Some(mnemonic),
         None => list.push(Bookmark {
             path: path.to_owned(),
@@ -163,6 +177,7 @@ pub fn toggle_mnemonic(mut list: Vec<Bookmark>, path: &Path, line: u32, text: &s
             mnemonic: Some(mnemonic),
             description: None,
             list: String::new(),
+            gone: None,
         }),
     }
     sorted(list)
@@ -193,6 +208,8 @@ pub struct Bookmarks {
     lists: Vec<BookmarkList>,
     default_list: String,
     path_lists: BTreeMap<PathBuf, String>,
+    /// Bookmarked files (`false`) and folders (`true`) that are not on disk now.
+    missing: HashSet<(PathBuf, bool)>,
     dirty: bool,
     pending: Option<Task<()>>,
 }
@@ -217,6 +234,7 @@ impl Bookmarks {
             lists: Vec::new(),
             default_list: String::new(),
             path_lists: BTreeMap::new(),
+            missing: HashSet::new(),
             dirty: false,
             pending: None,
         };
@@ -252,6 +270,7 @@ impl Bookmarks {
             .unwrap_or_default();
         (self.items, self.paths) = (stored.items, stored.paths);
         (self.lists, self.default_list, self.path_lists) = (stored.lists, stored.default_list, stored.path_lists);
+        self.missing.clear();
         self.root = root;
         self.settle();
         cx.notify();
@@ -351,7 +370,7 @@ impl Bookmarks {
     }
     /// The 0-based rows of `path` that carry a bookmark.
     pub fn lines_in(&self, path: &Path) -> Vec<u32> {
-        self.items.iter().filter(|b| b.path == path).map(|b| b.line).collect()
+        self.items.iter().filter(|b| b.path == path && b.gone.is_none()).map(|b| b.line).collect()
     }
 
     pub fn has_path(&self, path: &Path) -> bool {
@@ -422,7 +441,7 @@ impl Bookmarks {
     }
 
     pub fn describe(&mut self, path: &Path, line: u32, description: &str, cx: &mut Context<Self>) {
-        if let Some(b) = self.items.iter_mut().find(|b| b.path == path && b.line == line) {
+        if let Some(b) = self.items.iter_mut().find(|b| b.is_at(path, line)) {
             b.description = Some(clip(description)).filter(|d| !d.is_empty());
             self.save(cx);
         }
@@ -450,18 +469,80 @@ impl Bookmarks {
         self.save(cx);
     }
 
-    /// Bookmarks follow their lines through an edit.
+    /// Bookmarks follow their lines through a reload of the file. One whose line is gone waits for the text `old`.
+    pub fn replaced(&mut self, path: &Path, old: &str, new: &str, cx: &mut Context<Self>) {
+        if old == new || !self.items.iter().any(|b| b.path == path) {
+            return;
+        }
+        let rows = crate::breakpoints::carried_rows(old, new);
+        let mut taken = HashSet::new();
+        let mut hash = None;
+        for b in self.items.iter_mut().filter(|b| b.path == path && b.gone.is_none()) {
+            match rows.get(b.line as usize).copied().flatten().filter(|row| taken.insert(*row)) {
+                Some(row) => b.line = row,
+                None => b.gone = Some(hash.get_or_insert_with(|| text_hash(old)).clone()),
+            }
+        }
+        self.items = sorted(std::mem::take(&mut self.items));
+        self.save(cx);
+        self.settle_text(path, || new.to_owned(), cx);
+    }
+
+    /// Bookmarks follow their lines through an edit; one whose line is removed goes away with it.
     pub fn shift(&mut self, path: &Path, edit: crate::breakpoints::RowEdit, cx: &mut Context<Self>) {
-        if !self.items.iter().any(|b| b.path == path) {
+        if !self.items.iter().any(|b| b.path == path && b.gone.is_none()) {
             return;
         }
         let before: Vec<(PathBuf, u32)> = self.items.iter().map(|b| (b.path.clone(), b.line)).collect();
         let (mut mine, others): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.items).into_iter().partition(|b| b.path == path);
+            std::mem::take(&mut self.items).into_iter().partition(|b| b.path == path && b.gone.is_none());
         crate::breakpoints::shift_by(&mut mine, edit, |b| &mut b.line);
         self.items = sorted(others.into_iter().chain(mine).collect());
         if self.items.iter().map(|b| (b.path.clone(), b.line)).ne(before) {
             self.save(cx);
+        }
+    }
+
+    /// `path` has the text `text` now: the bookmarks that waited for it are back on their lines.
+    pub fn settle_text(&mut self, path: &Path, text: impl FnOnce() -> String, cx: &mut Context<Self>) {
+        if !self.items.iter().any(|b| b.path == path && b.gone.is_some()) {
+            return;
+        }
+        let hash = text_hash(&text());
+        let back = |b: &Bookmark| b.path == path && b.gone.as_ref() == Some(&hash);
+        if !self.items.iter().any(back) {
+            return;
+        }
+        let taken = self.lines_in(path);
+        // A bookmark put on the line meanwhile stays there alone.
+        self.items.retain(|b| !(back(b) && taken.contains(&b.line)));
+        self.items.iter_mut().filter(|b| back(b)).for_each(|b| b.gone = None);
+        self.save(cx);
+    }
+
+    /// What is bookmarked: files (`false`) and folders (`true`).
+    pub fn targets(&self) -> HashSet<(PathBuf, bool)> {
+        let lines = self.items.iter().map(|b| (b.path.clone(), false));
+        lines.chain(self.paths.iter().map(|b| (b.path.clone(), b.dir))).collect()
+    }
+
+    pub fn set_missing(&mut self, missing: HashSet<(PathBuf, bool)>, cx: &mut Context<Self>) {
+        if self.missing != missing {
+            self.missing = missing;
+            cx.notify();
+        }
+    }
+
+    /// Why the bookmark leads nowhere now; it stays in the list until the file or the line is back.
+    pub fn away(&self, mark: Mark) -> Option<&'static str> {
+        let (path, dir, gone) = match mark {
+            Mark::Path(i) => (&self.paths[i].path, self.paths[i].dir, false),
+            Mark::Line(i) => (&self.items[i].path, false, self.items[i].gone.is_some()),
+        };
+        if self.missing.contains(&(path.clone(), dir)) {
+            Some(if dir { "This folder is not on disk now" } else { "This file is not on disk now" })
+        } else {
+            gone.then_some("The file does not have this line now")
         }
     }
 }
@@ -479,7 +560,21 @@ pub struct BookmarksPanel {
     /// Autoscroll to Source: selecting a line or a file shows it in the editor.
     autoscroll: bool,
     options_menu: Option<Point<Pixels>>,
-    _observe: Subscription,
+    /// The line breakpoints of the group under the lists; their rows are numbered after the bookmarks.
+    breakpoints: Entity<Breakpoints>,
+    _observe: [Subscription; 2],
+}
+
+/// The key of the Breakpoints group among the folded lists; no list has it as its id.
+const BREAKPOINTS: &str = "\0breakpoints";
+const BP_OPEN: usize = 0;
+const BP_TOGGLE: usize = 1;
+const BP_DELETE: usize = 2;
+
+/// The condition or log text a breakpoint's row shows.
+fn breakpoint_text(bp: &Bp) -> String {
+    let of = |t: &Option<String>| t.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+    of(&bp.condition).or_else(|| of(&bp.log_message)).or_else(|| of(&bp.hit_condition)).unwrap_or_default()
 }
 
 impl BookmarksPanel {
@@ -487,12 +582,21 @@ impl BookmarksPanel {
         editors: Entity<EditorArea>,
         store: Entity<Bookmarks>,
         overlay: Entity<Overlay>,
+        breakpoints: Entity<Breakpoints>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&store, |this, _, cx| {
-            this.selected = None;
-            cx.notify();
-        });
+        let observe = [
+            cx.observe(&store, |this, _, cx| {
+                this.selected = None;
+                cx.notify();
+            }),
+            cx.observe(&breakpoints, |this, _, cx| {
+                if this.selected.is_some_and(|i| i >= this.marks(cx) + this.breakpoints.read(cx).all().count()) {
+                    this.selected = None;
+                }
+                cx.notify();
+            }),
+        ];
         let autoscroll = crate::session::ui_load(&store.read(cx).data, "bookmarks-autoscroll").unwrap_or(false);
         Self {
             editors,
@@ -506,6 +610,7 @@ impl BookmarksPanel {
             folded: Default::default(),
             autoscroll,
             options_menu: None,
+            breakpoints,
             _observe: observe,
         }
     }
@@ -603,8 +708,29 @@ impl BookmarksPanel {
         }
     }
 
-    /// Opens row `i`: paths first, then lines.
+    /// How many bookmarks there are: the rows from this number on are breakpoints.
+    fn marks(&self, cx: &App) -> usize {
+        let s = self.store.read(cx);
+        s.paths.len() + s.items.len()
+    }
+
+    /// The file and line of the breakpoint in row `i`.
+    fn breakpoint_at(&self, i: usize, cx: &App) -> Option<(PathBuf, u32)> {
+        let k = i.checked_sub(self.marks(cx))?;
+        self.breakpoints.read(cx).all().nth(k).map(|(path, bp)| (path.to_path_buf(), bp.line))
+    }
+
+    /// Opens row `i`: paths first, then lines, then breakpoints.
     pub fn open(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, line)) = self.breakpoint_at(i, cx) {
+            return self.editors.update(cx, |e, cx| e.open(path, Some(Pos::new(line, 0)), window, cx));
+        }
+        if i >= self.store.read(cx).paths.len() + self.store.read(cx).items.len() {
+            return;
+        }
+        if let Some(why) = self.away(i, cx) {
+            return self.overlay.update(cx, |o, cx| o.notify(Level::Info, why, cx));
+        }
         let s = self.store.read(cx);
         let n = s.paths.len();
         let (path, at) = match i.checked_sub(n) {
@@ -618,6 +744,15 @@ impl BookmarksPanel {
             return;
         }
         self.editors.update(cx, |e, cx| e.open(path, at, window, cx));
+    }
+
+    /// Why row `i` leads nowhere. A file that is not on disk can still be open in a tab.
+    fn away(&self, i: usize, cx: &App) -> Option<&'static str> {
+        let (s, mark) = (self.store.read(cx), self.mark_of(i, cx));
+        let why = s.away(mark)?;
+        let open = matches!(mark, Mark::Line(k) if s.items[k].gone.is_none()
+            && self.editors.read(cx).tabs().iter().any(|t| t.read(cx).path == s.items[k].path));
+        (!open).then_some(why)
     }
 
     pub fn autoscroll(&self) -> bool {
@@ -635,12 +770,18 @@ impl BookmarksPanel {
         self.selected_list = None;
         window.focus(&self.focus, cx);
         cx.notify();
+        if let Some((path, line)) = self.breakpoint_at(i, cx) {
+            if self.autoscroll && !again {
+                self.editors.update(cx, |e, cx| e.reveal_source(path, Pos::new(line, 0), window, cx));
+            }
+            return;
+        }
         let s = self.store.read(cx);
         let (path, line) = match self.mark_of(i, cx) {
             Mark::Path(i) => (s.paths[i].path.clone(), 0),
             Mark::Line(k) => (s.items[k].path.clone(), s.items[k].line),
         };
-        if self.autoscroll && !again && !path.is_dir() {
+        if self.autoscroll && !again && !path.is_dir() && self.away(i, cx).is_none() {
             self.editors.update(cx, |e, cx| e.reveal_source(path, Pos::new(line, 0), window, cx));
         }
     }
@@ -653,7 +794,10 @@ impl BookmarksPanel {
             let id = list.id.clone();
             all.clone().filter(move |&i| s.list_of(self.mark_of(i, cx)) == id)
         };
-        s.lists.iter().filter(|l| !self.folded.contains(&l.id)).flat_map(of).collect()
+        let marks = self.marks(cx);
+        let breakpoints = if self.folded.contains(BREAKPOINTS) { 0 } else { self.breakpoints.read(cx).all().count() };
+        let lists = s.lists.iter().filter(|l| !self.folded.contains(&l.id)).flat_map(of);
+        lists.chain(marks..marks + breakpoints).collect()
     }
 
     fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -777,6 +921,9 @@ impl BookmarksPanel {
     }
 
     fn remove(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some((path, line)) = self.breakpoint_at(i, cx) {
+            return self.breakpoints.update(cx, |b, cx| b.remove(&path, line, cx));
+        }
         let n = self.store.read(cx).paths.len();
         self.store.update(cx, |s, cx| match i.checked_sub(n) {
             None => s.remove_path(i, cx),
@@ -788,13 +935,151 @@ impl BookmarksPanel {
     pub fn popup_rows(&self, cx: &App) -> Vec<ctxpop::Row> {
         let s = self.store.read(cx);
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let files =
-            s.paths.iter().enumerate().map(|(i, b)| ctxpop::Row::item(i, format!("\u{2022}  {}", name(&b.path))));
+        let files = s.paths.iter().enumerate().map(|(i, b)| {
+            ctxpop::Row::item(i, format!("\u{2022}  {}", name(&b.path))).when(self.away(i, cx).is_none())
+        });
         let lines = s.items.iter().enumerate().map(|(k, b)| {
             let mark = b.mnemonic.map_or("\u{2022}".to_owned(), |m| m.to_string());
-            ctxpop::Row::item(s.paths.len() + k, format!("{mark}  {}:{}  {}", name(&b.path), b.line + 1, b.label()))
+            let i = s.paths.len() + k;
+            ctxpop::Row::item(i, format!("{mark}  {}:{}  {}", name(&b.path), b.line + 1, b.label()))
+                .when(self.away(i, cx).is_none())
         });
         files.chain(lines).collect()
+    }
+}
+
+impl BookmarksPanel {
+    /// The Breakpoints group: a head, and the breakpoints under the name of their file. Nothing without breakpoints.
+    fn breakpoint_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = *theme::palette(cx);
+        let first = self.marks(cx);
+        let breakpoints = self.breakpoints.read(cx);
+        let muted = breakpoints.is_muted();
+        let all: Vec<(PathBuf, Bp)> = breakpoints.all().map(|(path, bp)| (path.to_path_buf(), bp.clone())).collect();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let row =
+            || div().w_full().h(metrics::row()).flex_none().flex().flex_row().items_center().gap(px(6.)).px(px(8.));
+        let folded = self.folded.contains(BREAKPOINTS);
+        let head = row()
+            .id("bookmark-breakpoints")
+            .debug_selector(|| "bookmark-breakpoints".to_owned())
+            .rounded(metrics::control_radius())
+            .cursor_pointer()
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|d| d.bg(p.hover))
+            .child(if folded { "\u{25b8}" } else { "\u{25be}" })
+            .child(format!("{} ({})", crate::locale::text("Breakpoints"), all.len()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                if !this.folded.remove(BREAKPOINTS) {
+                    this.folded.insert(BREAKPOINTS.to_owned());
+                    this.selected = this.selected.filter(|&i| i < this.marks(cx));
+                }
+                cx.notify();
+            }));
+        let mut rows = vec![head.into_any_element()];
+        if folded {
+            return rows;
+        }
+        let mut file: Option<&Path> = None;
+        for (k, (path, bp)) in all.iter().enumerate() {
+            if file != Some(path.as_path()) {
+                file = Some(path);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                rows.push(
+                    row()
+                        .id(("bookmark-breakpoint-file", k))
+                        .tooltip(theme::tooltip(path.display().to_string()))
+                        .child(icons::file_icon(&name, metrics::ICON, cx))
+                        .child(name)
+                        .into_any_element(),
+                );
+            }
+            let i = first + k;
+            let selected = self.selected == Some(i);
+            let (icon, state) = match (bp.enabled, muted) {
+                (false, _) => ("breakpoint-disabled", "Disabled"),
+                (true, true) => ("breakpoint-muted", "Muted"),
+                (true, false) => ("breakpoint", "Enabled"),
+            };
+            rows.push(
+                row()
+                    .id(("bookmark-breakpoint", k))
+                    .debug_selector(move || format!("bookmark-breakpoint-{k}"))
+                    .pl(px(28.))
+                    .rounded(metrics::control_radius())
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(p.selected))
+                    .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                    .when(!bp.enabled || muted, |d| d.text_color(p.fg_muted))
+                    .tooltip(theme::tooltip(crate::locale::text(state)))
+                    .child(div().w(px(16.)).flex_none().child(icons::icon(icon, metrics::ICON, cx)))
+                    .child(div().flex_none().child(format!("{}", bp.line + 1)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(p.fg_muted).child(breakpoint_text(bp)))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        if e.click_count() >= 2 {
+                            this.selected = Some(i);
+                            this.selected_list = None;
+                            this.open(i, window, cx);
+                        } else {
+                            this.select(i, window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.selected = Some(i);
+                            this.menu = Some((i, e.position));
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    fn breakpoint_menu(&self, i: usize, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (path, line) = self.breakpoint_at(i, cx)?;
+        let enabled = self.breakpoints.read(cx).in_file(&path).iter().any(|b| b.line == line && b.enabled);
+        let rows = [
+            ctxpop::Row::item(BP_OPEN, "Jump to Source"),
+            ctxpop::Row::item(BP_TOGGLE, "Enabled").active(enabled),
+            ctxpop::Row::Sep,
+            ctxpop::Row::item(BP_DELETE, "Delete Breakpoint"),
+        ];
+        let (pick, close) = (cx.entity(), cx.entity());
+        let menu = ctxpop::menu(
+            "bookmark-breakpoint-menu",
+            at,
+            &rows,
+            move |id| {
+                let (panel, path) = (pick.clone(), path.clone());
+                Box::new(move |_, window, cx| {
+                    panel.update(cx, |this, cx| {
+                        this.menu = None;
+                        match id {
+                            BP_OPEN => this.open(i, window, cx),
+                            BP_TOGGLE => this
+                                .breakpoints
+                                .update(cx, |b, cx| b.update(&path, line, |b| b.enabled = !b.enabled, cx)),
+                            _ => this.breakpoints.update(cx, |b, cx| b.remove(&path, line, cx)),
+                        }
+                        cx.notify();
+                    })
+                })
+            },
+            move |_, cx| {
+                close.update(cx, |this, cx| {
+                    this.menu = None;
+                    cx.notify()
+                })
+            },
+            cx,
+        );
+        Some(menu.into_any_element())
     }
 }
 
@@ -827,6 +1112,7 @@ impl Render for BookmarksPanel {
             .map(|(i, (mnemonic, icon, label, note))| {
                 let selected = self.selected == Some(i);
                 let is_path = !icon.is_empty();
+                let away = self.away(i, cx);
                 let lead = match (mnemonic, is_path) {
                     (Some(m), _) => div().w(px(16.)).flex_none().text_color(p.accent).child(m.to_string()),
                     (None, true) => div().w(px(16.)).flex_none().child(icons::icon(
@@ -853,6 +1139,9 @@ impl Render for BookmarksPanel {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(p.selected))
                     .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                    .when_some(away, |d, why| {
+                        d.text_color(p.fg_muted).tooltip(theme::tooltip(crate::locale::text(why)))
+                    })
                     .child(lead)
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(div().flex_none().text_color(p.fg_muted).text_size(metrics::fs_small()).child(note))
@@ -952,11 +1241,14 @@ impl Render for BookmarksPanel {
                 grouped.extend(mine.into_iter().filter_map(|i| rows[i].take()));
             }
         }
-        let rows = grouped;
-        let menu = self.menu.map(|(i, at)| {
+        let mut rows = grouped;
+        rows.extend(self.breakpoint_rows(cx));
+        let on_breakpoint = self.menu.filter(|(i, _)| *i >= self.marks(cx));
+        let breakpoint_menu = on_breakpoint.and_then(|(i, at)| self.breakpoint_menu(i, at, cx));
+        let menu = self.menu.filter(|_| on_breakpoint.is_none()).map(|(i, at)| {
             let (pick, close) = (cx.entity(), cx.entity());
             let line = i >= self.store.read(cx).paths.len();
-            let mut rows = vec![ctxpop::Row::item(0, "Jump to Source")];
+            let mut rows = vec![ctxpop::Row::item(0, "Jump to Source").when(self.away(i, cx).is_none())];
             if line {
                 rows.push(ctxpop::Row::item(2, "Rename\u{2026}").hint("F2"));
             }
@@ -1156,6 +1448,7 @@ impl Render for BookmarksPanel {
                 }),
             ))
             .children(menu)
+            .children(breakpoint_menu)
             .children(list_menu)
             .children(options_menu)
             .into_any_element()

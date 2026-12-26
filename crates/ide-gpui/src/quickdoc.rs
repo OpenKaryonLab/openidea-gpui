@@ -75,12 +75,16 @@ struct Shown {
     styles: Vec<Vec<LineStyles>>,
     pinned: bool,
     at: (usize, usize),
+    /// The statement that imports the Python name, and the web page about it; they arrive after the text.
+    import: Option<String>,
+    page: Option<String>,
 }
 
 #[derive(Default)]
 pub struct QuickDoc {
     shown: Option<Shown>,
     task: Option<Task<()>>,
+    extra: Option<Task<()>>,
     follow: Option<((usize, usize), Task<()>)>,
 }
 
@@ -94,12 +98,18 @@ impl QuickDoc {
         Some((s.pinned, text.collect::<Vec<_>>().join("\n")))
     }
 
+    /// The import statement the window shows and the address its External Documentation button opens.
+    pub fn extra(&self) -> (Option<&str>, Option<&str>) {
+        self.shown.as_ref().map_or((None, None), |s| (s.import.as_deref(), s.page.as_deref()))
+    }
+
     pub fn is_pinned(&self) -> bool {
         self.shown.as_ref().is_some_and(|s| s.pinned)
     }
 
     pub fn close(&mut self) -> bool {
         self.task = None;
+        self.extra = None;
         self.follow = None;
         self.shown.take().is_some()
     }
@@ -219,7 +229,10 @@ impl QuickDoc {
                         Block::Prose(_) => Vec::new(),
                     })
                     .collect();
-                this.quick.shown = Some(Shown { blocks, styles, pinned, at });
+                this.quick.shown = Some(Shown { blocks, styles, pinned, at, import: None, page: None });
+                if this.language == "python" {
+                    this.quick.extra = Some(python_extra(this, at, cx));
+                }
                 cx.notify();
             });
         });
@@ -246,6 +259,8 @@ impl QuickDoc {
                 .hover(|d| d.bg(p.toolbar_hover))
                 .child(crate::icons::icon(icon, px(12.), cx))
         };
+        let copy = shown.import.clone();
+        let page = shown.page.clone();
         let panel = div()
             .id("quick-doc")
             .relative()
@@ -267,6 +282,13 @@ impl QuickDoc {
                     .right_1()
                     .flex()
                     .gap_1()
+                    .when_some(page, |d, page| {
+                        d.child(
+                            button("quick-doc-external", "external-link", false)
+                                .tooltip(crate::theme::tooltip("External Documentation"))
+                                .on_click(move |_, _, cx| cx.open_url(&page)),
+                        )
+                    })
                     .child(button("quick-doc-pin", "pin", shown.pinned).on_click(cx.listener(|this, _, _, cx| {
                         this.quick.toggle_pin();
                         cx.notify();
@@ -300,7 +322,37 @@ impl QuickDoc {
                         .child(TextView::markdown(("quick-doc-text", i), t).selectable(true))
                         .into_any_element(),
                 }
-            }));
+            }))
+            .when_some(copy, |d, statement| {
+                let copied = statement.clone();
+                d.child(
+                    div()
+                        .debug_selector(|| "quick-doc-import".into())
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(theme::CODE_FONT)
+                                .text_size(px(12.))
+                                .child(statement),
+                        )
+                        .child(
+                            button("quick-doc-copy-import", "copy", false)
+                                .debug_selector(|| "quick-doc-copy-import".into())
+                                .tooltip(crate::theme::tooltip("Copy Import Statement"))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                }),
+                        ),
+                )
+            });
         if shown.pinned {
             return Some(div().absolute().top_2().right_2().child(panel).into_any_element());
         }
@@ -316,6 +368,25 @@ impl QuickDoc {
             .into_any_element(),
         )
     }
+}
+
+/// Looks up the import statement and the web page of the name the window documents.
+fn python_extra(view: &DocView, at: (usize, usize), cx: &mut Context<DocView>) -> Task<()> {
+    let asked = view.asked_python(cx);
+    let task = view.backend.call(cx, move |host, w| async move {
+        let page = crate::pydoc::page(&host, &w, &asked);
+        Ok((crate::pydoc::import_statement(&host, &w, &asked).await.ok().flatten(), page))
+    });
+    cx.spawn(async move |view, cx| {
+        let Ok((import, page)) = task.await else { return };
+        view.update(cx, |view, cx| {
+            if let Some(shown) = view.quick.shown.as_mut().filter(|s| s.at == at) {
+                (shown.import, shown.page) = (import, page);
+                cx.notify();
+            }
+        })
+        .ok();
+    })
 }
 
 fn contents(hover: lsp_types::Hover) -> Vec<Block> {

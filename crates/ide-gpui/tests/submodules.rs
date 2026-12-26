@@ -422,3 +422,90 @@ fn set(rig: &mut Rig, key: &str, on: bool) {
     rig.until("the write", |_| done.get().is_some());
     assert_eq!(done.get(), Some(true));
 }
+
+/// Both repositories changed and ticked, and a hook of the primary one that refuses every commit.
+fn both_changed(rig: &mut Rig, git: &Entity<Git>) -> Entity<ide_gpui::git::CommitPanel> {
+    let dir = rig.project();
+    std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+    std::fs::write(dir.join("lib/x.txt"), "x2\n").unwrap();
+    settle(rig, git, "both changes", |g| {
+        ["a.txt", "x.txt"].iter().all(|n| g.changes.iter().any(|c| c.path.0.ends_with(n)))
+    });
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Commit, cx)));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.commit_panel());
+    let probe = panel.clone();
+    let files = [dir.join("a.txt"), dir.join("lib/x.txt")];
+    rig.until("the ticks", |cx| probe.read_with(cx, |p, _| files.iter().all(|f| p.checked().contains(f))));
+    panel
+}
+
+fn tick_only(rig: &mut Rig, panel: &Entity<ide_gpui::git::CommitPanel>, file: &Path) {
+    rig.cx.update(|_, cx| {
+        panel.update(cx, |p, cx| {
+            p.set_checked(&p.checked(), false, cx);
+            p.set_checked(&[file.to_owned()], true, cx);
+        })
+    });
+}
+
+fn click(rig: &mut Rig, selector: &'static str) {
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no element {selector}")).center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_commit_that_stops_halfway_names_the_repositories(cx: &mut TestAppContext) {
+    let (mut rig, git) = project_with_submodule(cx);
+    let dir = rig.project();
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 'lint: 2 problems' >&2\nexit 1\n").unwrap();
+    common::make_executable(&hook);
+    let files = [dir.join("a.txt"), dir.join("lib/x.txt")];
+    both_changed(&mut rig, &git);
+    let before = head(&dir);
+    let request = CommitRequest { message: "both".into(), include: Some(files.to_vec()), ..Default::default() };
+    git.update(&mut rig.cx, |g, cx| g.commit_with(request, cx));
+    wait(&mut rig, &git, "the commit to stop", |g| !g.output.is_empty());
+    assert_eq!(subject(&dir.join("lib")), "both", "the submodule keeps its commit");
+    assert_eq!(head(&dir), before);
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let output = git.read_with(&rig.cx, |g, _| g.output.clone());
+    let expected = format!("Commit partially failed\nStopped in {name}.\nCompleted in lib.\n\n");
+    assert!(output.starts_with(&expected), "{output}");
+    assert!(output.contains("lint: 2 problems"), "{output}");
+}
+
+#[gpui_kit::test]
+fn amend_takes_the_message_of_the_ticked_repository_and_asks_before_using_it_in_another(cx: &mut TestAppContext) {
+    let (mut rig, git) = project_with_submodule(cx);
+    let dir = rig.project();
+    let lib = dir.join("lib");
+    let panel = both_changed(&mut rig, &git);
+    let message = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string());
+    tick_only(&mut rig, &panel, &lib.join("x.txt"));
+    click(&mut rig, "git-amend");
+    let probe = panel.clone();
+    rig.until("the message", |cx| probe.read_with(cx, |p, cx| !p.message().read(cx).value().is_empty()));
+    assert_eq!(message(&rig), "lib first", "the message of the repository that is amended");
+
+    tick_only(&mut rig, &panel, &dir.join("a.txt"));
+    let before = head(&dir);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    for (answer, amended) in [("Cancel", false), ("Amend Anyway", true)] {
+        rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.commit(window, cx)));
+        rig.cx.run_until_parked();
+        assert_eq!(head(&dir), before, "nothing is amended before the answer");
+        rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(answer, window, cx)));
+        rig.cx.run_until_parked();
+        if amended {
+            rig.until("the amended commit", |_| head(&dir) != before);
+            wait(&mut rig, &git, "the end of the commit", |_| true);
+        }
+    }
+    assert_eq!(subject(&dir), "lib first");
+    assert_eq!(subject(&lib), "lib first");
+}

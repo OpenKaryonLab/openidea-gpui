@@ -93,6 +93,15 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         Err(_) => host.global_settings.effective(),
     };
     config = match_java_debug_encoding(config, cfg!(windows), &settings.console.encoding);
+    // A Docker toolchain builds binaries this machine has no debugger for: the program runs in
+    // the container, where nothing is attached to it yet.
+    if let Some(name) = take_cmake_toolchain(&mut config)?
+        && super::build::cmake_container(&settings, Some(&name))?.is_some()
+    {
+        return Err(ide_core::IdeError::unavailable(
+            "Debugging a CMake configuration built by a Docker toolchain is not supported yet: run it, or choose a toolchain on this machine",
+        ));
+    }
     if config.adapter == "delve" && config.request == "launch" {
         let root = host.project(window).map(|p| p.root.clone()).unwrap_or_default();
         let settings = settings.clone();
@@ -325,6 +334,10 @@ fn attach_jvm_inspector(host: &Host, window: &str, session: DebugSessionId, port
         tracing::debug!("jvm inspector for session {session:?}: {e}");
         return;
     }
+    let redefiner = std::sync::Arc::new(ide_lsp::JdtClassRedefiner::new(project.lsp.clone(), module.clone()));
+    if let Err(e) = host.debugger.set_class_redefiner(session, redefiner) {
+        tracing::debug!("class redefiner for session {session:?}: {e}");
+    }
     let tracer = std::sync::Arc::new(ide_lsp::JdtStreamTracer::new(project.lsp.clone(), module));
     if let Err(e) = host.debugger.set_stream_tracer(session, tracer) {
         tracing::debug!("stream tracer for session {session:?}: {e}");
@@ -480,7 +493,7 @@ fn keep_vm_argfiles_on_command_line(mut config: LaunchConfig) -> LaunchConfig {
 }
 
 /// The project's source and test roots, as the IDE detects them (no Maven / Gradle import needed).
-fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
+pub(super) fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
     use ide_workspace::roots::RootKind;
     project
         .roots()
@@ -594,6 +607,19 @@ fn echo_with(extra: &mut serde_json::Map<String, serde_json::Value>, options: &s
 /// java-analyzer reads its debuggee as UTF-8 and adds the matching options itself; only the
 /// echoed command line learns of them (a program in a Windows pseudo-console is switched to
 /// UTF-8 when it starts, see `ide_dap`'s `runInTerminal`).
+/// The launch entry that names the toolchain of a CMake profile's target; no adapter gets it.
+pub const CMAKE_TOOLCHAIN: &str = "__cmakeToolchain";
+
+/// Takes [`CMAKE_TOOLCHAIN`] out of the launch.
+fn take_cmake_toolchain(config: &mut LaunchConfig) -> IdeResult<Option<String>> {
+    let Some(raw) = config.extra_json.as_deref().filter(|raw| raw.contains(CMAKE_TOOLCHAIN)) else { return Ok(None) };
+    let mut extra: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(raw).map_err(|e| ide_core::IdeError::invalid(e.to_string()))?;
+    let name = extra.remove(CMAKE_TOOLCHAIN);
+    config.extra_json = Some(serde_json::Value::Object(extra).to_string());
+    Ok(name.and_then(|n| n.as_str().map(str::to_owned)))
+}
+
 fn match_java_debug_encoding(mut config: LaunchConfig, windows: bool, console: &str) -> LaunchConfig {
     if config.request != "launch" || !matches!(config.adapter.as_str(), "java-debug" | "java-analyzer") {
         return config;
@@ -930,6 +956,18 @@ pub async fn debug_restart_frame(host: &Host, session: DebugSessionId, frame_id:
     host.debugger.restart_frame(session, frame_id).await
 }
 
+/// Set Next Statement: `thread_id` continues from `line` (0-based) of `path`.
+#[command(trust = trusted)]
+pub async fn debug_set_next_statement(
+    host: &Host,
+    session: DebugSessionId,
+    thread_id: i64,
+    path: PathBuf,
+    line: u32,
+) -> IdeResult<()> {
+    host.debugger.set_next_statement(session, thread_id, path, line).await
+}
+
 /// Breakpoints of a debugged page on DOM events and on requests (js-debug).
 #[command(trust = trusted)]
 pub async fn debug_js_custom_breakpoints(
@@ -1061,10 +1099,16 @@ pub async fn debug_listen_for_jvm(
     result
 }
 
-/// HotSwap (Reload Changed Classes) in a java-debug session.
+/// HotSwap (Reload Changed Classes) in a java-debug session: what changed in `output_dirs`, else in the outputs its
+/// launch recorded, else what jdtls built. `class_files`: what the build just wrote.
 #[command(trust = trusted)]
-pub async fn debug_redefine_classes(host: &Host, session: DebugSessionId) -> IdeResult<HotSwapResult> {
-    host.debugger.redefine_classes(session).await
+pub async fn debug_redefine_classes(
+    host: &Host,
+    session: DebugSessionId,
+    output_dirs: Option<Vec<String>>,
+    class_files: Option<Vec<String>>,
+) -> IdeResult<HotSwapResult> {
+    host.debugger.redefine_classes(session, output_dirs, class_files).await
 }
 
 /// The Kotlin coroutines of the stopped JVM of a Kotlin session: state, dispatcher and stacks.
@@ -1558,6 +1602,7 @@ ide_command::domain!(
     debug_replace_breakpoints,
     debug_resolve_variable,
     debug_restart_frame,
+    debug_set_next_statement,
     debug_resume,
     debug_run_to,
     debug_scopes,

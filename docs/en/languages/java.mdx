@@ -85,14 +85,22 @@ The jdtls workspace is kept in the IDE's data directory (`lsp/jdtls/`), not in y
 
 When the project uses Lombok (in its build file, an inherited parent POM or Gradle build, or its imports), OpenIDEA adds a Lombok agent to jdtls. It uses the agent from **Language Servers**, which is the bundled one by default. If that agent is missing, the IDE falls back to the newest Lombok in your Maven or Gradle caches. A `-javaagent` you put in **JVM options** takes precedence. Your project's own Lombok dependency is not changed.
 
+## Packages in the Project tool window
+
+**⋮ › Flatten Packages** in the Project tool window lists every package of a source or test root as one row with its full name (`com.acme.orders.api`), next to its parent package instead of inside it. **Compact Middle Packages**, in the same menu, leaves out packages that only hold other packages; turn it off to list those too. Folders whose names cannot be package names, such as `META-INF`, stay folders. A source root is flattened when it belongs to a Maven or Gradle module, or its folder is named `java`, `kotlin`, `scala` or `groovy`.
+
+Flattening applies to the built-in **Project** pane. A package row still stands for its folder: deleting or moving it takes its subpackages along.
+
 ## Build tools
 
 jdtls imports Maven and Gradle projects (including the Gradle wrapper) automatically. A folder without a build file is opened as a plain Java project, and jars under `lib/` are added to its classpath. OpenIDEA also shows **Maven** and **Gradle** tool windows for running goals and tasks, reloading, profiles and dependency analysis. Their settings are in **Settings › Build, Execution, Deployment › Maven** and **Gradle**:
 
-- Maven: **Delegate IDE build/run actions to Maven** (Run and Debug build with Maven's `javac` instead of jdtls), **JRE**, **Maven home path** (default: the project's `mvnw`, else `mvn` on `PATH`), **User settings file**, **Toolchains file**, **Local repository**, **Active profiles**, **Thread count** and **Use Maven Daemon (mvnd)**. The profiles you choose in the Maven tool window are passed to jdtls too, so the editor sees the same profile-specific dependencies.
+- Maven: **Delegate IDE build/run actions to Maven** (Run, Debug and HotSwap build with Maven instead of the IDE's Java build), **JRE**, **Maven home path** (default: the project's `mvnw`, else `mvn` on `PATH`), **User settings file**, **Toolchains file**, **Local repository**, **Active profiles**, **Thread count** and **Use Maven Daemon (mvnd)**. The profiles you choose in the Maven tool window are passed to jdtls too, so the editor sees the same profile-specific dependencies.
 - Gradle: **Build and run using** (Gradle or OpenIDEA), **Gradle JVM**, **Distribution** (wrapper or local installation), **Gradle home** and **Gradle user home**.
 
 The IDE passes its proxy settings to jdtls, so dependency resolution works behind a proxy. See [Build tools](/en/guide/build-tools) for the tool windows.
+
+Java build process options: **Settings › Build, Execution, Deployment › Compiler › Java Compiler** sets the maximum heap of the IDE's `javac` server (**Java build process heap size (MB)**) and its other JVM options (**Java build process VM options**). They are added after the ones in `.mvn/jvm.config`, a heap limit or a garbage collector given there replaces the file's, and the heap size setting wins over both. `-XX:ActiveProcessorCount=4`, for example, limits how many CPU cores a build of several modules uses, at the price of a longer build. JDK 8 knows this option from update 191 on.
 
 ### Kotlin in Maven projects
 
@@ -145,6 +153,14 @@ Test results are read from the JUnit XML reports Maven and Gradle write, so pass
 
 See [Run configurations](/en/guide/run) and [Testing](/en/guide/testing).
 
+### Generate Javadoc
+
+**Tools › Generate Javadoc…** runs the `javadoc` of the module's JDK on the sources of a Java module. Choose the module (the one of the active file at first), the output directory and the visibility level: the least visible members to document, **Protected** by default. **Include test sources** adds the module's test folders, and **Additional arguments** takes any other `javadoc` option, for example `-Xdoclint:none` for comments its checks reject or `-J-Xmx2g` for more memory. The module is built first, so that generated classes and the modules it uses are found; compile errors don't stop it. The output shows in the Run tool window, and the start page opens in the browser when `javadoc` succeeds. After adding or renaming files, generate again from the dialog: **Rerun** in the Run tool window repeats the same command. The dialog remembers the options for each project. One module is documented at a time; for a whole multi-module build, run the build tool's own task, such as Maven's `javadoc:aggregate`.
+
+### JShell Console
+
+**Tools › JShell Console** runs the `jshell` of the module's JDK in the Run window, with the module's runtime classpath: its compiled classes, the modules it depends on and its libraries. Import the project's classes and call them right away; `Tab` completes names and `/exit` ends the session. The module is the one of the active file, otherwise OpenIDEA asks which one to use. It is built first like an Application, and a build that fails doesn't open the console. The tab stays after `/exit`; its **Rerun** starts `jshell` again. After changing code, open a new console: it builds the module and loads the new classes. Test classes are not on the classpath, and the JDK must be version 9 or later.
+
 ## Debugging
 
 Java debugging uses Microsoft java-debug inside jdtls, and Kotlin debugging uses Kotlin Debug Adapter. You can debug:
@@ -153,7 +169,7 @@ Java debugging uses Microsoft java-debug inside jdtls, and Kotlin debugging uses
 - Maven and Gradle configurations that start a JVM (tests, `spring-boot:run`, `bootRun`, `run`): the IDE adds a JDWP agent and attaches when the JVM is ready, while output and the test tree stay in the Run tool window.
 - Any process started elsewhere, with a **Remote JVM Debug** configuration.
 
-**Run › Debugging Actions › Reload Changed Classes** (HotSwap) compiles your edits and reloads them into the running session. Spring Boot and Tomcat configurations also offer **Run › Update Application** (`⌘F10` / `Ctrl+F10`) with the **On 'Update' action** choices.
+**Run › Debugging Actions › Reload Changed Classes** (HotSwap) compiles your edits and reloads them into the running session. The module is built the same way as when the session started: with the IDE's Java build, or with Maven or Gradle when they build your launches. Only classes whose contents changed are reloaded. Spring Boot and Tomcat configurations also offer **Run › Update Application** (`⌘F10` / `Ctrl+F10`) with the **On 'Update' action** choices.
 
 See [Debugging](/en/guide/debugging).
 
@@ -163,14 +179,25 @@ See [Debugging](/en/guide/debugging).
 
 - **Spring Boot run configurations** are created from `@SpringBootApplication` classes, and they are listed in the **Services** tool window by default.
 - **Configuration navigation**: Go to Definition on a key in `application.yml` or `.properties` opens the Java members bound to it (`@ConfigurationProperties`, `@Value`, `Environment.getProperty`). It also works the other way, from `${…}` placeholders in Java, YAML, properties or Spring XML. Keys described by `spring-configuration-metadata.json` in dependencies resolve to their source classes. **Find Usages** on a key lists configuration declarations and Java usages together.
+- **Configuration completion**: with java-analyzer as the Java server, keys in `application*.yml` and `bootstrap*.yml` (or `.yaml`) complete from the project's `@ConfigurationProperties` classes and the metadata in its dependencies, and unknown or deprecated keys are flagged.
 - **Thymeleaf templates**: `.html` files in a project with `src/main/resources/templates` highlight `th:*` and `data-th-*` values as Thymeleaf expressions and complete the attribute names after `th:`. Go to Declaration on a fragment expression (`~{fragments/nav :: menu}`, or the bare form in `th:replace` / `th:insert`) opens the template or its `th:fragment`; on a message key (`#{home.title}`) it lists the key in each `messages*.properties` of the bundles set by `spring.messages.basename`. A fragment expression that names a fragment the template does not define (no `th:fragment`, `th:ref` or element of that name; an `id` of that name is tolerated too) is underlined as a warning, and so is a missing template in a single-module project; not when `application.properties` / `.yml` sets `spring.thymeleaf.prefix` or `suffix`, or for a `~{…} ?: …` fallback.
 - **Spring Web endpoints**: request mappings in Java and Kotlin controllers get a gutter icon, plus **Generate Request in HTTP Client** and **Generate Requests for Controller** actions that write requests to a scratch `.http` file. Search Everywhere matches request paths in its **All** tab. See [HTTP Client](/en/guide/http-client).
 - **TypeScript client from a Kotlin controller**: with the caret in a `@RestController` handler, **Code › Generate TypeScript Client…** previews an `export async function` that calls it through a `Transport` you provide (no HTTP is sent and no server starts), with `export interface` types for the DTOs it uses. The class and method paths are joined, path variables go through `encodeURIComponent`, and `@RequestParam`, `@RequestHeader` and `@RequestBody` become parameters. Nullable properties become `T | null`, lists `T[]`, enums unions of strings. Generics, sealed or open classes, recursive or ambiguous DTOs, name collisions, `Flow`/`Mono` returns and several paths or methods are listed as problems before anything can be copied or inserted; nothing becomes `any`. DTOs are found by package and imports among the project's Kotlin files, the editor's text for open files. **Insert** appends to a `.ts` file you name (new or existing) as one undoable edit and never replaces existing text; an identical interface already there is reused, a different one blocks.
 - **Facets** in **Project Structure** (`⌘;` / `Ctrl+Alt+Shift+S`) record the frameworks a module uses (Web, Spring, JPA). A Web facet also adds its `WEB-INF/lib/*.jar` to the jdtls classpath.
 
+### Java names in XML
+
+Go to Declaration on a class name in an XML file opens the class, and on a segment of its package selects the package in the Project tool window. It works in Spring bean files, `web.xml`, CDI `beans.xml`, Logback and Log4j configurations (logger names included), `persistence.xml`, `orm.xml`, Hibernate configurations and `*.hbm.xml` mappings, `faces-config.xml`, `struts.xml` and TestNG suites. The file is recognized by its root element. Names must be written with their package: a class relative to the mapping's `package` is not resolved.
+
 ### MyBatis
 
 Navigation between MyBatis mapper interfaces and their XML statements is available from the MyBatis Navigator plugin ([`plugins/official/mybatis`](https://github.com/l0ng-ai/openidea/tree/main/plugins/official/mybatis)). It is not part of the IDE itself.
+
+## Resource bundles
+
+**New › Resource Bundle** in the Project tool window creates the `.properties` files of a bundle together. Enter the **Base name** (`i18n/messages` puts them in a subfolder) and the locales, for example `en, de, pt_BR`. This creates `messages.properties` for the default locale and one `messages_<locale>.properties` for each of the others. Locales that other bundles in the project use are offered below the field. **Use XML-based properties files** creates `.xml` files instead.
+
+To add locales to a bundle, enter its base name and the new locales. Files that already exist are not changed.
 
 ## Limitations
 

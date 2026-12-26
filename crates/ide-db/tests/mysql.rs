@@ -314,7 +314,7 @@ async fn submits_binary_keys_and_values_as_bytes_and_a_missed_key_fails() -> Ide
         "DROP DATABASE IF EXISTS oi_binary",
         "CREATE DATABASE oi_binary",
         "CREATE TABLE oi_binary.files (id BINARY(16) PRIMARY KEY, name VARCHAR(20), data VARBINARY(8))",
-        "INSERT INTO oi_binary.files VALUES (UUID_TO_BIN('3f06af63-a93c-11e4-9797-00505690773f'), 'a', 0xCAFE), \
+        "INSERT INTO oi_binary.files VALUES (UNHEX('3F06AF63A93C11E4979700505690773F'), 'a', 0xCAFE), \
          (0x01, 'b', NULL)",
     ] {
         db.execute("m", sql, 1, &c).await?;

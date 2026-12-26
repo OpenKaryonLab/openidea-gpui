@@ -8,7 +8,7 @@ use crate::workspace::{ToolId, Workspace};
 use gpui_kit::*;
 
 use ide_run::RunConfig;
-use ide_workspace::dependencies::python::is_requirements_file;
+use ide_workspace::dependencies::python::{is_requirements_file, is_requirements_path};
 use std::path::{Path, PathBuf};
 
 actions!(run, [InstallDependencies]);
@@ -34,7 +34,7 @@ impl Manifest {
             "composer.json" => Some(Self::Composer),
             "Podfile" => Some(Self::Pods),
             "pyproject.toml" | "Pipfile" => Some(Self::Python),
-            name if is_requirements_file(name) => Some(Self::Python),
+            _ if is_requirements_path(path, root) => Some(Self::Python),
             _ => None,
         }
     }
@@ -65,6 +65,7 @@ impl Target {
     }
 }
 
+/// `manifest` run from its folder.
 fn config(manifest: &Path, kind: &str, command: &str, args: &[&str], name: String) -> RunConfig {
     RunConfig {
         id: format!("install:{}", manifest.display()),
@@ -89,7 +90,10 @@ fn tool(manifest: &Path, command: &str, arg: &str) -> RunConfig {
 /// How the Python manifest at `path` installs. A lock file picks the tool that wrote it, then the tool's table in
 /// `pyproject.toml`; requirements files and plain projects install with pip into `target`. `None` for a
 /// `pyproject.toml` that declares no project.
-pub fn python_config(path: &Path, target: &Target) -> Option<RunConfig> {
+///
+/// pip reads `-e .` from the folder it runs in, so `requirements/base.txt` installs from the folder above, unless
+/// that is outside the project at `root`.
+pub fn python_config(path: &Path, target: &Target, root: Option<&Path>) -> Option<RunConfig> {
     let pip = |args: &[&str]| {
         let python = target.python.to_string_lossy();
         if target.pip {
@@ -104,6 +108,11 @@ pub fn python_config(path: &Path, target: &Target) -> Option<RunConfig> {
     match name {
         "Pipfile" => return Some(tool(path, "pipenv", "install")),
         "pyproject.toml" => {}
+        _ if !is_requirements_file(name) && is_requirements_path(path, root) => {
+            let mut run = pip(&["-r", &format!("requirements/{name}")]);
+            run.cwd = path.parent().and_then(Path::parent).map(|p| p.to_path_buf().into());
+            return Some(run);
+        }
         _ => return Some(pip(&["-r", name])),
     }
     let tools = [("uv", "sync"), ("poetry", "install"), ("pdm", "install")];
@@ -122,9 +131,14 @@ pub fn python_config(path: &Path, target: &Target) -> Option<RunConfig> {
     project.contains_key("project").then(|| pip(&["-e", "."]))
 }
 
-/// The manifest at `path`, else the nearest one in the folders above it, up to the project's.
-fn nearest(path: Option<&Path>, root: &Path) -> Option<(PathBuf, Manifest)> {
-    if let Some(path) = path
+/// The manifest at `path` (the menu's when `asked`, else the open file), else the nearest one in the folders above
+/// it, up to the project's.
+fn nearest(path: Option<&Path>, asked: bool, root: &Path) -> Option<(PathBuf, Manifest)> {
+    // An open file known only by its `requirements` folder may be prose: its own menu item installs it.
+    let certain = |p: &Path| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.ends_with(".txt") || is_requirements_file(n))
+    };
+    if let Some(path) = path.filter(|p| asked || certain(p))
         && let Some(found) = Manifest::of(path, Some(root))
     {
         return Some((path.to_path_buf(), found));
@@ -141,8 +155,9 @@ fn nearest(path: Option<&Path>, root: &Path) -> Option<(PathBuf, Manifest)> {
 /// Installs the dependencies of the manifest at `path`; without one, of the active file's nearest manifest.
 pub fn start(ws: &mut Workspace, path: Option<PathBuf>, cx: &mut Context<Workspace>) {
     let Some(root) = ws.project().map(|p| p.root.clone()) else { return };
+    let asked = path.is_some();
     let path = path.or_else(|| ws.active_editor(cx).map(|e| e.read(cx).path.clone()));
-    let Some((path, manifest)) = nearest(path.as_deref(), &root) else {
+    let Some((path, manifest)) = nearest(path.as_deref(), asked, &root) else {
         return ws.notify(Level::Warning, "No package manifest found.", cx);
     };
     let backend = ws.backend().clone();
@@ -167,7 +182,7 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, cx: &mut Context<Workspa
                 });
                 let python = python.await.ok().flatten().map(|p| p.to_path_buf());
                 let path = path.clone();
-                cx.background_spawn(async move { python_config(&path, &Target::new(python)) }).await
+                cx.background_spawn(async move { python_config(&path, &Target::new(python), Some(&root)) }).await
             }
         };
         this.update(cx, |this, cx| {
@@ -187,7 +202,7 @@ pub fn start(ws: &mut Workspace, path: Option<PathBuf>, cx: &mut Context<Workspa
 
 #[cfg(test)]
 mod tests {
-    use super::{Manifest, Target, python_config};
+    use super::{Manifest, Target, nearest, python_config};
     use std::path::Path;
 
     #[test]
@@ -197,7 +212,9 @@ mod tests {
         assert_eq!(of("/vendor/app/node_modules/x/package.json"), None);
         assert_eq!(of("/vendor/app/composer.json"), Some(Manifest::Composer));
         assert_eq!(of("/vendor/app/vendor/x/composer.json"), None);
-        for python in ["requirements-dev.txt", "pyproject.toml", "Pipfile"] {
+        for python in
+            ["requirements-dev.txt", "dev-requirements.txt", "requirements/base.txt", "pyproject.toml", "Pipfile"]
+        {
             assert_eq!(of(&format!("/vendor/app/{python}")), Some(Manifest::Python));
         }
         assert_eq!(of("/vendor/app/ios/Podfile"), Some(Manifest::Pods));
@@ -213,7 +230,7 @@ mod tests {
             path
         };
         let line = |path: &Path, pip: bool| {
-            python_config(path, &Target { python: "/v/bin/python".into(), pip })
+            python_config(path, &Target { python: "/v/bin/python".into(), pip }, Some(dir.path()))
                 .map(|c| format!("{} {}", c.command, c.args.join(" ")))
         };
         let requirements = at("requirements-dev.txt", "");
@@ -223,6 +240,13 @@ mod tests {
             "uv pip install --python /v/bin/python -r requirements-dev.txt",
             "an environment of uv has no pip"
         );
+        std::fs::create_dir(dir.path().join("requirements")).unwrap();
+        let grouped = at("requirements/base.txt", "");
+        assert_eq!(line(&grouped, true).unwrap(), "/v/bin/python -m pip install -r requirements/base.txt");
+        let run = python_config(&grouped, &Target { python: "python".into(), pip: true }, Some(dir.path())).unwrap();
+        assert_eq!(run.cwd.as_deref(), Some(dir.path()), "`-e .` in it is the project");
+        assert_eq!(nearest(Some(&grouped), true, dir.path()), Some((grouped.clone(), Manifest::Python)));
+        assert_eq!(nearest(Some(&grouped), false, dir.path()), None, "the open file may be prose");
         assert_eq!(line(&at("Pipfile", ""), true).unwrap(), "pipenv install");
         assert_eq!(line(&at("pyproject.toml", "[tool.black]\n"), true), None);
         let project = at("pyproject.toml", "[project]\nname = 'a'\n");

@@ -141,7 +141,7 @@ Ruff 只为位于 Ruff 配置之下的文件启动：`ruff.toml`、`.ruff.toml`�
 - pytest 的 `test_*` 函数和 `Test*` 类；
 - `unittest.TestCase` 子类及其测试方法。
 
-即使项目没有声明任何测试配置，测试文件也可以用 pytest 运行（用项目解释器执行 `python -m pytest`，因此该解释器里要装有 pytest）。在 Django 项目中，`TestCase` 测试也可以用 `manage.py test` 运行。pytest 和 Django unittest 运行器的结果显示在测试树中，**重新运行失败的测试** 只重跑失败的用例。
+即使项目没有声明任何测试配置，测试文件也可以用 pytest 运行（用项目解释器执行 `python -m pytest`，因此该解释器里要装有 pytest）。在 Django 项目中，`TestCase` 测试也可以用 `manage.py test` 运行。pytest 和 Django unittest 运行器的结果显示在测试树中，**重新运行失败的测试** 只重跑失败的用例。`assertEqual` 失败时，**显示差异** 会并排对比它的两个值，分别标为 **第一个** 和 **第二个**。
 
 也可以在 **运行 › 编辑配置…** 中新建 **Python**（脚本或模块）、**pytest** 和 **Django 测试** 配置。详见[运行配置](/zh/guide/run)和[测试](/zh/guide/testing)。
 
@@ -194,7 +194,7 @@ Django 有 `manage.py runserver` 和 `manage.py test` 运行配置、**Django �
 
 ### Django 模板
 
-Django 项目（上层目录有 `manage.py`）中 `templates` 目录里的 HTML 和文本文件以 **Django Template** 打开：模板标签、变量、过滤器和注释在 HTML 之上高亮，块标签（`{% block %}`、`{% if %}`、`{% for %}`、`{% with %}` 以及 Django 和其 contrib 库的其他块标签）可以折叠、缩进内容并高亮对应的结束标签。输入 `{%`、`{{` 或 `{#` 会自动补全成对符号，写完块标签会自动添加结束标签，输入 `{% end` 会补全当前打开块的结束标签。**使用行注释** 会把每一行放进各自的 `{# … #}`，多行的 **使用块注释** 则用 `{% comment %}`。HTML 语言服务器和 Emmet 在标签之间的标记中照常工作。
+Django 项目（上层目录有 `manage.py`）中 `templates` 目录里的 HTML 和文本文件以 **Django Template** 打开：模板标签、变量、过滤器和注释在 HTML 之上高亮，块标签（`{% block %}`、`{% if %}`、`{% for %}`、`{% with %}` 以及 Django 和其 contrib 库的其他块标签）可以折叠、缩进内容并高亮对应的结束标签。输入 `{%`、`{{` 或 `{#` 会自动补全成对符号，写完块标签会自动添加结束标签，输入 `{% end` 会补全当前打开块的结束标签。**使用行注释** 会把每一行放进各自的 `{# … #}`，多行的 **使用块注释** 则用 `{% comment %}`。HTML 语言服务器在标签之间的标记中照常工作。
 
 安装 **Django Template LSP**（`djlsp`，在 **设置 › 语言和框架 › 语言服务器** 中安装）后，项目的模板标签、过滤器、模板名（`{% extends %}`、`{% include %}`）、静态文件和 URL 名可以补全、悬停查看文档，**转到声明** 会打开对应模板或标签的 Python 源码。它通过项目解释器运行 Django 读取这些信息，因此解释器中需要装有 Django。
 
@@ -202,7 +202,7 @@ Django 项目（上层目录有 `manage.py`）中 `templates` 目录里的 HTML 
 
 ### Jinja2 模板
 
-`.jinja`、`.jinja2` 和 `.j2` 文件以 Jinja2 模板打开，标签之间是什么由前面的扩展名决定：`page.html.j2`、`base.html.jinja` 以及其他 `.html.*` / `.htm.*` 文件是 **Jinja2 HTML**，其他文件（`nginx.conf.j2`、`values.yaml.jinja2`、`base.jinja`）是纯文本的 **Jinja2 Template**。标签、表达式、过滤器和注释会高亮，块语句（`{% block %}`、`{% if %}`、`{% for %}`、`{% macro %}` 等）可以折叠并缩进内容，Jinja 的标签、过滤器和测试可以补全。在花括号之间输入 `%` 会变成 `{% %}`。**使用行注释** 和 **使用块注释** 都用 `{# … #}`。在 Jinja2 HTML 中，标记也会高亮，标签成对闭合、成对重命名，HTML 语言服务器和 Emmet 在模板标签之间照常工作。两种模板中的断点都会让 Python 调试配置暂停。要把其他文件当作 Jinja2 模板打开（例如内容是 HTML 的 `base.jinja`），使用该文件的 **覆盖文件类型**。
+`.jinja`、`.jinja2` 和 `.j2` 文件以 Jinja2 模板打开，标签之间是什么由前面的扩展名决定：`page.html.j2`、`base.html.jinja` 以及其他 `.html.*` / `.htm.*` 文件是 **Jinja2 HTML**，其他文件（`nginx.conf.j2`、`values.yaml.jinja2`、`base.jinja`）是纯文本的 **Jinja2 Template**。标签、表达式、过滤器和注释会高亮，块语句（`{% block %}`、`{% if %}`、`{% for %}`、`{% macro %}` 等）可以折叠并缩进内容，Jinja 的标签、过滤器和测试可以补全。在花括号之间输入 `%` 会变成 `{% %}`。**使用行注释** 和 **使用块注释** 都用 `{# … #}`。在 Jinja2 HTML 中，标记也会高亮，标签成对闭合、成对重命名，HTML 语言服务器在模板标签之间照常工作。两种模板中的断点都会让 Python 调试配置暂停。要把其他文件当作 Jinja2 模板打开（例如内容是 HTML 的 `base.jinja`），使用该文件的 **覆盖文件类型**。
 
 如果上层最近的相关文件夹（声明 `django` 的文件夹、含 `package.json` 或 `.git` 的文件夹会终止向上查找）的 `pyproject.toml`、`requirements*.txt`、`Pipfile`、`setup.cfg` 或 `setup.py` 声明了 `flask`、`quart`、`fastapi`、`starlette` 或 `jinja2`，`templates` 文件夹下的 `.html` 文件也以 Jinja2 HTML 打开。Django 项目（有 `manage.py`）中它们仍是 Django 模板，**覆盖文件类型** 优先于两者。
 

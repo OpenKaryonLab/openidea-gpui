@@ -164,7 +164,8 @@ impl DiffTab {
             EditorState::new(window, cx)
                 .line_number(true)
                 .gutter_order(theme::GUTTER_ORDER)
-                .searchable(false)
+                // The right side has the find bar of its document; the left one the find panel of the editor itself.
+                .searchable(true)
                 .language(language)
                 .default_value(base)
         });
@@ -193,7 +194,17 @@ impl DiffTab {
         }
         self.panes = Some(Panes { left, right, left_fill, right_fill, left_gutter, left_braces, _subs: subs });
         self.last_scroll = (0., 0.);
+        self.apply_options(window, cx);
         self.rebuild_from_doc(cx);
+    }
+
+    /// Long lines and whitespace of both sides follow the options of the diff, not those of the editor.
+    pub(super) fn apply_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.panes else { return };
+        let shown = [self.options.soft_wrap, self.options.whitespaces];
+        for state in [p.left.clone(), p.right.read(cx).state.clone()] {
+            crate::viewopts::own(&state, shown, window, cx);
+        }
     }
 
     fn right_changed(&mut self, cx: &mut Context<Self>) {
@@ -243,6 +254,10 @@ impl DiffTab {
                 }
             }
         }
+        if !self.options.sync_scroll {
+            (self.last_scroll, self.drive) = ((l, r), None);
+            return moved_l || moved_r;
+        }
         if moved_l {
             let (line, frac) = line_at(left.read(cx), l);
             let y = y_of(right.read(cx), level(&self.hunks, line, false), frac);
@@ -265,6 +280,11 @@ impl DiffTab {
         let right = p.right.read(cx).state.clone();
         let y = y_of(right.read(cx), line.saturating_sub(3), 0.);
         right.update(cx, |s, cx| s.set_scroll_y_f64(y, cx));
+        if !self.options.sync_scroll {
+            let left = p.left.clone();
+            let y = y_of(left.read(cx), level(&self.hunks, line, true).saturating_sub(3), 0.);
+            left.update(cx, |s, cx| s.set_scroll_y_f64(y, cx));
+        }
         true
     }
 
@@ -280,6 +300,34 @@ impl DiffTab {
         };
         let Some(line) = found.map(|h| h.new.start) else { return true };
         self.scroll_to(line, cx)
+    }
+
+    /// Puts the text of the left side in place of change `k` in the right editor, as one edit Undo takes back.
+    /// `version` is the diff the button was drawn with: when it changed since, the hunk may be another one.
+    pub fn revert_change(&mut self, k: usize, version: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(p), Some((old, new)), Some(hunk)) = (self.shown(), &self.sides, self.hunks.get(k)) else { return };
+        let doc = p.right.clone();
+        let current = doc.read(cx).text(cx) == *new && version == self.version;
+        if !current || !self.hunks_current() {
+            return self.notice("The diff changed before the click: the file was left as it is.", cx);
+        }
+        let mut range = span(&starts(new), &hunk.new);
+        let mut text = old[span(&starts(old), &hunk.old)].to_owned();
+        // A side that ends without a line break: the break before the last line comes or goes with it.
+        if range.end == new.len() && range.start > 0 && !range.is_empty() && text.is_empty() && !old.ends_with('\n') {
+            range.start -= 1;
+        } else if range.start == new.len() && !new.is_empty() && !new.ends_with('\n') && !text.is_empty() {
+            text.insert(0, '\n');
+        }
+        doc.update(cx, |d, cx| {
+            if d.read_only {
+                return;
+            }
+            d.state.update(cx, |s, cx| {
+                s.set_selected_range(range, cx);
+                s.replace(text, window, cx);
+            });
+        });
     }
 
     /// Colours the changed lines of both editors and marks them in the gutter of the left one.
@@ -302,8 +350,7 @@ impl DiffTab {
         let hunks = &self.hunks;
         // The words lie on the colour of their lines.
         let words = |ranges: &[Range<usize>]| -> Vec<RangeDecoration> {
-            let shown = ranges.iter().filter(|_| self.words);
-            shown.map(|r| fill(r.clone(), pal.gutter_modified)).collect()
+            ranges.iter().map(|r| fill(r.clone(), pal.gutter_modified)).collect()
         };
         p.left_fill.set(
             hunks
@@ -358,6 +405,7 @@ impl DiffTab {
             .collect();
         let unstage = self.index_change(cx).filter(|_| self.hunks_current());
         let version = self.version;
+        let revertible = self.hunks_current() && !p.right.read(cx).read_only;
         let me = cx.entity().downgrade();
         let mut bands = Vec::new();
         let mut buttons = Vec::new();
@@ -370,6 +418,23 @@ impl DiffTab {
                 pal.gutter_modified
             };
             bands.push((a0, a1.max(a0 + 1.), c0, c1.max(c0 + 1.), color.opacity(0.35)));
+            if revertible {
+                let me = me.clone();
+                buttons.push(
+                    div()
+                        .id(("diff-revert-at", k))
+                        .absolute()
+                        .top(px(a0 + (a1 - a0).max(lh) / 2. - 10.))
+                        .left(px(1.))
+                        .child(
+                            crate::find::icon_button("diff-revert", "chevron-right", "Revert Change".into(), false, cx)
+                                .debug_selector(move || format!("diff-revert-{k}"))
+                                .on_click(move |_, window, cx| {
+                                    me.update(cx, |t, cx| t.revert_change(k, version, window, cx)).ok();
+                                }),
+                        ),
+                );
+            }
             if let Some(unstage) = unstage {
                 let me = me.clone();
                 let tip = if unstage { "Unstage Change" } else { "Stage Change" };
@@ -378,7 +443,7 @@ impl DiffTab {
                         .id(("diff-stage-at", k))
                         .absolute()
                         .top(px(c0 + (c1 - c0).max(lh) / 2. - 10.))
-                        .left(px(STRIP / 2. - 10.))
+                        .left(px(STRIP - 21.))
                         .child(
                             crate::find::icon_button(
                                 "diff-stage",

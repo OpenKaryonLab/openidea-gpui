@@ -2,38 +2,64 @@
 
 mod bundler_aliases;
 mod cache;
+mod cargo_specification;
 mod cfml;
 mod configuration;
+mod csharp_types;
 mod editor;
 mod external;
 mod folding;
+mod go_errors;
+mod go_layout;
+mod go_signature;
+mod go_tags;
 mod grammars;
 mod highlight;
 mod inheritance;
+mod intentions;
 mod java_recursion;
 mod java_strings;
 mod java_to_kotlin;
+mod javascript_intentions;
 mod kotlin_actual;
 mod kotlin_refactor;
 mod kotlin_replace;
 mod kotlin_ts;
 pub(crate) mod lines;
 mod literals;
+pub mod markup;
 mod outline;
 mod php_align;
+mod php_generate;
 mod php_quotes;
+mod php_rewrites;
+#[cfg(test)]
+mod php_rewrites_tests;
+mod property_keys;
+mod python_docs;
+mod python_docstring;
 mod python_exports;
 mod python_facts;
 mod python_fixtures;
 mod python_imports;
 mod python_intentions;
 mod python_models;
+mod python_rewrites;
+#[cfg(test)]
+mod python_rewrites_tests;
 mod python_top_imports;
 mod rearrange;
+mod rewrites;
 mod rst;
+mod ruby_conditions;
+#[cfg(test)]
+mod ruby_conditions_tests;
+mod ruby_interpolation;
 mod script_tests;
 mod selection;
 mod sfc;
+mod shell_command;
+mod toc;
 mod unity_yaml;
 mod variable_roles;
 mod vue;
@@ -42,18 +68,24 @@ mod yaml;
 mod yaml_names;
 
 use crate::{FoldRange, LanguageConfig, LanguageRegistry, ScriptRegion, SymbolTag, shader_languages, ui_toolkit};
-pub use bundler_aliases::bundler_aliases;
+pub use bundler_aliases::{bundler_additional_data, bundler_aliases};
 pub use cache::{MAX_CACHED_TREES, SyntaxCache, SyntaxCacheStats};
+pub use cargo_specification::cargo_specification;
 pub use configuration::ConfigurationKey;
+pub use csharp_types::CsharpType;
 pub use editor::{EditorGrammar, editor_grammars};
 pub use external::{ExternalFold, ExternalSymbol, ExternalSyntax, ExternalToken, set_external_syntax};
+pub use go_layout::{FieldOrder, FieldOrderUse, StructLayout};
+pub use go_signature::GoFunction;
 use grammars::{SPECS, Spec};
 pub use highlight::{SyntaxHighlightKind, SyntaxHighlights};
 use ide_core::{LanguageId, OutlineItem, Pos, Range};
 pub use inheritance::ClassBases;
+pub use intentions::{Change, Intention, IntentionStyle, moved, tables as markdown_table};
 pub use java_recursion::JavaRecursion;
-pub use java_strings::JavaString;
+pub use java_strings::{JavaString, JavaStringEdits};
 pub use java_to_kotlin::JavaToKotlin;
+pub use javascript_intentions::JavaScriptIntention;
 pub use kotlin_actual::{ActualStub, DeclShape};
 pub use kotlin_refactor::{
     KotlinArg, KotlinCall, KotlinClass, KotlinDecl, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember,
@@ -72,6 +104,10 @@ pub use lines::{shift_pos, shift_range};
 pub use literals::{Literal, LiteralKind, SpellingKind, SpellingRegion};
 pub use outline::{merge_impl_traits, merge_kinds, merge_visibility};
 pub use php_align::PhpAlignment;
+pub use php_generate::{PhpClass, PhpGenerator, PhpProperty};
+pub use property_keys::PropertyKey;
+pub use python_docs::{PythonImport, python_doc_url, python_import_of};
+pub use python_docstring::{DocstringStyle, python_docstring};
 pub use python_facts::{MethodBody, PythonClassFacts, PythonFacts, PythonMethodFacts, PythonSuppression};
 pub use python_fixtures::{
     PytestFixture, PytestFixtureSlot, PytestFixtureUse, PytestFixtureUseKind, PytestImport, PytestModule,
@@ -224,6 +260,7 @@ impl Syntax {
                 self.outline(region_lang, region_text)
             }))
         })
+        .or_else(|| external::outline(lang, text))
         .or_else(|| self.builtin_outline(lang, text))
         .unwrap_or_default()
     }
@@ -397,6 +434,11 @@ impl Syntax {
     /// Inline TS/JS `<script>` regions of a Vue SFC / HTML document, in
     /// document order. Empty for other languages or non-JavaScript blocks.
     pub fn script_regions(&self, lang: &LanguageId, text: &str) -> Vec<ScriptRegion> {
+        if lang.as_str() == "cfml" {
+            return self
+                .analyze(lang, text, |_, tree, text| Some(cfml::script_regions(tree, text)))
+                .unwrap_or_default();
+        }
         self.with_web_tree(lang, text, |_g, _css, tree| sfc::script_regions(tree, text)).unwrap_or_default()
     }
 
@@ -420,6 +462,12 @@ impl Syntax {
         self.analyze(lang, text, |g, tree, text| Some(highlight::highlights(g.highlight_query()?, tree, text)))
             .or_else(|| self.builtin_highlights(lang, text))
             .map(SyntaxHighlights::new)
+    }
+
+    /// The `return` that hands on an error from the Go function around the byte `at`, `\0` where the error goes:
+    /// `return 0, \0`. `None` outside every function.
+    pub fn go_error_return(&self, text: &str, at: usize) -> Option<String> {
+        self.analyze(&LanguageId::new("go"), text, |_, tree, text| go_errors::error_return(tree, text, at))
     }
 
     /// The edits that swap the quotes of the PHP string literal at `caret` and keep its value; `None` when there is

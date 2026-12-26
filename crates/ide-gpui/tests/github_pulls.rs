@@ -179,7 +179,9 @@ fn a_pull_request_opens_with_its_changed_files_and_a_diff_with_comment_threads(c
     assert!(rig.cx.debug_bounds("review-draft").is_some(), "the new comment's field");
     let draft = tab.read_with(&rig.cx, |t, _| t.review_input(None)).expect("the new comment field");
     type_into(&mut rig, &draft, "Keep this one.");
-    rig.cx.update(|window, cx| tab.update(cx, |t, cx| t.post_review(None, window, cx)));
+    rig.cx.update(|window, cx| draft.update(cx, |s, cx| s.focus(window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" });
     rig.until("the new thread", |cx| tab.read_with(cx, |t, _| t.review().unwrap().threads().len() == 2));
     let sent = gh.read()["review_comments"]["7"][2].clone();
     let head = panel.read_with(&rig.cx, |p, _| p.details().unwrap().head_oid.clone());

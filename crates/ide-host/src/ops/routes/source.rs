@@ -248,6 +248,40 @@ impl<'a> Source<'a> {
         Some(out)
     }
 
+    /// The prefix and the text of each literal of `"a" 'b'`, the way Python joins them; `None` for anything else.
+    pub fn adjacent(&self, r: Range<usize>) -> Option<Vec<(&str, &str)>> {
+        let first = self.literals.partition_point(|l| l.outer.start < r.start);
+        let (mut at, mut out) = (r.start, Vec::new());
+        for l in self.literals[first..].iter().take_while(|l| l.outer.end <= r.end) {
+            let prefix = self.code[at..l.outer.start].trim_matches(|c: char| c.is_ascii_whitespace() || c == '\\');
+            if prefix.len() > 2 || !prefix.bytes().all(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            out.push((prefix, &self.text[l.inner.clone()]));
+            at = l.outer.end;
+        }
+        (!out.is_empty() && self.code[at..r.end].trim().is_empty()).then_some(out)
+    }
+
+    /// What is between the quotes of every literal.
+    pub fn literal_texts(&self) -> impl Iterator<Item = &str> {
+        self.literals.iter().map(|l| &self.text[l.inner.clone()])
+    }
+
+    /// The end of the line at `from`, going on through brackets and `\` at a line's end.
+    pub fn statement_end(&self, from: usize) -> usize {
+        let (b, mut depth) = (self.bytes(), 0i32);
+        for i in from..b.len() {
+            match b[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'\n' if depth <= 0 && !self.code[..i].trim_end_matches('\r').ends_with('\\') => return i,
+                _ => {}
+            }
+        }
+        b.len()
+    }
+
     /// The strings of `x` or of a list `{x, y}` / `[x, y]` / `arrayOf(x, y)`.
     pub fn strings(&self, r: Range<usize>, join: u8, resolve: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
         self.items(r).into_iter().filter_map(|r| self.string(r, join, resolve)).collect()
@@ -279,7 +313,12 @@ fn interpolate(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
     let mut rest = text;
     while let Some(at) = rest.find("${") {
         out.push_str(&rest[..at]);
-        let Some(end) = rest[at..].find('}').map(|n| at + n) else {
+        let mut depth = 0;
+        let end = rest[at..].char_indices().find(|(_, c)| {
+            depth += i32::from(*c == '{') - i32::from(*c == '}');
+            depth == 0 && *c == '}'
+        });
+        let Some(end) = end.map(|(n, _)| at + n) else {
             out.push_str(&rest[at..]);
             return out;
         };
@@ -292,6 +331,25 @@ fn interpolate(text: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// A value with its placeholders replaced by their defaults: `${PORT:8081}` and `${PORT:${SERVER_PORT:8081}}` are
+/// `8081`. `None` when one has no default.
+pub(super) fn resolved(value: &str) -> Option<String> {
+    let Some(start) = value.find("${") else { return Some(value.to_owned()) };
+    let (mut depth, mut colon) = (0, None);
+    let end = value[start + 1..].char_indices().find_map(|(i, c)| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ':' if depth == 1 && colon.is_none() => colon = Some(start + 1 + i),
+            _ => {}
+        }
+        (depth == 0).then_some(start + 1 + i)
+    });
+    let Some(end) = end else { return Some(value.to_owned()) };
+    let default = resolved(&value[colon? + 1..end])?;
+    Some(format!("{}{default}{}", &value[..start], resolved(&value[end + 1..])?))
 }
 
 fn regex_may_start(before: u8) -> bool {

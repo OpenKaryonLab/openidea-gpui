@@ -504,7 +504,6 @@ fn cancelled_requests_stop() {
 #[cfg(unix)]
 #[test]
 fn in_flight_cancellation_stops_line_runner_and_parallel_reads() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let fx = renamed_history();
@@ -513,7 +512,7 @@ fn in_flight_cancellation_stops_line_runner_and_parallel_reads() {
     let marker = fx.path("spawned.log");
     let script = fx.path("slow-git.sh");
     std::fs::write(&script, format!("#!/bin/sh\necho $$ >> '{}'\nexec sleep 60\n", marker.display())).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&script);
 
     let repo = fx.repo();
     repo.set_git_executable(Some(&script));

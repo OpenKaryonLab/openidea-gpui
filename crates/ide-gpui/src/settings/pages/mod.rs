@@ -3,6 +3,7 @@
 //! acts on.
 
 mod actions_on_save;
+mod android;
 mod appearance;
 mod build;
 pub mod cmake;
@@ -73,6 +74,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(java::pages());
     builtins.extend(rust::pages());
     builtins.push(swift::page());
+    builtins.push(android::page());
     builtins.push(servers::page());
     builtins.extend(go::pages());
     builtins.extend(typescript::pages());

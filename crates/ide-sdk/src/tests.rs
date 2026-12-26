@@ -1009,6 +1009,43 @@ fn maven_runner_jre_overrides_the_project_jdk() {
     }
 }
 
+/// #12492: a member attached to the workspace with no Maven JDK of its own runs on the primary
+/// project's; its own choices still win.
+#[test]
+fn a_workspace_member_inherits_the_maven_runner_jre() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let (primary, member) = (base.join("primary"), base.join("member"));
+    for jdk in ["primary/runner-jdk", "primary/project-jdk", "member/runner-jdk", "member/project-jdk"] {
+        fake_jdk(&base.join(jdk));
+    }
+    let settings = |runner: &str, jdk: &str| {
+        let mut s = Settings::default();
+        s.languages.java.maven.runner_jre = runner.into();
+        s.languages.java.jdk = jdk.into();
+        s
+    };
+    // (primary's runner JRE and JDK, member's runner JRE and JDK, the configuration's own, what it runs on)
+    for (p, m, own, expected) in [
+        (("runner-jdk", "project-jdk"), ("", ""), None, "primary/runner-jdk"),
+        (("", "project-jdk"), ("", ""), None, "primary/project-jdk"),
+        (("runner-jdk", ""), ("runner-jdk", ""), None, "member/runner-jdk"),
+        (("runner-jdk", ""), ("", "project-jdk"), None, "member/project-jdk"),
+        (("runner-jdk", ""), ("", ""), Some("member/explicit"), "member/explicit"),
+    ] {
+        let mut config = run("maven", "mvn", &["install"]);
+        config.id = if own.is_some() { "user-1" } else { "maven:goal:pom.xml:install" }.into();
+        config.detected = false;
+        if let Some(own) = own {
+            config.env.insert("JAVA_HOME".into(), base.join(own).to_string_lossy().into_owned());
+        }
+        let primary_settings = settings(p.0, p.1);
+        let fallback = Some((primary.as_path(), &primary_settings));
+        crate::apply::prepare_maven_run_in(&mut config, &member, fallback, &settings(m.0, m.1));
+        assert_eq!(Path::new(&config.env["JAVA_HOME"]), base.join(expected), "{p:?} {m:?}");
+    }
+}
+
 /// #2433: a `JAVA_HOME` an IDE-generated build-tool configuration carries came from Settings, so
 /// a corrected setting reaches the next run — also when an older version baked the value into a
 /// temporary configuration (and persisted it). A configuration of the user's own keeps its
@@ -1111,6 +1148,38 @@ fn maven_daemon_uses_the_runner_jre_version() {
         settings.languages.java.jdk = format!("jdk{project}");
         settings.languages.java.maven.runner_jre = format!("jdk{runner}");
         assert_eq!(maven_command(&root, &settings).as_ref(), Some(expected));
+    }
+}
+
+#[test]
+fn servers_that_import_the_build_find_the_configured_maven_and_gradle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bin = |home: &str, unix: &str, windows: &str| {
+        let bin = root.join(home).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(if cfg!(windows) { windows } else { unix }), "").unwrap();
+        bin
+    };
+    let maven = bin("maven", "mvn", "mvn.cmd");
+    let gradle = bin("gradle", "gradle", "gradle.bat");
+    let mvnd = bin("mvnd", "mvnd", "mvnd.cmd");
+    let mut s = Settings::default();
+    s.languages.java.maven.home = "maven".into();
+    s.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Local;
+    s.languages.java.gradle.home = "gradle".into();
+    // These servers know `mvn` only.
+    s.languages.java.maven.daemon = true;
+    s.languages.java.maven.mvnd_home = mvnd.parent().unwrap().to_string_lossy().into_owned();
+    for name in ["java-analyzer", "kotlin-lsp", "kotlin-language-server", "metals"] {
+        let mut cfg = server(name);
+        configure_server(&mut cfg, root, root, &s);
+        let path: Vec<_> = std::env::split_paths(&cfg.env["PATH"]).take(2).collect();
+        assert_eq!(path, [maven.clone(), gradle.clone()], "{name}");
+
+        let mut cfg = server(name);
+        configure_server(&mut cfg, root, root, &Settings::default());
+        assert!(!cfg.env.contains_key("PATH"), "{name}: nothing configured");
     }
 }
 
@@ -1810,6 +1879,51 @@ fn a_virtualenv_inherits_the_base_packages_only_when_asked() {
             .unwrap();
         let cfg = std::fs::read_to_string(location.join("pyvenv.cfg")).unwrap();
         assert!(cfg.contains(&format!("include-system-site-packages = {inherit}")), "{cfg}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_or_cancelled_virtualenv_is_removed_but_not_the_users_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    // Like `python -m venv` whose pip step fails: the interpreter is there, the activate scripts are not.
+    let base = |name: &str, end: &str| {
+        let python = tmp.path().join(name);
+        let script = format!(
+            "#!/bin/sh\nfor last; do :; done\nmkdir -p \"$last/bin\"\n\
+             touch \"$last/pyvenv.cfg\" \"$last/bin/python\"\necho ready\n{end}\n"
+        );
+        std::fs::write(&python, script).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        python
+    };
+    let (failing, hanging) = (base("failing", "exit 1"), base("hanging", "exec sleep 30"));
+    let create = |base: &Path, location: &Path| {
+        let cancel = CancellationToken::new();
+        let on_line = |line: String| {
+            if line.contains("ready") && base == hanging {
+                cancel.cancel();
+            }
+        };
+        let venv = crate::python::VenvTool::Venv;
+        crate::python::create_venv_with(venv, base, location, false, false, |_| None, &cancel, &on_line)
+    };
+    for base in [&failing, &hanging] {
+        let missing = tmp.path().join("missing");
+        assert!(create(base, &missing).is_err());
+        assert!(!missing.exists());
+
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(create(base, &empty).is_err());
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+
+        let used = tmp.path().join(format!("used-{}", base.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(&used).unwrap();
+        std::fs::write(used.join("notes.txt"), "mine").unwrap();
+        assert!(create(base, &used).is_err());
+        assert!(used.join("notes.txt").is_file());
     }
 }
 
@@ -2938,10 +3052,52 @@ fn jdk_library_is_the_jdk_home() {
     assert_eq!(group.roots.len(), 1, "no sources archive");
 
     std::fs::create_dir_all(home.join("lib")).unwrap();
-    std::fs::write(home.join("lib/src.zip"), "").unwrap();
+    let src = home.join("lib/src.zip");
+    std::fs::write(&src, "").unwrap();
     let group = crate::libraries::jdk_library(&crate::java::Jdk { major: 21, home: home.clone() }).unwrap();
-    assert_eq!(group.roots[1].name, "src.zip");
-    assert_eq!(group.roots[1].path, ide_core::IpcPath::from(ide_vfs::archive_root(&home.join("lib/src.zip"))));
+    assert_eq!(group.roots[0].path, ide_core::IpcPath::from(home.clone()), "an unreadable archive leaves the home");
+}
+
+#[test]
+fn jdk_library_is_named_like_idea_with_its_version_and_home() {
+    use crate::libraries::jdk_suggested_name as name;
+    let release =
+        |implementor: &str, version: &str| format!("IMPLEMENTOR=\"{implementor}\"\nJAVA_VERSION=\"{version}\"\n");
+    assert_eq!(name(&release("Eclipse Adoptium", "17.0.9")).as_deref(), Some("temurin-17"));
+    assert_eq!(name(&release("Amazon.com Inc.", "1.8.0_392")).as_deref(), Some("corretto-1.8"));
+    assert_eq!(name(&release("Azul Systems, Inc.", "21.0.2")).as_deref(), Some("azul-21"));
+    assert_eq!(name(&release("Oracle Corporation", "22")).as_deref(), Some("openjdk-22"));
+    assert_eq!(
+        name(&format!("{}BUILD_TYPE=\"commercial\"\n", release("Oracle Corporation", "21.0.1"))).as_deref(),
+        Some("oracle-21")
+    );
+    assert_eq!(
+        name(&format!(
+            "{}IMPLEMENTOR_VERSION=\"IBM Semeru Runtime Open Edition\"\n",
+            release("IBM Corporation", "17.0.8")
+        ))
+        .as_deref(),
+        Some("semeru-17")
+    );
+    assert_eq!(name(&release("Acme", "17.0.9")), None);
+    assert_eq!(name("IMPLEMENTOR=\"Eclipse Adoptium\"\n"), None);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("jdk-17.0.9+9");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("release"),
+        "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"17.0.9\"\nJAVA_RUNTIME_VERSION=\"17.0.9+9\"\n",
+    )
+    .unwrap();
+    let g = crate::libraries::jdk_library(&crate::java::Jdk { major: 17, home: home.clone() }).unwrap();
+    assert_eq!((g.name.as_str(), g.detail.as_deref()), ("temurin-17", Some("17.0.9+9")));
+    assert_eq!(g.note, Some(home.display().to_string()));
+
+    // An unknown vendor keeps the folder name.
+    std::fs::write(home.join("release"), "IMPLEMENTOR=\"Acme\"\nJAVA_VERSION=\"17.0.9\"\n").unwrap();
+    let g = crate::libraries::jdk_library(&crate::java::Jdk { major: 17, home }).unwrap();
+    assert_eq!((g.name.as_str(), g.detail.as_deref()), ("jdk-17.0.9+9", Some("17.0.9")));
 }
 
 #[test]
@@ -3097,7 +3253,7 @@ fn npm_shim(dir: &Path, name: &str) -> std::path::PathBuf {
     let shim = dir.join(if cfg!(windows) { format!("{name}.cmd") } else { name.to_owned() });
     std::fs::write(&shim, "").unwrap();
     #[cfg(unix)]
-    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&shim);
     shim
 }
 
@@ -3424,6 +3580,50 @@ fn gradle_wrapper_without_its_jar_runs_the_unpacked_distribution() {
     assert_eq!(gradle_command(root, root, &settings), wrapper);
 }
 
+/// The same #3086 case for Gradle run configurations: detection names the build's own `gradlew`,
+/// which can't start without its jar, so the launcher the settings choose runs the task instead.
+#[test]
+fn gradle_config_with_a_wrapper_without_its_jar_runs_the_unpacked_distribution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let plain = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+    let wrapper = if cfg!(windows) { "gradlew.bat" } else { "./gradlew" };
+    std::fs::write(root.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" }), "").unwrap();
+    std::fs::create_dir_all(root.join("gradle/wrapper")).unwrap();
+    std::fs::write(
+        root.join("gradle/wrapper/gradle-wrapper.properties"),
+        "distributionUrl=https\\://services.gradle.org/distributions/gradle-4.10-bin.zip\n",
+    )
+    .unwrap();
+    let mut settings = Settings::default();
+    settings.languages.java.gradle.user_home = "user-home".into();
+    let hash = root.join("user-home/wrapper/dists/gradle-4.10-bin/7ddd1b3f");
+    let dist = hash.join("gradle-4.10/bin").join(plain);
+    std::fs::create_dir_all(dist.parent().unwrap()).unwrap();
+    std::fs::write(&dist, "").unwrap();
+
+    // Nothing unpacked to run instead: the wrapper stays so its failure names what is missing.
+    let mut configs = [run("gradle", wrapper, &["test"])];
+    apply_to_run_configs(&mut configs, root, &settings);
+    assert_eq!(configs[0].command, wrapper);
+
+    std::fs::write(hash.join("gradle-4.10-bin.zip.ok"), "").unwrap();
+    let mut configs = [run("gradle", wrapper, &["test"])];
+    apply_to_run_configs(&mut configs, root, &settings);
+    assert_eq!(std::path::Path::new(&configs[0].command), dist);
+
+    let absolute = root.join(wrapper).to_string_lossy().into_owned();
+    let mut configs = [run("gradle", &absolute, &["test"])];
+    apply_to_run_configs(&mut configs, root, &settings);
+    assert_eq!(std::path::Path::new(&configs[0].command), dist);
+
+    // With its jar the configuration keeps running the wrapper.
+    std::fs::write(root.join("gradle/wrapper/gradle-wrapper.jar"), "").unwrap();
+    let mut configs = [run("gradle", wrapper, &["test"])];
+    apply_to_run_configs(&mut configs, root, &settings);
+    assert_eq!(configs[0].command, wrapper);
+}
+
 #[test]
 fn gradle_settings_precedence() {
     use crate::apply::{gradle_command, gradle_env};
@@ -3435,6 +3635,10 @@ fn gradle_settings_precedence() {
     let mut settings = Settings::default();
     assert_eq!(gradle_command(root, root, &settings), std::path::PathBuf::from(plain));
     std::fs::write(&wrapper, "").unwrap();
+    // The wrapper has its jar here: which launcher a wrapper-less one falls back to is
+    // `gradle_config_with_a_wrapper_without_its_jar_runs_the_unpacked_distribution`'s subject.
+    std::fs::create_dir_all(root.join("gradle/wrapper")).unwrap();
+    std::fs::write(root.join("gradle/wrapper/gradle-wrapper.jar"), "").unwrap();
     assert_eq!(gradle_command(root, root, &settings), wrapper);
     let fallback = std::collections::BTreeMap::from([("JAVA_HOME".into(), "project-jdk".into())]);
     assert_eq!(gradle_env(root, &settings, fallback.clone()), fallback);
@@ -4784,12 +4988,11 @@ fn the_styled_plugin_stays_one_ides_copy_when_the_tsconfig_declares_it() {
 #[test]
 #[cfg(unix)]
 fn missing_imports_install_with_uv_add_in_a_uv_project_and_with_pip_elsewhere() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let script = |path: &Path, body: String| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(path);
     };
     let log = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
     let cancel = Default::default();

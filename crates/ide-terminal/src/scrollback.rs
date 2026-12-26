@@ -29,6 +29,8 @@ pub(crate) struct Scrollback {
     pub cwd: String,
     pub app_title: Option<String>,
     pub command_running: bool,
+    /// The shell reported the end of the last command and none has started since.
+    pub at_prompt: bool,
 }
 
 impl Scrollback {
@@ -42,6 +44,7 @@ impl Scrollback {
             cwd: initial_cwd,
             app_title: None,
             command_running: false,
+            at_prompt: false,
         }
     }
 
@@ -158,8 +161,10 @@ impl Scrollback {
         } else if let Some(rest) = body.strip_prefix("133;") {
             if rest == "C" {
                 self.command_running = true;
+                self.at_prompt = false;
             } else if rest == "D" || rest.starts_with("D;") {
                 self.command_running = false;
+                self.at_prompt = true;
             }
         }
     }
@@ -339,10 +344,10 @@ mod tests {
         sb.push("repo\x07\x1b]2;watch date\x1b\\\x1b]133;C\x07tick 1\r\n");
         assert_eq!(sb.cwd, "/home/coder/my repo");
         assert_eq!(sb.app_title.as_deref(), Some("watch date"));
-        assert!(sb.command_running);
+        assert!(sb.command_running && !sb.at_prompt);
 
         sb.push("\x1b]133;D;0\x07");
-        assert!(!sb.command_running);
+        assert!(!sb.command_running && sb.at_prompt);
     }
 
     #[test]

@@ -233,7 +233,8 @@ pub(crate) fn handle_link_click(
         ClickEvent::Keyboard(_) => true,
         ClickEvent::Touch(click) => !click.long_press,
     } {
-        cx.open_url(&url);
+        // OpenIDEA: the host may open it.
+        crate::open_link(&url, window, cx);
     }
 }
 

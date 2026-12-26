@@ -6,7 +6,6 @@ use ide_jsonrpc::{Handler, Peer};
 use ide_language::{LanguageRegistry, LanguageServerConfig};
 use ide_lsp::{LaunchError, Launcher};
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
@@ -149,7 +148,7 @@ fn start_in(importing: bool, refused: &[usize], linked: &str) -> Fixture {
         "#!/bin/sh\nfor a; do case \"$a\" in -Dopenidea.kotlin.staging=*) echo '[]' > \"$(dirname \"${a#*=}\")/modules.json\";; esac; done\n",
     )
     .unwrap();
-    std::fs::set_permissions(reactor.join("mvnw"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&reactor.join("mvnw"));
     let jdtls = Arc::new(Jdtls::default());
     jdtls.importing.store(importing, Ordering::SeqCst);
     *jdtls.refused.lock() = refused.to_vec();

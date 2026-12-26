@@ -420,3 +420,28 @@ fn after_a_refused_idle_save_and_keep_my_version_the_pause_writes_nothing_more(c
     assert_eq!(disk(&rig, "a.rs"), "// changed elsewhere\n");
     assert_eq!(asked(&log, "textDocument/didSave"), 0);
 }
+
+/// The watcher can report the change before the pause ends: the save is then not even tried.
+#[gpui_kit::test]
+fn after_keep_my_version_of_a_change_the_watcher_saw_the_pause_writes_nothing(cx: &mut TestAppContext) {
+    let mut rig = rig_rust(cx, ON, true, &[("a.rs", MAIN.as_bytes())]);
+    let log = rig.dir.path().join("fake_ls.log");
+    let view = open_served(&mut rig, "a.rs");
+    type_at_start(&mut rig, &view, "x");
+    quiesce(&mut rig);
+    std::fs::write(rig.project().join("a.rs"), "// changed elsewhere\n").unwrap();
+    rig.until("the watcher", |cx| view.read_with(cx, |v, _| v.conflict.is_some()));
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.keep_mine(cx)));
+    type_at_start(&mut rig, &view, "y");
+    advance(&mut rig, 5000);
+    assert!(view.read_with(&rig.cx, |v, _| v.conflict.is_none()), "no save was refused");
+    assert_eq!(disk(&rig, "a.rs"), "// changed elsewhere\n");
+    assert_eq!(asked(&log, "textDocument/didSave"), 0);
+
+    rig.cx.update(|_, cx| view.update(cx, |v, cx| v.save(cx)));
+    rig.until("the explicit save", |cx| {
+        cx.run_until_parked();
+        asked(&log, "textDocument/didSave") == 1
+    });
+    assert!(disk(&rig, "a.rs").starts_with("yxlet"));
+}

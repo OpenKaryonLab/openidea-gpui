@@ -451,8 +451,7 @@ fn relative_program_resolves_against_cwd() {
     let h = harness();
     let script = h.root.path().join("tool.sh");
     std::fs::write(&script, "#!/bin/sh\necho tool-ran\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&script);
     let (id, chunks) = start(&h, &cfg("t:rel", "./tool.sh", &[]));
     assert_eq!(wait_exit(&h, id, Duration::from_secs(10)), Some(0));
     assert_eq!(text(&chunks, stdout), "tool-ran\n");
@@ -550,14 +549,13 @@ fn env_files_of_mixed_formats_keep_order_and_precedence() {
 
 #[test]
 fn runs_get_the_project_environment_and_its_programs() {
-    use std::os::unix::fs::PermissionsExt;
     let h = harness();
     let root = h.root.path();
     // A Nix devshell's tool, on the project's `PATH` only.
     let devshell = tempfile::tempdir().unwrap();
     let tool = devshell.path().join("openidea-devshell-tool");
     std::fs::write(&tool, "#!/bin/sh\nprintf 'tool:%s' \"$OPENIDEA_TEST_DEVSHELL\"\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&tool);
     let path = std::env::join_paths(
         std::iter::once(devshell.path().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
@@ -698,13 +696,12 @@ fn long_java_classpath_is_shortened() {
 /// encoding in `JAVA_TOOL_OPTIONS`, and the notice its JVMs print about it is hidden.
 #[test]
 fn build_tools_get_the_console_encoding_for_every_jvm() {
-    use std::os::unix::fs::PermissionsExt;
     let h = harness();
     let mvn = h.root.path().join("mvn");
     let script = "#!/bin/sh\nnotice() { echo \"Picked up JAVA_TOOL_OPTIONS: $JAVA_TOOL_OPTIONS\" >&2; }\n\
                   notice; echo \"maven $JAVA_TOOL_OPTIONS\"; notice 2>&1; printf 'Consume Time\\243\\272 1 ms\\n' >&2\n";
     std::fs::write(&mvn, script).unwrap();
-    std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&mvn);
     let chunks: Chunks = Arc::default();
     let sink = chunks.clone();
     let options = StartOptions { encoding: Some("GBK".into()), ..Default::default() };
@@ -744,6 +741,12 @@ fn python_scripts_import_sibling_packages_and_preserve_env_file_paths() {
             ide_run::resolved_env(root, &config).unwrap().get("PYTHONUNBUFFERED").map(String::as_str),
             Some("1")
         );
+        // loguru, colorama and others colour a piped console by it.
+        let hosted = |config: &RunConfig| ide_run::resolved_env(root, config).unwrap().remove("PYCHARM_HOSTED");
+        assert_eq!(hosted(&config).as_deref(), Some("1"));
+        let mut own = config.clone();
+        own.env.insert("PYCHARM_HOSTED".into(), String::new());
+        assert_eq!(hosted(&own).as_deref(), Some(""), "the configuration's own value stays");
         let options = StartOptions { python_paths: vec![root.to_owned(), source], ..Default::default() };
         let chunks: Chunks = Arc::default();
         let sink = chunks.clone();
@@ -1061,11 +1064,10 @@ fn go_file_tests_use_build_selected_sources_and_only_the_selected_test_file() {
 
 #[cfg(unix)]
 fn fake_python(dir: &Path, marker: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join("python");
     std::fs::write(&path, format!("#!/bin/sh\nprintf '{marker}\\n'\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&path);
     path
 }
 

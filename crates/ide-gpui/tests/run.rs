@@ -290,6 +290,215 @@ fn a_clicked_file_link_in_the_output_opens_the_file_at_its_line(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_logged_class_links_to_its_source_and_asks_when_several_match(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(
+        cx,
+        &[
+            ("src/com/acme/OrderService.java", b"package com.acme;\n\npublic class OrderService {}\n"),
+            ("src/com/acme/Twice.java", b"package com.acme;\nclass Twice {}\n"),
+            ("src/com/apex/Twice.kt", b"package com.apex\nclass Twice\n"),
+        ],
+    );
+    rig.trust();
+    let run = run(&rig);
+    let script = "echo 'INFO c.a.OrderService - saved'; echo 'WARN c.a.Twice - slow'; echo 'INFO c.a.Absent - gone'";
+    start(&mut rig, sh("log", script));
+    show_run(&mut rig);
+    let view = run.read_with(&rig.cx, |r, _| r.view(0).unwrap().clone());
+    let printed = view.clone();
+    rig.until("the log", |cx| printed.read_with(cx, |v, _| v.text().lines().any(|l| l.starts_with("INFO c.a.Absent"))));
+    rig.cx.run_until_parked();
+    let row = |rig: &common::Rig, start: &str| {
+        view.read_with(&rig.cx, |v, _| {
+            let row = v.text().lines().position(|l| l.starts_with(start)).unwrap();
+            v.position_of(row, 8)
+        })
+    };
+    let class = row(&rig, "INFO c.a.OrderService");
+    assert!(
+        view.read_with(&rig.cx, |v, cx| v.link_shown_at(class, cx).is_none()),
+        "nothing before the pointer is there"
+    );
+    let linked = |rig: &mut common::Rig, at| {
+        rig.cx.simulate_mouse_move(at, None, Modifiers::default());
+        let view = view.clone();
+        rig.until("the link", |cx| view.read_with(cx, |v, cx| v.link_shown_at(at, cx).is_some()));
+    };
+    linked(&mut rig, class);
+    rig.cx.simulate_click(class, Modifiers::default());
+    let ws = rig.ws.clone();
+    rig.until("the class", |cx| {
+        ws.read_with(cx, |w, cx| {
+            let active = w.editors().read(cx).active();
+            active.is_some_and(|v| v.read(cx).path.ends_with("src/com/acme/OrderService.java"))
+        })
+    });
+    let line = rig.ws.read_with(&rig.cx, |w, cx| {
+        let v = w.editors().read(cx).active().unwrap().read(cx);
+        let s = v.state.read(cx);
+        ide_gpui::lsp::pos_at(s.text(), s.cursor()).line
+    });
+    assert_eq!(line, 2);
+
+    let twice = row(&rig, "WARN c.a.Twice");
+    linked(&mut rig, twice);
+    rig.cx.simulate_click(twice, Modifiers::default());
+    let quick = rig.ws.read_with(&rig.cx, |w, _| w.quick().clone());
+    rig.until("the chooser", |cx| quick.read_with(cx, |q, _| q.is_open()));
+    let mut offered: Vec<_> = quick.read_with(&rig.cx, |q, _| q.items().iter().map(|i| i.label.clone()).collect());
+    offered.sort();
+    assert_eq!(offered, ["Twice.java", "Twice.kt"]);
+    rig.cx.simulate_keystrokes("escape");
+
+    let absent = row(&rig, "INFO c.a.Absent");
+    rig.cx.simulate_mouse_move(absent, None, Modifiers::default());
+    rig.settle(std::time::Duration::from_millis(300));
+    assert!(view.read_with(&rig.cx, |v, cx| v.link_shown_at(absent, cx).is_none()), "a class of a library is no link");
+}
+
+/// The first scan of a project may still run when a test is double-clicked.
+#[gpui_kit::test]
+fn a_test_opens_its_source_once_the_scan_has_found_it(cx: &mut TestAppContext) {
+    let report = br#"<testsuite name="cart"><testcase name="sums" file="/ci/work/src/cart.test.js" line="2">
+        <failure message="expected 3"/></testcase></testsuite>"#;
+    let mut rig = common::rig_with(cx, &[("report.xml", report), ("src/cart.test.js", b"one\ntwo\n")]);
+    rig.trust();
+    let run = run(&rig);
+    let path = rig.project().join("report.xml");
+    run.update(&mut rig.cx, |r, cx| r.import_tests(path, cx));
+    show_run(&mut rig);
+    wait_text(&mut rig, &run, 0, "expected 3");
+
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let index = backend.host.project(&backend.window).unwrap().index.clone();
+    let settle = || assert!(index.wait_idle(std::time::Duration::from_secs(20)));
+    let pause = |on: bool| {
+        let tasks = (0..ide_core::TaskId::next().0).map(ide_core::TaskId);
+        tasks.rev().any(|id| index.scan_pause(id, Some(on)).is_some())
+    };
+    // A scan of so few files can end before it is paused: ask for another one.
+    let paused = (0..200).any(|_| {
+        settle();
+        index.set_scope(Vec::new(), vec!["**/cart.test.js".into()]);
+        settle();
+        assert!(index.files_named("cart.test.js").is_empty());
+        index.set_scope(Vec::new(), Vec::new());
+        while index.status().indexing {
+            if pause(true) {
+                return true;
+            }
+        }
+        false
+    });
+    assert!(paused, "a scan to pause");
+    assert!(index.files_named("cart.test.js").is_empty());
+
+    let row = rig.cx.debug_bounds("test-row-sums").expect("the failed test").center();
+    rig.cx.simulate_event(gpui_kit::MouseDownEvent { position: row, click_count: 2, ..Default::default() });
+    rig.cx.simulate_event(gpui_kit::MouseUpEvent { position: row, click_count: 2, ..Default::default() });
+    // Long enough for a lookup that does not wait to have found nothing.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    rig.cx.run_until_parked();
+    pause(false);
+    let ws = rig.ws.clone();
+    rig.until("the source", |cx| {
+        ws.read_with(cx, |w, cx| {
+            w.editors().read(cx).active().is_some_and(|v| v.read(cx).path.ends_with("src/cart.test.js"))
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn an_imported_report_shows_its_tests_in_a_tab_that_cannot_run(cx: &mut TestAppContext) {
+    let report = br#"<testsuite name="cart">
+        <testcase name="adds" file="/ci/work/src/cart.test.js" line="1"/>
+        <testcase name="sums" file="/ci/work/src/cart.test.js" line="2"><failure message="expected 3"/></testcase>
+        <system-out>of the suite</system-out></testsuite>"#;
+    let files: &[(&str, &[u8])] =
+        &[("report.xml", report), ("other.xml", b"<project/>"), ("src/cart.test.js", b"one\ntwo\nthree\n")];
+    let mut rig = common::rig_with(cx, files);
+    rig.trust();
+    let run = run(&rig);
+    let import = |rig: &mut common::Rig, file: &str| {
+        let path = rig.project().join(file);
+        run.update(&mut rig.cx, |r, cx| r.import_tests(path, cx));
+    };
+    import(&mut rig, "report.xml");
+    let r = run.clone();
+    rig.until("the tab", |cx| r.read_with(cx, |r, _| r.tab_count() == 1));
+    show_run(&mut rig);
+    wait_text(&mut rig, &run, 0, "expected 3");
+    assert!(run.read_with(&rig.cx, |r, cx| r.view(0).unwrap().read(cx).text().contains("of the suite")));
+    assert_eq!(
+        run.read_with(&rig.cx, |r, _| (r.tab_name(0).map(str::to_owned), r.exit_code(0))),
+        (Some("report.xml".to_owned()), Some(Some(1)))
+    );
+    let panel = run.read_with(&rig.cx, |r, _| r.tests(0).unwrap().clone());
+    assert_eq!(panel.read_with(&rig.cx, |p, _| (p.counts().passed, p.counts().failed)), (1, 1));
+    let state = run.read_with(&rig.cx, |r, cx| r.test_state_of(|p| p.ends_with(&["sums".to_owned()]), cx));
+    assert_eq!(state, None, "no gutter state");
+
+    // Rerun and Debug do nothing: there is nothing to run.
+    for tool in ["run-rerun", "run-debug", "tests-rerun-failed"] {
+        let at = rig.cx.debug_bounds(tool).unwrap_or_else(|| panic!("no {tool}")).center();
+        rig.cx.simulate_click(at, Modifiers::default());
+        rig.cx.run_until_parked();
+    }
+    assert!(rig.cx.debug_bounds("run-automatic").is_none());
+    assert_eq!(run.read_with(&rig.cx, |r, _| (r.tab_count(), r.exit_code(0))), (1, Some(Some(1))));
+
+    // The path is of another machine.
+    let row = rig.cx.debug_bounds("test-row-sums").expect("the failed test").center();
+    rig.cx.simulate_event(gpui_kit::MouseDownEvent { position: row, click_count: 2, ..Default::default() });
+    rig.cx.simulate_event(gpui_kit::MouseUpEvent { position: row, click_count: 2, ..Default::default() });
+    let ws = rig.ws.clone();
+    rig.until("the source", |cx| {
+        ws.read_with(cx, |w, cx| {
+            let active = w.editors().read(cx).active();
+            active.is_some_and(|v| v.read(cx).path.ends_with("src/cart.test.js"))
+        })
+    });
+
+    import(&mut rig, "other.xml");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.until("the refusal", |cx| {
+        overlay.read_with(cx, |o, _| o.notice().is_some_and(|n| n.1.contains("not a JUnit XML report")))
+    });
+    assert_eq!(run.read_with(&rig.cx, |r, _| r.tab_count()), 1);
+}
+
+#[gpui_kit::test]
+fn a_failed_assertion_opens_its_values_side_by_side(cx: &mut TestAppContext) {
+    let report = br#"<testsuite name="cart"><testcase name="sums" classname="Cart">
+        <failure message="expected: &lt;3&gt; but was: &lt;4&gt;"/></testcase>
+        <testcase name="throws" classname="Cart"><failure message="boom"/></testcase></testsuite>"#;
+    let mut rig = common::rig_with(cx, &[("report.xml", report)]);
+    rig.trust();
+    let run = run(&rig);
+    let path = rig.project().join("report.xml");
+    run.update(&mut rig.cx, |r, cx| r.import_tests(path, cx));
+    let r = run.clone();
+    rig.until("the tab", |cx| r.read_with(cx, |r, _| r.tab_count() == 1));
+    show_run(&mut rig);
+    wait_text(&mut rig, &run, 0, "boom");
+
+    right_click(&mut rig, "test-row-throws");
+    assert!(rig.cx.debug_bounds("tests-row-menu-4").is_some());
+    assert!(rig.cx.debug_bounds("tests-row-menu-5").is_none(), "nothing was compared");
+    rig.cx.simulate_keystrokes("escape");
+    rig.cx.run_until_parked();
+
+    right_click(&mut rig, "test-row-sums");
+    click(&mut rig, "tests-row-menu-5");
+    rig.cx.run_until_parked();
+    let tab = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).diff_tab());
+    let (tab, front) = tab.expect("the diff");
+    assert!(front);
+    let sides = tab.read_with(&rig.cx, |t, _| t.sides().cloned());
+    assert_eq!(sides, Some(("3".to_owned(), "4".to_owned())));
+}
+
+#[gpui_kit::test]
 fn the_toolbar_clears_finds_wraps_and_the_tabs_reorder(cx: &mut TestAppContext) {
     let mut rig = common::rig(cx);
     rig.trust();
@@ -1309,12 +1518,11 @@ fn before_launch_steps_run_in_order_in_their_own_tabs_and_a_failing_one_stops_th
 #[cfg(unix)] // runs the sh `mvnw`
 #[gpui_kit::test]
 fn a_maven_step_runs_the_wrapper_of_its_project_and_the_build_step_waits_for_the_build(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = rig(cx);
     rig.trust();
     let wrapper = rig.project().join("mvnw");
     std::fs::write(&wrapper, "#!/bin/sh\necho \"$@\" > mvn.out\n").unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     let mut main = sh("main", "true");
     main.extras.before_launch =
         vec![ide_run::BeforeLaunchTask { kind: "maven".into(), target: "-q verify".into(), project_dir: None }];
@@ -1413,7 +1621,7 @@ fn the_run_widget_offers_rerun_while_active_kill_while_stopping_and_resume_while
     let mut rig = rig(cx);
     rig.trust();
     let run = run(&rig);
-    let config = sh("Stubborn", "trap '' INT TERM; while :; do sleep 1; done");
+    let config = sh("Stubborn", "trap '' INT TERM; echo deaf; while :; do sleep 1; done");
     rig.cx.update(|_, cx| run.update(cx, |r, cx| r.save(config.clone(), cx)));
     let r = run.clone();
     rig.until("the saved configuration", |cx| {
@@ -1429,8 +1637,11 @@ fn the_run_widget_offers_rerun_while_active_kill_while_stopping_and_resume_while
         cx.debug_bounds("run-rerun").is_some() && cx.debug_bounds("run-start").is_none()
     });
     assert!(rig.cx.debug_bounds("run-resume").is_none());
+    // Before its trap the script would end at the first stop.
     let r = run.clone();
-    rig.until("the process", |cx| r.read_with(cx, |r, _| r.run_id(0).is_some()));
+    rig.until("the script to ignore signals", |cx| {
+        r.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().lines().any(|l| l.trim_end() == "deaf")))
+    });
     click(&mut rig, "run-stop-bar");
     assert!(run.read_with(&rig.cx, |r, _| r.is_stopping(&id)), "the first stop waits for the shutdown");
     click(&mut rig, "run-stop-bar");
@@ -2118,7 +2329,9 @@ fn a_makefile_rule_runs_from_its_gutter_icon(cx: &mut TestAppContext) {
         ide_gpui::decor::target_config(v, 2, &target, cx).unwrap()
     });
     assert_eq!((config.command.as_str(), config.args.join(" ")), ("make", "-f tasks.mk clean".to_owned()));
-    rig.cx.simulate_click(lint, gpui_kit::Modifiers::none());
+    // From the keyboard: the second goal is the first row.
+    assert!(lint.y < rig.cx.debug_bounds("run-item").unwrap().center().y);
+    rig.cx.simulate_keystrokes("down enter");
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
     rig.until("the rule's output", |cx| {
         run.read_with(cx, |r, cx| r.view(0).is_some_and(|v| v.read(cx).text().contains("made lint")))

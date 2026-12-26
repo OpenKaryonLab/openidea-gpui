@@ -2,7 +2,9 @@
 //! `versionCatalog.ts`: in a build script, Go to Declaration on `libs.ktor.client` opens that alias in the TOML file.
 //! Read from the files themselves, no Gradle run.
 
+use regex::Regex;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -139,36 +141,31 @@ pub enum Declared {
     Published { name: String, artifact: String },
 }
 
-/// `create("name") { from(files("path")) }` and `create("name") { from("g:a:v") }` in a settings script.
+/// The catalogs a settings script declares as `create("name") { from(files("path")) }` or `{ from("g:a:v") }`, or as a
+/// Kotlin delegate: `val name by creating { … }`.
 pub fn declared_catalogs(settings: &str) -> Vec<Declared> {
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?x)
+            \b(?:create|register|maybeCreate|named|getByName)\s*\(\s*(?:"(\w+)"|'(\w+)')\s*\)\s*\{
+            |\bval\s+(\w+)\s*(?::\s*[\w.]+(?:<[\w.]+>)?\s*)?\bby\s+(?:creating|registering|getting|existing)\s*\{"#,
+        )
+        .unwrap()
+    });
+    static FROM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\bfrom\s*\(\s*(files\s*\(\s*)?(?:"([^"\n]*)"|'([^'\n]*)')"#).unwrap());
     let mut out = Vec::new();
-    let mut rest = settings;
-    while let Some(at) = rest.find("create(") {
-        rest = &rest[at + "create(".len()..];
-        let quoted = |s: &str| -> Option<(String, usize)> {
-            let s2 = s.trim_start();
-            let skip = s.len() - s2.len();
-            let q = s2.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let end = s2[1..].find(q)?;
-            Some((s2[1..1 + end].to_owned(), skip + end + 2))
-        };
-        let Some((name, used)) = quoted(rest) else { continue };
-        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        let body = &rest[used..];
-        let Some(open) = body.find('{') else { continue };
-        let block = &body[open..body[open..].find('}').map_or(body.len(), |c| open + c)];
-        let Some(from) = block.find("from(") else { continue };
-        let arg = &block[from + "from(".len()..];
-        if let Some(files) = arg.trim_start().strip_prefix("files(") {
-            if let Some((file, _)) = quoted(files) {
-                out.push(Declared::File { name, file });
-            }
-        } else if let Some((artifact, _)) = quoted(arg)
-            && artifact.split(':').count() == 3
-        {
-            out.push(Declared::Published { name, artifact });
+    for head in HEAD.captures_iter(settings) {
+        let Some(name) = (1..=3).find_map(|i| head.get(i)) else { continue };
+        let name = name.as_str().to_owned();
+        let body = &settings[head.get(0).map_or(0, |m| m.end())..];
+        let Some(from) = FROM.captures(&body[..body.find('}').unwrap_or(body.len())]) else { continue };
+        let Some(source) = from.get(2).or(from.get(3)) else { continue };
+        let source = source.as_str().to_owned();
+        if from.get(1).is_some() {
+            out.push(Declared::File { name, file: source });
+        } else if source.split(':').count() == 3 {
+            out.push(Declared::Published { name, artifact: source });
         }
     }
     out
@@ -363,6 +360,35 @@ mod tests {
             vec![
                 Declared::File { name: "tools".into(), file: "gradle/tools.versions.toml".into() },
                 Declared::Published { name: "spring".into(), artifact: "org.springframework:catalog:1.0".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kotlin_delegate_names_its_catalog() {
+        let settings = r#"versionCatalogs {
+            val empty by creating
+            val tools by creating { from(files("gradle/deps.toml")) }
+            val testing by registering {
+              from(files("gradle/testing.toml"))
+            }
+            val typed: VersionCatalogBuilder by creating { from(files("gradle/typed.toml")) }
+            val lazy: NamedDomainObjectProvider<VersionCatalogBuilder> by registering { from("com.acme:catalog:1.0") }
+            val libs by getting { from(files("gradle/main.toml")) }
+            val shared by existing { from(files("gradle/shared.toml")) }
+            val other = create("named") { from(files("named.toml")) }
+        }"#;
+        let file = |name: &str, file: &str| Declared::File { name: name.into(), file: file.into() };
+        assert_eq!(
+            declared_catalogs(settings),
+            [
+                file("tools", "gradle/deps.toml"),
+                file("testing", "gradle/testing.toml"),
+                file("typed", "gradle/typed.toml"),
+                Declared::Published { name: "lazy".into(), artifact: "com.acme:catalog:1.0".into() },
+                file("libs", "gradle/main.toml"),
+                file("shared", "gradle/shared.toml"),
+                file("named", "named.toml"),
             ]
         );
     }

@@ -242,8 +242,17 @@ async fn kotlin_completion_carries_its_edit_and_import() {
         let at = Pos::new(at.line, at.col + word.encode_utf16().count() as u32);
         let mut found = None;
         while Instant::now() < deadline && found.is_none() {
-            let list =
-                ops::lsp::lsp_completion(&host, WINDOW, ide_core::RequestId::next(), doc, at, None).await.unwrap();
+            let list = ops::lsp::lsp_completion(
+                &host,
+                WINDOW,
+                ide_core::RequestId::next(),
+                doc,
+                at,
+                None,
+                ops::Channel::new(|_| {}),
+            )
+            .await
+            .unwrap();
             found = list.items.into_iter().find(|i| i.label == label || i.label.starts_with(&format!("{label} ")));
             if found.is_none() {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -727,10 +736,18 @@ async fn kotlin_completion_marks_deprecated_members_and_has_kinds() {
     let at = Pos::new(at.line, at.col + "java.util.Date().".encode_utf16().count() as u32);
     let mut items = Vec::new();
     while Instant::now() < deadline && !items.iter().any(|i: &ide_lsp::types::CompletionItem| i.label == "year") {
-        items = ops::lsp::lsp_completion(&host, WINDOW, ide_core::RequestId::next(), doc, at, Some(".".into()))
-            .await
-            .unwrap()
-            .items;
+        items = ops::lsp::lsp_completion(
+            &host,
+            WINDOW,
+            ide_core::RequestId::next(),
+            doc,
+            at,
+            Some(".".into()),
+            ops::Channel::new(|_| {}),
+        )
+        .await
+        .unwrap()
+        .items;
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     for i in &items {

@@ -20,6 +20,11 @@ pub struct EditorGeneralSettings {
     pub drag_and_drop: bool,
     /// When the caret moves out of view: `minimize` scrolling | `center` the caret line.
     pub caret_scroll: String,
+    /// Lines kept visible above and below the caret when it is scrolled into view; 0 is the editor's own margin.
+    pub vertical_scroll_offset: u32,
+    /// Word boundaries the caret stops at when moving by words: `current` | `neighbor` (next/previous) |
+    /// `start` | `end` | `both`.
+    pub word_move_stops: String,
     /// Glob patterns (`;`-separated) of files soft-wrapped when `editor.softWrap` is on.
     pub soft_wrap_files: String,
     /// Wrapped parts keep the original line's indent.
@@ -48,6 +53,8 @@ impl Default for EditorGeneralSettings {
             markdown_image_name_pattern: "image-{timestamp}".into(),
             drag_and_drop: true,
             caret_scroll: "minimize".into(),
+            vertical_scroll_offset: 0,
+            word_move_stops: "current".into(),
             soft_wrap_files: "*.md; *.txt; *.rst; *.adoc".into(),
             soft_wrap_indent: true,
             scroll_past_end: false,
@@ -297,6 +304,8 @@ impl Default for EditorTabsSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SmartKeysSettings {
+    /// End on blank line moves caret to indent position.
+    pub end_on_blank_line: bool,
     /// Home moves caret to first non-whitespace character.
     pub smart_home: bool,
     /// Use "CamelHumps" words.
@@ -307,6 +316,8 @@ pub struct SmartKeysSettings {
     pub tab_out_of_pair: bool,
     /// A `;` typed before the closing `)` of a statement goes to the end of the statement.
     pub semicolon_at_statement_end: bool,
+    /// Ruby: `#` typed in a string that interpolates starts `#{}`.
+    pub ruby_interpolation_on_hash: bool,
     /// Simultaneous `<tag></tag>` editing: renaming a tag renames its matching tag.
     pub simultaneous_tag_editing: bool,
     /// Reformat on paste: `none` | `indentBlock` | `indentEachLine`.
@@ -321,6 +332,22 @@ pub struct SmartKeysSettings {
     pub smart_indent: bool,
     /// Enter › Insert documentation comment stub: Enter after `/**` closes the comment.
     pub insert_doc_stub: bool,
+    /// JavaDoc › Automatically insert closing tag: typing `<b>` in a Javadoc comment adds `</b>`.
+    pub close_javadoc_tags: bool,
+    /// JavaScript: typing `${` in a quoted string turns it into a template string.
+    pub template_string_on_brace: bool,
+    /// JSON › Insert missing comma on Enter: Enter after a property adds the comma it lacks.
+    pub json_comma_on_enter: bool,
+    /// JSON › Automatically add quotes to property names when typing ':'.
+    pub json_quote_names: bool,
+    /// Markdown › Use Tab/Shift+Tab to navigate table cells.
+    pub markdown_table_navigation: bool,
+    /// Python › Insert 'self' when defining a method: `(` after a method's name adds `self` or `cls`.
+    pub insert_python_self: bool,
+    /// Python › Use parentheses instead of backslashes for breaking lines: Enter inside an expression parenthesizes it.
+    pub parenthesize_python_on_enter: bool,
+    /// YAML › Auto expand key sequences upon paste: `a.b.c` becomes nested keys.
+    pub yaml_expand_keys_on_paste: bool,
     /// Backspace › Unindent: `autoindent` (proper indent position) | `nearest` indent position | `none`.
     pub backspace_unindent: String,
     /// The styles Cycle Identifier Case goes through.
@@ -353,12 +380,14 @@ impl Default for SmartKeysSettings {
     fn default() -> Self {
         Self {
             smart_home: true,
+            end_on_blank_line: false,
             camel_humps: false,
             pair_brackets: true,
             pair_quotes: true,
             surround_selection: true,
             tab_out_of_pair: true,
             semicolon_at_statement_end: true,
+            ruby_interpolation_on_hash: false,
             simultaneous_tag_editing: true,
             reformat_on_paste: "indentEachLine".into(),
             copy_line_when_no_selection: true,
@@ -367,6 +396,14 @@ impl Default for SmartKeysSettings {
             escape_on_paste: true,
             smart_indent: true,
             insert_doc_stub: true,
+            close_javadoc_tags: true,
+            template_string_on_brace: true,
+            json_comma_on_enter: true,
+            json_quote_names: true,
+            markdown_table_navigation: true,
+            insert_python_self: true,
+            parenthesize_python_on_enter: true,
+            yaml_expand_keys_on_paste: true,
             backspace_unindent: "autoindent".into(),
             cycle_case: CycleCaseSettings::default(),
         }

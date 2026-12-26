@@ -548,11 +548,11 @@ fn java_conversion_keeps_its_warning_and_destination_when_the_watcher_wins(cx: &
         ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == kotlin))
     });
     assert!(text(&rig).contains("// a = b = 0;"));
-    assert!(ws.read_with(&rig.cx, |w, cx| {
-        w.overlay()
-            .read(cx)
-            .log()
-            .iter()
-            .any(|e| e.text.contains("could not be converted") && e.text.contains("chained assignment"))
-    }));
+    // The tab can follow the file before the host's answer arrives.
+    rig.until("the warning", |cx| {
+        ws.read_with(cx, |w, cx| {
+            let said = |e: &str| e.contains("could not be converted") && e.contains("chained assignment");
+            w.overlay().read(cx).log().iter().any(|e| said(&e.text))
+        })
+    });
 }

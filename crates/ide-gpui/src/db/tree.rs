@@ -484,6 +484,31 @@ impl DatabasePanel {
         Some(ColumnDrag(names.collect()))
     }
 
+    /// Selects `node` in the tree, or its nearest ancestor that is listed; nothing is connected to for it.
+    pub fn reveal(&mut self, node: Node, cx: &mut Context<Self>) {
+        let mut path = vec![node];
+        while let Some(parent) = path.last().and_then(Node::parent) {
+            path.push(parent);
+        }
+        for ancestor in &path[1..] {
+            let listed = match ancestor {
+                Node::Source(id) => self.schemas.contains_key(id),
+                Node::Schema(id, schema) => self.tables.contains_key(&(id.clone(), schema.clone())),
+                _ => self.columns.contains_key(ancestor),
+            };
+            if listed {
+                self.expanded.insert(ancestor.clone());
+            }
+        }
+        let rows = self.rows();
+        let found = path.into_iter().find_map(|n| rows.iter().position(|r| r.node == n));
+        if let Some(at) = found {
+            self.pick(rows[at].node.clone(), false, false, cx);
+            self.tree.scroll.scroll_to_item(at);
+        }
+        cx.notify();
+    }
+
     pub(super) fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
         for s in &self.sources {
@@ -494,12 +519,7 @@ impl DatabasePanel {
                 label: s.name.clone(),
                 detail: s.file.as_ref().map(|f| f.0.display().to_string()),
                 size: None,
-                icon: match s.driver {
-                    DbDriver::Sqlite => "db-sqlite",
-                    DbDriver::Postgres => "db-postgres",
-                    DbDriver::Mysql => "db-mysql",
-                    _ => "db-database",
-                },
+                icon: source_icon(s.driver),
                 expanded: Some(open),
                 selector: format!("db-node-{}", s.name),
                 node,
@@ -559,6 +579,15 @@ impl DatabasePanel {
     }
 }
 
+pub(super) fn source_icon(driver: DbDriver) -> &'static str {
+    match driver {
+        DbDriver::Sqlite => "db-sqlite",
+        DbDriver::Postgres => "db-postgres",
+        DbDriver::Mysql => "db-mysql",
+        _ => "db-database",
+    }
+}
+
 fn statements(driver: DbDriver, target: &Drop, cascade: bool) -> Vec<String> {
     let one =
         |(name, kind): &(String, DbTableKind)| assist::drop_statement(driver, &target.schema, name, *kind, cascade);
@@ -592,6 +621,7 @@ impl Render for DatabasePanel {
             )
             .child(
                 Button::new("db-network")
+                    .debug_selector(|| "db-network".into())
                     .small()
                     .ghost()
                     .label("+ Network")

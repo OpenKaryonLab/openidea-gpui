@@ -326,8 +326,7 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&bin);
         }
         std::fs::write(&pkg, serde_json::json!({ "version": version }).to_string()).unwrap();
     }

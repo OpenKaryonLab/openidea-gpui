@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_host::ops::vcs::commands as vcs;
 use ide_vcs::{ChangedFile, Stash, StashApplyOutcome};
+use std::collections::{BTreeMap, HashSet};
 
 impl Git {
     /// Asks for the message; Keep Index leaves the staged changes in the tree, the last choice stashes untracked files too.
@@ -110,12 +111,43 @@ impl Git {
     }
 }
 
+/// A row of the files of the selected stash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileRow {
+    Dir { path: String, files: usize, closed: bool },
+    File { index: usize, depth: usize },
+}
+
+/// `files` under a row for each folder, those of the repository's root last, or all in one list.
+pub fn file_rows(files: &[ChangedFile], by_dir: bool, closed: &HashSet<String>) -> Vec<FileRow> {
+    if !by_dir {
+        return (0..files.len()).map(|index| FileRow::File { index, depth: 0 }).collect();
+    }
+    let mut dirs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, f) in files.iter().enumerate() {
+        dirs.entry(f.path.rsplit_once('/').map_or("", |(dir, _)| dir)).or_default().push(index);
+    }
+    let root = dirs.remove("").unwrap_or_default();
+    let mut rows = Vec::new();
+    for (dir, inside) in dirs {
+        let closed = closed.contains(dir);
+        rows.push(FileRow::Dir { path: dir.to_owned(), files: inside.len(), closed });
+        if !closed {
+            rows.extend(inside.into_iter().map(|index| FileRow::File { index, depth: 1 }));
+        }
+    }
+    rows.extend(root.into_iter().map(|index| FileRow::File { index, depth: 0 }));
+    rows
+}
+
 pub struct StashPanel {
     git: Entity<Git>,
     workspace: WeakEntity<Workspace>,
     selected: Option<String>,
     files: Vec<ChangedFile>,
     files_of: Option<String>,
+    by_dir: bool,
+    closed: HashSet<String>,
     _git: Subscription,
 }
 
@@ -125,7 +157,16 @@ impl StashPanel {
             this.load_files(cx);
             cx.notify();
         });
-        Self { git, workspace, selected: None, files: Vec::new(), files_of: None, _git: subscription }
+        Self {
+            git,
+            workspace,
+            selected: None,
+            files: Vec::new(),
+            files_of: None,
+            by_dir: false,
+            closed: HashSet::new(),
+            _git: subscription,
+        }
     }
 
     /// The selected stash, else the newest.
@@ -136,6 +177,12 @@ impl StashPanel {
 
     pub fn files(&self) -> &[ChangedFile] {
         &self.files
+    }
+
+    /// Group by Directory: the files of the stash under their folders.
+    pub fn set_by_dir(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.by_dir = on;
+        cx.notify();
     }
 
     pub fn select(&mut self, id: String, cx: &mut Context<Self>) {
@@ -154,6 +201,7 @@ impl StashPanel {
         }
         self.files_of = Some(stash.id.clone());
         self.files.clear();
+        self.closed.clear();
         let task = self.git.read(cx).stash_files(stash.id.clone(), cx);
         cx.spawn(async move |this, cx| {
             let files = task.await.unwrap_or_default();
@@ -213,7 +261,12 @@ impl Render for StashPanel {
                         current.clone(),
                         None,
                         cx,
-                    ))),
+                    )))
+                    .child(div().flex_1())
+                    .child(
+                        tool("stash-by-dir", "folder", "Group by Directory", self.by_dir, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.set_by_dir(!this.by_dir, cx))),
+                    ),
             )
             .when(stashes.is_empty(), |d| {
                 d.child(div().p_2().text_color(p.fg_muted).child(crate::locale::text("No stashes")))
@@ -238,22 +291,51 @@ impl Render for StashPanel {
                 }),
             ))
             .child(div().id("stash-files").flex_1().min_h_0().overflow_y_scroll().children(
-                self.files.iter().enumerate().map(|(n, f)| {
-                    let (name, file) = (f.path.rsplit('/').next().unwrap_or(&f.path).to_owned(), f.clone());
-                    div()
+                file_rows(&self.files, self.by_dir, &self.closed).into_iter().enumerate().map(|(n, row)| {
+                    let base = div()
                         .id(("stash-file", n))
-                        .debug_selector(move || format!("stash-file-{n}"))
                         .h(px(20.))
-                        .px(px(8.))
+                        .pr(px(8.))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
                         .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_diff(&file, cx)))
-                        .child(crate::icons::file_icon(&name, metrics::ICON, cx))
-                        .child(div().truncate().child(name.clone()))
+                        .hover(|d| d.bg(p.hover));
+                    let note = |text: String| {
+                        div().flex_1().truncate().text_size(metrics::fs_small()).text_color(p.fg_muted).child(text)
+                    };
+                    match row {
+                        FileRow::Dir { path, files, closed } => {
+                            let (selector, key) = (format!("stash-dir-{path}"), path.clone());
+                            base.debug_selector(move || selector.clone())
+                                .pl(px(8.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.closed.remove(&key) {
+                                        this.closed.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(crate::icons::icon(
+                                    if closed { "chevron-right" } else { "chevron-down" },
+                                    metrics::ICON,
+                                    cx,
+                                ))
+                                .child(div().truncate().child(path))
+                                .child(note(super::commit::file_count(files)))
+                        }
+                        FileRow::File { index, depth } => {
+                            let file = self.files[index].clone();
+                            let (dir, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+                            let (dir, name) = (if self.by_dir { "" } else { dir }.to_owned(), name.to_owned());
+                            base.debug_selector(move || format!("stash-file-{index}"))
+                                .pl(px(8. + 16. * depth as f32))
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_diff(&file, cx)))
+                                .child(crate::icons::file_icon(&name, metrics::ICON, cx))
+                                .child(div().truncate().child(name))
+                                .child(note(dir))
+                        }
+                    }
                 }),
             ))
     }

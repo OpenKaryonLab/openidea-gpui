@@ -241,6 +241,8 @@ pub fn library_group(target_name: &str, dir: &Path, snapshot: &Snapshot) -> Opti
         name: format!("Python {short} ({target_name})"),
         kind: "python".into(),
         roots,
+        detail: None,
+        note: None,
     })
 }
 
@@ -525,7 +527,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn explicit_stub_install_bootstraps_pip_only_when_needed() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let python = tmp.path().join("python");
         std::fs::write(
@@ -540,7 +541,7 @@ esac
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ide_core::script::make_executable(&python);
         let cancel = ide_core::CancellationToken::new();
         let output = std::cell::RefCell::new(Vec::new());
         for _ in 0..2 {

@@ -17,6 +17,7 @@ path = "src/main.rs"
 alacritty_terminal = "0.26"
 base64.workspace = true
 blake3.workspace = true
+flate2.workspace = true
 dirs.workspace = true
 dunce.workspace = true
 futures.workspace = true
@@ -40,6 +41,7 @@ ide-scaffold.workspace = true
 ide-docker = { path = "../ide-docker" }
 ide-remote.workspace = true
 ide-ssh.workspace = true
+ide-ai.workspace = true
 ide-agent.workspace = true
 ide-notebook.workspace = true
 ide-plugin.workspace = true
@@ -49,8 +51,13 @@ ide-run.workspace = true
 ide-terminal.workspace = true
 ide-lsp.workspace = true
 ide-search.workspace = true
+ide-syntax.workspace = true
 ide-text.workspace = true
+num = "0.4"
 regex.workspace = true
+# The project's own Cucumber patterns: JavaScript, Java and Python ones look around.
+fancy-regex = "0.16"
+rquickjs = "0.15"
 libc = "0.2"
 jiff.workspace = true
 ide-tools = { path = "../ide-tools" }
@@ -68,7 +75,9 @@ semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 quick-xml = "0.42"
+roxmltree = "0.21"
 toml.workspace = true
+uuid.workspace = true
 similar = { version = "2.7", default-features = false }
 # gpui-kit embeds its icons through this crate; without the feature a debug build reads them from the cargo registry at run time.
 rust-embed = { version = "8", features = ["debug-embed"] }
@@ -77,6 +86,8 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tree-sitter.workspace = true
+url = "2"
+unicode-segmentation.workspace = true
 unicode-width = "0.2"
 
 [features]
@@ -90,6 +101,7 @@ ide-scaffold.workspace = true
 ide-gitlab = { workspace = true, features = ["mock"] }
 ide-ssh = { workspace = true, features = ["testing"] }
 syn.workspace = true
+zip.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -1,6 +1,7 @@
 //! An endpoint as a request block of an `.http` file: the address its development server listens on, from the
 //! module's own settings, and the environment's host variable in its place when there is one.
 
+use super::source::resolved;
 use super::{Endpoint, module_dir};
 use ide_http::env::Environments;
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::path::Path;
 fn default_address(framework: &str) -> &'static str {
     match framework {
         "Flask" => "http://127.0.0.1:5000",
-        "FastAPI" | "Laravel" | "Symfony" => "http://127.0.0.1:8000",
+        "FastAPI" | "Django" | "Laravel" | "Symfony" => "http://127.0.0.1:8000",
         "ASP.NET Core" => "http://localhost:5000",
         "Express" | "Fastify" | "NestJS" | "Koa" | "Hono" => "http://localhost:3000",
         _ => "http://localhost:8080",
@@ -21,7 +22,7 @@ fn default_address(framework: &str) -> &'static str {
 pub(super) fn address(endpoint: &Endpoint, root: &Path) -> String {
     let path = &endpoint.path.0;
     let configured = match endpoint.framework.as_str() {
-        "Spring" | "JAX-RS" => jvm_address(path),
+        "Spring" | "JAX-RS" | "Micronaut" => jvm_address(path),
         "ASP.NET Core" => path
             .ancestors()
             .skip(1)
@@ -51,25 +52,31 @@ fn setting(settings: &[HashMap<String, String>], keys: &[&str]) -> Option<String
     settings.iter().find_map(|c| keys.iter().find_map(|k| c.get(*k))).and_then(|v| resolved(v))
 }
 
-/// `${PORT:8081}` as its default; one without a default is unknown.
-fn resolved(value: &str) -> Option<String> {
-    match value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
-        Some(inner) => inner.split_once(':').map(|(_, default)| default.to_owned()),
-        None => Some(value.to_owned()),
-    }
-}
-
 fn jvm_address(source: &Path) -> Option<String> {
     let settings = jvm_settings(source);
-    let port = setting(&settings, &["server.port", "quarkus.http.port"]);
-    let context =
-        setting(&settings, &["server.servlet.context-path", "spring.webflux.base-path", "quarkus.http.root-path"]);
+    let yes = |keys: &[&str]| setting(&settings, keys).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let micronaut_https = yes(&["micronaut.server.ssl.enabled", "micronaut.ssl.enabled"]);
+    let port = if micronaut_https {
+        let port = setting(&settings, &["micronaut.server.ssl.port", "micronaut.ssl.port"]);
+        Some(port.unwrap_or_else(|| "8443".to_owned()))
+    } else {
+        setting(&settings, &["server.port", "quarkus.http.port", "micronaut.server.port"])
+    };
+    let context = setting(
+        &settings,
+        &[
+            "server.servlet.context-path",
+            "spring.webflux.base-path",
+            "quarkus.http.root-path",
+            "micronaut.server.context-path",
+        ],
+    );
     if port.is_none() && context.is_none() {
         return None;
     }
     // Port 0 is a random one.
     let port = port.filter(|p| p != "0" && p.parse::<u16>().is_ok()).unwrap_or_else(|| "8080".to_owned());
-    let https = setting(&settings, &["server.ssl.key-store", "server.ssl.bundle"]).is_some();
+    let https = micronaut_https || setting(&settings, &["server.ssl.key-store", "server.ssl.bundle"]).is_some();
     let context = context.unwrap_or_default();
     let context = context.trim_matches('/');
     let slash = if context.is_empty() { "" } else { "/" };
@@ -116,8 +123,7 @@ fn yaml(text: &str) -> HashMap<String, String> {
 
 /// The address of the first `Project` profile, its `http://` one first; a wildcard host as `localhost`.
 fn launch_url(text: &str) -> Option<String> {
-    let text = text.trim_start_matches('\u{feff}');
-    let settings: serde_json::Value = serde_json::from_str(text).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&ide_core::jsonc::strip(text)).ok()?;
     settings["profiles"].as_object()?.values().filter(|p| p["commandName"] == "Project").find_map(|p| {
         let urls: Vec<&str> = p["applicationUrl"].as_str()?.split(';').map(str::trim).collect();
         let url = urls.iter().find(|u| u.starts_with("http://")).or(urls.first()).filter(|u| !u.is_empty())?;
@@ -209,6 +215,43 @@ mod tests {
     }
 
     #[test]
+    fn nested_placeholders_have_the_innermost_default() {
+        for (value, expected) in [
+            ("8080", Some("8080")),
+            ("${PORT:8081}", Some("8081")),
+            ("${PORT}", None),
+            ("${PORT:${SERVER_PORT:8181}}", Some("8181")),
+            ("${A:${B:${C:8181}}}", Some("8181")),
+            ("${BASE:/${NAME:shop}/v1}", Some("/shop/v1")),
+            ("${PORT_${ENV:dev}:8181}", Some("8181")),
+            ("${BASE:/{tenant}}/${VERSION:v1}", Some("/{tenant}/v1")),
+            ("${BASE:/{id:[0-9]{3}}}", Some("/{id:[0-9]{3}}")),
+            ("${PORT:${SERVER_PORT}}", None),
+            ("${BASE:/${NAME}}", None),
+        ] {
+            assert_eq!(resolved(value).as_deref(), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_micronaut_request_has_its_port_context_and_tls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resources = tmp.path().join("src/main/resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        let e = endpoint(&tmp.path().join("src/main/java/a/Users.java"), "Micronaut");
+        for (yaml, expected) in [
+            ("micronaut:\n  server:\n    port: 8085\n    context-path: /shop\n", "http://localhost:8085/shop"),
+            ("micronaut:\n  server:\n    port: -1\n", "http://localhost:8080"),
+            ("micronaut:\n  server:\n    port: 8085\n    ssl:\n      enabled: true\n", "https://localhost:8443"),
+            ("micronaut:\n  ssl:\n    enabled: true\n    port: 9443\n", "https://localhost:9443"),
+            ("micronaut:\n  server:\n    port: 8085\n    ssl:\n      enabled: false\n", "http://localhost:8085"),
+        ] {
+            std::fs::write(resources.join("application.yml"), yaml).unwrap();
+            assert_eq!(address(&e, tmp.path()), expected, "{yaml}");
+        }
+    }
+
+    #[test]
     fn an_environments_host_variable_replaces_the_address() {
         let line = |json: &str, env: Option<&str>| {
             let known = Environments::from_json(json, "{}").unwrap();
@@ -229,5 +272,18 @@ mod tests {
     fn an_aspnet_request_has_the_launch_profiles_address() {
         let json = r#"{"profiles":{"IIS":{"commandName":"IISExpress"},"app":{"commandName":"Project","applicationUrl":"https://localhost:7001;http://*:5001"}}}"#;
         assert_eq!(launch_url(json).as_deref(), Some("http://localhost:5001"));
+        let commented = r#"// Local profiles
+{
+  "profiles": {
+    // "old": { "commandName": "Project", "applicationUrl": "http://localhost:1" },
+    "http": {
+      "commandName": "Project", /* Kestrel */
+      "applicationUrl": "https://localhost:7180;http://localhost:5180",
+    },
+  },
+}
+"#;
+        assert_eq!(launch_url(commented).as_deref(), Some("http://localhost:5180"));
+        assert_eq!(launch_url("{ nope"), None);
     }
 }

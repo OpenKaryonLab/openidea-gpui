@@ -445,3 +445,112 @@ fn autoscroll_to_source_shows_the_selected_bookmark_and_leaves_the_keyboard_in_t
         ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path.ends_with("a.txt")))
     });
 }
+
+/// Switching to a branch without the file must not lose or open its bookmarks.
+#[gpui_kit::test]
+fn bookmarks_of_files_that_are_not_on_disk_stay_and_work_again_when_they_return(cx: &mut TestAppContext) {
+    use ide_gpui::bookmarks::{Mark, PathBookmark};
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\n"), ("b.txt", b"x\n"), ("dir/c.txt", b"x\n")]);
+    let store = rig.ws.read_with(&rig.cx, |w, _| w.bookmarks());
+    let (a, dir) = (rig.project().join("a.txt"), rig.project().join("dir"));
+    rig.cx.update(|_, cx| {
+        store.update(cx, |s, cx| {
+            s.toggle(&a, 1, "two", Some('1'), cx);
+            s.toggle_paths(&[PathBookmark { path: dir.clone(), dir: true }], cx);
+        })
+    });
+    let away = |cx: &gpui_kit::App| {
+        let s = store.read(cx);
+        (s.away(Mark::Line(0)).is_some(), s.away(Mark::Path(0)).is_some())
+    };
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    rig.until("both are away", |cx| cx.update(|_, cx| away(cx)) == (true, true));
+    assert_eq!(store.read_with(&rig.cx, |s, _| (s.items().len(), s.paths().len())), (1, 1));
+    let panel = rig.ws.read_with(&rig.cx, |w, _| w.bookmarks_panel());
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.goto_mnemonic('1', window, cx)));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let notice = overlay.read_with(&rig.cx, |o, _| o.notice().map(|(_, text)| text.to_string()));
+    assert_eq!(notice.as_deref(), Some("This file is not on disk now"));
+
+    // A file now stands where the folder was: that is not the bookmarked folder.
+    std::fs::write(&dir, "file").unwrap();
+    std::fs::write(&a, "one\ntwo\n").unwrap();
+    rig.until("only the folder is away", |cx| cx.update(|_, cx| away(cx)) == (false, true));
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.goto_mnemonic('1', window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the bookmarked file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+}
+
+/// A reload that shortens the file keeps the bookmarks of its lost lines until the text is back.
+#[gpui_kit::test]
+fn a_bookmark_on_a_line_that_a_reload_removed_returns_with_the_text(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\nthree\nfour\n")]);
+    let view = open_a(&mut rig);
+    let store = rig.ws.read_with(&rig.cx, |w, _| w.bookmarks());
+    let a = rig.project().join("a.txt");
+    rig.cx.update(|_, cx| store.update(cx, |s, cx| s.toggle(&a, 2, "three", None, cx)));
+    let text = |cx: &gpui_kit::App| view.read(cx).state.read(cx).text().to_string();
+    let lines = |rig: &Rig| store.read_with(&rig.cx, |s, _| (s.lines_in(&a), s.items().len()));
+
+    std::fs::write(&a, "one\n").unwrap();
+    rig.until("the reload", |cx| cx.update(|_, cx| text(cx)) == "one\n");
+    assert_eq!(lines(&rig), (vec![], 1), "kept, but on no line");
+    std::fs::write(&a, "one\ntwo\nthree\nfour\n").unwrap();
+    rig.until("the text again", |cx| cx.update(|_, cx| text(cx)) == "one\ntwo\nthree\nfour\n");
+    assert_eq!(lines(&rig), (vec![2], 1));
+
+    // Deleting the line in the editor deletes its bookmark.
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state
+        .update_in(&mut rig.cx, |s, window, cx| s.edit_atomic(&[(4..14, String::new())], &[(4..4, false)], window, cx));
+    rig.cx.run_until_parked();
+    assert_eq!(lines(&rig), (vec![], 0));
+}
+
+#[gpui_kit::test]
+fn the_window_lists_the_line_breakpoints_and_its_menu_turns_them_off_and_deletes_them(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\ntwo\nthree\n")]);
+    let file = rig.project().join("a.txt");
+    let breakpoints = rig.ws.read_with(&rig.cx, |w, _| w.breakpoints().clone());
+    rig.cx.update(|_, cx| {
+        ide_gpui::keymap::bind(cx);
+        breakpoints.update(cx, |b, cx| {
+            b.toggle(&file, 0, cx);
+            b.toggle(&file, 2, cx);
+            b.update(&file, 2, |b| b.condition = Some("x > 1".into()), cx);
+        });
+        rig.ws.update(cx, |w, cx| w.show_tool(ide_gpui::workspace::ToolId::Bookmarks, cx));
+    });
+    let draw = |rig: &mut Rig| {
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+    };
+    draw(&mut rig);
+    let row = rig.cx.debug_bounds("bookmark-breakpoint-0").expect("the first breakpoint").center();
+    rig.cx.simulate_click(row, Modifiers::default());
+    rig.cx.simulate_keystrokes("down enter");
+    let ws = rig.ws.clone();
+    rig.until("the line of the second breakpoint", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).cursor(cx).line == 2))
+    });
+
+    let pick = |rig: &mut Rig, item: &'static str| {
+        draw(rig);
+        let row = rig.cx.debug_bounds("bookmark-breakpoint-1").expect("the second breakpoint").center();
+        rig.cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+        rig.cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::none());
+        draw(rig);
+        let at = rig.cx.debug_bounds(item).expect("the menu item").center();
+        rig.cx.simulate_click(at, Modifiers::default());
+        draw(rig);
+    };
+    let states = |rig: &Rig| {
+        breakpoints.read_with(&rig.cx, |b, _| b.in_file(&file).iter().map(|b| (b.line, b.enabled)).collect::<Vec<_>>())
+    };
+    pick(&mut rig, "bookmark-breakpoint-menu-1");
+    assert_eq!(states(&rig), [(0, true), (2, false)]);
+    pick(&mut rig, "bookmark-breakpoint-menu-2");
+    assert_eq!(states(&rig), [(0, true)]);
+}

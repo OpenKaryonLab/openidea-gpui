@@ -371,8 +371,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn newest_install_compares_versions_across_path_entries() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old");
         let new = dir.path().join("new");
@@ -380,7 +378,7 @@ mod tests {
             std::fs::create_dir_all(path).unwrap();
             let executable = path.join("agent");
             std::fs::write(&executable, format!("#!/bin/sh\necho {version}\n")).unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&executable);
         }
         for dirs in [[&old, &new], [&new, &old]] {
             assert_eq!(newest_install_in("agent", dirs.into_iter().cloned()), new.join("agent").to_string_lossy());
@@ -390,15 +388,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn installs_lists_each_file_once_in_path_order_with_its_version() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let (a, b, link) = (dir.path().join("a"), dir.path().join("b"), dir.path().join("link"));
         for (path, version) in [(&a, "2.10.0"), (&b, "garbled")] {
             std::fs::create_dir_all(path).unwrap();
             let executable = path.join("agent");
             std::fs::write(&executable, format!("#!/bin/sh\necho {version}\n")).unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&executable);
         }
         std::fs::create_dir_all(&link).unwrap();
         std::os::unix::fs::symlink(a.join("agent"), link.join("agent")).unwrap();
@@ -414,8 +410,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn newest_install_caches_versions_and_invalidates_on_change() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old");
         let new = dir.path().join("new");
@@ -426,7 +420,7 @@ mod tests {
             let executable = path.join("agent");
             std::fs::write(&executable, format!("#!/bin/sh\nprintf 'x\\n' >> '{}'\necho {version}\n", log.display()))
                 .unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&executable);
         }
         let dirs = [old.clone(), new.clone()];
         assert_eq!(newest_install_in("agent", dirs.iter().cloned()), new.join("agent").to_string_lossy());
@@ -438,7 +432,7 @@ mod tests {
         let upgraded = old.join("agent");
         std::fs::write(&upgraded, format!("#!/bin/sh\nprintf 'x\\n' >> '{}'\necho 2.11.0\n", old_log.display()))
             .unwrap();
-        std::fs::set_permissions(&upgraded, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&upgraded);
         assert_eq!(newest_install_in("agent", dirs.iter().cloned()), upgraded.to_string_lossy());
         assert_eq!(std::fs::read_to_string(&old_log).unwrap().lines().count(), 2);
         assert_eq!(std::fs::read_to_string(&new_log).unwrap().lines().count(), 1);
@@ -447,8 +441,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn newest_install_deduplicates_concurrent_probes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("old");
         let new = dir.path().join("new");
@@ -462,7 +454,7 @@ mod tests {
                 format!("#!/bin/sh\nsleep 0.05\nprintf 'x\\n' >> '{}'\necho {version}\n", log.display()),
             )
             .unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&executable);
         }
         let dirs = [old.clone(), new.clone()];
         let expected = new.join("agent").to_string_lossy().into_owned();
@@ -487,8 +479,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn newest_install_ignores_a_version_probe_that_times_out() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let slow = dir.path().join("slow");
         let fast = dir.path().join("fast");
@@ -498,10 +488,10 @@ mod tests {
         let slow_agent = slow.join("agent");
         let pid_file = dir.path().join("slow.pid");
         std::fs::write(&slow_agent, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display())).unwrap();
-        std::fs::set_permissions(&slow_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&slow_agent);
         let fast_agent = fast.join("agent");
         std::fs::write(&fast_agent, "#!/bin/sh\necho 2.10.0\n").unwrap();
-        std::fs::set_permissions(&fast_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&fast_agent);
 
         let dirs = [slow, fast];
         let start = Instant::now();

@@ -108,13 +108,15 @@ impl AgentPanel {
         &self,
         index: usize,
         (status, compaction): (AgentToolStatus, &AgentCompaction),
-        took: Option<f64>,
+        (started_ms, ended_ms): (Option<f64>, Option<f64>),
         output: Option<&str>,
         expanded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = *theme::palette(cx);
         let (title, tokens) = compaction_text(status, compaction);
+        let took = started_ms.map(|s| ended_ms.unwrap_or_else(super::now_ms) - s);
+        let times = super::timing::step_times(started_ms, ended_ms);
         let icon = match status {
             AgentToolStatus::Pending | AgentToolStatus::Running => "layers",
             AgentToolStatus::Completed => "check",
@@ -140,10 +142,14 @@ impl AgentPanel {
                     .child(crate::icons::icon(icon, px(12.), cx))
                     .child(div().min_w_0().truncate().child(locale::text(title)))
                     .children(tokens.map(|t| div().flex_none().text_color(p.fg_muted).child(t)))
-                    .children(
-                        took.filter(|ms| *ms >= 1000.)
-                            .map(|ms| div().flex_none().text_color(p.fg_muted).child(timeline::elapsed(ms))),
-                    )
+                    .children(took.filter(|ms| *ms >= 1000.).map(|ms| {
+                        div()
+                            .id(("agent-compaction-time", index))
+                            .flex_none()
+                            .text_color(p.fg_muted)
+                            .child(timeline::elapsed(ms))
+                            .when_some(times, |d, times| d.tooltip(theme::tooltip(times)))
+                    }))
                     .when(details.is_some(), |d| {
                         d.cursor_pointer()
                             .hover(|d| d.bg(p.hover))

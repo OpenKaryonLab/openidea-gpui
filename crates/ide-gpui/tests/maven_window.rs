@@ -4,7 +4,7 @@ mod common;
 
 use common::rig_with;
 use gpui_kit::TestAppContext;
-use ide_build::BuildTool;
+use ide_gpui::loadchanges::LoadTool;
 use ide_gpui::workspace::ToolId;
 use std::time::Duration;
 
@@ -109,13 +109,13 @@ fn a_changed_pom_offers_to_load_the_changes(cx: &mut TestAppContext) {
     let _events = rig.cx.update(|_, cx| {
         cx.subscribe(&changes, move |_, e: &ide_gpui::loadchanges::LoadRequested, _| seen.borrow_mut().push(e.0))
     });
-    changes.update(&mut rig.cx, |c, cx| c.set(BuildTool::Maven, [(pom, None)].into(), cx));
+    changes.update(&mut rig.cx, |c, cx| c.set(LoadTool::Maven, [(pom, None)].into(), cx));
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("load-changes-banner").is_some());
     let button = rig.cx.debug_bounds("load-changes").expect("Load Maven Changes").center();
     rig.cx.simulate_click(button, Default::default());
     rig.cx.run_until_parked();
-    assert_eq!(*asked.borrow(), [BuildTool::Maven]);
+    assert_eq!(*asked.borrow(), [LoadTool::Maven]);
 }
 
 #[gpui_kit::test]
@@ -170,12 +170,11 @@ fn a_reload_reads_the_build_and_an_edit_makes_it_stale(cx: &mut TestAppContext) 
 #[cfg(unix)]
 #[gpui_kit::test]
 fn a_reload_shows_what_maven_printed(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let (mut rig, panel) = rig_maven(cx);
     let wrapper = rig.project().join("mvnw");
     let script = "#!/bin/sh\necho '[INFO] Scanning for projects...'\necho '[ERROR] no such parent'\nexit 1\n";
     std::fs::write(&wrapper, script).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.reload(cx)));
     rig.until("the reload", |cx| panel.read_with(cx, |p, _| !p.is_syncing()));
     let output = panel.read_with(&rig.cx, |p, _| p.output().clone());
@@ -233,6 +232,15 @@ fn a_separate_pom_is_added_from_the_tree_and_unlinked_again(cx: &mut TestAppCont
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_linked(&app, true, cx)));
     count(&mut rig, 2);
     assert_eq!(settings(&rig), (vec![], vec![]));
+
+    // An alternate POM next to the pom.xml of the same folder.
+    let dev = root.join("pom-dev.xml");
+    std::fs::write(&dev, tool).unwrap();
+    assert_eq!(addable(&rig, &dev), Some(dev.clone()));
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_linked(&dev, true, cx)));
+    count(&mut rig, 3);
+    let shown = panel.read_with(&rig.cx, |p, cx| p.visible_rows(cx));
+    assert!(shown.iter().any(|r| r == "pom-dev.xml (tool)"), "{shown:#?}");
 }
 
 #[gpui_kit::test]

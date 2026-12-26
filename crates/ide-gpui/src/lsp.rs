@@ -8,7 +8,7 @@ use crate::backend::{Backend, BackendEvent};
 use crate::editor::DocView;
 use crate::snippet::{self, Snippet};
 use crate::workspace::ToolId;
-use futures::future::Future;
+use futures::future::{Either, Future};
 use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt as _};
 use gpui_kit::*;
 use ide_core::event::ServerStatus;
@@ -37,8 +37,10 @@ actions!(
         GotoProjectConfig,
         OpenTsServerLog,
         RestartTypeScriptService,
+        ChooseLookupItemReplace,
         ParameterInfo,
         QuickDocumentation,
+        ExternalDocumentation,
         NavBack,
         NavForward,
         RecentLocations,
@@ -157,7 +159,13 @@ pub fn uri_of(path: &Path) -> Option<lsp_types::Uri> {
 
 /// The path of a `file:` URI, with its drive or share on Windows; another URI stands for itself (a virtual document).
 pub fn path_of(uri: &lsp_types::Uri) -> PathBuf {
-    ide_lsp::uri_target(uri.as_str()).0
+    let path = ide_lsp::uri_target(uri.as_str()).0;
+    // `file:///C:/x` of a Windows host, seen from here.
+    let drive = path.to_str().and_then(|p| p.strip_prefix('/')).map(Path::new);
+    match drive.filter(|p| !cfg!(windows) && ide_core::host_path::is_windows(p)) {
+        Some(p) => p.to_path_buf(),
+        None => path,
+    }
 }
 
 /// Where `range` ends up after the text `start..old_end` was replaced by `start..new_end`.
@@ -181,6 +189,11 @@ pub struct Diag {
     pub unnecessary: bool,
 }
 
+/// Whether the spelling producer reported it.
+pub fn is_typo(d: &ide_core::Diagnostic) -> bool {
+    d.server.as_deref().or(d.source.as_deref()) == Some("spelling")
+}
+
 /// Converts host diagnostics to byte ranges in `text`, widening empty ones so they can be seen.
 pub fn diags_in(text: &Rope, items: &[ide_core::Diagnostic]) -> Vec<Diag> {
     let mut diags: Vec<Diag> = items
@@ -191,12 +204,11 @@ pub fn diags_in(text: &Rope, items: &[ide_core::Diagnostic]) -> Vec<Diag> {
             if end == start && start < text.len() {
                 end = text.char_at(start).map_or(start, |c| start + c.len_utf8());
             }
-            let typo = d.server.as_deref().or(d.source.as_deref()) == Some("spelling");
             Diag {
                 range: start..end,
                 severity: d.severity,
                 message: d.message.clone(),
-                typo,
+                typo: is_typo(d),
                 unnecessary: d.unnecessary,
             }
         })
@@ -210,6 +222,8 @@ struct Extra {
     start: usize,
     snippet: Snippet,
     edits: Vec<ide_core::TextEdit>,
+    /// Those behind the item: how far their start and end are from its own end.
+    behind: Vec<(Range<usize>, String)>,
     /// The resolve of the item answered: `edits` are final.
     resolved: bool,
 }
@@ -217,6 +231,8 @@ struct Extra {
 /// What an accepted completion brings along besides its text.
 pub struct Taken {
     pub edits: Vec<ide_core::TextEdit>,
+    /// Edits behind the item, by their distance from its end.
+    pub behind: Vec<(Range<usize>, String)>,
     pub snippet: Snippet,
     /// The listed item, accepted before its resolve answered: its edits may still come
     /// ([`Provider::resolve_accepted`]).
@@ -234,12 +250,14 @@ impl Extras {
             .iter()
             .position(|e| e.start == start && e.snippet.text == text && index.is_none_or(|n| e.index == n))?;
         let e = all.swap_remove(i);
-        Some(Taken { edits: e.edits, snippet: e.snippet, unresolved: (!e.resolved).then_some(e.index) })
+        let unresolved = (!e.resolved).then_some(e.index);
+        Some(Taken { edits: e.edits, behind: e.behind, snippet: e.snippet, unresolved })
     }
 
     /// A snippet about to replace text at `start` that no completion item carries (Tab on an abbreviation).
     pub fn expect(&self, start: usize, snippet: Snippet) {
-        self.0.borrow_mut().push(Extra { index: usize::MAX, start, snippet, edits: Vec::new(), resolved: true });
+        let (edits, behind) = (Vec::new(), Vec::new());
+        self.0.borrow_mut().push(Extra { index: usize::MAX, start, snippet, edits, behind, resolved: true });
     }
 
     /// The edits a resolve brought for item number `index` of the list (a late import).
@@ -303,7 +321,11 @@ pub struct Provider {
     debugger: Entity<crate::debug::Debugger>,
     pub extras: Rc<Extras>,
     completion: Slot,
+    /// What the language server still owes a list that shows the plugins' items so far.
+    remainder: Rc<RefCell<Remainder>>,
     hover: Slot,
+    /// What plugins add to the pointer's documentation once it is on screen.
+    appending: Slot,
     /// F1 asks on its own slot: a pointer resting on another word must not cancel it.
     pub help: Slot,
     definition: Slot,
@@ -311,6 +333,8 @@ pub struct Provider {
     /// Formatting as the user types `;` or `}`: its own slot, so a newer keystroke is the only thing that replaces it.
     pub typing: Slot,
     definitions: Rc<RefCell<Vec<Location>>>,
+    /// `definitions` were found by their name, not by the server.
+    by_name: Rc<Cell<bool>>,
     listed: Rc<RefCell<Listed>>,
     shown: Cell<bool>,
     resolving: Slot,
@@ -319,16 +343,31 @@ pub struct Provider {
     pub templates_only: Cell<bool>,
     /// Generate / Refactor menu items: the next code action list holds those actions only.
     pub only: Cell<Option<crate::hints::Only>>,
+    /// What the list being filled was limited to, for the providers asked after the first one.
+    pub limited: Cell<Option<crate::hints::Only>>,
+    /// Why the server refused what the limited list was for (a disabled action's reason).
+    pub refusal: std::cell::RefCell<Option<String>>,
     /// The outdated dependencies of a `Cargo.toml`, for its quick fixes.
     pub outdated: RefCell<crate::manifest::Checked>,
     /// The document is a `Cargo.toml`: completion asks crates.io first.
     pub cargo_manifest: Cell<bool>,
+    /// The document is a `pom.xml` that can be edited: `<` opens the completion list.
+    pub pom: Cell<bool>,
     /// The document is Rust source that can be edited: Generate and Alt+Enter offer derives.
     pub rust: Cell<bool>,
     /// A Python document: pytest fixtures are asked for besides the server.
     python: bool,
     /// The C / C++ rows the IDE adds to the code action list.
     pub cpp: RefCell<crate::cppcode::Shared>,
+}
+
+/// An answer on its way, or arrived, for the text and caret it was asked at.
+#[derive(Default)]
+enum Remainder {
+    #[default]
+    None,
+    Waiting(#[allow(dead_code)] Task<()>),
+    Arrived(Rope, usize, ide_lsp::types::CompletionList),
 }
 
 /// The last completion answer: what a resolve needs to turn an item back into the host's.
@@ -437,6 +476,7 @@ impl Provider {
             self.shown.set(true);
         } else if self.shown.replace(false) {
             self.templates_only.set(false);
+            self.remainder.take();
             *self.listed.borrow_mut() = Listed::default();
             self.extras.0.borrow_mut().clear();
         }
@@ -459,20 +499,26 @@ impl Provider {
             debugger,
             extras: Rc::default(),
             completion: Slot::default(),
+            remainder: Rc::default(),
             hover: Slot::default(),
+            appending: Slot::default(),
             help: Slot::default(),
             definition: Slot::default(),
             action: Slot::default(),
             typing: Slot::default(),
             definitions: Rc::default(),
+            by_name: Rc::default(),
             listed: Rc::default(),
             shown: Cell::new(false),
             resolving: Slot::default(),
             applying: Slot::default(),
             templates_only: Cell::new(false),
             only: Cell::new(None),
+            limited: Cell::new(None),
+            refusal: Default::default(),
             outdated: RefCell::default(),
             cargo_manifest: Cell::new(false),
+            pom: Cell::new(false),
             rust: Cell::new(false),
             python,
             cpp: RefCell::default(),
@@ -508,10 +554,16 @@ impl Provider {
                     (label, l.path.to_path_buf(), l.range.start)
                 })
                 .collect();
+            const BY_NAME: &str = "Matched by name only";
+            let by_name = me.by_name.get();
             me.intel.update(cx, |intel, cx| match (items.len() > 1, at) {
-                (true, _) => intel.pick("Definitions", items, cx),
+                (true, _) => intel.pick(if by_name { BY_NAME } else { "Definitions" }, items, cx),
                 (false, at) => intel.open(target, at, cx),
             });
+            if by_name && several.len() == 1 {
+                let text = crate::locale::text(BY_NAME).to_string();
+                me.view.update(cx, |v, cx| v.say(crate::prompt::Level::Info, text, cx)).ok();
+            }
             true
         }));
     }
@@ -578,6 +630,22 @@ impl Provider {
     }
 }
 
+/// What the place `offset` adds to `language` for the live templates.
+pub fn template_context(language: &str, text: &Rope, offset: usize) -> Option<&'static str> {
+    let request = language == "http" && crate::httpedit::starts_request(&text.to_string(), offset);
+    request.then_some(crate::httpedit::REQUEST)
+}
+
+/// `Site::go_return` at `offset`, when a Go postfix key is typed there.
+pub fn go_return(backend: &Backend, language: &str, text: &Rope, offset: usize, cx: &App) -> Task<Option<String>> {
+    if language != "go" || crate::templates::postfix_target(&text_before(text, offset), language).is_none() {
+        return Task::ready(None);
+    }
+    let text = text.to_string();
+    let task = backend.call(cx, move |host, _| async move { Ok(host.syntax().go_error_return(&text, offset)) });
+    cx.spawn(async move |_| task.await.ok().flatten())
+}
+
 /// What the templates add to the list at `offset`: live templates by the word before it, postfix templates after a dot.
 fn template_rows(
     view: &WeakEntity<DocView>,
@@ -585,6 +653,7 @@ fn template_rows(
     text: &Rope,
     offset: usize,
     only_templates: bool,
+    go_return: Option<&str>,
     cx: &mut AsyncApp,
 ) -> Vec<crate::templates::Row> {
     use crate::templates as t;
@@ -595,15 +664,16 @@ fn template_rows(
     };
     let user = t::User::load(config);
     let before = text_before(text, offset);
-    let site = t::Site { before: &before, language: &language, path: &path, in_code, unit: &unit };
+    let context = template_context(&language, text, offset);
+    let site = t::Site { before: &before, language: &language, path: &path, in_code, context, unit: &unit, go_return };
     let after_dot = t::word_before(before.rsplit('\n').next().unwrap_or(""))
         .map_or(before.ends_with('.'), |w| before[..before.len() - w.len()].ends_with('.'));
-    if only_templates || (!after_dot && user.live.show_in_completion) {
+    // After a dot, Insert Live Template lists the postfix templates that fit the expression.
+    let postfix = if after_dot { t::postfix_rows(&site, &user, only_templates) } else { Vec::new() };
+    if postfix.is_empty() && (only_templates || (!after_dot && user.live.show_in_completion)) {
         t::live_rows(&site, &user, false)
-    } else if after_dot {
-        t::postfix_rows(&site, &user)
     } else {
-        Vec::new()
+        postfix
     }
 }
 
@@ -693,6 +763,12 @@ fn rank(items: Vec<(i32, String, CompletionItem)>) -> Vec<CompletionItem> {
     hits.into_iter().map(|(_, i)| i).collect()
 }
 
+/// Whether the word before `offset` finds one of `items`.
+fn any_matches(items: &[CompletionItem], text: &Rope, offset: usize) -> bool {
+    let typed = text.slice(word_start(text, offset)..offset).to_string();
+    items.iter().any(|i| crate::fuzzy::fuzzy(&typed, filter_label(&i.label, i.filter_text.as_deref())).is_some())
+}
+
 /// A template row as a snippet item that replaces `from` bytes before the caret.
 fn template_item(row: &crate::templates::Row, text: &Rope, offset: usize) -> CompletionItem {
     let range = ide_core::Range { start: pos_at(text, offset - row.from), end: pos_at(text, offset) };
@@ -728,6 +804,59 @@ fn compose_item(item: &crate::compose::Item, text: &Rope, range: Range<usize>) -
         replace_range: Some(ide_core::Range { start: pos_at(text, range.start), end: pos_at(text, range.end) }),
         ..named_item(&item.label, item.detail, text, range.end)
     }
+}
+
+/// A method that starts a request, or a name of the script API.
+fn http_item(item: &crate::httpedit::Item, text: &Rope, range: Range<usize>) -> CompletionItem {
+    use ide_lsp::types::CompletionKind as K;
+    CompletionItem {
+        insert_text: item.insert.clone(),
+        is_snippet: true,
+        label_detail: item.params.clone(),
+        kind: Some(match &item.params {
+            _ if item.keyword => K::Keyword,
+            Some(_) => K::Method,
+            None => K::Property,
+        }),
+        replace_range: Some(ide_core::Range { start: pos_at(text, range.start), end: pos_at(text, range.end) }),
+        ..named_item(item.label, "", text, range.end)
+    }
+}
+
+/// A Sass member of another file, replacing the text from byte `from` to the caret.
+fn sass_item(item: &crate::sassmembers::Item, text: &Rope, from: usize, offset: usize) -> CompletionItem {
+    CompletionItem {
+        label_detail: item.detail.clone(),
+        kind: Some(match item.kind {
+            ide_workspace::sass_members::SassMemberKind::Variable => ide_lsp::types::CompletionKind::Variable,
+            _ => ide_lsp::types::CompletionKind::Function,
+        }),
+        insert_text: item.snippet.clone(),
+        is_snippet: true,
+        replace_range: Some(ide_core::Range { start: pos_at(text, from), end: pos_at(text, offset) }),
+        ..named_item(&item.label, &item.value, text, offset)
+    }
+}
+
+/// A row of the expressions of a GitHub workflow.
+fn expression_item(item: crate::workflowexpr::Item, text: &Rope, range: Range<usize>) -> CompletionItem {
+    use crate::workflowexpr::Item;
+    use ide_lsp::types::CompletionKind;
+    let (name, kind, parameters) = match item {
+        Item::Context(name) => (name, CompletionKind::Variable, None),
+        Item::Property(name) => (name, CompletionKind::Property, None),
+        Item::Function(name, parameters) => (name.to_owned(), CompletionKind::Function, Some(parameters)),
+    };
+    CompletionItem {
+        kind: Some(kind),
+        label_detail: parameters.map(|p| format!("({p})")),
+        replace_range: Some(ide_core::Range { start: pos_at(text, range.start), end: pos_at(text, range.end) }),
+        ..named_item(&name, "", text, range.end)
+    }
+}
+
+fn line_before(text: &Rope, offset: usize) -> String {
+    text.slice(text.line_start_offset(text.offset_to_point(offset).row)..offset).to_string()
 }
 
 /// A plain name that replaces the word before the caret, with `description` (its file) beside it.
@@ -897,6 +1026,17 @@ fn insertion(item: &CompletionItem, text: &Rope, offset: usize, parens: bool) ->
     (range, snippet)
 }
 
+/// `snippet` with the `}` of the replacement field it completes; the caret ends up behind it.
+fn with_brace(mut snippet: Snippet) -> Snippet {
+    let end = snippet.text.len();
+    snippet.text.push('}');
+    if let Some(last) = snippet.stops.last_mut().filter(|last| last.iter().all(|r| *r == (end..end))) {
+        last.clear();
+        last.push(end + 1..end + 1);
+    }
+    snippet
+}
+
 /// A row the server sent without a kind still gets an icon: a function when its detail has a signature, else a variable.
 fn fallback_kind(item: &CompletionItem) -> lsp_types::CompletionItemKind {
     let call = item.label_detail.as_deref().into_iter().chain(item.detail.as_deref()).any(|d| d.contains('('));
@@ -998,13 +1138,28 @@ fn utf16_pos(text: &str, at: u32) -> Pos {
 }
 
 /// Repository suggestions for the coordinate part at the caret, in the order the host ranked them.
-fn coordinate_items(text: &str, found: ide_build::maven::completion::PomCompletion) -> ide_lsp::types::CompletionList {
+fn coordinate_items(
+    text: &str,
+    pom: bool,
+    found: ide_build::maven::completion::PomCompletion,
+) -> ide_lsp::types::CompletionList {
     use ide_build::maven::completion::PomCompletionKind as K;
     let range = ide_core::Range::new(utf16_pos(text, found.from), utf16_pos(text, found.to));
     let kind = match found.kind {
         K::GroupId => ide_lsp::types::CompletionKind::Module,
         K::ArtifactId => ide_lsp::types::CompletionKind::Unit,
         K::Version => ide_lsp::types::CompletionKind::Value,
+    };
+    let at = found.kind == K::ArtifactId;
+    let at = at.then(|| crate::manifest::bytes(text, found.from)).filter(|_| pom);
+    let siblings = |o: &ide_build::maven::completion::PomCompletionOption| {
+        let edits = at.map(|at| crate::pomcomplete::siblings(text, at, o)).unwrap_or_default();
+        let pos = |byte: usize| utf16_pos(text, crate::manifest::units(text, byte));
+        let edit = |(r, new_text): (Range<usize>, String)| ide_core::TextEdit {
+            range: ide_core::Range::new(pos(r.start), pos(r.end)),
+            new_text,
+        };
+        edits.into_iter().map(edit).collect::<Vec<_>>()
     };
     let items = found
         .options
@@ -1013,7 +1168,12 @@ fn coordinate_items(text: &str, found: ide_build::maven::completion::PomCompleti
         .map(|(n, o)| CompletionItem {
             label: o.label.clone(),
             label_detail: None,
-            label_description: o.detail.clone(),
+            // Of an artifact found without its group: the group, then the version.
+            label_description: match (&o.detail, &o.version) {
+                (Some(d), Some(v)) if pom && Some(d) == o.group_id.as_ref() => Some(format!("{d} {v}")),
+                _ => o.detail.clone(),
+            },
+            additional_edits: siblings(&o),
             detail: o.detail,
             kind: Some(kind),
             documentation: None,
@@ -1025,7 +1185,6 @@ fn coordinate_items(text: &str, found: ide_build::maven::completion::PomCompleti
             is_snippet: false,
             replace_range: Some(range),
             replace_range_tab: None,
-            additional_edits: Vec::new(),
             commit_characters: Vec::new(),
             command: None,
             data: None,
@@ -1042,7 +1201,7 @@ impl CompletionProvider for Provider {
         text: &Rope,
         offset: usize,
         trigger: lsp_types::CompletionContext,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<lsp_types::CompletionResponse>> {
         let (text, pos) = (text.clone(), pos_at(text, offset));
@@ -1052,15 +1211,20 @@ impl CompletionProvider for Provider {
             .and_then(|t| t.chars().last().map(String::from))
             .filter(|t| !t.chars().all(|c| c.is_alphanumeric() || c == '_'));
         let only_templates = self.templates_only.get();
-        // In a Gradle script or version catalog, a `group:artifact:version` string completes from the repositories.
+        // In a Gradle script or version catalog, a `group:artifact:version` string completes from the repositories, as
+        // does a coordinate element of a POM.
         let coordinates = self
             .view
             .upgrade()
             // Insert Live Template asks from inside the editor's own update, which a read of the view would panic in.
             .filter(|_| !only_templates)
             .and_then(|v| v.read(cx).path.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .filter(|n| ide_workspace::dependencies::gradle::is_gradle_file(n))
+            .filter(|n| self.pom.get() || ide_workspace::dependencies::gradle::is_gradle_file(n))
             .map(|_| text.to_string());
+        let elements = self.view.upgrade().filter(|_| !only_templates && self.pom.get()).and_then(|v| {
+            let unit = v.read(cx).indent.unit();
+            crate::pomcomplete::elements(&text.to_string(), offset, &unit)
+        });
         let manifest = self.cargo_manifest.get().then(|| crate::manifest::units(&text.to_string(), offset));
         // A package.json completes the versions of a dependency's requirement from the npm registry.
         let package_json = self
@@ -1069,19 +1233,101 @@ impl CompletionProvider for Provider {
             .filter(|_| !only_templates)
             .filter(|v| v.read(cx).path.file_name().is_some_and(|n| n == "package.json"))
             .map(|_| text.to_string());
-        // In a Docker Compose file, references complete from the file's own declarations, ahead of the server's keys.
-        let compose = self
+        // In a Docker Compose file, references complete from the file's own declarations, ahead of the server's keys;
+        // `.editorconfig` has the properties the IDE knows.
+        let own_rows = self
             .view
             .upgrade()
             .filter(|_| !only_templates)
             .map(|v| v.read(cx).path.clone())
-            .filter(|p| crate::compose::is_yaml(p))
+            .filter(|p| crate::compose::is_yaml(p) || crate::editorconfig::applies(p))
             .and_then(|p| {
                 let whole = text.to_string();
+                if crate::editorconfig::applies(&p) {
+                    return crate::editorconfig::complete(&whole, offset);
+                }
                 crate::compose::is_compose(&p, &whole).then(|| crate::compose::complete(&whole, offset)).flatten()
             });
-        let ask = (!only_templates).then(|| {
+        // A name typed after `{` in a plain Python string: accepting it makes the literal an f-string.
+        let fstring = (self.python && !only_templates && text_before(&text, offset).contains('{'))
+            .then(|| crate::fstring::request(&text.to_string(), offset))
+            .flatten();
+        let close = fstring.as_ref().and_then(|f| f.close).map(|at| offset_of(&text, at));
+        let path = self.view.upgrade().filter(|_| fstring.is_some()).map(|v| v.read(cx).path.clone());
+        let makefile = self
+            .view
+            .upgrade()
+            .filter(|_| !only_templates)
+            .filter(|v| v.read(cx).language == "makefile")
+            .map(|v| (v.read(cx).path.clone(), text.clone()));
+        let explicit = trigger.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED;
+        // Requests and their scripts have no server.
+        let http = self
+            .view
+            .upgrade()
+            .filter(|_| !only_templates)
+            .filter(|v| v.read(cx).language == "http")
+            .and_then(|_| crate::httpedit::complete(&text.to_string(), offset, explicit));
+        let expression = self
+            .view
+            .upgrade()
+            .filter(|_| !only_templates)
+            .and_then(|v| crate::workflowexpr::file(&v.read(cx).path))
+            .map(|file| (file, text.clone()));
+        // The rest of an answer whose first items are on screen.
+        let arrived = match self.remainder.take() {
+            Remainder::Arrived(asked, at, list) if at == offset && asked == text => Some(list),
+            _ => None,
+        };
+        let (early_tx, early_rx) = futures::channel::oneshot::channel();
+        let early_tx = std::sync::Mutex::new(Some(early_tx));
+        let on_early = ide_host::ops::Channel::new(move |list| {
+            if let Some(tx) = early_tx.lock().ok().and_then(|mut tx| tx.take()) {
+                let _ = tx.send(list);
+            }
+        });
+        // The aliases of a Gradle version catalog in `libs.findLibrary("…")`.
+        let aliases =
+            self.view.upgrade().filter(|_| !only_templates && line_before(&text, offset).contains("find")).and_then(
+                |v| {
+                    let v = v.read(cx);
+                    let root = v.root.clone().or_else(|| v.path.parent().map(Path::to_path_buf)).unwrap_or_default();
+                    crate::cataloglookup::complete(&v.path, &root, &text.to_string(), offset)
+                },
+            );
+        let pom = self.pom.get();
+        let ask = (!only_templates && arrived.is_none()).then(|| {
             self.ask(&self.completion, text.len(), cx, move |host, w, id, doc| async move {
+                if let Some((path, rope)) = makefile {
+                    let whole = rope.to_string();
+                    let found =
+                        tokio::task::spawn_blocking(move || crate::makefile::names::completion(&path, &whole, offset));
+                    let items = found.await.ok().flatten().map(|(range, kind, names)| {
+                        let detail = if kind == crate::makefile::names::Kind::Target { "target" } else { "variable" };
+                        let item = |label: String| crate::compose::Item { insert: label.clone(), label, detail };
+                        names.into_iter().map(|n| compose_item(&item(n), &rope, range.clone())).collect()
+                    });
+                    let items = items.unwrap_or_default();
+                    return Ok((ide_lsp::types::CompletionList { is_incomplete: false, items }, false));
+                }
+                if let Some((file, rope)) = expression {
+                    let whole = rope.to_string();
+                    let found = tokio::task::spawn_blocking(move || {
+                        crate::workflowexpr::complete(&whole, offset, file, explicit)
+                    });
+                    if let Ok(Some(found)) = found.await {
+                        let range = found.range;
+                        let item = |i| expression_item(i, &rope, range.clone());
+                        let items = found.items.into_iter().map(item).collect();
+                        return Ok((ide_lsp::types::CompletionList { is_incomplete: false, items }, false));
+                    }
+                }
+                if let Some((request, path)) = fstring.zip(path) {
+                    let (copy, at) = (request.text.clone(), request.pos);
+                    let found = ide_host::ops::lsp::lsp_snapshot_completion(&host, &w, path, copy, at, id).await?;
+                    let items = found.into_iter().filter_map(|i| request.item(i)).collect();
+                    return Ok((ide_lsp::types::CompletionList { is_incomplete: false, items }, false));
+                }
                 if let Some(whole) = coordinates {
                     let at = whole[..offset.min(whole.len())].encode_utf16().count() as u32;
                     let found =
@@ -1089,7 +1335,7 @@ impl CompletionProvider for Provider {
                     if let Ok(Some(found)) = found
                         && !found.options.is_empty()
                     {
-                        return Ok((coordinate_items(&whole, found), false));
+                        return Ok((coordinate_items(&whole, pom, found), false));
                     }
                 }
                 if let Some(whole) = package_json {
@@ -1108,7 +1354,9 @@ impl CompletionProvider for Provider {
                 {
                     return Ok((crate::manifest::completion_list(found), true));
                 }
-                ide_host::ops::lsp::lsp_completion(&host, &w, id, doc, pos, character).await.map(|list| (list, false))
+                ide_host::ops::lsp::lsp_completion(&host, &w, id, doc, pos, character, on_early)
+                    .await
+                    .map(|list| (list, false))
             })
         });
         let before = text_before(&text, offset);
@@ -1119,26 +1367,88 @@ impl CompletionProvider for Provider {
                 Ok(crate::python::fixture_completions(&host, &w, doc, pos, pydantic).await)
             })
         });
+        let sass = self.view.upgrade().filter(|_| !only_templates).and_then(|v| {
+            let language = &v.read(cx).language;
+            matches!(language.as_str(), "scss" | "vue" | "svelte")
+                .then(|| crate::sassmembers::prefix(language, &text.to_string(), offset))
+                .flatten()
+        });
+        let sass = sass.map(|at| {
+            let from = at.from;
+            let task = self.ask(&Slot::default(), text.len(), cx, move |host, w, _, doc| async move {
+                let members = ide_host::ops::nav::web_sass_members(&host, &w, doc).await?;
+                Ok(crate::sassmembers::items(&members, &at))
+            });
+            (from, task)
+        });
         let parens = self.parens();
         let docs_on = self.backend.effective().editor.completion.show_documentation;
         let extras_cell = self.extras.clone();
         let listed_cell = self.listed.clone();
         let (view, config) = (self.view.clone(), self.backend.dirs.config.clone());
+        let backend = self.backend.clone();
+        let (remainder, window) = (self.remainder.clone(), window.window_handle());
         cx.spawn(async move |cx| {
             let asked = match ask {
-                Some(task) => task.await,
-                None => Ok((ide_lsp::types::CompletionList { is_incomplete: false, items: Vec::new() }, false)),
+                Some(task) => match futures::future::select(task, early_rx).await {
+                    Either::Left((all, _)) => all,
+                    Either::Right((Ok(first), rest)) if any_matches(&first.items, &text, offset) => {
+                        let (view, text) = (view.clone(), text.clone());
+                        let waiting = cx.spawn({
+                            let remainder = remainder.clone();
+                            async move |cx| {
+                                let Ok((list, _)) = rest.await else { return };
+                                // Ends this task: nothing may be awaited from here on.
+                                let last = remainder.replace(Remainder::Arrived(text, offset, list));
+                                window
+                                    .update(cx, |_, window, cx| -> Result<()> {
+                                        let state = view.read_with(cx, |v, _| v.state.clone())?;
+                                        state.update(cx, |s, cx| s.refresh_completions(window, cx));
+                                        Ok(())
+                                    })
+                                    .ok();
+                                drop(last);
+                            }
+                        });
+                        *remainder.borrow_mut() = Remainder::Waiting(waiting);
+                        Ok((first, false))
+                    }
+                    // Nothing the plugins sent matches what is typed: wait for everyone.
+                    Either::Right((_, rest)) => rest.await,
+                },
+                None => {
+                    let none = || ide_lsp::types::CompletionList { is_incomplete: false, items: Vec::new() };
+                    Ok((arrived.unwrap_or_else(none), false))
+                }
             };
             let own_order = asked.as_ref().is_ok_and(|(_, own)| *own);
             let asked = asked.map(|(list, _)| list);
-            let rows = template_rows(&view, &config, &text, offset, only_templates, cx);
+            let go_return = match view.read_with(cx, |v, cx| go_return(&backend, &v.language, &text, offset, cx)) {
+                Ok(task) => task.await,
+                Err(_) => None,
+            };
+            let rows = template_rows(&view, &config, &text, offset, only_templates, go_return.as_deref(), cx);
             let fixtures = match fixtures {
                 Some(task) => task.await.unwrap_or_default(),
                 None => Vec::new(),
             };
+            let (sass_from, sass) = match sass {
+                Some((from, task)) => (from, task.await.unwrap_or_default()),
+                None => (offset, Vec::new()),
+            };
             let mut list = match asked {
                 Ok(list) => list,
-                Err(e) if rows.is_empty() && fixtures.is_empty() => return Err(e),
+                Err(e)
+                    if rows.is_empty()
+                        && fixtures.is_empty()
+                        && sass.is_empty()
+                        && own_rows.is_none()
+                        && aliases.is_none()
+                        && elements.is_none()
+                        && http.is_none() =>
+                {
+                    return Err(e);
+                }
                 Err(_) => ide_lsp::types::CompletionList { is_incomplete: false, items: Vec::new() },
             };
             // A server snippet named like a template would be listed twice; the template wins.
@@ -1162,9 +1472,46 @@ impl CompletionProvider for Provider {
                 (50 + n - i as i32, typed.clone(), named_item(name, place, &text, offset))
             };
             all.extend(fixtures.iter().enumerate().map(fixture));
-            if let Some((range, found)) = &compose {
+            if let Some((range, found)) = &own_rows {
                 let typed = text.slice(range.start..offset).to_string();
                 all.extend(found.iter().map(|i| (60, typed.clone(), compose_item(i, &text, range.clone()))));
+            }
+            if let Some((range, found)) = &http {
+                // The methods in the order they are used.
+                let typed = text.slice(range.start..offset).to_string();
+                let item = |(n, i): (usize, &crate::httpedit::Item)| {
+                    let row =
+                        CompletionItem { sort_text: Some(format!("{n:02}")), ..http_item(i, &text, range.clone()) };
+                    (60, typed.clone(), row)
+                };
+                all.extend(found.iter().enumerate().map(item));
+            }
+            let typed_name = text.slice(sass_from..offset).to_string();
+            all.extend(sass.iter().map(|i| (0, typed_name.clone(), sass_item(i, &text, sass_from, offset))));
+            if let Some((range, found)) = &elements {
+                let typed = text.slice(range.start + 1..offset).to_string();
+                let replaced = ide_core::Range { start: pos_at(&text, range.start), end: pos_at(&text, range.end) };
+                // An XML server's own row for the element would insert less.
+                all.retain(|(_, _, i)| !found.iter().any(|e| i.label.trim_matches(['<', '>', '/']) == e.name));
+                all.extend(found.iter().enumerate().map(|(n, e)| {
+                    let item = CompletionItem {
+                        insert_text: e.snippet.clone(),
+                        is_snippet: true,
+                        sort_text: Some(format!("{n:02}")),
+                        kind: Some(ide_lsp::types::CompletionKind::Property),
+                        replace_range: Some(replaced),
+                        ..named_item(e.name, "", &text, offset)
+                    };
+                    (60, typed.clone(), item)
+                }));
+            }
+            if let Some((range, found)) = &aliases {
+                let typed = text.slice(range.start..offset).to_string();
+                let replaced = ide_core::Range { start: pos_at(&text, range.start), end: pos_at(&text, range.end) };
+                all.extend(found.iter().map(|(alias, detail)| {
+                    let item = named_item(alias, detail, &text, offset);
+                    (60, typed.clone(), CompletionItem { replace_range: Some(replaced), ..item })
+                }));
             }
             list.items = rank(all);
             let extras: Vec<Extra> = list
@@ -1173,7 +1520,15 @@ impl CompletionProvider for Provider {
                 .enumerate()
                 .map(|(index, i)| {
                     let (range, snippet) = insertion(i, &text, offset, parens);
-                    Extra { index, start: range.start, snippet, edits: i.additional_edits.clone(), resolved: false }
+                    let snippet = if close.is_some() { with_brace(snippet) } else { snippet };
+                    let edits = i.additional_edits.clone();
+                    let behind = edits
+                        .iter()
+                        .map(|e| (offset_of(&text, e.range.start)..offset_of(&text, e.range.end), e))
+                        .filter(|(r, _)| r.start >= range.end && r.end > range.start)
+                        .map(|(r, e)| (r.start - range.end..r.end - range.end, e.new_text.clone()))
+                        .collect();
+                    Extra { index, start: range.start, snippet, edits, behind, resolved: false }
                 })
                 .collect();
             let items = list
@@ -1181,7 +1536,13 @@ impl CompletionProvider for Provider {
                 .iter()
                 .enumerate()
                 .map(|(n, i)| {
-                    let item = lsp_item(i, &text, offset, n, parens);
+                    let mut item = lsp_item(i, &text, offset, n, parens);
+                    if let Some(close) = close
+                        && let Some(lsp_types::CompletionTextEdit::Edit(edit)) = &mut item.text_edit
+                    {
+                        edit.new_text = with_brace(insertion(i, &text, offset, parens).1).text;
+                        edit.range.end = edit.range.end.max(text.offset_to_position(close));
+                    }
                     // Docs the server sent inline have nothing to resolve; they wait for the setting.
                     if docs_on && i.data.is_none() {
                         item
@@ -1234,6 +1595,9 @@ impl CompletionProvider for Provider {
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         let mut chars = new_text.chars();
+        if self.pom.get() && matches!(new_text, "<" | "-") {
+            return true;
+        }
         matches!((chars.next(), chars.next()), (Some(c), None) if c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
     }
 }
@@ -1284,9 +1648,17 @@ impl Provider {
             return Task::ready(Ok(Some(hover)));
         }
         let (text, pos) = (text.clone(), pos_at(text, offset));
+        // Only the pointer's documentation grows after it opened; what a key asked for is complete.
+        let pointer = std::ptr::eq(slot, &self.hover) && self.view.read_with(cx, |v, _| !v.key_hover).unwrap_or(false);
         let ask = self.ask(slot, text.len(), cx, move |host, w, id, doc| async move {
-            ide_host::ops::lsp::lsp_hover(&host, &w, id, doc, pos).await
+            match pointer {
+                true => ide_host::ops::lsp::lsp_mouse_hover(&host, &w, id, doc, pos).await,
+                false => Ok((ide_host::ops::lsp::lsp_hover(&host, &w, id, doc, pos).await?, None)),
+            }
         });
+        let this = self.view.upgrade().and_then(|v| v.read(cx).provider());
+        let python = self.language(cx).is_some_and(|l| l.0 == "python");
+        let backend = self.backend.clone();
         // A stopped debug session answers first with the value of the word; any failure falls back to the server.
         let word = text.word_range(offset).filter(|r| !r.is_empty());
         // The pointer over a squiggle already opens the kit's diagnostic popover: do not show the message twice.
@@ -1298,7 +1670,7 @@ impl Provider {
             let name = text.slice(r.clone()).to_string();
             self.debugger.update(cx, |d, cx| d.hover_value(name.clone(), cx)).map(|t| (name, r, t))
         });
-        cx.spawn(async move |_| {
+        cx.spawn(async move |cx| {
             if let Some((name, range, task)) = value
                 && let Some(value) = task.await
             {
@@ -1312,14 +1684,73 @@ impl Provider {
                     range: Some(range),
                 }));
             }
-            let answer = match ask.await {
+            let (mut answer, source) = match ask.await {
                 Ok(answer) => answer,
                 Err(e) if diags.is_empty() => return Err(e),
-                Err(_) => None,
+                Err(_) => (None, None),
             };
-            Ok(with_diagnostics(answer.map(|h| lsp_hover(h, &text)), &diags))
+            if let Some(hover) = answer.as_mut().filter(|h| python && h.contents.kind == "markdown") {
+                hover.contents.value = cx.update(|cx| crate::pydoc::docstring(&hover.contents.value, &backend, cx));
+            }
+            let shown = with_diagnostics(answer.map(|h| lsp_hover(h, &text)), &diags);
+            if let (Some(this), Some(source), Some(shown)) = (this, source, shown.clone()) {
+                cx.update(|cx| this.append_hover(source, shown, cx));
+            }
+            Ok(shown)
         })
     }
+
+    /// Asks plugins for more about the documentation in `source`, and puts it under `shown` while that is on screen.
+    fn append_hover(
+        self: Rc<Self>,
+        (revision, markup): (u32, ide_lsp::types::Markup),
+        shown: lsp_types::Hover,
+        cx: &mut App,
+    ) {
+        let Some(state) = self.view.upgrade().map(|v| v.read(cx).state.downgrade()) else { return };
+        let on_screen = {
+            let shown = shown.clone();
+            move |s: &gpui_kit::component::input::EditorState| {
+                s.hover_popover().is_some_and(|p| p.hover.contents == shown.contents)
+            }
+        };
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+            if !state.read_with(cx, |s, _| on_screen(s)).unwrap_or(false) {
+                return;
+            }
+            let ask = cx.update(|cx| {
+                self.ask_at(&self.appending, None, cx, move |host, w, id, doc| async move {
+                    ide_host::ops::lsp::lsp_hover_append(&host, &w, id, doc, revision, markup).await
+                })
+            });
+            let Ok(more) = ask.await else { return };
+            let hover = appended(shown, &more);
+            state
+                .update(cx, |s, cx| {
+                    if !more.is_empty() && on_screen(s) {
+                        s.replace_hover(Some(hover), cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+}
+
+/// `hover` with the sections of `more` (Markdown) under it.
+fn appended(mut hover: lsp_types::Hover, more: &[String]) -> lsp_types::Hover {
+    if let lsp_types::HoverContents::Markup(m) = &mut hover.contents {
+        if m.kind == lsp_types::MarkupKind::PlainText {
+            m.value = format!("````text\n{}\n````", m.value);
+            m.kind = lsp_types::MarkupKind::Markdown;
+        }
+        for section in more {
+            m.value.push_str("\n\n---\n\n");
+            m.value.push_str(section);
+        }
+    }
+    hover
 }
 
 /// The diagnostics under the pointer joined to the server's hover, as the web tooltip shows them.
@@ -1369,6 +1800,7 @@ impl Provider {
         }
         let (decl, origin) = crate::compose::resolve(&whole, offset)?;
         let range = ide_core::Range::new(pos_at(text, decl.from), pos_at(text, decl.to));
+        self.by_name.set(false);
         *self.definitions.borrow_mut() = vec![Location { path: path.clone().into(), range, uri: None }];
         let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
         let target = lsp_types::Range::new(to_lsp(range.start), to_lsp(range.end));
@@ -1380,6 +1812,34 @@ impl Provider {
             target_uri: uri_of(&path)?,
             target_range: target,
             target_selection_range: target,
+        })
+    }
+
+    /// The action or reusable workflow a `uses:` of a GitHub workflow names: its file, or its page on GitHub.
+    fn workflow_definition(&self, text: &Rope, offset: usize, cx: &App) -> Option<lsp_types::LocationLink> {
+        let path = self.view.upgrade()?.read(cx).path.clone();
+        if !crate::workflows::applies(&path) {
+            return None;
+        }
+        let (origin, target) = crate::workflows::target(&path, &text.to_string(), offset)?;
+        let target_uri = match target {
+            crate::workflows::Target::Url(url) => {
+                self.definitions.borrow_mut().clear();
+                url.parse().ok()?
+            }
+            crate::workflows::Target::File(file) => {
+                let start = ide_core::Range::new(Pos::new(0, 0), Pos::new(0, 0));
+                *self.definitions.borrow_mut() = vec![Location { path: file.clone().into(), range: start, uri: None }];
+                uri_of(&file)?
+            }
+        };
+        let origin = lsp_types::Range::new(text.offset_to_position(origin.start), text.offset_to_position(origin.end));
+        let start = lsp_types::Range::default();
+        Some(lsp_types::LocationLink {
+            origin_selection_range: Some(origin),
+            target_uri,
+            target_range: start,
+            target_selection_range: start,
         })
     }
 
@@ -1395,15 +1855,22 @@ impl Provider {
             let v = view.read(cx);
             (v.path.clone(), v.root.clone())
         };
-        if !crate::catalog::is_script(&path) {
-            return None;
-        }
         let row = text.offset_to_point(offset).row;
         let (start, end) = (text.line_start_offset(row), text.line_end_offset(row));
         let line = text.slice(start..end).to_string();
         // The nearest settings script up the folders decides the build, as Gradle finds it; without one, the
         // project's folder (or the script's own) is the build.
         let root = root.or_else(|| path.parent().map(Path::to_path_buf)).unwrap_or_default();
+        if line.contains("find")
+            && let Some((catalog, entry, range)) = crate::cataloglookup::entry(&path, &root, &text.to_string(), offset)
+        {
+            let origin =
+                lsp_types::Range::new(text.offset_to_position(range.start), text.offset_to_position(range.end));
+            return Some((catalog, entry, origin));
+        }
+        if !crate::catalog::is_script(&path) {
+            return None;
+        }
         let (catalogs, _) = crate::catalog::file_catalogs(&path, &root);
         let (from, to, _) = crate::catalog::chain_at(&line, offset - start)?;
         let (catalog, entry) = crate::catalog::lookup(&catalogs, &line, offset - start)?;
@@ -1430,6 +1897,7 @@ impl Provider {
         let (catalog, entry, origin) = self.catalog_entry(text, offset, cx)?;
         let alias_end = entry.col + entry.alias.encode_utf16().count() as u32;
         let range = ide_core::Range::new(Pos::new(entry.line, entry.col), Pos::new(entry.line, alias_end));
+        self.by_name.set(false);
         *self.definitions.borrow_mut() = vec![Location { path: catalog.path.clone().into(), range, uri: None }];
         let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
         let target = lsp_types::Range::new(to_lsp(range.start), to_lsp(range.end));
@@ -1456,6 +1924,7 @@ impl Provider {
         };
         let dir = crate::golang::go_mod_target(&full, row, col, &path, &cache?)?;
         let zero = ide_core::Range::new(Pos::new(0, 0), Pos::new(0, 0));
+        self.by_name.set(false);
         *self.definitions.borrow_mut() = vec![Location { path: dir.clone().into(), range: zero, uri: None }];
         let word = text
             .word_range(offset)
@@ -1470,8 +1939,8 @@ impl Provider {
     }
 
     /// Go to Declaration by Rails conventions (`rails.rs`), which ruby-lsp does not know: a callback's method
-    /// symbol, a route's controller action. The target and the byte range of the name it was asked on.
-    fn rails_definition(path: &Path, text: &Rope, offset: usize) -> Option<(Location, Range<usize>)> {
+    /// symbol, a route's controller action. The targets and the byte range of the name it was asked on.
+    fn rails_definition(path: &Path, text: &Rope, offset: usize) -> Option<(Vec<Location>, Range<usize>)> {
         let source = text.to_string();
         let routes = crate::rails::is_routes(path).is_some();
         let reference = crate::rails::reference_at(&source, offset, routes)?;
@@ -1480,13 +1949,18 @@ impl Provider {
                 *from..*to
             }
         };
-        let (target, line, _) = crate::rails::declaration(path, &source, &reference)?;
-        let col = std::fs::read_to_string(&target)
-            .ok()
-            .and_then(|t| t.lines().nth(line as usize).map(|l| (l.len() - l.trim_start().len()) as u32))
-            .unwrap_or(0);
-        let at = Pos { line, col };
-        Some((Location { path: target.into(), range: ide_core::Range { start: at, end: at }, uri: None }, origin))
+        let locations: Vec<Location> = crate::rails::declarations(path, &source, &reference)
+            .into_iter()
+            .map(|(target, line, _)| {
+                let col = std::fs::read_to_string(&target)
+                    .ok()
+                    .and_then(|t| t.lines().nth(line as usize).map(|l| (l.len() - l.trim_start().len()) as u32))
+                    .unwrap_or(0);
+                let at = Pos { line, col };
+                Location { path: target.into(), range: ide_core::Range { start: at, end: at }, uri: None }
+            })
+            .collect();
+        (!locations.is_empty()).then_some((locations, origin))
     }
 }
 
@@ -1498,23 +1972,30 @@ impl DefinitionProvider for Provider {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
-        if let Some(link) =
-            self.catalog_definition(text, offset, cx).or_else(|| self.compose_definition(text, offset, cx))
-        {
+        let own = self.catalog_definition(text, offset, cx).or_else(|| self.compose_definition(text, offset, cx));
+        if let Some(link) = own.or_else(|| self.workflow_definition(text, offset, cx)) {
             return Task::ready(Ok(vec![link]));
         }
         if let Some(view) = self.view.upgrade()
-            && view.read(cx).path.extension().is_some_and(|e| e == "rb")
+            && let path = view.read(cx).path.clone()
+            && let cucumber = crate::cucumber::may_navigate(&path, text)
+            && (cucumber || path.extension().is_some_and(|e| e == "rb"))
         {
             let guard = self.definition.begin(&self.backend.host);
-            let (path, version) = (view.read(cx).path.clone(), view.read(cx).sync_version());
+            let version = view.read(cx).sync_version();
+            let index = view.read(cx).intel.read(cx).cucumber.clone();
             let (view, text) = (self.view.clone(), text.clone());
-            let lookup = cx.background_executor().spawn(async move {
-                let found = Self::rails_definition(&path, &text, offset);
-                (path, text, found)
+            let (file, source) = (path.clone(), text.clone());
+            let lookup = self.backend.call(cx, move |host, w| async move {
+                Ok(if cucumber {
+                    crate::cucumber::navigate(&index, &host, &w, &file, &source.to_string(), offset).await
+                } else {
+                    let look = tokio::task::spawn_blocking(move || Self::rails_definition(&file, &source, offset));
+                    look.await.ok().flatten()
+                })
             });
             return cx.spawn(async move |cx| {
-                let (path, text, found) = lookup.await;
+                let found = lookup.await.ok().flatten();
                 let current = view.read_with(cx, |v, _| {
                     (v.path == path && v.sync_version() == version).then(|| v.provider()).flatten()
                 });
@@ -1523,22 +2004,27 @@ impl DefinitionProvider for Provider {
                     return Ok(Vec::new());
                 }
                 guard.finish();
-                if let Some((location, origin)) = found
-                    && let Some(target_uri) = uri_of(&location.path)
-                {
+                if let Some((locations, origin)) = found {
                     let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
-                    let range = lsp_types::Range::new(to_lsp(location.range.start), to_lsp(location.range.end));
                     let origin = lsp_types::Range::new(
                         text.offset_to_position(origin.start),
                         text.offset_to_position(origin.end),
                     );
-                    *provider.definitions.borrow_mut() = vec![location];
-                    return Ok(vec![lsp_types::LocationLink {
-                        origin_selection_range: Some(origin),
-                        target_uri,
-                        target_range: range,
-                        target_selection_range: range,
-                    }]);
+                    provider.by_name.set(false);
+                    let links = locations
+                        .iter()
+                        .filter_map(|location| {
+                            let range = lsp_types::Range::new(to_lsp(location.range.start), to_lsp(location.range.end));
+                            Some(lsp_types::LocationLink {
+                                origin_selection_range: Some(origin),
+                                target_uri: uri_of(&location.path)?,
+                                target_range: range,
+                                target_selection_range: range,
+                            })
+                        })
+                        .collect();
+                    *provider.definitions.borrow_mut() = locations;
+                    return Ok(links);
                 }
                 cx.update(|cx| provider.server_definitions(&text, offset, cx)).await
             });
@@ -1566,12 +2052,67 @@ impl Provider {
             .is_some_and(|e| e == "xml")
             .then(|| crate::xmljava::segment_at(&text.to_string(), offset))
             .flatten();
-        let segment = java.as_ref().map(|s| s.range.clone());
+        let request = path
+            .extension()
+            .is_some_and(|e| e == "http" || e == "rest")
+            .then(|| crate::httpnav::target_at(&text.to_string(), offset))
+            .flatten();
+        let sass = self.view.upgrade().and_then(|v| {
+            let language = &v.read(cx).language;
+            matches!(language.as_str(), "scss" | "vue" | "svelte")
+                .then(|| crate::sassmembers::reference(language, &text.to_string(), offset))
+                .flatten()
+        });
+        let segment = java
+            .as_ref()
+            .map(|s| s.range.clone())
+            .or_else(|| sass.as_ref().map(|s| s.range.clone()))
+            .or_else(|| request.as_ref().map(|r| r.range.clone()));
         let jvm = self.view.upgrade().map(|v| v.read(cx).path.clone()).filter(|p| crate::javanav::applies(p));
         let jvm = jvm.map(|path| (path, text.to_string()));
-        let ask = self.ask(&self.definition, text.len(), cx, move |host, w, _, doc| async move {
+        let makefile = self.view.upgrade().filter(|v| v.read(cx).language == "makefile");
+        let makefile = makefile.map(|v| (v.read(cx).path.clone(), text.to_string()));
+        let strings = self
+            .view
+            .upgrade()
+            .is_some_and(|v| ide_language::Syntax::PROPERTY_KEY_LANGUAGES.contains(&v.read(cx).language.as_str()));
+        let named = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let by_name = named.clone();
+        let plugins = self.backend.plugins();
+        let ask = self.ask(&self.definition, text.len(), cx, move |host, w, id, doc| async move {
+            if let Some((path, text)) = makefile {
+                let found =
+                    tokio::task::spawn_blocking(move || crate::makefile::names::definitions(&path, &text, offset));
+                let location = |(path, text, at): (PathBuf, String, usize)| {
+                    let at = pos_at(&Rope::from(text.as_str()), at);
+                    Location { path: path.into(), range: ide_core::Range { start: at, end: at }, uri: None }
+                };
+                return Ok(found
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, all)| all.into_iter().map(location).collect())
+                    .unwrap_or_default());
+            }
+            // What a plugin's index says of its own files goes before a server that reads them as plain text.
+            if let Some(plugins) = plugins
+                && let Ok(Some(found)) =
+                    ide_host::plugins::index_ops::plugin_navigation_goto(&host, &plugins, &w, doc, pos).await
+                && !found.targets.is_empty()
+            {
+                return Ok(found.targets);
+            }
             if let Some(segment) = java {
                 return crate::xmljava::targets(&host, &w, path, segment).await;
+            }
+            if let Some(request) = request {
+                return crate::httpnav::definitions(&host, &w, &request).await;
+            }
+            if let Some(at) = sass {
+                let members = ide_host::ops::nav::web_sass_members(&host, &w, doc).await.unwrap_or_default();
+                if let Some(member) = crate::sassmembers::find(&members, &at) {
+                    return Ok(vec![member.location.clone()]);
+                }
             }
             // A pytest fixture's name leads to the fixture pytest uses; the server sees a parameter.
             if python && let Some((_, fixture)) = crate::python::fixture_definition(&host, &w, doc, pos, pydantic).await
@@ -1586,9 +2127,18 @@ impl Provider {
                     return Ok(own);
                 }
             }
+            // A string no type connects to the property it names (`['key']` for `{ key: 1 }`).
+            if strings
+                && !found.as_ref().is_ok_and(|f| !f.is_empty())
+                && let Ok(Some(keys)) = ide_host::ops::nav::nav_string_keys(&host, &w, doc, pos, id).await
+                && !keys.targets.is_empty()
+            {
+                named.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(keys.targets.into_iter().map(|t| t.location).collect());
+            }
             found
         });
-        let cell = self.definitions.clone();
+        let (cell, by_name_cell) = (self.definitions.clone(), self.by_name.clone());
         let view = self.view.clone();
         let c_family = self.is_c_family(cx);
         cx.spawn(async move |cx| {
@@ -1599,7 +2149,10 @@ impl Provider {
                         .downcast_ref::<ide_core::IdeError>()
                         .is_some_and(|e| e.kind == ide_core::error::ErrorKind::Unavailable);
                     if unavailable {
-                        view.update(cx, |v, cx| v.say(crate::prompt::Level::Error, e.to_string(), cx)).ok();
+                        view.update(cx, |v, cx| {
+                            v.say(crate::prompt::Level::Error, crate::hints::failure(e.as_ref()).message, cx)
+                        })
+                        .ok();
                     }
                     return Err(e);
                 }
@@ -1628,12 +2181,15 @@ impl Provider {
                 })
                 .collect();
             *cell.borrow_mut() = found;
+            by_name_cell.set(by_name.load(std::sync::atomic::Ordering::Relaxed));
             Ok(links)
         })
     }
 }
 
 pub enum IntelEvent {
+    /// The project\'s Cucumber steps or step definitions changed.
+    Cucumber,
     Open(PathBuf, Option<Pos>),
     /// Autoscroll to Source: shows the place and leaves the keyboard where it is.
     Reveal(PathBuf, Pos),
@@ -1695,6 +2251,8 @@ pub struct Intel {
     warnings: Vec<String>,
     /// The inspection profile in effect (Settings › Editor › Inspections).
     profile: crate::inspections::Profile,
+    /// The Cucumber steps and step definitions of the project.
+    pub cucumber: crate::cucumber::Index,
     backend: Option<Backend>,
 }
 
@@ -1718,6 +2276,15 @@ impl Intel {
         let mut this = Self { backend: Some(backend.clone()), ..Self::default() };
         this.profile = this.read_profile();
         this
+    }
+
+    /// Whether the inspection of `producer` is on.
+    pub fn reports_from(&self, producer: &str) -> bool {
+        crate::inspections::is_on(&self.profile, producer)
+    }
+
+    pub fn backend(&self) -> Option<Backend> {
+        self.backend.clone()
     }
 
     fn read_profile(&self) -> crate::inspections::Profile {
@@ -1747,6 +2314,7 @@ impl Intel {
 
     fn on_backend(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
         let BackendEvent::Ide(event) = event else { return };
+        crate::cucumber::files_changed(self, event, cx);
         match event {
             IdeEvent::Diagnostics { path, source, items } => {
                 if is_gradle_script(path) {
@@ -2220,6 +2788,16 @@ mod tests {
         let path = PathBuf::from("/tmp/my dir/\u{43F}\u{440}#1.rs");
         let uri = uri_of(&path).unwrap();
         assert_eq!(uri.as_str(), "file:///tmp/my%20dir/%D0%BF%D1%80%231.rs");
+        assert_eq!(path_of(&uri), path);
+    }
+
+    /// The files of a Windows host, seen from another system: Go to Definition opens them.
+    #[cfg(not(windows))]
+    #[test]
+    fn paths_of_a_windows_host_round_trip() {
+        let path = Path::new("C:/src/my app/a.rs");
+        let uri = uri_of(path).unwrap();
+        assert_eq!(uri.as_str(), "file:///C:/src/my%20app/a.rs");
         assert_eq!(path_of(&uri), path);
     }
 

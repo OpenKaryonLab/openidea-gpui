@@ -555,8 +555,7 @@ fn reviewed_commit_options_apply_only_to_the_paused_step() {
     );
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(fx.path(".git/hooks/pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&fx.path(".git/hooks/pre-commit"));
     }
     let review = repo.review_apply_commit(&cancel).unwrap().unwrap();
     assert!(review.author.is_some());
@@ -1226,12 +1225,11 @@ fn update_branches_fetches_each_remote_once_and_reports_its_failure() {
     // Counts the fetches from origin.
     #[cfg(unix)]
     let counter = {
-        use std::os::unix::fs::PermissionsExt;
         let counter = fx._tmp.path().join("fetches");
         let script = fx._tmp.path().join("upload-pack.sh");
         std::fs::write(&script, format!("#!/bin/sh\necho >> '{}'\nexec git-upload-pack \"$@\"\n", counter.display()))
             .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&script);
         fx.git(&["config", "remote.origin.uploadpack", script.to_str().unwrap()]);
         counter
     };

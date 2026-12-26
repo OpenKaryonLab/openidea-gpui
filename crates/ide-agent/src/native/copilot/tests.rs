@@ -1748,13 +1748,11 @@ async fn resume_session_with_stale_cache_returns_immediately_and_refreshes_in_ba
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discover_timeout_and_transient_network_errors_never_request_sticky_acp_fallback() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let make_script = |name: &str, body: &str| {
         let path = tmp.path().join(name);
         std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&path);
         crate::provider::ProviderSpec {
             id: "copilot".into(),
             name: "GitHub Copilot".into(),
@@ -1762,6 +1760,7 @@ async fn discover_timeout_and_transient_network_errors_never_request_sticky_acp_
             command: path.to_string_lossy().into_owned(),
             args: vec!["--headless".into(), "--no-auto-update".into(), "--stdio".into()],
             additional_args_len: 0,
+            service: None,
             env: Vec::new(),
             login_hint: String::new(),
             source: crate::AgentSource::Builtin,
@@ -2009,9 +2008,14 @@ fn autopilot_task_complete_emits_agent_message_instead_of_tool_call() {
     assert_eq!(tool_titles, vec!["Read a.rs"]);
 
     // The final entry must be the assistant's completion summary.
-    assert_eq!(
-        conversation.main.entries.last(),
-        Some(&AgentEntry::Agent { text: "### Recommendation\nUse a Markdown editor tab.".into() })
+    assert!(
+        matches!(
+            conversation.main.entries.last(),
+            Some(AgentEntry::Agent { text, sent_ms: Some(_) })
+                if text == "### Recommendation\nUse a Markdown editor tab."
+        ),
+        "{:?}",
+        conversation.main.entries.last()
     );
 }
 
@@ -2195,7 +2199,14 @@ fn autopilot_task_complete_replays_cleanly_in_session_history() {
             .iter()
             .any(|e| matches!(e, AgentEntry::Thought { text, .. } if text == "Weighing options."))
     );
-    assert_eq!(conversation.main.entries.last(), Some(&AgentEntry::Agent { text: "Use a hybrid editor.".into() }));
+    assert!(
+        matches!(
+            conversation.main.entries.last(),
+            Some(AgentEntry::Agent { text, sent_ms: Some(_) }) if text == "Use a hybrid editor."
+        ),
+        "{:?}",
+        conversation.main.entries.last()
+    );
 }
 
 #[test]

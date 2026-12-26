@@ -47,7 +47,8 @@ impl AgentPanel {
         let editors = self.editors.as_ref()?.upgrade()?;
         let editors = editors.read(cx);
         let view = editors.active_tab()?.read(cx);
-        view.path.is_absolute().then(|| (view.path.clone(), editors.active().is_some(), view.is_dirty()))
+        ide_core::host_path::is_absolute_anywhere(&view.path)
+            .then(|| (view.path.clone(), editors.active().is_some(), view.is_dirty()))
     }
 
     /// The open file to send along with the message, when it is one of the task's project.

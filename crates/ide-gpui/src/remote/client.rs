@@ -20,22 +20,32 @@ pub fn absolute(path: &str) -> bool {
         && !path.split('/').any(|p| matches!(p, "." | ".."))
 }
 
+/// [`absolute`], or a folder on a drive of a Windows host: `C:/src`.
+pub fn folder(path: &str) -> bool {
+    let drive = ide_ssh::windows::native_path(path).filter(|native| native == path);
+    absolute(path) || drive.is_some_and(|p| absolute(&p[2..]))
+}
+
 /// Connects the link of `remote` (a window's host) through the peer `start` makes and opens `root`
-/// over there: the same project, documents and terminals when the server still has them.
+/// over there: the same project, documents and terminals when the server still has them. Returns the folder as the
+/// server names it.
 pub async fn open(
     remote: &Arc<Host>,
     window: &str,
     root: &str,
     start: impl FnOnce(Arc<dyn Handler>) -> IdeResult<Peer>,
-) -> IdeResult<()> {
-    if !absolute(root) {
+) -> IdeResult<String> {
+    if !folder(root) {
         return Err(IdeError::invalid("Invalid remote folder"));
     }
     let link = remote.remote_link().ok_or_else(|| IdeError::internal("not a remote window"))?;
     link.attach(start).await?;
     let opened = async {
         let info = ops::project::open_project(remote, window, root.into()).await?;
-        if ide_core::ipc_path::to_ipc(&info.root.0) != root {
+        let opened = ide_core::ipc_path::to_ipc(&info.root.0);
+        // Windows opens a folder whatever the case it is written in, and answers with the real one.
+        let same = opened == root || (!absolute(root) && folder(&opened) && opened.eq_ignore_ascii_case(root));
+        if !same {
             return Err(IdeError::invalid("Remote server opened a different project folder."));
         }
         link.set_root(info.root.to_path_buf());
@@ -43,7 +53,7 @@ pub async fn open(
             // The user trusted this location here; the server only learns about it.
             ops::project::project_trust_set(remote, root.into(), true, false).await?;
         }
-        Ok(())
+        Ok(opened)
     }
     .await;
     if opened.is_err() {
@@ -88,6 +98,12 @@ mod tests {
         }
         for bad in ["", "srv", "//host/share", "/srv/../etc", "/srv/./a", "C:\\a", "/a\\b", "/a\nb"] {
             assert!(!absolute(bad), "{bad:?}");
+        }
+        for ok in ["C:/", "C:/src/my app", "/srv"] {
+            assert!(folder(ok), "{ok}");
+        }
+        for bad in ["C:", r"C:\src", "/C:/../x", "C:/src/../x", "C://host", "C:x", "//host/share"] {
+            assert!(!folder(bad), "{bad:?}");
         }
     }
 }

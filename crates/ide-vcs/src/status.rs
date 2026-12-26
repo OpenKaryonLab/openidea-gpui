@@ -1828,7 +1828,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restricted_status_fallback_does_not_run_repository_filters() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         git(dir, &["init", "-q"]);
@@ -1840,7 +1839,7 @@ mod tests {
         let marker = dir.join(".git/executed");
         let script = dir.join(".git/marker.sh");
         std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&script);
         git(dir, &["config", "filter.marker.clean", script.to_str().unwrap()]);
         std::fs::write(dir.join(".gitattributes"), "*.txt filter=marker\n").unwrap();
         // Same size, new mtime: git has to read (and clean) the file to tell whether it changed.
@@ -1891,14 +1890,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn restricted_status_paths_does_not_run_repository_filters() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         committed_repo(dir);
         let marker = dir.join(".git/executed");
         let script = dir.join(".git/marker.sh");
         std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&script);
         git(dir, &["config", "filter.marker.clean", script.to_str().unwrap()]);
         std::fs::write(dir.join(".gitattributes"), "*.txt filter=marker\n").unwrap();
         // Same size, new mtime: git has to read (and clean) the file to tell whether it changed.

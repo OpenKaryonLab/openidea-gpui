@@ -13,12 +13,10 @@ use ide_host::ops;
 use ide_language::ActualStub;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 actions!(kmp, [GenerateMissingActuals]);
 
 const NOT_EXPECT: &str = "Caret is not on an expect declaration";
-static SYNTAX: LazyLock<ide_language::Syntax> = LazyLock::new(ide_language::Syntax::new);
 const STALE: &str = "The files changed. Open the preview again.";
 
 /// The stubs for one `expect` declaration and where they would go.
@@ -60,14 +58,20 @@ fn plan(ctx: &Ctx, overlay: &HashMap<PathBuf, String>) -> Result<Plan, String> {
     let read = |p: &Path| read_with(overlay, p);
     let text = read(&ctx.path).ok_or("The file is gone")?;
     let lang = LanguageId::new("kotlin");
-    let stub = match SYNTAX.kotlin_actual_stub(&lang, &text, ctx.caret) {
+    let stub = match crate::literals::SYNTAX.kotlin_actual_stub(&lang, &text, ctx.caret) {
         Ok(Some(stub)) => stub,
         Ok(None) => return Err(NOT_EXPECT.into()),
         Err(why) => return Err(format!("Cannot generate actuals: {why}")),
     };
     let modelled = kmp::gradle_input(&ctx.models, &ctx.module, &ctx.set);
-    let covered =
-        kmp::covered_sets(&ctx.module, &ctx.set, &stub, &read, &SYNTAX, modelled.as_ref().map(|g| g.sets.as_slice()))?;
+    let covered = kmp::covered_sets(
+        &ctx.module,
+        &ctx.set,
+        &stub,
+        &read,
+        &crate::literals::SYNTAX,
+        modelled.as_ref().map(|g| g.sets.as_slice()),
+    )?;
     let from_folders = modelled.is_none();
     let input = modelled.unwrap_or_else(|| kmp::folder_input(&ctx.module, &ctx.set));
     let mut dests = kmp::needs(&ctx.module, &ctx.set, &covered, &input);

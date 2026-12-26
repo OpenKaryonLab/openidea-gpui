@@ -6,6 +6,7 @@
 mod contexts;
 mod detached;
 mod plugintools;
+mod services;
 mod windowing;
 
 pub use windowing::{Side, is_linked_worktree};
@@ -141,6 +142,7 @@ pub enum ToolId {
     Todo,
     Gradle,
     Maven,
+    Sbt,
     Inspection,
     Coverage,
     Database,
@@ -169,7 +171,7 @@ pub enum ToolId {
 
 impl ToolId {
     /// In stripe order: the upper group, then the bottom tools as the web orders them.
-    pub const ALL: [ToolId; 37] = [
+    pub const ALL: [ToolId; 38] = [
         ToolId::Project,
         ToolId::Commit,
         ToolId::Structure,
@@ -195,6 +197,7 @@ impl ToolId {
         ToolId::Hierarchy,
         ToolId::Gradle,
         ToolId::Maven,
+        ToolId::Sbt,
         ToolId::Coverage,
         ToolId::Database,
         ToolId::RemoteHost,
@@ -233,6 +236,7 @@ impl ToolId {
             ToolId::Build => "Build",
             ToolId::Gradle => "Gradle",
             ToolId::Maven => "Maven",
+            ToolId::Sbt => "sbt",
             ToolId::Inspection => "Inspection Results",
             ToolId::Coverage => "Coverage",
             ToolId::UnitTests => "Unit Tests",
@@ -292,6 +296,7 @@ impl ToolId {
             ToolId::Hierarchy
                 | ToolId::Gradle
                 | ToolId::Maven
+                | ToolId::Sbt
                 | ToolId::Coverage
                 | ToolId::Database
                 | ToolId::RemoteHost
@@ -329,6 +334,7 @@ impl ToolId {
             ToolId::Build => "toolwindow-build",
             ToolId::Gradle => "toolwindow-gradle",
             ToolId::Maven => "toolwindow-maven",
+            ToolId::Sbt => "toolwindow-sbt",
             ToolId::Inspection => "toolwindow-inspection",
             ToolId::Coverage => "toolwindow-coverage",
             ToolId::UnitTests => "toolwindow-unit-tests",
@@ -352,19 +358,21 @@ impl ToolId {
     pub const PINNED: [ToolId; 6] =
         [ToolId::Project, ToolId::Commit, ToolId::Structure, ToolId::Terminal, ToolId::Problems, ToolId::Git];
 
-    pub fn shortcut(self) -> Option<&'static str> {
+    /// The action that shows the tool window, for the keys in its tooltip.
+    pub fn action(self) -> Option<Box<dyn Action>> {
+        use crate::menus::*;
         match self {
-            ToolId::Project => Some("\u{2318}1"),
-            ToolId::Bookmarks => Some("\u{2318}2"),
-            ToolId::Search => Some("\u{2318}3"),
-            ToolId::Run => Some("\u{2318}4"),
-            ToolId::Debug => Some("\u{2318}5"),
-            ToolId::Problems => Some("\u{2318}6"),
-            ToolId::Structure => Some("\u{2318}7"),
-            ToolId::Services => Some("\u{2318}8"),
-            ToolId::Git => Some("\u{2318}9"),
-            ToolId::Commit => Some("\u{2318}0"),
-            ToolId::Terminal => Some("\u{2325}F12"),
+            ToolId::Project => Some(Box::new(ViewProject)),
+            ToolId::Bookmarks => Some(Box::new(ViewBookmarks)),
+            ToolId::Search => Some(Box::new(ViewFind)),
+            ToolId::Run => Some(Box::new(ViewRun)),
+            ToolId::Debug => Some(Box::new(ViewDebug)),
+            ToolId::Problems => Some(Box::new(ViewProblems)),
+            ToolId::Structure => Some(Box::new(ViewStructure)),
+            ToolId::Services => Some(Box::new(crate::services::ViewServices)),
+            ToolId::Git => Some(Box::new(ViewGit)),
+            ToolId::Commit => Some(Box::new(ViewCommit)),
+            ToolId::Terminal => Some(Box::new(ViewTerminal)),
             ToolId::Build
             | ToolId::Hierarchy
             | ToolId::Todo
@@ -384,6 +392,7 @@ impl ToolId {
             | ToolId::Agent
             | ToolId::Gradle
             | ToolId::Maven
+            | ToolId::Sbt
             | ToolId::Inspection
             | ToolId::Coverage
             | ToolId::UnitTests
@@ -427,6 +436,8 @@ pub struct Workspace {
     intel: Entity<Intel>,
     tool_prompts: Entity<crate::toolprompt::ToolPrompts>,
     breakpoints: Entity<Breakpoints>,
+    /// The background image of the project's own settings.
+    pub(crate) own_background: Option<ide_core::settings::BackgroundImageSettings>,
     debugger: Entity<Debugger>,
     recovery: Recovery,
     pub(crate) project: Option<ProjectState>,
@@ -444,6 +455,7 @@ pub struct Workspace {
     build: Entity<crate::build::BuildPanel>,
     gradle: Entity<crate::gradle::GradlePanel>,
     maven: Entity<crate::maven::MavenPanel>,
+    sbt: Entity<crate::sbt::SbtPanel>,
     load_changes: Entity<crate::loadchanges::LoadChanges>,
     term: Entity<TermPanel>,
     detached_terminal: Option<AnyWindowHandle>,
@@ -466,11 +478,13 @@ pub struct Workspace {
     /// A notebook the editor area was asked to open; it opens in the next frame, which has a window.
     notebook_pending: Option<PathBuf>,
     assembly_pending: Option<PathBuf>,
+    large_table_pending: Option<PathBuf>,
     /// Ids of the script configurations whose start waits for their Node.js version.
     scripts_waiting: HashSet<String>,
     /// The pick list of New Scratch File, Run Anything and New from Template.
     pub(crate) chooser: Entity<crate::chooser::Chooser>,
     pub(crate) plugin_prompts: crate::plugins::prompts::Prompts,
+    plugin_navigation: Entity<crate::plugins::navigation::Navigation>,
     pub(crate) plugin_events: crate::plugins::events::Events,
     pub(crate) plugin_debugs: Vec<crate::plugins::requests::PluginDebug>,
     search_panel: Entity<SearchPanel>,
@@ -490,11 +504,14 @@ pub struct Workspace {
     left_low: Option<ToolId>,
     right: Option<ToolId>,
     bottom: Option<ToolId>,
+    bookmark_check: Option<Task<()>>,
     bookmarks_popup: Option<Point<Pixels>>,
     bookmarks: Entity<crate::bookmarks::Bookmarks>,
     /// Tools whose stripe button stays; the others are under More Tool Windows until opened.
     pinned: std::collections::HashSet<ToolId>,
     plugin_tools: Vec<ToolId>,
+    /// The ids of the threads of a plugin's review diff, by its session.
+    pub(crate) review_ids: HashMap<String, std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
     pub(crate) plugin_panels: HashMap<String, Entity<crate::plugins::view::PluginViewPanel>>,
     pub(crate) view_badges: HashMap<(String, String), String>,
     /// The plugins' tool windows whose stripe button was hidden, and those of the left, its lower half, the bottom and
@@ -522,6 +539,7 @@ pub struct Workspace {
     contexts: contexts::Tracker,
     python_project: Option<Entity<crate::newpyproject::NewPythonProjectDialog>>,
     new_crate: Option<Entity<crate::newcrate::NewCrateDialog>>,
+    export_html: Option<WeakEntity<crate::exporthtml::ExportHtmlDialog>>,
     session_task: Option<Task<()>>,
     /// Settings › Trusted Locations, while open.
     trust_dialog: Option<Entity<crate::trust::TrustedLocations>>,
@@ -604,6 +622,9 @@ impl Workspace {
     fn with_backend(backend: Backend, start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::theme::attach(window, cx);
         crate::gfx::set_drawables(window);
+        crate::plugins::report_ui(&backend, cx);
+        crate::plugins::links::install(cx);
+        cx.observe_global::<theme::Palette>(|this, cx| crate::plugins::report_ui(&this.backend, cx)).detach();
         let intel = cx.new(|cx| Intel::new(&backend, cx));
         let breakpoints = cx.new(|_| Breakpoints::new(backend.clone()));
         let debugger = cx.new(|cx| Debugger::new(backend.clone(), breakpoints.clone(), intel.clone(), cx));
@@ -623,6 +644,7 @@ impl Workspace {
         let recovery = services.recovery.clone();
         let weak = cx.entity().downgrade();
         let overlay = cx.new(Overlay::new);
+        let plugin_navigation = cx.new(|cx| crate::plugins::navigation::Navigation::new(backend.clone(), cx));
         let tool_prompts =
             cx.new(|cx| crate::toolprompt::ToolPrompts::new(backend.clone(), overlay.clone(), &intel, cx));
         let editors = cx.new(|cx| EditorArea::new(overlay.clone(), services, cx));
@@ -637,6 +659,7 @@ impl Workspace {
             cx.new(|cx| crate::gradle::GradlePanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
         let maven = cx.new(|cx| crate::maven::MavenPanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
         tree.update(cx, |t, _| t.set_maven(maven.clone()));
+        let sbt = cx.new(|cx| crate::sbt::SbtPanel::new(weak.clone(), backend.clone(), load_changes.clone(), cx));
         let run_bar = cx.new(|cx| RunBar::new(run.clone(), weak.clone(), debugger.clone(), window, cx));
         let unity = cx.new(|_| crate::unity::UnityBar::new(backend.clone(), weak.clone()));
         let quick = cx.new(|cx| QuickOpen::new(backend.clone(), intel.clone(), window, cx));
@@ -705,7 +728,13 @@ impl Workspace {
             (
                 ToolId::Bookmarks,
                 cx.new(|cx| {
-                    crate::bookmarks::BookmarksPanel::new(editors.clone(), bookmarks.clone(), overlay.clone(), cx)
+                    crate::bookmarks::BookmarksPanel::new(
+                        editors.clone(),
+                        bookmarks.clone(),
+                        overlay.clone(),
+                        breakpoints.clone(),
+                        cx,
+                    )
                 })
                 .into(),
             ),
@@ -788,6 +817,7 @@ impl Workspace {
             (ToolId::Build, build.clone().into()),
             (ToolId::Gradle, gradle.clone().into()),
             (ToolId::Maven, maven.clone().into()),
+            (ToolId::Sbt, sbt.clone().into()),
             (ToolId::Run, run.clone().into()),
             (
                 ToolId::Debug,
@@ -862,7 +892,7 @@ impl Workspace {
                 }
                 TreeEvent::Git(crate::tree::GitCommand::LocalHistory, paths) => {
                     if let Some(path) = paths.first() {
-                        this.open_local_history(path.clone(), cx);
+                        this.open_local_history(path.clone(), window, cx);
                     }
                 }
                 TreeEvent::Git(crate::tree::GitCommand::Compare, paths) => {
@@ -920,11 +950,31 @@ impl Workspace {
                     let config = this.listed(config, cx);
                     this.when_node_known(config, ToolId::Debug, cx, Self::debug_config)
                 }
+                TreeEvent::NewResourceBundle(folder) => {
+                    crate::resbundle::open(this, folder.clone(), window, cx);
+                }
+                TreeEvent::ChooseRustParent { module, body, parents, dir } => {
+                    let label = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let items = parents.iter().filter_map(label).map(crate::chooser::Item::new).collect();
+                    let (tree, module, body) = (this.tree.clone(), module.clone(), body.clone());
+                    let (parents, dir) = (parents.clone(), dir.clone());
+                    let pick = move |picked, window: &mut Window, cx: &mut App| {
+                        let crate::chooser::Picked::Item(i) = picked else { return };
+                        let (module, body, parent) = (module.clone(), body.clone(), parents[i].clone());
+                        let dir = dir.clone();
+                        tree.update(cx, |t, cx| t.create_rust_module(module, body, parent, dir, window, cx));
+                    };
+                    let title = crate::locale::text("Choose Parent Module");
+                    this.chooser().clone().update(cx, |c, cx| {
+                        c.show(title, crate::locale::text("Module"), items, false, pick, window, cx)
+                    });
+                }
                 TreeEvent::NewCrate { workspace, folder } => {
                     this.new_cargo_crate(workspace.clone(), folder.clone(), window, cx)
                 }
                 TreeEvent::SwiftPackage(operation, path) => this.swift_package(*operation, Some(path.clone()), cx),
                 TreeEvent::InstallDependencies(path) => crate::installdeps::start(this, Some(path.clone()), cx),
+                TreeEvent::AddDotnetProject(place) => this.add_dotnet_project(place.clone(), window, cx),
                 TreeEvent::Dotnet(command, path) => {
                     crate::dotnetcmds::run(this, *command, Some(path.clone()), window, cx)
                 }
@@ -1020,6 +1070,9 @@ impl Workspace {
             }),
             cx.subscribe_in(&backend.events.clone(), window, |this, _, event: &BackendEvent, window, cx| {
                 if let BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. }) = event {
+                    if !created.is_empty() || !removed.is_empty() {
+                        this.check_bookmarks(cx);
+                    }
                     // The web closes the unmodified tabs of removed files; a path that is back (an atomic save) keeps its tab.
                     let back: Vec<PathBuf> = created.iter().chain(modified).map(|p| p.to_path_buf()).collect();
                     // Java conversion removes the source before its callback can report warnings and open
@@ -1046,6 +1099,18 @@ impl Workspace {
                         {
                             this.editors.update(cx, |a, cx| a.forget_under(tab, window, cx));
                         }
+                    }
+                }
+                if let BackendEvent::Ide(IdeEvent::ExcludedDirsChanged { dirs }) = event {
+                    // Only the folders are reported, a build changes thousands of files in them: look for the open files.
+                    let gone: Vec<PathBuf> = {
+                        let tabs = this.editors.read(cx).tabs().iter().map(|tab| tab.read(cx));
+                        tabs.filter(|v| !v.converting_to_kotlin && dirs.iter().any(|d| v.path.starts_with(&**d)))
+                            .map(|v| v.path.clone())
+                            .collect()
+                    };
+                    for tab in gone.iter().filter(|p| !this.backend.exists(p)) {
+                        this.editors.update(cx, |a, cx| a.forget_under(tab, window, cx));
                     }
                 }
                 this.on_backend(event, window, cx)
@@ -1076,6 +1141,7 @@ impl Workspace {
                 if window.is_window_active() {
                     crate::filelinks::front(this.project.as_ref().map(|p| p.root.as_path()), cx);
                     this.sync_mode_menus(cx);
+                    crate::plugins::ui::sync_tools_menu(&this.backend, true, cx);
                     if files.sync_on_focus {
                         this.sync_from_disk(cx);
                     }
@@ -1132,8 +1198,9 @@ impl Workspace {
                 }
             }),
             cx.subscribe(&load_changes, |this, _, event: &crate::loadchanges::LoadRequested, cx| match event.0 {
-                ide_build::BuildTool::Maven => this.maven.update(cx, |m, cx| m.reload(cx)),
-                ide_build::BuildTool::Gradle => {
+                crate::loadchanges::LoadTool::Maven => this.maven.update(cx, |m, cx| m.reload(cx)),
+                crate::loadchanges::LoadTool::Sbt => this.sbt.update(cx, |s, cx| s.reload(cx)),
+                crate::loadchanges::LoadTool::Gradle => {
                     let build = event.1.clone();
                     this.gradle.update(cx, |g, cx| g.reload(build, cx))
                 }
@@ -1190,8 +1257,9 @@ impl Workspace {
                 IntelEvent::PickItems(title, items) => {
                     this.quick.update(cx, |q, cx| q.pick(title.clone(), items.clone(), window, cx));
                 }
-                IntelEvent::Diagnostics(..) => {
+                IntelEvent::Diagnostics(path, _) => {
                     this.post_plugin_event(ide_plugin::WorkbenchEvent::ProblemsChanged, cx);
+                    this.plugin_problems_changed(path, cx);
                     cx.notify()
                 }
                 _ => {}
@@ -1210,7 +1278,9 @@ impl Workspace {
                         this.http.pending = Some(source);
                     }
                     AreaEvent::Endpoint(endpoint) => this.url_actions((**endpoint).clone(), window, cx),
+                    AreaEvent::UrlRequest(url) => this.generate_url_request(url, window, cx),
                     AreaEvent::Assembly(path) => this.assembly_pending = Some(path.clone()),
+                    AreaEvent::LargeTable(path) => this.large_table_pending = Some(path.clone()),
                     AreaEvent::Edited { path, base_version, version, changes } => {
                         this.plugin_document_changed(path, *base_version, *version, changes, cx)
                     }
@@ -1254,6 +1324,13 @@ impl Workspace {
                         let git = this.git(cx);
                         cx.defer(move |cx| git.update(cx, |g, cx| g.stage_lines(path, start, lines, cx)));
                     }
+                    AreaEvent::CommitHunk(shown) => {
+                        let shown = shown.as_ref().clone();
+                        let git = this.git(cx);
+                        // The dialog belongs to this workspace, which is being updated here.
+                        window
+                            .defer(cx, move |window, cx| git.update(cx, |g, cx| g.ask_commit_hunk(shown, window, cx)));
+                    }
                     AreaEvent::FileUsages(path) => {
                         let path = path.clone();
                         this.tree.update(cx, |t, cx| t.find_usages(path, window, cx));
@@ -1269,6 +1346,7 @@ impl Workspace {
             }),
             cx.observe_in(&overlay, window, |this, _, window, cx| this.next_plugin_prompt(window, cx)),
             cx.observe(&tree, |this, _, cx| this.track_plugin_tree(cx)),
+            cx.subscribe(&plugin_navigation, |this, _, event, cx| this.on_navigation(event, cx)),
             cx.observe(&debugger, |this, _, cx| this.check_plugin_debugs(cx)),
             cx.observe_in(&chooser, window, |this, _, window, cx| this.next_plugin_prompt(window, cx)),
             cx.on_focus_lost(window, |this, window, cx| {
@@ -1288,6 +1366,7 @@ impl Workspace {
             backend,
             intel,
             tool_prompts,
+            own_background: None,
             breakpoints,
             debugger,
             recovery,
@@ -1306,6 +1385,7 @@ impl Workspace {
             build,
             gradle,
             maven,
+            sbt,
             load_changes,
             term,
             detached_terminal: None,
@@ -1319,12 +1399,14 @@ impl Workspace {
             find_popup: find_popup.clone(),
             chooser,
             plugin_prompts: Default::default(),
+            plugin_navigation,
             plugin_events: Default::default(),
             plugin_debugs: Vec::new(),
             http: Default::default(),
             clients_pending: None,
             notebook_pending: None,
             assembly_pending: None,
+            large_table_pending: None,
             scripts_waiting: HashSet::new(),
             search_panel: search_panel.clone(),
             double_shift: Default::default(),
@@ -1341,10 +1423,12 @@ impl Workspace {
             left: Some(ToolId::Project),
             left_low: None,
             right: None,
+            bookmark_check: None,
             bookmarks_popup: None,
             bookmarks: bookmarks.clone(),
             pinned: ToolId::PINNED.into_iter().collect(),
             plugin_tools: Vec::new(),
+            review_ids: HashMap::new(),
             plugin_panels: HashMap::new(),
             view_badges: HashMap::new(),
             hidden_tools: Default::default(),
@@ -1364,6 +1448,7 @@ impl Workspace {
             mcp_queue: Vec::new(),
             python_project: None,
             new_crate: None,
+            export_html: None,
             mcp_reported: None,
             mcp_report: None,
             mcp_watch: None,
@@ -1431,6 +1516,7 @@ impl Workspace {
                 crate::modes::leave_presentation();
             }
             this.close_detached_terminal(cx);
+            crate::plugins::ui::forget(&this.backend.window, cx);
             this.backend.close_window(cx)
         })
         .detach();
@@ -1494,6 +1580,10 @@ impl Workspace {
 
     pub fn build(&self) -> &Entity<crate::build::BuildPanel> {
         &self.build
+    }
+
+    pub fn sbt(&self) -> &Entity<crate::sbt::SbtPanel> {
+        &self.sbt
     }
 
     pub fn maven(&self) -> &Entity<crate::maven::MavenPanel> {
@@ -1573,6 +1663,10 @@ impl Workspace {
 
     pub fn unity(&self) -> &Entity<crate::unity::UnityBar> {
         &self.unity
+    }
+
+    pub(crate) fn plugin_navigation(&self) -> &Entity<crate::plugins::navigation::Navigation> {
+        &self.plugin_navigation
     }
 
     pub fn run_bar(&self) -> &Entity<RunBar> {
@@ -1887,6 +1981,7 @@ impl Workspace {
                     condition: breakpoint.condition.clone(),
                     hit_condition: breakpoint.hit_condition.clone(),
                     log_message: breakpoint.log_message.clone(),
+                    description: None,
                     state: None,
                 };
                 let (path, backend) = (std::path::PathBuf::from(path), self.backend.clone());
@@ -2119,6 +2214,65 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Add New Project of a .NET solution or a solution folder: the .NET form beside the solution; what it makes is
+    /// added to the solution.
+    pub fn add_dotnet_project(
+        &mut self,
+        place: crate::tree::solution::Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.host.require_trust(&self.backend.window).is_err() {
+            return self.notify(Level::Warning, crate::locale::text("Trust this project to run .NET commands"), cx);
+        }
+        let status =
+            self.backend.call(cx, |host, w| async move { ide_host::ops::sdk::sdk_dotnet_status(&host, &w).await });
+        let dir = place.solution.parent().unwrap_or(Path::new("")).to_path_buf();
+        cx.spawn_in(window, async move |this, cx| {
+            // The SDK `global.json` selects, so the form offers its templates.
+            let pinned = status.await.ok().filter(|s| s.global_json.as_ref().is_some_and(|g| g.version.is_some()));
+            let sdk = pinned.and_then(|s| s.effective).unwrap_or_default();
+            this.update_in(cx, |this, window, cx| {
+                let backend = this.backend.clone();
+                let dialog =
+                    cx.new(|cx| crate::newproject::NewProjectDialog::for_solution(backend, &dir, &sdk, window, cx));
+                cx.subscribe_in(
+                    &dialog,
+                    window,
+                    move |this, _, event: &crate::newproject::NewProjectEvent, window, cx| {
+                        this.new_project = None;
+                        window.focus(&this.focus, cx);
+                        if let crate::newproject::NewProjectEvent::Created(dir) = event {
+                            this.add_created(place.clone(), dir.clone(), cx);
+                        }
+                        cx.notify();
+                    },
+                )
+                .detach();
+                this.new_project = Some(dialog);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn add_created(&mut self, place: crate::tree::solution::Place, dir: PathBuf, cx: &mut Context<Self>) {
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            ide_host::ops::run::run_dotnet_add_created(&host, &w, place.solution, place.folder, dir).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Err(e) = task.await else { return };
+            this.update(cx, |this, cx| {
+                let text =
+                    crate::locale::message("Could not add the project to the solution: {error}", "error", &e.message);
+                this.notify(Level::Error, text, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn new_project_dialog(&self) -> Option<&Entity<crate::newproject::NewProjectDialog>> {
         self.new_project.as_ref()
     }
@@ -2165,39 +2319,6 @@ impl Workspace {
         self.panel(ToolId::Agent).downcast().expect("the agent panel")
     }
 
-    fn services_event(&mut self, event: &crate::services::ServicesEvent, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::services::ServicesEvent as E;
-        match event.clone() {
-            E::ChangeLimits(container) => self.change_container_limits(container, window, cx),
-            E::Terminal { title, program, args } => {
-                self.show_tool(ToolId::Terminal, cx);
-                self.in_terminal_window(window, cx, move |t, window, cx| {
-                    t.command_tab(title, program, args, window, cx)
-                })
-            }
-            E::Push(image) => {
-                let (panel, source) = (self.services_panel(), image.clone());
-                let prompt = Prompt {
-                    title: "Push Image".into(),
-                    body: "Push as, e.g. registry.example.com/team/app:1.0".into(),
-                    input: Some(image),
-                    choices: vec![
-                        Choice::new("Push", move |name, _, cx| {
-                            let Some(name) = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) else {
-                                return;
-                            };
-                            panel.update(cx, |p, cx| p.push(source, name, cx))
-                        })
-                        .primary(),
-                        Choice::cancel(),
-                    ],
-                };
-                self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx))
-            }
-            E::Notify(level, text) => self.notify(level, text, cx),
-        }
-    }
-
     pub fn services_panel(&self) -> Entity<crate::services::ServicesPanel> {
         self.panel(ToolId::Services).downcast().expect("the services panel")
     }
@@ -2224,7 +2345,22 @@ impl Workspace {
             .find(|v| v.read(cx).is_at(path))
     }
 
-    /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
+    /// Opens a CSV or TSV file too large for the editor in a tab that reads it page by page.
+    fn open_large_table(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (key, backend) = (crate::csvpreview::tab_key(&path), self.backend.clone());
+        let icon = crate::icons::file_icon_name(&title);
+        let view = self.editors.update(cx, |a, cx| {
+            let make = |cx: &mut Context<EditorArea>| {
+                cx.new(|cx| crate::csvpreview::CsvPreview::new(backend, path, cx)).into()
+            };
+            a.open_extra(&key, title, icon, make, cx)
+        });
+        if let Ok(view) = view.downcast::<crate::csvpreview::CsvPreview>() {
+            window.focus(&view.focus_handle(cx), cx);
+        }
+    }
+
     pub fn open_assembly(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (key, backend, weak) = (crate::assembly::tab_key(&path), self.backend.clone(), cx.weak_entity());
@@ -2240,6 +2376,7 @@ impl Workspace {
         }
     }
 
+    /// Opens `path` in the notebook editor: a tab of its cells, whose runs the Jupyter Variables tool window follows.
     pub fn open_notebook(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2960,6 +3097,37 @@ impl Workspace {
         self.panel(ToolId::Bookmarks).downcast().expect("the bookmarks panel")
     }
 
+    /// Looks which bookmarked files and folders are on disk; the others stay in the list, greyed out.
+    fn check_bookmarks(&mut self, cx: &mut Context<Self>) {
+        let targets = self.bookmarks.read(cx).targets();
+        if targets.is_empty() {
+            return;
+        }
+        let call = self.backend.call(cx, move |host, _| async move {
+            let mut missing = HashSet::new();
+            for (path, dir) in targets {
+                let away = match ide_host::ops::fs::fs_entry_kind(&host, path.clone()).await {
+                    Ok(kind) => dir != (kind == ide_vfs::EntryKind::Dir),
+                    // Anything else, such as a lost connection, says nothing about the file.
+                    Err(e) => matches!(
+                        e.kind,
+                        ide_core::error::ErrorKind::NotFound | ide_core::error::ErrorKind::InvalidInput
+                    ),
+                };
+                if away {
+                    missing.insert((path, dir));
+                }
+            }
+            Ok(missing)
+        });
+        let bookmarks = self.bookmarks.clone();
+        self.bookmark_check = Some(cx.spawn(async move |_, cx| {
+            if let Ok(missing) = call.await {
+                bookmarks.update(cx, |b, cx| b.set_missing(missing, cx));
+            }
+        }));
+    }
+
     pub fn bookmarks(&self) -> Entity<crate::bookmarks::Bookmarks> {
         self.bookmarks.clone()
     }
@@ -3059,6 +3227,26 @@ impl Workspace {
         });
     }
 
+    /// VCS › Subversion › Browse Repository: at the repository of the first working copy, if there is one.
+    pub fn browse_subversion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (git, weak) = (self.git(cx), cx.weak_entity());
+        let Some(root) = git.read(cx).svn_roots().into_iter().next() else {
+            crate::git::svnview::open_browser(git, weak, None, window, cx);
+            return;
+        };
+        let info = self.backend.call_trusted(cx, move |host, w| async move {
+            ide_host::ops::svn::svn_repository_info(&host, &w, Some(root)).await
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let url = info.await.ok().map(|i| i.root_url);
+            cx.update(|window, cx| {
+                crate::git::svnview::open_browser(git, weak, url, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Compare with Branch or Revision of the files and folders `paths`.
     pub fn compare_with_revision(
         &mut self,
@@ -3092,21 +3280,28 @@ impl Workspace {
     }
 
     /// Opens the Local History of `path`: its revisions and the diff of the chosen one against the text on disk.
-    pub fn open_local_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn open_local_history(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let (git, weak) = (self.git(cx), cx.weak_entity());
         let tab = cx.new(|cx| crate::difftab::DiffTab::local_history(git, weak, path, cx));
+        self.show_revisions(tab, window, cx);
+    }
+
+    /// The keyboard goes to the revisions once the menu or popup that asked for them has closed.
+    fn show_revisions(&self, tab: Entity<crate::difftab::DiffTab>, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = tab.focus_handle(cx);
         self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
     }
 
     /// Opens the Local History of the lines selected in the active editor, or of the caret line.
-    pub fn open_local_selection_history(&mut self, cx: &mut Context<Self>) {
+    pub fn open_local_selection_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.active_editor(cx) else { return };
         let (path, (from, to)) = view.read(cx).selected_lines(cx);
         let text = view.read(cx).text(cx);
         let (git, weak) = (self.git(cx), cx.weak_entity());
         let lines = (from as usize, to as usize);
         let tab = cx.new(|cx| crate::difftab::DiffTab::local_selection_history(git, weak, path, text, lines, cx));
-        self.editors.update(cx, |a, cx| a.open_diff(tab, cx));
+        self.show_revisions(tab, window, cx);
     }
 
     /// Revert asks first, then writes the snapshot back and reads the history again.
@@ -3683,6 +3878,10 @@ impl Workspace {
                 let pos = line
                     .map(|l| ide_core::Pos { line: l.saturating_sub(1), col: column.unwrap_or(1).saturating_sub(1) });
                 self.open_file(path.clone(), pos, window, cx);
+            }
+            E::OpenUrl(url) => {
+                let (url, me) = (url.clone(), cx.weak_entity());
+                cx.defer(move |cx| crate::plugins::links::open(&url, Some(&me), cx))
             }
             E::Attention { task, title, reason, shown } => {
                 self.agent_attention(task.clone(), title, *reason, *shown, cx)
@@ -4317,11 +4516,30 @@ impl Workspace {
         self.tool_prompts.update(cx, |t, cx| t.notify(level, text, cx));
     }
 
+    /// Reads whether the project has a background image of its own; the window then shows it instead of the user's.
+    fn read_own_background(&mut self, cx: &mut Context<Self>) {
+        let project = self.backend.host.project(&self.backend.window).ok();
+        let own = project
+            .filter(|p| p.settings.project_has("appearance.backgroundImage").unwrap_or(false))
+            .map(|p| p.settings.effective().appearance.background_image);
+        if self.own_background != own {
+            self.own_background = own;
+            cx.notify();
+        }
+    }
+
+    /// The background image of the window: the project's own, else the user's or the theme's.
+    pub fn background_image(&self, cx: &App) -> ide_core::settings::BackgroundImageSettings {
+        self.own_background.clone().unwrap_or_else(|| theme::background_image(cx))
+    }
+
     /// Applies the re-read settings; while an appearance write runs, again once it has ended.
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_own_background(cx);
         let Some(all) = Backend::settings(cx) else { return };
         crate::filelinks::apply(cx);
         if crate::locale::set(&all.appearance.locale) {
+            crate::plugins::report_ui(&self.backend, cx);
             cx.set_menus(crate::menus::menus());
         }
         let setting = theme::Setting::from_settings(&all);
@@ -4351,7 +4569,11 @@ impl Workspace {
     }
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.plugin_navigation.update(cx, |n, cx| n.on_backend(event, cx));
         match event {
+            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { .. }) | BackendEvent::Refactored { .. } => {
+                self.editors.update(cx, |a, cx| a.refactoring_event(event, window, cx));
+            }
             BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => {
                 crate::filecolor::invalidate(&self.backend.window, cx);
                 cx.refresh_windows();
@@ -4380,6 +4602,7 @@ impl Workspace {
                     p.trusted = *trusted;
                     crate::mcp::set_ready(&self.backend, *trusted, cx).detach();
                     self.unity.update(cx, |u, cx| u.trust_changed(*trusted, cx));
+                    self.sync_project_plugins(cx);
                     if *trusted {
                         self.agent_panel().update(cx, |a, cx| a.project_trusted(cx));
                     }
@@ -4391,6 +4614,14 @@ impl Workspace {
             }
             BackendEvent::Ide(IdeEvent::UnityPipeline { state }) => {
                 self.unity.update(cx, |u, cx| u.set_pipeline(*state, cx));
+            }
+            BackendEvent::Ide(IdeEvent::UnityTests { run }) => {
+                let runs = self.run_bar.read(cx).run().clone();
+                runs.update(cx, |r, cx| r.unity_tests(run, cx));
+            }
+            BackendEvent::Ide(IdeEvent::UnityConsole { entries }) => {
+                let runs = self.run_bar.read(cx).run().clone();
+                runs.update(cx, |r, cx| r.unity_console(entries, cx));
             }
             BackendEvent::Ide(IdeEvent::McpRequest { id, request }) => {
                 self.mcp_request(*id, request.clone(), window, cx)
@@ -5100,6 +5331,16 @@ impl Workspace {
         });
     }
 
+    /// Shows files just made in one folder: the tree lists them, the first one opens and Git may add them.
+    pub fn show_created(&mut self, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(first) = files.first().cloned() else { return };
+        if let Some(folder) = first.parent() {
+            self.tree.update(cx, |t, cx| t.show_new(folder, window, cx));
+        }
+        self.git_created(files, true, window, cx);
+        self.open_file(first, None, window, cx);
+    }
+
     /// The New Cargo Crate dialog while it is open.
     pub fn new_crate_dialog(&self) -> Option<&Entity<crate::newcrate::NewCrateDialog>> {
         self.new_crate.as_ref()
@@ -5200,6 +5441,23 @@ impl Workspace {
             Err(e) if asked_from_open => origin.update(cx, |d, cx| d.failed(e.message, cx)),
             Err(e) => self.notify(Level::Error, e.message, cx),
         }
+    }
+
+    /// File › Export to HTML…: the file in the editor, or its selection, as a page in the editor's colours.
+    pub fn export_to_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_editor(cx) else { return };
+        let dialog = crate::exporthtml::open(&view, self.backend.dirs.data.clone(), window, cx);
+        cx.observe(&dialog, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&dialog, |this, _, crate::exporthtml::Exported(path), cx| {
+            let text = crate::locale::message("Exported to HTML: {path}", "path", &path.display().to_string());
+            this.notify(Level::Info, text, cx);
+        })
+        .detach();
+        self.export_html = Some(dialog.downgrade());
+    }
+
+    pub fn export_html_dialog(&self) -> Option<Entity<crate::exporthtml::ExportHtmlDialog>> {
+        self.export_html.as_ref()?.upgrade()
     }
 
     /// File › Get from Version Control…: clones a repository and opens it here.
@@ -5314,6 +5572,7 @@ impl Workspace {
                         }
                         crate::wintabs::update_dock(&this.backend.recent, cx);
                         crate::filecolor::invalidate(&this.backend.window, cx);
+                        this.read_own_background(cx);
                         let unity = info.unity.as_ref().map(|u| (root.clone(), info.trusted, u.package));
                         this.unity.update(cx, |u, cx| u.set_project(unity, cx));
                         this.project = Some(ProjectState {
@@ -5333,6 +5592,7 @@ impl Workspace {
                             t.set_root(Some(root.clone()), window, cx)
                         });
                         this.bookmarks.update(cx, |b, cx| b.set_root(Some(root.clone()), cx));
+                        this.check_bookmarks(cx);
                         if let Some(logcat) = this.made_logcat() {
                             logcat.update(cx, |l, cx| l.set_root(Some(root.clone()), cx));
                         }
@@ -5354,8 +5614,12 @@ impl Workspace {
                         if root.join("pom.xml").is_file() {
                             this.pinned.insert(ToolId::Maven);
                         }
+                        if root.join("build.sbt").is_file() {
+                            this.pinned.insert(ToolId::Sbt);
+                        }
                         this.gradle.update(cx, |g, cx| g.project_opened(root.clone(), cx));
                         this.maven.update(cx, |m, cx| m.project_opened(root.clone(), cx));
+                        this.sbt.update(cx, |s, cx| s.project_opened(root.clone(), cx));
                         this.hierarchy().update(cx, |h, cx| h.project_opened(&root, cx));
                         if let Ok(cargo) = this.panel(ToolId::Cargo).downcast::<crate::cargo::CargoPanel>() {
                             cargo.update(cx, |c, cx| c.project_changed(cx));
@@ -5380,6 +5644,7 @@ impl Workspace {
                             this.open_whats_new(window, cx);
                         }
                         this.tool_prompts.update(cx, |t, cx| t.check_toolchain(cx));
+                        this.sync_project_plugins(cx);
                         cx.notify();
                     }
                     Err(e) => {
@@ -5556,6 +5821,7 @@ impl Workspace {
     fn trust_granted(&mut self, cx: &mut Context<Self>) {
         self.gradle.update(cx, |g, cx| g.trusted(cx));
         self.maven.update(cx, |m, cx| m.trusted(cx));
+        self.sbt.update(cx, |s, cx| s.trusted(cx));
         self.gitlab.update(cx, |g, cx| g.reload(cx));
         self.database_panel().update(cx, |d, cx| d.offer_idea_sources(cx));
         self.check_npm_install(None, cx);
@@ -5725,9 +5991,11 @@ impl Workspace {
     /// Reads the plugins' commands and theme again, and the Plugins page's list.
     pub fn refresh_plugins(&mut self, cx: &mut Context<Self>) {
         if let Some(plugins) = self.backend.plugins() {
-            crate::plugins::refresh(&plugins, cx);
+            crate::plugins::refresh(&self.backend, &plugins, cx);
         }
         self.refresh_plugin_events(cx);
+        let trusted = self.project.as_ref().is_some_and(|p| p.trusted);
+        self.plugin_navigation.update(cx, |n, cx| n.sync(trusted, cx));
         self.status_bar.update(cx, |bar, cx| bar.refresh_plugin_items(cx));
         let run = self.run_bar.read(cx).run().clone();
         run.update(cx, |r, cx| r.load_device_providers(cx));
@@ -5777,30 +6045,38 @@ impl Workspace {
                 Ok((path, preview)) if !preview.needs_consent => {
                     this.finish_install(path, granted_consent(&preview), cx)
                 }
-                Ok((path, preview)) => {
-                    let me = cx.weak_entity();
-                    let consent = crate::plugins::consent_for(&preview);
-                    let prompt = Prompt {
-                        title: crate::locale::messages(
-                            "Install {name} {version}?",
-                            &[("name", &preview.name), ("version", &preview.version)],
-                        ),
-                        body: crate::plugins::consent_text(&preview),
-                        input: None,
-                        choices: vec![
-                            Choice::new("Install", move |_, _, cx| {
-                                me.update(cx, |this, cx| this.finish_install(path, consent, cx)).ok();
-                            })
-                            .primary(),
-                            Choice::cancel(),
-                        ],
-                    };
-                    this.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
-                }
+                Ok((path, preview)) => this.ask_install(path, preview, window, cx),
             })
             .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn confirm_install(
+        &mut self,
+        path: PathBuf,
+        preview: ide_host::plugins::InstallPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let me = cx.weak_entity();
+        let consent = crate::plugins::consent_for(&preview);
+        let prompt = Prompt {
+            title: crate::locale::messages(
+                "Install {name} {version}?",
+                &[("name", &preview.name), ("version", &preview.version)],
+            ),
+            body: crate::plugins::consent_text(&preview),
+            input: None,
+            choices: vec![
+                Choice::new("Install", move |_, _, cx| {
+                    me.update(cx, |this, cx| this.finish_install(path, consent, cx)).ok();
+                })
+                .primary(),
+                Choice::cancel(),
+            ],
+        };
+        self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
     fn finish_install(&mut self, path: PathBuf, consent: ide_host::plugins::Consent, cx: &mut Context<Self>) {
@@ -5865,7 +6141,7 @@ impl Workspace {
                     let target = match picked {
                         crate::chooser::Picked::Item(i) => targets[i].clone(),
                         crate::chooser::Picked::Text(line) => crate::runany::Target::Line(line),
-                        crate::chooser::Picked::Many(_) => return,
+                        crate::chooser::Picked::Many(_) | crate::chooser::Picked::Keys(_) => return,
                     };
                     me.update(cx, |this, cx| match target {
                         crate::runany::Target::Project(path) => this.open_project(path, None, window, cx),
@@ -5936,7 +6212,7 @@ impl Workspace {
 
     pub fn create_scratch(&mut self, lang: crate::scratch::Language, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.backend.call(cx, move |host, w| async move {
-            let dir = ops::fs::fs_scratches_dir(&host)?.into_path_buf();
+            let dir = ops::fs::fs_scratches_dir(&host).await?.into_path_buf();
             if host.remote_link().is_some() {
                 let entries = ops::fs::fs_read_dir(&host, &w, dir.clone()).await?;
                 let path = dir.join(crate::scratch::file_name(entries.iter().map(|e| e.name.as_str()), &lang.ext));
@@ -5996,8 +6272,8 @@ impl Workspace {
     fn stripe_button(&self, tool: ToolId, cx: &mut Context<Self>) -> Stateful<Div> {
         let active = [self.left, self.left_low, self.right, self.bottom].contains(&Some(tool));
         let p = *theme::palette(cx);
-        let tip = match tool.shortcut() {
-            Some(keys) => format!("{} ({keys})", tool.title()),
+        let tip = match tool.action() {
+            Some(action) => crate::ctxmenu::tip(&tool.title(), action.as_ref(), cx),
             None => tool.title().to_string(),
         };
         div()
@@ -6160,6 +6436,8 @@ impl Workspace {
             .bg(p.island)
             .child(self.header(tool, cx))
             .child(div().flex_1().min_h_0().child(self.panel(tool).cached(StyleRefinement::default().size_full())))
+            .relative()
+            .children(crate::look::island_outline(&p))
     }
 
     fn title_button(&self, id: &'static str, icon: &'static str, tip: &'static str, cx: &App) -> Stateful<Div> {
@@ -6313,6 +6591,10 @@ impl Render for Workspace {
             let me = cx.entity();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_assembly(path, window, cx)));
         }
+        if let Some(path) = self.large_table_pending.take() {
+            let me = cx.entity();
+            window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.open_large_table(path, window, cx)));
+        }
         self.http_pending(window, cx);
         self.show_clients(window, cx);
         crate::look::close_splash(window, cx);
@@ -6334,10 +6616,10 @@ impl Render for Workspace {
             .bg(p.frame)
             .text_color(p.fg)
             .text_size(metrics::fs_ui())
-            .on_action(cx.listener(|this, _: &CloseNotifications, _, cx| {
+            .on_action(cx.listener(|this, _: &CloseNotifications, window, cx| {
                 if this.overlay.read(cx).log_open() {
                     this.overlay.update(cx, |o, cx| o.close_log(cx));
-                } else {
+                } else if !this.run_plugin_escape(window, cx) {
                     cx.propagate();
                 }
             }))
@@ -6481,6 +6763,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| this.find_in_files(true, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.browse(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, window, cx| this.browse_new_window(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::resbundle::NewResourceBundle, _, cx| {
+                this.tree.update(cx, |t, cx| t.new_bundle(cx))
+            }))
             .on_action(cx.listener(|this, _: &crate::newcrate::NewCargoCrate, _, cx| {
                 this.tree.update(cx, |t, cx| t.new_crate(cx))
             }))
@@ -6506,9 +6791,16 @@ impl Render for Workspace {
                 this.open_plugins(window, cx);
             }))
             .on_action(cx.listener(|this, _: &crate::plugins::RunPluginCommand, _, cx| this.run_plugin_command(cx)))
-            .on_action(
-                cx.listener(|this, run: &crate::plugins::ui::RunCommand, _, cx| this.run_plugin(run.clone(), cx)),
-            )
+            .on_action(cx.listener(|this, run: &crate::plugins::ui::RunCommand, window, cx| {
+                // A shortcut is bound for every window, the plugin may be off in this one's project.
+                match crate::plugins::ui::runs(&run.plugin, &this.backend.window, cx) {
+                    true => {
+                        let run = this.tree.read(cx).about_selection(run.clone(), window, cx);
+                        this.run_plugin(run, cx)
+                    }
+                    false => cx.propagate(),
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::plugins::InstallPluginFromDisk, window, cx| {
                 this.pick_plugin_source(false, window, cx)
             }))
@@ -6527,6 +6819,9 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::httpclient::ShowHttpHistory, window, cx| this.http_history(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::httpclient::ShowHttpCookies, window, cx| {
+                crate::httpcookies::open(this.backend().clone(), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &crate::httpclient::ConvertToCurl, _, cx| this.http_copy_curl(cx)))
             .on_action(
                 cx.listener(|this, _: &crate::scratch::NewScratchFile, window, cx| this.new_scratch_file(window, cx)),
@@ -6749,11 +7044,11 @@ impl Render for Workspace {
                 &rows,
                 move |id| {
                     let (ws, target) = (pick.clone(), targets.get(id).cloned());
-                    Box::new(move |_, _, cx| {
+                    Box::new(move |_, window, cx| {
                         ws.update(cx, |w, cx| {
                             w.recent = None;
                             if let Some(path) = target.clone() {
-                                w.open_local_history(path, cx);
+                                w.open_local_history(path, window, cx);
                             }
                             cx.notify();
                         })
@@ -6952,7 +7247,9 @@ impl Render for Workspace {
                 .overflow_hidden()
                 .rounded(metrics::island_radius())
                 .bg(p.island)
-                .child(self.editors.clone()),
+                .child(self.editors.clone())
+                .relative()
+                .children(crate::look::island_outline(&p)),
         );
         let bottom = self.bottom.map(|t| div().size_full().pl(half).pt(half).child(self.island(t, cx)));
         let center =
@@ -7031,10 +7328,12 @@ impl Render for Workspace {
                                 .overflow_hidden()
                                 .rounded(metrics::island_radius())
                                 .bg(p.island)
-                                .child(self.editors.clone()),
+                                .child(self.editors.clone())
+                                .relative()
+                                .children(crate::look::island_outline(&p)),
                         ),
                 )
-                .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
+                .children(crate::look::background(&self.background_image(cx), window.viewport_size()))
                 .children(self.quick_list_popup(window, cx))
                 .child(self.quick.clone())
                 .child(self.everywhere.clone())
@@ -7084,7 +7383,7 @@ impl Render for Workspace {
                     .children(right_strip),
             )
             .when(setting.show_status_bar, |d| d.child(self.status_bar.clone()))
-            .children(crate::look::background(&theme::background_image(cx), window.viewport_size()))
+            .children(crate::look::background(&self.background_image(cx), window.viewport_size()))
             .children(more_menu)
             .children(gear_menu)
             .children(toolbar_menu)

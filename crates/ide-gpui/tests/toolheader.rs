@@ -60,8 +60,14 @@ fn cmd_3_shows_find_and_cmd_0_shows_commit_and_the_tooltips_carry_the_keys(cx: &
     rig.cx.update(|window, _| window.refresh());
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("island-Commit").is_some());
-    assert_eq!(ToolId::Search.shortcut(), Some("\u{2318}3"));
-    assert_eq!(ToolId::Commit.shortcut(), Some("\u{2318}0"));
+    let keys = |tool: ToolId, cx: &gpui_kit::App| ide_gpui::ctxmenu::keys(tool.action().unwrap().as_ref(), cx).unwrap();
+    let shown = rig.cx.update(|_, cx| [ToolId::Search, ToolId::Commit, ToolId::Terminal].map(|t| keys(t, cx)));
+    let expected = if cfg!(target_os = "macos") {
+        ["\u{2318}3", "\u{2318}0", "\u{2325}F12"]
+    } else {
+        ["Alt+3", "Alt+0", "Alt+F12"]
+    };
+    assert_eq!(shown, expected);
 }
 
 #[gpui_kit::test]
@@ -79,4 +85,20 @@ fn a_tool_key_gives_the_tool_window_the_focus(cx: &mut TestAppContext) {
     rig.cx.simulate_keystrokes("cmd-1");
     rig.cx.run_until_parked();
     assert!(focused(&mut rig), "cmd-1 focuses the Project tree");
+}
+
+/// The kit's fields, check boxes and buttons take the colour of controls, not the one of the frame behind the islands.
+#[gpui_kit::test]
+fn fields_and_buttons_have_the_colour_of_controls_in_every_theme(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    let mut rig = rig(cx);
+    for theme in ["light", "dark", "solarized-light"] {
+        rig.cx.update(|_, cx| {
+            let setting = ide_gpui::theme::Setting { theme: theme.into(), ..Default::default() };
+            ide_gpui::theme::set_setting(setting, false, cx);
+            assert_eq!(cx.theme().input_background(), ide_gpui::theme::palette(cx).control, "{theme}");
+            assert_eq!(cx.theme().button, ide_gpui::theme::palette(cx).control, "{theme}");
+            assert_eq!(cx.theme().secondary_active, ide_gpui::theme::palette(cx).selected, "toggled on in {theme}");
+        });
+    }
 }

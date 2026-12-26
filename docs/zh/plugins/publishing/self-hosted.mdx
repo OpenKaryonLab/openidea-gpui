@@ -27,6 +27,7 @@ openidea-plugin index market/ --publisher acme --name "ACME" --key acme.key
 | --------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `--out FILE`          | 写到 `<dir>/index.json` 以外的位置                                                                         |
 | `--download-base URL` | 写入绝对下载地址（`<URL>/<file>`），让每个版本始终留在首次发布的位置                                       |
+| `--screenshots DIR --screenshots-base URL` | 把插件截图写到 `DIR`，由 `URL` 提供，而不是索引旁边的 `<dir>/screenshots` |
 | `--previous-key F`    | 发布者之前的密钥，为新的 `--key` 背书（见 [审核规则与安全](/zh/plugins/publishing/policy) 中的“更换密钥”） |
 
 如果现有索引的格式比工具能写的更新，`index` 会拒绝改写，请先更新 `openidea-plugin`。
@@ -74,6 +75,8 @@ IDE 只读取一个索引。如果希望用户仍能看到官方插件，请把�
       "digest": "<BLAKE3 digest of the package contents>",
       "capabilities": ["project.read"],
       "engine": "^1.0, ^1.4",
+      "publishedAt": 1700000000,
+      "updatedAt": 1700010000,
       "categories": ["tools"],
       "icon": { "light": "<svg …>", "dark": null }
     }
@@ -95,6 +98,8 @@ IDE 只读取一个索引。如果希望用户仍能看到官方插件，请把�
 | `moved`                        | 可选，替代本索引的新索引 URL                                                                             |
 
 `openidea-plugin` 没有吊销命令：请直接编辑 `index.json`，在 `revoked` 中添加条目，或把某个密钥设为 `"revoked": true`。`index` 和 `merge` 都会保留这些记录。
+
+插件市场的 **排序依据** 菜单可按下载量、名称和日期排序。日期排序使用两个可选的 Unix 时间戳（秒）。`publishedAt` 表示插件首次上架时间，`updatedAt` 表示此版本的上架时间。缺少对应日期的插件排在最后。如果整个索引都没有该日期，对应的排序项会被禁用。
 
 ## 格式兼容
 

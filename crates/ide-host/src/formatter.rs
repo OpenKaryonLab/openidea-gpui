@@ -2309,7 +2309,6 @@ file_put_contents($file, str_replace('  echo', '    echo', file_get_contents($fi
     #[cfg(unix)]
     #[test]
     fn pint_formats_a_copy_of_the_unsaved_text() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         php_project(&root, false, true);
@@ -2331,7 +2330,7 @@ file_put_contents($file, str_replace('  echo', '    echo', file_get_contents($fi
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&php);
         let file = root.join("src/Invoice.php");
         let tools = Tools::new(&root.join("tools"));
         let edits = pint_edits(&tools, Some(&php), &pint, &file, "<?php\n  echo 1;\n").unwrap();

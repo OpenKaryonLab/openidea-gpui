@@ -759,6 +759,332 @@
    ]
   },
   {
+   "abbrev": "autoescape",
+   "description": "Django autoescape block",
+   "body": "{% autoescape $MODE$ %}\n\t$END$\n{% endautoescape %}",
+   "variables": [
+    {
+     "name": "MODE",
+     "defaultValue": "\"on\""
+    }
+   ],
+   "id": "django.autoescape",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "block",
+   "description": "Django block tag",
+   "body": "{% block $NAME$ %}\n\t$END$\n{% endblock %}",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"content\""
+    }
+   ],
+   "id": "django.block",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "comment",
+   "description": "Django comment block",
+   "body": "{% comment %}\n\t$END$\n{% endcomment %}",
+   "id": "django.comment",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "csrf_token",
+   "description": "Django CSRF token tag",
+   "body": "{% csrf_token %}$END$",
+   "id": "django.csrf_token",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "cycle",
+   "description": "Django cycle tag",
+   "body": "{% cycle '$A$' '$B$' %}$END$",
+   "variables": [
+    {
+     "name": "A",
+     "defaultValue": "\"odd\""
+    },
+    {
+     "name": "B",
+     "defaultValue": "\"even\""
+    }
+   ],
+   "id": "django.cycle",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "extends",
+   "description": "Django extends tag",
+   "body": "{% extends \"$NAME$\" %}$END$",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"base.html\""
+    }
+   ],
+   "id": "django.extends",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "filter",
+   "description": "Django filter block",
+   "body": "{% filter $NAME$ %}\n\t$END$\n{% endfilter %}",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"lower\""
+    }
+   ],
+   "id": "django.filter",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "firstof",
+   "description": "Django firstof tag",
+   "body": "{% firstof $FIRST$ $SECOND$ %}$END$",
+   "variables": [
+    {
+     "name": "FIRST",
+     "defaultValue": "\"var1\""
+    },
+    {
+     "name": "SECOND",
+     "defaultValue": "\"var2\""
+    }
+   ],
+   "id": "django.firstof",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "for",
+   "description": "Django for loop tag",
+   "body": "{% for $ITEM$ in $ITEMS$ %}\n\t$END$\n{% endfor %}",
+   "variables": [
+    {
+     "name": "ITEM",
+     "defaultValue": "\"item\""
+    },
+    {
+     "name": "ITEMS",
+     "defaultValue": "\"items\""
+    }
+   ],
+   "id": "django.for",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "if",
+   "description": "Django if block",
+   "body": "{% if $COND$ %}\n\t$END$\n{% endif %}",
+   "variables": [
+    {
+     "name": "COND",
+     "defaultValue": "\"condition\""
+    }
+   ],
+   "id": "django.if",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "ifchanged",
+   "description": "Django ifchanged block",
+   "body": "{% ifchanged %}\n\t$END$\n{% endifchanged %}",
+   "id": "django.ifchanged",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "include",
+   "description": "Django include tag",
+   "body": "{% include \"$NAME$\" %}$END$",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"partial.html\""
+    }
+   ],
+   "id": "django.include",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "load",
+   "description": "Django load tag",
+   "body": "{% load $NAME$ %}$END$",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"static\""
+    }
+   ],
+   "id": "django.load",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "now",
+   "description": "Django now tag",
+   "body": "{% now \"$FORMAT$\" %}$END$",
+   "variables": [
+    {
+     "name": "FORMAT",
+     "defaultValue": "\"Y-m-d\""
+    }
+   ],
+   "id": "django.now",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "spaceless",
+   "description": "Django spaceless block",
+   "body": "{% spaceless %}\n\t$END$\n{% endspaceless %}",
+   "id": "django.spaceless",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "static",
+   "description": "Django static tag",
+   "body": "{% static '$PATH$' %}$END$",
+   "variables": [
+    {
+     "name": "PATH",
+     "defaultValue": "\"path/to/file\""
+    }
+   ],
+   "id": "django.static",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "templatetag",
+   "description": "Django templatetag tag",
+   "body": "{% templatetag $NAME$ %}$END$",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"openblock\""
+    }
+   ],
+   "id": "django.templatetag",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "url",
+   "description": "Django url tag",
+   "body": "{% url '$NAME$' %}$END$",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"home\""
+    }
+   ],
+   "id": "django.url",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "verbatim",
+   "description": "Django verbatim block",
+   "body": "{% verbatim %}\n\t$END$\n{% endverbatim %}",
+   "id": "django.verbatim",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
+   "abbrev": "with",
+   "description": "Django with block",
+   "body": "{% with $NAME$=$VALUE$ %}\n\t$END$\n{% endwith %}",
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"total\""
+    },
+    {
+     "name": "VALUE",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "django.with",
+   "group": "Django",
+   "contexts": [
+    "django-html",
+    "jinja-html"
+   ]
+  },
+  {
    "abbrev": "main",
    "description": "main function with __main__ guard",
    "body": "def main():\n\t$END$\n\n\nif __name__ == \"__main__\":\n\tmain()",
@@ -3399,6 +3725,154 @@
    "contexts": [
     "unity-asmref"
    ]
+  },
+  {
+   "abbrev": "gtr",
+   "description": "GET request",
+   "body": "GET http://$HOST$/$PATH$\nAccept: application/json\n\n###\n$END$",
+   "variables": [
+    {
+     "name": "HOST",
+     "defaultValue": "\"localhost:80\""
+    },
+    {
+     "name": "PATH",
+     "defaultValue": "\"api/item\""
+    }
+   ],
+   "id": "http.gtr",
+   "group": "HTTP Request",
+   "contexts": [
+    "http-request"
+   ]
+  },
+  {
+   "abbrev": "gtrp",
+   "description": "GET request with query parameters",
+   "body": "GET http://$HOST$/$PATH$?$NAME$=$VALUE$\nAccept: application/json\n\n###\n$END$",
+   "variables": [
+    {
+     "name": "HOST",
+     "defaultValue": "\"localhost:80\""
+    },
+    {
+     "name": "PATH",
+     "defaultValue": "\"api/item\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"id\""
+    },
+    {
+     "name": "VALUE",
+     "defaultValue": "\"99\""
+    }
+   ],
+   "id": "http.gtrp",
+   "group": "HTTP Request",
+   "contexts": [
+    "http-request"
+   ]
+  },
+  {
+   "abbrev": "ptr",
+   "description": "POST request with a JSON body",
+   "body": "POST http://$HOST$/$PATH$\nContent-Type: application/json\n\n{$END$}\n\n###\n",
+   "variables": [
+    {
+     "name": "HOST",
+     "defaultValue": "\"localhost:80\""
+    },
+    {
+     "name": "PATH",
+     "defaultValue": "\"api/item\""
+    }
+   ],
+   "id": "http.ptr",
+   "group": "HTTP Request",
+   "contexts": [
+    "http-request"
+   ]
+  },
+  {
+   "abbrev": "ptrp",
+   "description": "POST request with form parameters",
+   "body": "POST http://$HOST$/$PATH$\nContent-Type: application/x-www-form-urlencoded\n\n$NAME$=$VALUE$\n\n###\n$END$",
+   "variables": [
+    {
+     "name": "HOST",
+     "defaultValue": "\"localhost:80\""
+    },
+    {
+     "name": "PATH",
+     "defaultValue": "\"api/item\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"id\""
+    },
+    {
+     "name": "VALUE",
+     "defaultValue": "\"99\""
+    }
+   ],
+   "id": "http.ptrp",
+   "group": "HTTP Request",
+   "contexts": [
+    "http-request"
+   ]
+  },
+  {
+   "abbrev": "fptr",
+   "description": "POST request with the body from a file",
+   "body": "POST http://$HOST$/$PATH$\nContent-Type: application/json\n\n< $FILE$\n\n###\n$END$",
+   "variables": [
+    {
+     "name": "HOST",
+     "defaultValue": "\"localhost:80\""
+    },
+    {
+     "name": "PATH",
+     "defaultValue": "\"api/item\""
+    },
+    {
+     "name": "FILE",
+     "defaultValue": "\"./input.json\""
+    }
+   ],
+   "id": "http.fptr",
+   "group": "HTTP Request",
+   "contexts": [
+    "http-request"
+   ]
+  },
+  {
+   "abbrev": "mptr",
+   "description": "POST request with a multipart/form-data body",
+   "body": "POST http://$HOST$/$PATH$\nContent-Type: multipart/form-data; boundary=WebAppBoundary\n\n--WebAppBoundary\nContent-Disposition: form-data; name=\"$NAME$\"\n\n$VALUE$\n--WebAppBoundary--\n\n###\n$END$",
+   "variables": [
+    {
+     "name": "HOST",
+     "defaultValue": "\"localhost:80\""
+    },
+    {
+     "name": "PATH",
+     "defaultValue": "\"api/item\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"field-name\""
+    },
+    {
+     "name": "VALUE",
+     "defaultValue": "\"field-value\""
+    }
+   ],
+   "id": "http.mptr",
+   "group": "HTTP Request",
+   "contexts": [
+    "http-request"
+   ]
   }
  ],
  "postfix": [
@@ -4213,6 +4687,26 @@
    ]
   },
   {
+   "key": "forr",
+   "description": "for i, v := range expr",
+   "body": "for $I$, $ITEM$ := range $EXPR$ {\n\t$END$\n}",
+   "statement": true,
+   "variables": [
+    {
+     "name": "I",
+     "defaultValue": "\"i\""
+    },
+    {
+     "name": "ITEM",
+     "defaultValue": "\"v\""
+    }
+   ],
+   "id": "go.forr",
+   "langs": [
+    "go"
+   ]
+  },
+  {
    "key": "fori",
    "description": "for i := 0; i < expr; i++",
    "body": "for $I$ := 0; $I$ < $EXPR$; $I$++ {\n\t$END$\n}",
@@ -4249,6 +4743,83 @@
    ]
   },
   {
+   "key": "notnil",
+   "description": "if expr != nil",
+   "body": "if $EXPR$ != nil {\n\t$END$\n}",
+   "statement": true,
+   "id": "go.notnil",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "nil",
+   "description": "if expr == nil",
+   "body": "if $EXPR$ == nil {\n\t$END$\n}",
+   "statement": true,
+   "id": "go.nil",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "rr",
+   "description": "if err != nil { return err }",
+   "body": "if $ERROR$ != nil {\n\t$RETURN$\n}$END$",
+   "statement": true,
+   "id": "go.rr",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "reterr",
+   "description": "if err != nil { return err }",
+   "body": "if $ERROR$ != nil {\n\t$RETURN$\n}$END$",
+   "statement": true,
+   "id": "go.reterr",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "varCheckError",
+   "description": "name, err := expr; if err != nil { return err }",
+   "body": "$NAME$$ERR$ := $EXPR$\nif err != nil {\n\t$RETURN$\n}$END$",
+   "statement": true,
+   "variables": [
+    {
+     "name": "NAME",
+     "expression": "suggestVariableName()",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "go.varCheckError",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "panic",
+   "description": "panic(expr)",
+   "body": "panic($EXPR$)$END$",
+   "statement": true,
+   "id": "go.panic",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "aappend",
+   "description": "expr = append(expr, )",
+   "body": "$EXPR$ = append($EXPR$, $END$)",
+   "statement": true,
+   "id": "go.aappend",
+   "langs": [
+    "go"
+   ]
+  },
+  {
    "key": "par",
    "description": "(expr)",
    "body": "($EXPR$)$END$",
@@ -4262,6 +4833,15 @@
    "description": "len(expr)",
    "body": "len($EXPR$)$END$",
    "id": "go.len",
+   "langs": [
+    "go"
+   ]
+  },
+  {
+   "key": "cap",
+   "description": "cap(expr)",
+   "body": "cap($EXPR$)$END$",
+   "id": "go.cap",
    "langs": [
     "go"
    ]
@@ -4475,6 +5055,44 @@
    ]
   },
   {
+   "key": "serr",
+   "description": "System.err.println(expr)",
+   "body": "System.err.println($EXPR$);$END$",
+   "statement": true,
+   "id": "java.serr",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "souf",
+   "description": "System.out.printf(\"\", expr)",
+   "body": "System.out.printf(\"$END$\", $EXPR$);",
+   "statement": true,
+   "id": "java.souf",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "soutv",
+   "description": "System.out.println(\"expr = \" + expr)",
+   "body": "System.out.println(\"$TEXT$ = \" + $EXPR$);$END$",
+   "statement": true,
+   "wrapCompound": true,
+   "variables": [
+    {
+     "name": "TEXT",
+     "expression": "escapeString(expressionText())",
+     "skipIfDefined": true
+    }
+   ],
+   "id": "java.soutv",
+   "langs": [
+    "java"
+   ]
+  },
+  {
    "key": "for",
    "description": "for (var item : expr)",
    "body": "for (var $ITEM$ : $EXPR$) {\n\t$END$\n}",
@@ -4507,11 +5125,38 @@
    ]
   },
   {
+   "key": "forr",
+   "description": "for (int i = expr - 1; i >= 0; i--)",
+   "body": "for (int $I$ = $EXPR$ - 1; $I$ >= 0; $I$--) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "variables": [
+    {
+     "name": "I",
+     "defaultValue": "\"i\""
+    }
+   ],
+   "id": "java.forr",
+   "langs": [
+    "java"
+   ]
+  },
+  {
    "key": "nn",
    "description": "if (expr != null)",
    "body": "if ($EXPR$ != null) {\n\t$END$\n}",
    "statement": true,
    "id": "java.nn",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "notnull",
+   "description": "if (expr != null)",
+   "body": "if ($EXPR$ != null) {\n\t$END$\n}",
+   "statement": true,
+   "id": "java.notnull",
    "langs": [
     "java"
    ]
@@ -4537,6 +5182,36 @@
    ]
   },
   {
+   "key": "switch",
+   "description": "switch (expr)",
+   "body": "switch ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "java.switch",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "synchronized",
+   "description": "synchronized (expr)",
+   "body": "synchronized ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "java.synchronized",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "assert",
+   "description": "assert expr;",
+   "body": "assert $EXPR$;$END$",
+   "statement": true,
+   "id": "java.assert",
+   "langs": [
+    "java"
+   ]
+  },
+  {
    "key": "par",
    "description": "(expr)",
    "body": "($EXPR$)$END$",
@@ -4551,6 +5226,43 @@
    "body": "(($TYPE$) $EXPR$)$END$",
    "wrapCompound": true,
    "id": "java.cast",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "instanceof",
+   "description": "(expr instanceof Type ? ((Type) expr) : null)",
+   "body": "($EXPR$ instanceof $TYPE$ ? (($TYPE$) $EXPR$)$END$ : null)",
+   "wrapCompound": true,
+   "id": "java.instanceof",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "lambda",
+   "description": "() -> expr",
+   "body": "() -> $EXPR$$END$",
+   "id": "java.lambda",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "opt",
+   "description": "Optional.ofNullable(expr)",
+   "body": "java.util.Optional.ofNullable($EXPR$)$END$",
+   "id": "java.opt",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "reqnonnull",
+   "description": "Objects.requireNonNull(expr)",
+   "body": "java.util.Objects.requireNonNull($EXPR$)$END$",
+   "id": "java.reqnonnull",
    "langs": [
     "java"
    ]
@@ -4571,6 +5283,22 @@
    "body": "throw $EXPR$;$END$",
    "statement": true,
    "id": "java.throw",
+   "langs": [
+    "java"
+   ]
+  },
+  {
+   "key": "twr",
+   "description": "try (var resource = expr)",
+   "body": "try (var $NAME$ = $EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"resource\""
+    }
+   ],
+   "id": "java.twr",
    "langs": [
     "java"
    ]
@@ -4768,6 +5496,786 @@
    "id": "kt.when",
    "langs": [
     "kotlin"
+   ]
+  },
+  {
+   "key": "if",
+   "description": "if (expr)",
+   "body": "if ($EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.if",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "else",
+   "description": "if (!expr)",
+   "body": "if (!$EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "cs.else",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "not",
+   "description": "!expr",
+   "body": "!$EXPR$$END$",
+   "wrapCompound": true,
+   "id": "cs.not",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "null",
+   "description": "if (expr == null)",
+   "body": "if ($EXPR$ == null)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.null",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "notnull",
+   "description": "if (expr != null)",
+   "body": "if ($EXPR$ != null)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.notnull",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "nn",
+   "description": "if (expr != null)",
+   "body": "if ($EXPR$ != null)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.nn",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "var",
+   "description": "var name = expr;",
+   "body": "var $NAME$ = $EXPR$;$END$",
+   "statement": true,
+   "variables": [
+    {
+     "name": "NAME",
+     "expression": "suggestVariableName()",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "cs.var",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "to",
+   "description": "lvalue = expr;",
+   "body": "$TARGET$ = $EXPR$;$END$",
+   "statement": true,
+   "id": "cs.to",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "foreach",
+   "description": "foreach (var item in expr)",
+   "body": "foreach (var $ITEM$ in $EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "variables": [
+    {
+     "name": "ITEM",
+     "defaultValue": "\"item\""
+    }
+   ],
+   "id": "cs.foreach",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "for",
+   "description": "for (var i = 0; i < expr.Length; i++)",
+   "body": "for (var $I$ = 0; $I$ < $EXPR$.$LENGTH$; $I$++)\n{\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "variables": [
+    {
+     "name": "I",
+     "defaultValue": "\"i\""
+    },
+    {
+     "name": "LENGTH",
+     "defaultValue": "\"Length\""
+    }
+   ],
+   "id": "cs.for",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "forr",
+   "description": "for (var i = expr.Length - 1; i >= 0; i--)",
+   "body": "for (var $I$ = $EXPR$.$LENGTH$ - 1; $I$ >= 0; $I$--)\n{\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "variables": [
+    {
+     "name": "I",
+     "defaultValue": "\"i\""
+    },
+    {
+     "name": "LENGTH",
+     "defaultValue": "\"Length\""
+    }
+   ],
+   "id": "cs.forr",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "while",
+   "description": "while (expr)",
+   "body": "while ($EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.while",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "switch",
+   "description": "switch (expr)",
+   "body": "switch ($EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.switch",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "lock",
+   "description": "lock (expr)",
+   "body": "lock ($EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "id": "cs.lock",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "using",
+   "description": "using (var resource = expr)",
+   "body": "using (var $NAME$ = $EXPR$)\n{\n\t$END$\n}",
+   "statement": true,
+   "variables": [
+    {
+     "name": "NAME",
+     "defaultValue": "\"resource\""
+    }
+   ],
+   "id": "cs.using",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "return",
+   "description": "return expr;",
+   "body": "return $EXPR$;$END$",
+   "statement": true,
+   "id": "cs.return",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "yield",
+   "description": "yield return expr;",
+   "body": "yield return $EXPR$;$END$",
+   "statement": true,
+   "id": "cs.yield",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "throw",
+   "description": "throw expr;",
+   "body": "throw $EXPR$;$END$",
+   "statement": true,
+   "id": "cs.throw",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "await",
+   "description": "await expr",
+   "body": "await $EXPR$$END$",
+   "wrapCompound": true,
+   "id": "cs.await",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "par",
+   "description": "(expr)",
+   "body": "($EXPR$)$END$",
+   "id": "cs.par",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "cast",
+   "description": "((Type) expr)",
+   "body": "(($TYPE$) $EXPR$)$END$",
+   "wrapCompound": true,
+   "id": "cs.cast",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "arg",
+   "description": "Method(expr)",
+   "body": "$METHOD$($EXPR$)$END$",
+   "variables": [
+    {
+     "name": "METHOD",
+     "defaultValue": "\"Method\""
+    }
+   ],
+   "id": "cs.arg",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "new",
+   "description": "new Type()",
+   "body": "new $EXPR$($END$)",
+   "id": "cs.new",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "typeof",
+   "description": "typeof(expr)",
+   "body": "typeof($EXPR$)$END$",
+   "id": "cs.typeof",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "parse",
+   "description": "int.Parse(expr)",
+   "body": "$TYPE$.Parse($EXPR$)$END$",
+   "variables": [
+    {
+     "name": "TYPE",
+     "defaultValue": "\"int\""
+    }
+   ],
+   "id": "cs.parse",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "tryparse",
+   "description": "int.TryParse(expr, out var value)",
+   "body": "$TYPE$.TryParse($EXPR$, out var $NAME$)$END$",
+   "variables": [
+    {
+     "name": "TYPE",
+     "defaultValue": "\"int\""
+    },
+    {
+     "name": "NAME",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "cs.tryparse",
+   "langs": [
+    "csharp"
+   ]
+  },
+  {
+   "key": "if",
+   "description": "if (expr)",
+   "body": "if ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "c.if",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "else",
+   "description": "if (!expr)",
+   "body": "if (!$EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "c.else",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "not",
+   "description": "!expr",
+   "body": "!$EXPR$$END$",
+   "wrapCompound": true,
+   "id": "c.not",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "while",
+   "description": "while (expr)",
+   "body": "while ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "c.while",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "do",
+   "description": "do { } while (expr);",
+   "body": "do {\n\t$END$\n} while ($EXPR$);",
+   "statement": true,
+   "id": "c.do",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "switch",
+   "description": "switch (expr)",
+   "body": "switch ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "c.switch",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "fori",
+   "description": "for (int i = 0; i < expr; ++i)",
+   "body": "for (int $I$ = 0; $I$ < $EXPR$; ++$I$) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "variables": [
+    {
+     "name": "I",
+     "defaultValue": "\"i\""
+    }
+   ],
+   "id": "c.fori",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "return",
+   "description": "return expr;",
+   "body": "return $EXPR$;$END$",
+   "statement": true,
+   "id": "c.return",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "par",
+   "description": "(expr)",
+   "body": "($EXPR$)$END$",
+   "id": "c.par",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "null",
+   "description": "if (expr == NULL)",
+   "body": "if ($EXPR$ == NULL) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "c.null",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "nn",
+   "description": "if (expr != NULL)",
+   "body": "if ($EXPR$ != NULL) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "c.nn",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "var",
+   "description": "Type name = expr;",
+   "body": "$TYPE$ $NAME$ = $EXPR$;$END$",
+   "statement": true,
+   "variables": [
+    {
+     "name": "TYPE",
+     "defaultValue": "\"int\""
+    },
+    {
+     "name": "NAME",
+     "expression": "suggestVariableName()",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "c.var",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "cast",
+   "description": "((Type) expr)",
+   "body": "(($TYPE$) $EXPR$)$END$",
+   "wrapCompound": true,
+   "id": "c.cast",
+   "langs": [
+    "c",
+    "objective-c"
+   ]
+  },
+  {
+   "key": "if",
+   "description": "if (expr)",
+   "body": "if ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "cpp.if",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "else",
+   "description": "if (!expr)",
+   "body": "if (!$EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "cpp.else",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "not",
+   "description": "!expr",
+   "body": "!$EXPR$$END$",
+   "wrapCompound": true,
+   "id": "cpp.not",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "while",
+   "description": "while (expr)",
+   "body": "while ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "cpp.while",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "do",
+   "description": "do { } while (expr);",
+   "body": "do {\n\t$END$\n} while ($EXPR$);",
+   "statement": true,
+   "id": "cpp.do",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "switch",
+   "description": "switch (expr)",
+   "body": "switch ($EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "id": "cpp.switch",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "fori",
+   "description": "for (int i = 0; i < expr; ++i)",
+   "body": "for (int $I$ = 0; $I$ < $EXPR$; ++$I$) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "variables": [
+    {
+     "name": "I",
+     "defaultValue": "\"i\""
+    }
+   ],
+   "id": "cpp.fori",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "return",
+   "description": "return expr;",
+   "body": "return $EXPR$;$END$",
+   "statement": true,
+   "id": "cpp.return",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "par",
+   "description": "(expr)",
+   "body": "($EXPR$)$END$",
+   "id": "cpp.par",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "null",
+   "description": "if (expr == nullptr)",
+   "body": "if ($EXPR$ == nullptr) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "cpp.null",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "nn",
+   "description": "if (expr != nullptr)",
+   "body": "if ($EXPR$ != nullptr) {\n\t$END$\n}",
+   "statement": true,
+   "wrapCompound": true,
+   "id": "cpp.nn",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "var",
+   "description": "auto name = expr;",
+   "body": "auto $NAME$ = $EXPR$;$END$",
+   "statement": true,
+   "variables": [
+    {
+     "name": "NAME",
+     "expression": "suggestVariableName()",
+     "defaultValue": "\"value\""
+    }
+   ],
+   "id": "cpp.var",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "foreach",
+   "description": "for (auto &&item : expr)",
+   "body": "for (auto &&$ITEM$ : $EXPR$) {\n\t$END$\n}",
+   "statement": true,
+   "variables": [
+    {
+     "name": "ITEM",
+     "defaultValue": "\"item\""
+    }
+   ],
+   "id": "cpp.foreach",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "beg",
+   "description": "expr.begin(), expr.end()",
+   "body": "$EXPR$.begin(), $EXPR$.end()$END$",
+   "wrapCompound": true,
+   "id": "cpp.beg",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "cbeg",
+   "description": "expr.cbegin(), expr.cend()",
+   "body": "$EXPR$.cbegin(), $EXPR$.cend()$END$",
+   "wrapCompound": true,
+   "id": "cpp.cbeg",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "static_cast",
+   "description": "static_cast<Type>(expr)",
+   "body": "static_cast<$TYPE$>($EXPR$)$END$",
+   "id": "cpp.static_cast",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "dynamic_cast",
+   "description": "dynamic_cast<Type>(expr)",
+   "body": "dynamic_cast<$TYPE$>($EXPR$)$END$",
+   "id": "cpp.dynamic_cast",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "const_cast",
+   "description": "const_cast<Type>(expr)",
+   "body": "const_cast<$TYPE$>($EXPR$)$END$",
+   "id": "cpp.const_cast",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "reinterpret_cast",
+   "description": "reinterpret_cast<Type>(expr)",
+   "body": "reinterpret_cast<$TYPE$>($EXPR$)$END$",
+   "id": "cpp.reinterpret_cast",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "forward",
+   "description": "std::forward<decltype(expr)>(expr)",
+   "body": "std::forward<decltype($EXPR$)>($EXPR$)$END$",
+   "id": "cpp.forward",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "new",
+   "description": "new Type()",
+   "body": "new $EXPR$($END$)",
+   "id": "cpp.new",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "make_unique",
+   "description": "std::make_unique<Type>()",
+   "body": "std::make_unique<$EXPR$>($END$)",
+   "id": "cpp.make_unique",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "make_shared",
+   "description": "std::make_shared<Type>()",
+   "body": "std::make_shared<$EXPR$>($END$)",
+   "id": "cpp.make_shared",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "co_await",
+   "description": "co_await expr",
+   "body": "co_await $EXPR$$END$",
+   "wrapCompound": true,
+   "id": "cpp.co_await",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "co_yield",
+   "description": "co_yield expr",
+   "body": "co_yield $EXPR$$END$",
+   "id": "cpp.co_yield",
+   "langs": [
+    "cpp",
+    "objective-cpp"
+   ]
+  },
+  {
+   "key": "co_return",
+   "description": "co_return expr;",
+   "body": "co_return $EXPR$;$END$",
+   "statement": true,
+   "id": "cpp.co_return",
+   "langs": [
+    "cpp",
+    "objective-cpp"
    ]
   }
  ],
@@ -6125,45 +7633,45 @@
   "swift": [
    {
     "description": "if",
-    "body": "if ($COND$) {\n\t$SELECTION$\n}$END$",
+    "body": "if $COND$ {\n\t$SELECTION$\n}$END$",
     "kind": "statement",
-    "id": "c.0"
+    "id": "swift.0"
    },
    {
     "description": "if / else",
-    "body": "if ($COND$) {\n\t$SELECTION$\n} else {\n\t$END$\n}",
+    "body": "if $COND$ {\n\t$SELECTION$\n} else {\n\t$END$\n}",
     "kind": "statement",
-    "id": "c.1"
+    "id": "swift.1"
    },
    {
     "description": "while",
-    "body": "while ($COND$) {\n\t$SELECTION$\n}$END$",
+    "body": "while $COND$ {\n\t$SELECTION$\n}$END$",
     "kind": "statement",
-    "id": "c.2"
+    "id": "swift.2"
    },
    {
-    "description": "do / while",
-    "body": "do {\n\t$SELECTION$\n} while ($COND$);$END$",
+    "description": "repeat / while",
+    "body": "repeat {\n\t$SELECTION$\n} while ($COND$)$END$",
     "kind": "statement",
-    "id": "c.3"
+    "id": "swift.3"
    },
    {
-    "description": "{ }",
-    "body": "{\n\t$SELECTION$\n}$END$",
+    "description": "do { }",
+    "body": "do {\n\t$SELECTION$\n}$END$",
     "kind": "statement",
-    "id": "c.4"
+    "id": "swift.4"
    },
    {
     "description": "(expr)",
     "body": "($SELECTION$)$END$",
     "kind": "expression",
-    "id": "c.5"
+    "id": "swift.5"
    },
    {
     "description": "!(expr)",
     "body": "!($SELECTION$)$END$",
     "kind": "expression",
-    "id": "c.6"
+    "id": "swift.6"
    }
   ],
   "scala": [
@@ -6259,43 +7767,100 @@
     "description": "if",
     "body": "if ($COND$) {\n\t$SELECTION$\n}$END$",
     "kind": "statement",
-    "id": "c.0"
+    "id": "php.0"
    },
    {
     "description": "if / else",
     "body": "if ($COND$) {\n\t$SELECTION$\n} else {\n\t$END$\n}",
     "kind": "statement",
-    "id": "c.1"
+    "id": "php.1"
    },
    {
     "description": "while",
     "body": "while ($COND$) {\n\t$SELECTION$\n}$END$",
     "kind": "statement",
-    "id": "c.2"
+    "id": "php.2"
    },
    {
     "description": "do / while",
     "body": "do {\n\t$SELECTION$\n} while ($COND$);$END$",
     "kind": "statement",
-    "id": "c.3"
+    "id": "php.3"
+   },
+   {
+    "description": "for",
+    "body": "for ($$$I$ = 0; $$$I$ < $N$; $$$I$++) {\n\t$SELECTION$\n}$END$",
+    "variables": [
+     {
+      "name": "I",
+      "defaultValue": "\"i\""
+     }
+    ],
+    "kind": "statement",
+    "id": "php.4"
+   },
+   {
+    "description": "foreach",
+    "body": "foreach ($ITERABLE$ as $$$VALUE$) {\n\t$SELECTION$\n}$END$",
+    "variables": [
+     {
+      "name": "ITERABLE"
+     },
+     {
+      "name": "VALUE",
+      "defaultValue": "\"value\""
+     }
+    ],
+    "kind": "statement",
+    "id": "php.5"
+   },
+   {
+    "description": "try / catch",
+    "body": "try {\n\t$SELECTION$\n} catch ($EXC$ $$e) {\n\t$END$\n}",
+    "variables": [
+     {
+      "name": "EXC",
+      "defaultValue": "\"\\\\Exception\""
+     }
+    ],
+    "kind": "statement",
+    "id": "php.6"
+   },
+   {
+    "description": "function",
+    "body": "function $NAME$() {\n\t$SELECTION$\n}$END$",
+    "kind": "statement",
+    "id": "php.7"
    },
    {
     "description": "{ }",
     "body": "{\n\t$SELECTION$\n}$END$",
     "kind": "statement",
-    "id": "c.4"
+    "id": "php.8"
+   },
+   {
+    "description": "//region...//endregion Comments",
+    "body": "//region $DESC$\n$SELECTION$\n//endregion$END$",
+    "variables": [
+     {
+      "name": "DESC",
+      "defaultValue": "\"Description\""
+     }
+    ],
+    "kind": "statement",
+    "id": "php.9"
    },
    {
     "description": "(expr)",
     "body": "($SELECTION$)$END$",
     "kind": "expression",
-    "id": "c.5"
+    "id": "php.10"
    },
    {
     "description": "!(expr)",
     "body": "!($SELECTION$)$END$",
     "kind": "expression",
-    "id": "c.6"
+    "id": "php.11"
    }
   ],
   "objective-c": [
@@ -6340,6 +7905,63 @@
     "body": "!($SELECTION$)$END$",
     "kind": "expression",
     "id": "c.6"
+   }
+  ],
+  "ruby": [
+   {
+    "description": "if",
+    "body": "if $COND$\n\t$SELECTION$\nend$END$",
+    "kind": "statement",
+    "id": "ruby.0"
+   },
+   {
+    "description": "while",
+    "body": "while $COND$\n\t$SELECTION$\nend$END$",
+    "kind": "statement",
+    "id": "ruby.1"
+   },
+   {
+    "description": "unless",
+    "body": "unless $COND$\n\t$SELECTION$\nend$END$",
+    "kind": "statement",
+    "id": "ruby.2"
+   },
+   {
+    "description": "begin / end",
+    "body": "begin\n\t$SELECTION$\nend$END$",
+    "kind": "statement",
+    "id": "ruby.3"
+   },
+   {
+    "description": "BEGIN { }",
+    "body": "BEGIN {\n\t$SELECTION$\n}$END$",
+    "topLevel": true,
+    "kind": "statement",
+    "id": "ruby.4"
+   },
+   {
+    "description": "END { }",
+    "body": "END {\n\t$SELECTION$\n}$END$",
+    "kind": "statement",
+    "id": "ruby.5"
+   },
+   {
+    "description": "# region...# endregion Comments",
+    "body": "# region $DESC$\n$SELECTION$\n# endregion$END$",
+    "variables": [
+     {
+      "name": "DESC",
+      "defaultValue": "\"Description\""
+     }
+    ],
+    "kind": "statement",
+    "id": "ruby.6"
+   },
+   {
+    "description": "(expr)",
+    "body": "($SELECTION$)$END$",
+    "kind": "expression",
+    "id": "ruby.7"
    }
   ]
  }

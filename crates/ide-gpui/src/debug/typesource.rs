@@ -12,6 +12,12 @@ pub(super) struct TypeName {
     qualifier: String,
 }
 
+impl TypeName {
+    pub(super) fn full(&self) -> String {
+        if self.qualifier.is_empty() { self.simple.clone() } else { format!("{}.{}", self.qualifier, self.simple) }
+    }
+}
+
 /// The type `text` names, as adapters write it: `com.x.Order$Line[]` (`com.x.Order.Line`), `List<String>`, Go's
 /// `*example.com/a-b/pkg.Point`, Rust's `&app::Point`, C's `const struct Point *`. `None` for what has no declaration of
 /// its own (`[]int`, `map[string]int`, `func()`, `int[]`).

@@ -174,6 +174,72 @@ fn changed_text_formats_only_changed_hunks_in_one_undo(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn reformat_file_asks_for_the_scope_and_optimizes_imports_first(cx: &mut TestAppContext) {
+    let (mut rig, state) = setup(cx, Some(15..29));
+    let shown =
+        |r: &Rig| r.ws.read_with(&r.cx, |w, _| w.deploy_dialog::<ide_gpui::reformat::ReformatDialog>().is_some());
+    rig.cx.simulate_keystrokes("ctrl-alt-shift-l");
+    wait_for(&mut rig, "the dialog", |r| shown(r));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let imports = rig.cx.debug_bounds("reformat-imports").expect("Optimize imports");
+    let at = gpui_kit::point(imports.left() + gpui_kit::px(8.), imports.center().y);
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+    rig.cx.simulate_keystrokes("enter");
+    let s = state.clone();
+    // Selected text was the scope offered first: the line moved down by the import is the one formatted.
+    wait_for(&mut rig, "the text", |r| text(r, &s) == "// organized\nlet value = 1;\nLET other = 2;\n");
+    assert_eq!(rig.asked("textDocument/rangeFormatting"), 1);
+
+    // Up and Down choose the scope; the whole file is the last one.
+    rig.cx.simulate_keystrokes("ctrl-alt-shift-l");
+    wait_for(&mut rig, "the dialog again", |r| shown(r));
+    rig.cx.simulate_keystrokes("escape");
+    assert!(!shown(&rig), "Escape closes it");
+    assert_eq!(rig.asked("textDocument/formatting"), 0);
+    rig.cx.simulate_keystrokes("ctrl-alt-shift-l");
+    wait_for(&mut rig, "the dialog", |r| shown(r));
+    rig.cx.simulate_keystrokes("down enter");
+    wait_for(&mut rig, "the whole file", |r| r.asked("textDocument/formatting") == 1);
+}
+
+#[gpui_kit::test]
+fn reformat_code_keeps_to_the_changed_text_once_the_dialog_was_told_so(cx: &mut TestAppContext) {
+    let original = b"let a = 1;\nlet b = 3;\n";
+    let (mut rig, _) = common::rig_fake_with(cx, &[("a.fk", original)], |root| {
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "a.fk"],
+            vec!["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "baseline"],
+        ] {
+            assert!(std::process::Command::new("git").current_dir(root).args(args).status().unwrap().success());
+        }
+        std::fs::write(root.join("a.fk"), "let a = 1;\nlet b = 5;\n").unwrap();
+    });
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = rig.project().canonicalize().unwrap().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the editor", move |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let state =
+        rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap().read_with(&rig.cx, |v, _| v.state.clone());
+    wait_for(&mut rig, "loaded text", |r| text(r, &state).ends_with("b = 5;\n"));
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("ctrl-alt-shift-l");
+    wait_for(&mut rig, "the dialog", |r| {
+        r.ws.read_with(&r.cx, |w, _| w.deploy_dialog::<ide_gpui::reformat::ReformatDialog>().is_some())
+    });
+    rig.cx.simulate_keystrokes("up enter");
+    wait_for(&mut rig, "the changed line", |r| text(r, &state) == "let a = 1;\nLET b = 5;\n");
+    rig.cx.simulate_keystrokes(common::UNDO);
+    wait_for(&mut rig, "the undo", |r| text(r, &state) == "let a = 1;\nlet b = 5;\n");
+    rig.cx.simulate_keystrokes("ctrl-alt-l");
+    wait_for(&mut rig, "the changed line again", |r| text(r, &state) == "let a = 1;\nLET b = 5;\n");
+    assert_eq!(rig.asked("textDocument/formatting"), 0);
+}
+
+#[gpui_kit::test]
 fn reformat_formats_the_result_of_a_merge_as_the_file_it_goes_to(cx: &mut TestAppContext) {
     let (mut rig, state) = setup(cx, None);
     let dir = rig.project().canonicalize().unwrap();

@@ -7,6 +7,7 @@ use crate::icons;
 use crate::theme;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,6 +19,7 @@ use ide_dap::{
 };
 use ide_host::ops;
 use ide_jvm_inspect::{JvmField, JvmValue, ObjectId};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Instances listed for a class; the host allows up to 1000.
@@ -75,6 +77,42 @@ pub struct DumpThread {
     pub state: String,
     /// The thread's lines as printed, header first.
     pub lines: Vec<String>,
+}
+
+impl DumpThread {
+    /// What the thread is doing: its lines without the header; `None` without a stack (the VM's own threads).
+    fn stack(&self) -> Option<&[String]> {
+        let lines = &self.lines[1..];
+        lines.iter().any(|l| l.trim_start().starts_with("at ")).then(|| {
+            let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+            &lines[..end]
+        })
+    }
+
+    fn matches(&self, needle: &str) -> bool {
+        // The rest of the header is addresses and times.
+        let has = |text: &str| text.to_lowercase().contains(needle);
+        has(&self.name) || self.lines[1..].iter().any(|l| has(l))
+    }
+}
+
+/// The rows of the thread list, each the threads it stands for: those with `filter` in their name, state, stack or
+/// locks. With `merge`, threads with the same state, frames and locks share a row.
+pub fn dump_rows(threads: &[DumpThread], filter: &str, merge: bool) -> Vec<Vec<usize>> {
+    let needle = filter.trim().to_lowercase();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut by_stack: HashMap<&[String], usize> = HashMap::new();
+    for (i, t) in threads.iter().enumerate().filter(|(_, t)| needle.is_empty() || t.matches(&needle)) {
+        if let Some(stack) = t.stack().filter(|_| merge) {
+            let row = *by_stack.entry(stack).or_insert(rows.len());
+            if let Some(row) = rows.get_mut(row) {
+                row.push(i);
+                continue;
+            }
+        }
+        rows.push(vec![i]);
+    }
+    rows
 }
 
 /// One `at` line of a stack.
@@ -731,6 +769,30 @@ impl Debugger {
         self.show_tab(DebugTab::Dump, cx);
     }
 
+    /// The rows of the Thread Dump tab, and which of them is selected.
+    pub fn dump_rows(&self) -> (Vec<Vec<usize>>, Option<usize>) {
+        let Some(dump) = &self.dump else { return Default::default() };
+        let (filter, merge) = &self.dump_filter;
+        let rows = dump_rows(&dump.threads, filter, *merge);
+        let mut selected = rows.iter().position(|row| row.contains(&dump.selected));
+        if selected.is_none() && *merge {
+            // The filter dropped the selected thread but not the ones doing the same.
+            let stack = dump.threads.get(dump.selected).and_then(DumpThread::stack);
+            selected = rows.iter().position(|row| stack.is_some() && dump.threads[row[0]].stack() == stack);
+        }
+        (rows, selected)
+    }
+
+    pub(super) fn set_dump_filter(&mut self, filter: String, cx: &mut Context<Self>) {
+        self.dump_filter.0 = filter;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_dump_merge(&mut self, cx: &mut Context<Self>) {
+        self.dump_filter.1 = !self.dump_filter.1;
+        cx.notify();
+    }
+
     pub fn select_dump_thread(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(d) = self.dump.as_mut().filter(|d| i < d.threads.len()) {
             d.selected = i;
@@ -1060,11 +1122,15 @@ impl DebugPanel {
 
     pub(super) fn dump_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let Some(dump) = self.debugger.read(cx).dump() else { return div().into_any_element() };
-        let selected = dump.selected;
+        let debugger = self.debugger.read(cx);
+        let Some(dump) = debugger.dump() else { return div().into_any_element() };
+        let (rows, selected) = debugger.dump_rows();
+        let merge = debugger.dump_filter.1;
         let note = dump.note.clone();
         let text = dump.text.clone();
-        let list = dump.threads.iter().enumerate().map(|(i, t)| {
+        let list = rows.iter().enumerate().map(|(n, row)| {
+            let (i, similar) = (row[0], row.len() - 1);
+            let (t, on) = (&dump.threads[i], selected == Some(n));
             let debugger = self.debugger.clone();
             let icon = match t.state.split_whitespace().next() {
                 Some("RUNNABLE") | None => "thread-running",
@@ -1079,17 +1145,33 @@ impl DebugPanel {
                 .items_center()
                 .gap_1()
                 .cursor_pointer()
-                .when(i == selected, |d| d.bg(theme.list_active))
-                .when(i != selected, |d| d.hover(|s| s.bg(theme.list_hover)))
+                .when(on, |d| d.bg(theme.list_active))
+                .when(!on, |d| d.hover(|s| s.bg(theme.list_hover)))
                 .child(icons::icon(icon, px(14.), cx))
                 .child(div().flex_none().max_w(relative(0.6)).truncate().child(t.name.clone()))
+                .when(similar > 0, |d| {
+                    let text = crate::locale::message("and {similar} similar", "similar", &similar.to_string());
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("dump-similar-{i}"))
+                            .flex_none()
+                            .text_color(theme.muted_foreground)
+                            .child(text),
+                    )
+                })
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(t.state.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     window.focus(&this.dump_focus, cx);
                     debugger.update(cx, |d, cx| d.select_dump_thread(i, cx));
                 }))
         });
-        let lines = dump.threads.get(selected).map_or_else(Vec::new, |t| t.lines.clone());
+        let shown = selected.map_or(&[][..], |n| &rows[n]);
+        let mut lines = shown.first().map_or_else(Vec::new, |i| dump.threads[*i].lines.clone());
+        if shown.len() > 1 {
+            // Below the stack, so that a long list does not push it away.
+            lines.extend([String::new(), crate::locale::text("Threads with this stack trace:").to_string()]);
+            lines.extend(shown.iter().map(|i| dump.threads[*i].lines[0].clone()));
+        }
         let stack = lines.into_iter().enumerate().map(|(i, line)| {
             let link = stack_line(&line).filter(|s| s.line.is_some());
             let row = div().id(("dump-line", i)).px_2().whitespace_nowrap().child(line.replace('\t', "    "));
@@ -1107,6 +1189,8 @@ impl DebugPanel {
         });
         let close = self.debugger.clone();
         let count = dump.threads.len();
+        let merging = self.debugger.clone();
+        let firsts: Vec<usize> = rows.iter().map(|row| row[0]).collect();
         div()
             .flex_1()
             .min_w_0()
@@ -1125,6 +1209,20 @@ impl DebugPanel {
                     .child(div().text_color(theme.muted_foreground).child(format!("{count} threads")))
                     .children(note.map(|n| div().text_color(theme.warning).truncate().child(n)))
                     .child(div().flex_1())
+                    .child(
+                        div()
+                            .debug_selector(|| "dump-filter".into())
+                            .w(px(180.))
+                            .child(Input::new(&self.dump_query).small()),
+                    )
+                    .child(
+                        div().debug_selector(|| "dump-merge".into()).child(
+                            Checkbox::new("dump-merge")
+                                .label("Merge identical stack traces")
+                                .checked(merge)
+                                .on_click(move |_, _, cx| merging.update(cx, |d, cx| d.toggle_dump_merge(cx))),
+                        ),
+                    )
                     .child(
                         div().debug_selector(|| "dump-copy".into()).child(
                             Button::new("dump-copy")
@@ -1159,16 +1257,17 @@ impl DebugPanel {
                             .track_focus(&self.dump_focus)
                             .track_scroll(&self.dump_scroll)
                             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                                let last = count.saturating_sub(1);
+                                let last = firsts.len().saturating_sub(1);
                                 let next = match e.keystroke.key.as_str() {
-                                    "down" => (selected + 1).min(last),
-                                    "up" => selected.saturating_sub(1),
+                                    "down" => selected.map_or(0, |n| (n + 1).min(last)),
+                                    "up" => selected.map_or(0, |n| n.saturating_sub(1)),
                                     "home" => 0,
                                     "end" => last,
                                     _ => return,
                                 };
+                                let Some(&thread) = firsts.get(next) else { return };
                                 this.dump_scroll.scroll_to_item(next);
-                                this.debugger.update(cx, |d, cx| d.select_dump_thread(next, cx));
+                                this.debugger.update(cx, |d, cx| d.select_dump_thread(thread, cx));
                                 cx.stop_propagation();
                             }))
                             .w(relative(0.35))
@@ -1248,6 +1347,33 @@ JNI global refs: 5, weak refs: 0
         assert_eq!(threads[0].lines[7], "\t- None");
         assert_eq!(threads[2].state, "");
         assert_eq!(threads[3].lines.len(), 1, "{:?}", threads[3].lines);
+    }
+
+    #[test]
+    fn threads_are_filtered_by_what_they_do_and_merged_when_they_do_the_same() {
+        let pool = |n: u32, lock: &str| {
+            format!(
+                "\"pool-{n}\" #{n} [35{n}] tid=0x00{n} nid=35{n} waiting on condition\n   java.lang.Thread.State: WAITING (parking)\n\tat jdk.Unsafe.park(Native Method)\n\t- parking to wait for  <{lock}> (a Sync)\n\n"
+            )
+        };
+        let text =
+            [DUMP.split("JNI").next().unwrap(), &pool(41, "0xaa"), &pool(42, "0xbb"), &pool(43, "0xaa")].concat();
+        let threads = parse_dump(&text);
+        let names = |filter: &str, merge: bool| {
+            let row = |row: &Vec<usize>| row.iter().map(|i| threads[*i].name.as_str()).collect::<Vec<_>>().join("+");
+            dump_rows(&threads, filter, merge).iter().map(row).collect::<Vec<_>>()
+        };
+        assert_eq!(names("", false).len(), 7);
+        assert_eq!(
+            names("", true),
+            ["main", "worker \"one\"", "VM Thread", "GC Thread#0", "pool-41+pool-43", "pool-42"],
+            "another lock is another stack, and threads without one stay apart"
+        );
+        assert_eq!(names("POOL-4", true), ["pool-41+pool-43", "pool-42"]);
+        assert_eq!(names("0xaa", false), ["pool-41", "pool-43"]);
+        assert_eq!(names("timed_waiting", false), ["main", "worker \"one\""]);
+        assert_eq!(names("Sleeper.lambda", false), ["worker \"one\""]);
+        assert!(names("nid=", false).is_empty());
     }
 
     #[test]

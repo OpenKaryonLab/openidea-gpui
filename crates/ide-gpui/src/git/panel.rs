@@ -160,7 +160,9 @@ impl Render for GitBar {
             ];
             rows.extend(extra);
             let backend = self.git.read(cx).backend.clone();
-            for (i, entry) in crate::plugins::ui::git_menu(false, &backend, cx).into_iter().enumerate() {
+            for (i, entry) in
+                crate::plugins::ui::git_menu(crate::plugins::ui::GIT_BRANCHES, &backend, cx).into_iter().enumerate()
+            {
                 let icon = entry.icon.as_deref().filter(|i| crate::icons::known(i)).unwrap_or("plugin");
                 let selector = format!("git-plugin-{}-{}", entry.plugin, entry.command);
                 let row = crate::titlebar::popup_row(("git-plugin", i), Some(icon), entry.title.clone(), None, cx);

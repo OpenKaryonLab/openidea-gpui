@@ -495,8 +495,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn outcome_names_the_reactor_that_reported_the_kotlin_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut model = BuildModel { maven: Some(crate::MavenModel::default()), ..Default::default() };
@@ -520,7 +518,7 @@ fi
 "#,
             )
             .unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&wrapper);
             model.maven.as_mut().unwrap().projects.push(crate::MavenProject {
                 dir: name.into(),
                 pom: format!("{name}/pom.xml"),

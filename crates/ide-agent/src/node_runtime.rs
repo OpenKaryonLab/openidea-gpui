@@ -326,7 +326,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn launches_the_agent_with_a_process_local_path_and_preserves_arguments() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         use std::process::Command;
 
         let temp = tempfile::tempdir().unwrap();
@@ -343,12 +343,12 @@ mod tests {
         )
         .unwrap();
         fs::write(&entry, "#!/usr/bin/env node\n").unwrap();
-        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&entry);
         for (dir, version) in [(&old, "16.20.2"), (&new, "22.9.716"), (&newest, "22.10.716")] {
             fs::create_dir(dir).unwrap();
             let executable = dir.join("node");
             fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo v{version}; else printf '%s\\n' v{version} \"$PATH\" \"$@\"; fi\n")).unwrap();
-            fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&executable);
         }
         let launcher = old.join("qodercli");
         symlink(&entry, &launcher).unwrap();
@@ -388,8 +388,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn replaces_an_npm_shim_that_would_use_its_adjacent_node() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
         let package = root.join("node_modules/@qoder-ai/qodercli");
@@ -405,7 +403,7 @@ mod tests {
         .unwrap();
         for (node, version) in [(root.join("node.exe"), "16.20.2"), (good.join("node"), "22.20.0")] {
             fs::write(&node, format!("#!/bin/sh\necho v{version}\n")).unwrap();
-            fs::set_permissions(node, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&node);
         }
         let mut program = root.join("qodercli.cmd");
         fs::write(&program, "IF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\"%_prog%\" --no-warnings \"%dp0%\\node_modules\\@qoder-ai\\qodercli\\cli.js\" %*\r\n").unwrap();

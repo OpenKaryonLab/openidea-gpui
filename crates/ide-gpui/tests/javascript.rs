@@ -490,7 +490,7 @@ fn vitest_results_of_a_workspace_member_fill_the_tree_and_rerun_failed_runs_in_t
 
     let config = rerun_failed(&mut rig, &run, tab);
     assert!(config.cwd.as_deref().is_some_and(|c| c.ends_with("packages/stock")), "in the member: {:?}", config.cwd);
-    let pattern = "^(?:Stock shipping fails on request)$";
+    let pattern = "^(?:Stock (?:> )?shipping (?:> )?fails on request)$";
     let expected = ["run", "test", "--", "--reporter=default", "--reporter=json", "test/stock.test.js", "-t", pattern];
     assert_eq!(config.args, expected);
     let counts = tree(&rig, &run, tab).read_with(&rig.cx, |p, _| p.counts());
@@ -522,7 +522,7 @@ fn a_vitest_test_in_a_workspace_member_runs_alone_from_the_member(cx: &mut TestA
     let config = run.read_with(&rig.cx, |r, _| r.tab_config(0).cloned().unwrap());
     assert_eq!(config.command, "npx");
     assert_eq!(config.cwd.as_deref(), Some(rig.project().join("packages/stock").as_path()), "from the member");
-    let name = "Stock shipping ships what is there";
+    let name = "^Stock (?:> )?shipping (?:> )?ships what is there$";
     let expected = ["vitest", "run", "test/stock.test.js", "-t", name, "--reporter=default", "--reporter=json"];
     assert_eq!(config.args, expected);
     let panel = tree(&rig, &run, 0);

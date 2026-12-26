@@ -50,7 +50,7 @@ fn setup_names_the_generator_and_generate_runs_it_in_the_project() {
     }));
     runtime.block_on(ide_host::ops::project::open(&host, "main", &root)).unwrap();
     project_path(&[bin.as_path()]);
-    let setup = || xcode_bsp_setup(&host, "main").unwrap();
+    let setup = || runtime.block_on(xcode_bsp_setup(&host, "main")).unwrap();
     let generate = |tool: &str, container: &str| {
         runtime.block_on(xcode_bsp_generate(&host, "main", tool.to_owned(), container.to_owned()))
     };

@@ -414,7 +414,7 @@ fn routes(file: &File, router: &Router, prefixes: &[String], out: &mut Vec<Endpo
     let mut push = |method: &str, path: &str, handler: &str, at: usize| {
         let method = if method == "all" { "ANY".to_owned() } else { method.to_uppercase() };
         for prefix in prefixes {
-            let url = join_url(prefix, &parameters(path));
+            let url = parameters(&join_url(prefix, path), router.framework == "Hono");
             out.push(found(src, file.path, router.framework, &method, url, &module, handler, at));
         }
     };
@@ -513,7 +513,7 @@ fn nest(project: &Project, out: &mut Vec<Endpoint>) {
                                 let verb = if verb == "All" { "ANY".to_owned() } else { verb.to_uppercase() };
                                 for base in &bases {
                                     for path in &paths {
-                                        let url = join_url(&join_url(global, &parameters(base)), &parameters(path));
+                                        let url = parameters(&join_url(&join_url(global, base), path), false);
                                         out.push(found(src, file.path, "NestJS", &verb, url, name, word, at));
                                     }
                                 }
@@ -530,35 +530,97 @@ fn nest(project: &Project, out: &mut Vec<Endpoint>) {
     }
 }
 
-/// `:id`, `:id(\d+)`, `:id{[0-9]+}`, `*rest` as `{id}`, `{rest}`.
-fn parameters(path: &str) -> String {
-    let (mut out, mut rest) = (String::new(), path);
-    while let Some(c) = rest.chars().next() {
-        let name = |s: &str| s.bytes().take_while(|b| is_word(*b)).count();
-        let marks =
-            (c == ':' && (out.is_empty() || out.ends_with(['/', '-', '.']))) || (c == '*' && name(&rest[1..]) > 0);
-        rest = &rest[c.len_utf8()..];
-        let len = name(rest);
-        if !marks || len == 0 {
-            // Express 5 wraps optional parts in braces: `/users{/:id}`.
-            if !(c == '{' && rest.starts_with("/:") || c == '}' && !out.contains('{')) {
-                out.push(c);
+/// Where the `(…)` or `{…}` at `from` ends; `from` when there is none or it isn't closed.
+fn group_end(b: &[u8], from: usize) -> usize {
+    let (open, close) = match b.get(from) {
+        Some(b'(') => (b'(', b')'),
+        Some(b'{') => (b'{', b'}'),
+        _ => return from,
+    };
+    let (mut depth, mut i) = (0, from);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
             }
+            _ => {}
+        }
+        i += 1;
+    }
+    from
+}
+
+/// Express 5's optional segment `{/:id}` as `/:id`.
+fn optional_segments(path: &str) -> String {
+    let (mut out, mut rest) = (String::new(), path);
+    while let Some(at) = rest.find("{/") {
+        let Some(end) = rest[at..].find('}').map(|n| at + n).filter(|end| *end > at + 2) else { break };
+        out.push_str(&rest[..at]);
+        out.push_str(&rest[at + 1..end]);
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
+/// `:id`, `:id(\d+)`, `:id{[0-9]+}`, `*rest` as `{id}`, `{rest}`, several in one segment included (`:from-:to`).
+/// Hono's parameters are whole segments, and their names may have a `-`.
+fn parameters(path: &str, hono: bool) -> String {
+    let text = optional_segments(path);
+    let b = text.as_bytes();
+    let name = |from: usize, dash: bool| {
+        let first = b.get(from).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+        let rest = b[from.min(b.len())..].iter();
+        let count = rest.take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || (dash && **c == b'-')).count();
+        &text[from.min(b.len())..][..if first { count } else { 0 }]
+    };
+    // After a word or another parameter a colon is an RPC verb (`/items:batchGet`), after `:` or `\` an escaped one.
+    let may_start = |i: usize| match i.checked_sub(1).map(|n| b[n]) {
+        None => true,
+        Some(c) if hono => c == b'/',
+        Some(c) => !(c.is_ascii_alphanumeric() || b"_:\\(){}?+*".contains(&c)),
+    };
+    let quantified = |i: usize| i + usize::from(b.get(i).is_some_and(|c| b"?+*".contains(c)));
+    let mut out = String::new();
+    let mut i = 0;
+    // Whether the segment has a parameter already.
+    let mut inside = false;
+    while let Some(c) = text[i..].chars().next() {
+        if c == '/' {
+            inside = false;
+        }
+        if c == ':' && may_start(i) && !name(i + 1, hono).is_empty() {
+            let name = name(i + 1, hono);
+            out.push_str(&format!("{{{name}}}"));
+            inside = true;
+            i = quantified(group_end(b, i + 1 + name.len()));
             continue;
         }
-        out.push_str(&format!("{{{}}}", &rest[..len]));
-        rest = &rest[len..];
-        for (open, close) in [('(', ')'), ('{', '}')] {
-            if rest.starts_with(open) {
-                let mut depth = 0;
-                let end = rest.char_indices().find(|(_, c)| {
-                    depth += i32::from(*c == open) - i32::from(*c == close);
-                    depth == 0
-                });
-                rest = end.map_or("", |(i, c)| &rest[i + c.len_utf8()..]);
+        if !hono && matches!(c, '(' | '{') && !text[..i].ends_with('\\') {
+            let end = group_end(b, i);
+            if end > i {
+                // After a parameter, a nameless expression is a wildcard and an optional part is left out.
+                if !inside {
+                    out.push_str(&text[i..end]);
+                } else if c == '(' {
+                    out.push('*');
+                }
+                i = if inside { quantified(end) } else { end };
+                continue;
             }
         }
-        rest = rest.strip_prefix(['?', '+', '*', '}']).unwrap_or(rest);
+        if c == '*' && (i == 0 || b[i - 1] == b'/') && !name(i + 1, true).is_empty() {
+            let name = name(i + 1, true);
+            out.push_str(&format!("{{{name}}}"));
+            i += 1 + name.len();
+            continue;
+        }
+        out.push(c);
+        i += c.len_utf8();
     }
     out
 }
@@ -640,5 +702,43 @@ mod tests {
             ),
         ]);
         assert_eq!(got, ["NestJS GET /api/cats findAll", "NestJS POST /api/cats/{id}/feed feed"]);
+    }
+
+    #[test]
+    fn a_segment_may_have_several_parameters() {
+        for (path, expected) in [
+            ("/flights/:from-:to", "/flights/{from}-{to}"),
+            ("/f/:a-:b?", "/f/{a}-{b}"),
+            ("/plantae/:genus.:species", "/plantae/{genus}.{species}"),
+            ("/at/:lat(\\d+)-:lng(\\d+)/near", "/at/{lat}-{lng}/near"),
+            ("/@:username", "/@{username}"),
+            ("/posts/:id-draft", "/posts/{id}-draft"),
+            // Express 5's optional parts of a segment are left out, so the shorter request still matches.
+            ("/users{/:id}", "/users/{id}"),
+            ("/files/:name{.:ext}", "/files/{name}"),
+            ("/flights/:from-:to{.:ext}", "/flights/{from}-{to}"),
+            ("/archive{/:year{-:month}}", "/archive/{year}"),
+            ("/files/*rest", "/files/{rest}"),
+            // Groups stay whole.
+            ("/archive{-:year-:month}", "/archive{-:year-:month}"),
+            ("/files{\\.:ext}", "/files{\\.:ext}"),
+            ("/([^:id]+)/x", "/([^:id]+)/x"),
+            ("/:slug-(\\d+)/edit", "/{slug}-*/edit"),
+            ("/v/:a-(?:x|:y)", "/v/{a}-*"),
+            ("/posts/:slug-(\\d+)?", "/posts/{slug}-*"),
+            // Colons that start no parameter.
+            ("/users/:id(\\d+):archive", "/users/{id}:archive"),
+            ("/a/::name", "/a/::name"),
+            ("/a/\\:name", "/a/\\:name"),
+            ("/(?:en|de)/news", "/(?:en|de)/news"),
+            ("/items:batchGet", "/items:batchGet"),
+        ] {
+            assert_eq!(parameters(path, false), expected, "{path}");
+        }
+        assert_eq!(parameters("/users/:user-id", true), "/users/{user-id}");
+        assert_eq!(parameters("/v/:tag{.:x}", true), "/v/{tag}");
+        assert_eq!(parameters("/@:name", true), "/@:name");
+        let express = "import express from \"express\";\nconst app = express();\nconst router = express.Router();\nrouter.get(\"/seats/:row-:col\", seat);\napp.use(\"/flights/:from-:to\", router);\n";
+        assert_eq!(listed(&[("/p/app.ts", express)]), ["Express GET /flights/{from}-{to}/seats/{row}-{col} seat"]);
     }
 }

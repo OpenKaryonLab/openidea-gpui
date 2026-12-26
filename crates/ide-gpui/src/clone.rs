@@ -300,6 +300,12 @@ impl CloneDialog {
         self.follow_url(url, window, cx);
     }
 
+    /// Checks out the Subversion folder `url`.
+    pub fn check_out(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_subversion(true, window, cx);
+        self.set_url(url, window, cx);
+    }
+
     pub fn set_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.dir.update(cx, |s, cx| s.set_value(dir.to_owned(), window, cx));
         cx.notify();

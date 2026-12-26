@@ -175,6 +175,30 @@ fn fake_pipeline(root: std::path::PathBuf) {
                 body if body.contains("recompile_status") => serde_json::json!({ "success": true, "result": {
                     "status": "completed", "failed": true, "errors": [error], "compilationFailed": true,
                 }}),
+                body if body.contains("run_tests") => {
+                    std::fs::write(root.join("Library/asked.json"), body).unwrap();
+                    serde_json::json!({ "success": true, "result": { "status": "running" } })
+                }
+                body if body.contains("test_status") => serde_json::json!({ "success": true, "result": {
+                    "status": "completed",
+                    "summary": { "total": 2, "passed": 1, "failed": 1 },
+                    "results": [
+                        { "fullName": "Game.Tests.PlayerTests.Lives", "status": "Passed", "duration": 0.01 },
+                        {
+                            "fullName": "Game.Tests.PlayerTests.Dies", "status": "Failed", "duration": 0.02,
+                            "message": "Expected: 0 But was: 3",
+                            "stackTrace": "at PlayerTests.Dies () (at Assets/Tests/PlayerTests.cs:4)",
+                        },
+                    ],
+                }}),
+                body if body.contains("console get") => {
+                    let entries = std::fs::read_to_string(root.join("Library/console.json"));
+                    let entries = entries.ok().and_then(|t| serde_json::from_str(&t).ok());
+                    let entries: serde_json::Value = entries.unwrap_or_else(|| serde_json::json!([]));
+                    let cursor = entries.as_array().map_or(0, Vec::len);
+                    let result = serde_json::json!({ "entries": entries, "cursor": cursor, "session": "s" });
+                    serde_json::json!({ "success": true, "result": result })
+                }
                 _ => serde_json::json!({ "success": true, "result": { "status": "compiling" } }),
             };
             let (code, answer) = (if allowed { 200 } else { 401 }, answer.to_string());
@@ -214,4 +238,68 @@ fn recompiling_scripts_lists_the_compiler_errors(cx: &mut TestAppContext) {
     assert!(path.ends_with("Assets/Player.cs"), "{path:?}");
     assert!(message.contains("; expected"), "{message}");
     rig.until("the end of the recompile", |cx| bar.read_with(cx, |b, _| b.can_recompile()));
+}
+
+#[gpui_kit::test]
+fn the_test_runner_and_the_console_of_unity_fill_run_tabs(cx: &mut TestAppContext) {
+    use ide_gpui::testtree::Status;
+    let tests = "namespace Game.Tests;\npublic class PlayerTests {\n  [UnityTest]\n  public IEnumerator Dies() {}\n}\n";
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("Assets/Tests/PlayerTests.cs", tests.as_bytes()),
+            ("Assets/Tests/Tests.asmdef", b"{ \"name\": \"Tests\", \"includePlatforms\": [\"Editor\"] }\n"),
+            ("ProjectSettings/ProjectVersion.txt", b"m_EditorVersion: 6000.7.0f1\n"),
+        ],
+    );
+    let root = rig.project();
+    fake_pipeline(root.clone());
+    let (bar, run) = rig.ws.read_with(&rig.cx, |w, cx| (w.unity().clone(), w.run_bar().read(cx).run().clone()));
+    rig.trust();
+    let b = bar.clone();
+    rig.until_clocked("the pipeline service", |cx| b.read_with(cx, |b, _| b.can_test()));
+    let r = run.clone();
+    rig.until_clocked("the configurations", |cx| {
+        r.read_with(cx, |r, _| r.configs().iter().any(|c| c.kind == "unity-console"))
+    });
+
+    bar.update(&mut rig.cx, |b, cx| b.set_test_filter(" Player ", cx));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::unity::RunUnityEditModeTests), cx));
+    let r = run.clone();
+    rig.until_clocked("the end of the tests", |cx| {
+        r.read_with(cx, |r, _| r.config_state("unity-test:editMode")) == Some(Status::Failed)
+    });
+    let asked = || std::fs::read_to_string(root.join("Library/asked.json")).unwrap();
+    assert!(asked().contains("\"filter\":\"Player\""), "{}", asked());
+    let (failed, out) =
+        run.read_with(&rig.cx, |r, cx| (r.tests(0).unwrap().read(cx).failed(), r.view(0).unwrap().read(cx).text()));
+    assert_eq!(failed, [["Game.Tests.PlayerTests", "Dies"]]);
+    assert!(out.contains("Expected: 0 But was: 3"), "{out}");
+
+    // The gutter's run asks the Editor for that test only.
+    let rel = "Assets/Tests/PlayerTests.cs";
+    let target = ide_gpui::targets::find(rel, tests).pop().unwrap();
+    let config = ide_gpui::targets::config(&target, &root.join(rel), rel).unwrap();
+    let id = config.id.clone();
+    run.update(&mut rig.cx, |r, cx| r.start(config, cx));
+    let r = run.clone();
+    rig.until_clocked("the end of the test", |cx| r.read_with(cx, |r, _| r.config_state(&id)) == Some(Status::Failed));
+    assert!(asked().contains("\"filter\":\"Game.Tests.PlayerTests.Dies\""), "{}", asked());
+
+    rig.cx.update(|window, cx| window.dispatch_action(Box::new(ide_gpui::unity::ShowUnityConsole), cx));
+    let r = run.clone();
+    rig.until_clocked("the console", |cx| r.read_with(cx, |r, _| r.is_running("unity-console")));
+    let entry = serde_json::json!([{
+        "seq": 1, "level": "warn", "message": "Low health", "stackTrace": "Player.Update () (at Assets/Player.cs:9)",
+    }]);
+    std::fs::write(root.join("Library/console.json"), entry.to_string()).unwrap();
+    let r = run.clone();
+    let text = move |cx: &gpui_kit::App| r.read(cx).view(2).unwrap().read(cx).text();
+    let t = text.clone();
+    rig.until_clocked("the warning", |cx| cx.update(|_, cx| t(cx)).contains("Low health"));
+    let shown = rig.cx.update(|_, cx| text(cx));
+    assert!(shown.contains("(at Assets/Player.cs:9)"), "{shown}");
+    run.update(&mut rig.cx, |r, cx| r.stop(2, cx));
+    assert!(!run.read_with(&rig.cx, |r, _| r.is_running("unity-console")));
 }

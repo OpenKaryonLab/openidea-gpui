@@ -816,7 +816,11 @@ fn text_typed_during_a_run_is_sent_when_it_ends(cx: &mut TestAppContext) {
     view.update(&mut rig.cx, |v, _| v.python = Some(script.display().to_string()));
     rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["sum".into()], window, cx)));
     rig.cx.run_until_parked();
-    assert!(view.read_with(&rig.cx, |v, _| v.running), "the run is under way");
+    assert!(
+        view.read_with(&rig.cx, |v, _| v.running),
+        "the run is under way; it said {:?}",
+        view.read_with(&rig.cx, |v, _| v.error.clone())
+    );
     set_text(&view, "sum", "x = 9", &mut rig);
     // The clock stands still: only the send at the end of the run can deliver the text.
     let v = view.clone();
@@ -959,4 +963,47 @@ fn output_past_the_limit_is_cut_with_a_notice_and_the_kernel_keeps_its_variables
     rig.until("the kept variable", |cx| {
         cell_outputs(&v, "boom", cx).contains(&Output::Text { text: "5\n".into(), error: false })
     });
+}
+
+fn right_click(rig: &mut Rig, selector: &'static str) {
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    rig.cx.simulate_mouse_down(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    rig.cx.simulate_mouse_up(at, gpui_kit::MouseButton::Right, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_cell_is_split_at_the_caret_and_merged_with_its_neighbour(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("calc.ipynb", TYPED.as_bytes())]);
+    rig.trust();
+    let (_, view) = open_notebook(&mut rig, "calc.ipynb");
+    let texts = |rig: &Rig| {
+        view.read_with(&rig.cx, |v, cx| {
+            let cells = &v.snapshot.as_ref().unwrap().cells;
+            cells.iter().map(|c| v.editor(&c.id).unwrap().read(cx).value().to_string()).collect::<Vec<_>>()
+        })
+    };
+    let before = texts(&rig);
+    let two = set_text(&view, "two", "first()\nzw\u{00f6}lf()\n", &mut rig);
+    rig.cx.update(|window, cx| two.update(cx, |e, cx| e.set_cursor_position(Position::new(1, 0), window, cx)));
+    view.update(&mut rig.cx, |v, cx| v.select("two".into(), cx));
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.split_cell(window, cx)));
+    advance(&mut rig, "the split", |cx| order(&view, cx).len() == 5);
+    assert_eq!(texts(&rig)[2..4], ["first()", "zw\u{00f6}lf()\n"]);
+    assert_eq!(order(&view, &rig.cx)[3], "two", "the rest keeps the cell");
+
+    // The menu of the prompt column merges them again; the cell above the first code cell is Markdown.
+    right_click(&mut rig, "nb-prompt-3");
+    click(&mut rig, "nb-menu-1");
+    advance(&mut rig, "the merge", |cx| order(&view, cx).len() == 4);
+    assert_eq!(texts(&rig)[2], "first()\n\nzw\u{00f6}lf()\n");
+    let caret = view.read_with(&rig.cx, |v, cx| v.editor("two").unwrap().read(cx).cursor());
+    assert_eq!(caret, "first()\n\n".len());
+    assert_eq!(texts(&rig)[..2], before[..2]);
+    right_click(&mut rig, "nb-prompt-1");
+    click(&mut rig, "nb-menu-1");
+    rig.cx.run_until_parked();
+    assert_eq!(order(&view, &rig.cx).len(), 4, "code is not merged into Markdown");
 }

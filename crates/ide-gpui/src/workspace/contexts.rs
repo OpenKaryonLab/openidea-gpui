@@ -47,7 +47,13 @@ fn empty() -> Session {
 /// Drop missing files and project paths that resolve outside the project, preserving the active tab
 /// and pane indices as tabs disappear. A file opened from outside the project stays while it exists.
 /// A dirty deleted file is already open and can still be placed in its saved pane.
-fn prepare(mut snapshot: Session, root: &Path, dirty: &HashSet<PathBuf>) -> (Option<Session>, Vec<String>) {
+/// `remote_file` tells whether a file is there when the project is on another machine.
+fn prepare(
+    mut snapshot: Session,
+    root: &Path,
+    dirty: &HashSet<PathBuf>,
+    remote_file: Option<&dyn Fn(&Path) -> bool>,
+) -> (Option<Session>, Vec<String>) {
     let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut missing = vec![];
     let mut kept = HashSet::new();
@@ -62,11 +68,15 @@ fn prepare(mut snapshot: Session, root: &Path, dirty: &HashSet<PathBuf>) -> (Opt
             if !unique.insert(s.clone()) {
                 return false;
             }
-            let inside = p.starts_with(root);
-            if p.is_absolute()
+            let there = || match remote_file {
+                Some(is_file) => is_file(p),
+                None => {
+                    p.is_file() && (!p.starts_with(root) || p.canonicalize().is_ok_and(|p| p.starts_with(&canonical)))
+                }
+            };
+            if ide_core::host_path::is_absolute(p, root)
                 && !p.components().any(|c| c == std::path::Component::ParentDir)
-                && (dirty.contains(p)
-                    || p.is_file() && (!inside || p.canonicalize().is_ok_and(|p| p.starts_with(&canonical))))
+                && (dirty.contains(p) || there())
             {
                 kept.insert(s.clone());
                 true
@@ -251,7 +261,10 @@ impl Workspace {
             return self.notify(Level::Warning, "Wait for the editor layout to finish loading.", cx);
         }
         let dirty = self.editors.read(cx).dirty(cx).iter().map(|t| t.read(cx).path.clone()).collect();
-        let (snapshot, missing) = prepare(session, root, &dirty);
+        let backend = self.backend.clone();
+        let on_host = move |path: &Path| backend.is_file(path);
+        let remote_file = self.backend.is_remote().then_some(&on_host as &dyn Fn(&Path) -> bool);
+        let (snapshot, missing) = prepare(session, root, &dirty, remote_file);
         if !missing.is_empty() {
             self.notify(
                 Level::Warning,
@@ -383,11 +396,11 @@ mod tests {
         assert_eq!(saved.named.len(), 1);
         assert_eq!(saved.branches["main"], session);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "unchanged");
-        assert_eq!(prepare(session.clone(), &root, &HashSet::new()).0, Some(session.clone()));
+        assert_eq!(prepare(session.clone(), &root, &HashSet::new(), None).0, Some(session.clone()));
         std::fs::remove_file(&file).unwrap();
-        let (none, missing) = prepare(session.clone(), &root, &HashSet::new());
+        let (none, missing) = prepare(session.clone(), &root, &HashSet::new(), None);
         assert!(none.is_none() && missing.contains(&name));
-        assert_eq!(prepare(session.clone(), &root, &HashSet::from([file])).0, Some(session));
+        assert_eq!(prepare(session.clone(), &root, &HashSet::from([file]), None).0, Some(session));
     }
 
     #[test]
@@ -404,7 +417,7 @@ mod tests {
         for name in &names {
             session.files.insert(name.clone(), View { head: 1, anchor: 1, top_line: 0 });
         }
-        let (kept, missing) = prepare(session, &root, &HashSet::new());
+        let (kept, missing) = prepare(session, &root, &HashSet::new(), None);
         let kept = kept.unwrap();
         assert_eq!(kept.layout, Layout::Pane { tabs: names[..2].to_vec(), active: 1 });
         assert_eq!(
@@ -430,9 +443,20 @@ mod tests {
         session.layout = Layout::Pane { tabs: vec![name.clone()], active: 0 };
         session.files.insert(name, View { head: 1, anchor: 1, top_line: 0 });
         let root = real.join("root").canonicalize().unwrap();
-        let (kept, missing) = prepare(session.clone(), &root, &HashSet::new());
+        let (kept, missing) = prepare(session.clone(), &root, &HashSet::new(), None);
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(kept, Some(session));
+    }
+
+    #[test]
+    fn the_files_of_a_windows_host_are_looked_up_over_there() {
+        let names = ["C:/src/app/a.txt", "D:/notes.txt", "C:/src/app/gone.txt", "a.txt"].map(String::from);
+        let mut session = empty();
+        session.layout = Layout::Pane { tabs: names.to_vec(), active: 0 };
+        let there = |p: &Path| !p.ends_with("gone.txt");
+        let (kept, missing) = prepare(session, Path::new("C:/src/app"), &HashSet::new(), Some(&there));
+        assert_eq!(kept.unwrap().layout, Layout::Pane { tabs: names[..2].to_vec(), active: 0 });
+        assert_eq!(missing, names[2..]);
     }
 
     #[test]

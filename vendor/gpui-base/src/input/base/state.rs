@@ -520,6 +520,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) readonly: bool,
     pub(crate) text_align: TextAlign,
     pub(super) masked: bool,
+    // OpenIDEA: see `set_keys_only`.
+    pub(super) keys_only: bool,
     pub(super) clean_on_escape: bool,
     pub(super) submit_on_enter: bool,
     /// Overrides for [`Self::text_input_configuration`].
@@ -1043,6 +1045,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             readonly: false,
             text_align: TextAlign::Left,
             masked: false,
+            keys_only: false,
             clean_on_escape: false,
             submit_on_enter: false,
             input_action: None,
@@ -1313,6 +1316,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         h.styles(range, self.editor_style.highlight_styles.as_ref())
     }
 
+    /// OpenIDEA: [`Self::syntax_styles`] under the semantic colours, in order and without overlaps, as the text is
+    /// painted; for a copy of the text in the editor's colours.
+    pub fn painted_styles(&self, range: &std::ops::Range<usize>) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+        let language = match &self.mode {
+            LayoutMode::CodeEditor { language, .. } => language.name(),
+            _ => gpui::SharedString::default(),
+        };
+        let resolver = self.editor_style.highlight_styles.as_ref();
+        let semantic = self.extras.semantic_token_styles(&self.text, range, &language, resolver);
+        super::element::combine_highlights(self.syntax_styles(range), semantic)
+    }
+
     /// OpenIDEA: see [`InputHighlighter::syntax_nodes`](crate::input::InputHighlighter::syntax_nodes).
     pub fn syntax_nodes(
         &self,
@@ -1569,6 +1584,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub(crate) fn readonly(mut self, readonly: bool) -> Self {
         self.readonly = readonly;
         self
+    }
+
+    // OpenIDEA: the input method stays off while keys are commands.
+    /// Whether typed text is handled as keys by the app (modal editing), so the platform's input method stays off.
+    pub fn set_keys_only(&mut self, keys_only: bool) {
+        self.keys_only = keys_only;
     }
 
     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
@@ -2315,6 +2336,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         None
     }
 
+    /// Whether typing `text` at the lone caret only steps over the closer that follows it.
+    pub fn steps_over(&self, text: &str) -> bool {
+        self.selections.is_single() && self.active_selection().is_empty() && self.skip_over_target(text).is_some()
+    }
+
     pub(super) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         // Nothing to delete at the start of the text. Propagate so an ancestor
         // (e.g. a command palette navigating back a level) can act on it.
@@ -2798,6 +2824,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_selections_after(now);
     }
 
+    /// OpenIDEA: writes `open` and `close` around every collapsed cursor as one undo step. With a single cursor the pair
+    /// is one the editor closed by itself: `close` typed steps over it and Backspace removes both.
+    pub fn insert_pair(&mut self, open: &str, close: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut carets: Vec<usize> = self.selections.iter().map(|sel| sel.start).collect();
+        carets.sort_unstable();
+        let edits: Vec<_> = carets.iter().map(|at| (*at..*at, format!("{open}{close}"))).collect();
+        let grown = open.len() + close.len();
+        let after: Vec<_> = carets.iter().enumerate().map(|(i, at)| at + i * grown + open.len()).collect();
+        self.edit_atomic(&edits, &after.iter().map(|at| (*at..*at, false)).collect::<Vec<_>>(), window, cx);
+        if let [at] = after[..]
+            && self.is_editable()
+        {
+            self.mode.track_auto_closed_pair(at - open.len()..at, at..at + close.len());
+            self.undo_manager.record_auto_closed_pairs_after(self.mode.auto_closed_pairs().clone());
+        }
+    }
+
     /// OpenIDEA: while paused, edits are not recorded in the undo history (rename in place).
     pub fn set_history_paused(&mut self, paused: bool) {
         self.undo_manager.set_ignoring(paused);
@@ -2806,6 +2849,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// OpenIDEA: forgets every undo and redo step, for an edit that was made while the history was paused.
     pub fn clear_history(&mut self) {
         self.undo_manager.clear();
+    }
+
+    /// OpenIDEA: the last two undo steps are undone and redone together.
+    pub fn join_history_steps(&mut self) {
+        self.undo_manager.join_last_transactions();
     }
 
     /// OpenIDEA: moves the top undo step to the redo stack (or back) without replaying it, for a change that was
@@ -4770,7 +4818,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
 impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     fn accepts_text_input(&self, window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.focus_handle.is_focused(window)
+        self.focus_handle.is_focused(window) && !self.keys_only
     }
 
     fn text_for_range(

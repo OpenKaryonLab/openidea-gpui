@@ -29,6 +29,9 @@ actions!(
 const MIN_ZOOM: i32 = -6;
 const MAX_ZOOM: i32 = 36;
 
+/// The most lines `editor.general.verticalScrollOffset` keeps around the caret.
+pub const MAX_SCROLL_OFFSET: u32 = 100;
+
 thread_local! {
     static ZOOM: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static CHECKS: std::cell::Cell<[bool; 4]> = const { std::cell::Cell::new([false; 4]) };
@@ -121,7 +124,21 @@ pub fn reapply(
         s.set_soft_wrap(on_wrap, window, cx);
         s.set_show_whitespaces(on_whitespace, window, cx);
         s.set_wrapping_indent(wrap_indent(settings), window, cx);
+        let offset = settings.editor.general.vertical_scroll_offset.min(MAX_SCROLL_OFFSET) as usize;
+        s.set_cursor_surrounding_lines((offset > 0).then_some(offset), window, cx);
         s.set_fold_end_arrows(settings.editor.folding.show_bottom_arrows, cx);
+    });
+}
+
+/// Soft wrap and whitespace of an editor that has its own settings for them.
+pub fn own(state: &Entity<EditorState>, on: [bool; 2], window: &mut Window, cx: &mut App) {
+    let (id, touched) = (state.entity_id(), cx.default_global::<Touched>());
+    touched.wrap.insert(id);
+    touched.whitespace.insert(id);
+    touched.shown.insert(id, on);
+    state.update(cx, |s, cx| {
+        s.set_soft_wrap(on[0], window, cx);
+        s.set_show_whitespaces(on[1], window, cx);
     });
 }
 

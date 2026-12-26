@@ -438,6 +438,9 @@ fn select(view: &mut DocView, range: Range<usize>, cx: &mut Context<DocView>) {
 
 /// Goes to the next or previous match (cmd-G, cmd-shift-G, Enter in the field); works without the bar.
 pub fn step(view: &mut DocView, forward: bool, cx: &mut Context<DocView>) {
+    if crate::fileusages::step(view, forward, cx) {
+        return;
+    }
     push_history(&view.find.opts.search.clone(), cx);
     if !view.find.open {
         load_last(view, cx);

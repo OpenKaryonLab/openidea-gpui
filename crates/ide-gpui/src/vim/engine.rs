@@ -190,6 +190,11 @@ impl Vim {
         self.pending.iter().any(|k| k == "<C-w>")
     }
 
+    /// Normal mode with no command begun: Escape has nothing to end.
+    pub fn idle(&self) -> bool {
+        self.mode == Mode::Normal && self.pending.is_empty() && self.typed.is_empty() && self.cmdline.is_none()
+    }
+
     pub fn typing_command_line(&self) -> bool {
         self.cmdline.is_some()
     }

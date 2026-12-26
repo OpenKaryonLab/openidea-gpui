@@ -215,6 +215,11 @@ fn dotnet(dir: &Path, args: &[&str]) -> Result<String, String> {
     Err([error.trim(), text.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n"))
 }
 
+/// Runs `dotnet` with `args` in `dir`; its error output when it fails.
+pub fn run(dir: &Path, args: &[String]) -> Result<(), String> {
+    dotnet(dir, &args.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| ())
+}
+
 /// The `UserSecretsId` of a project file as MSBuild evaluates it, so one set in `Directory.Build.props` counts;
 /// `None` without one. `init` adds one to the project file first (`dotnet user-secrets init`).
 pub fn user_secrets_id(project: &Path, init: bool) -> Result<Option<String>, String> {

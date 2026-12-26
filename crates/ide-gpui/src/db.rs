@@ -29,7 +29,9 @@ mod heatmap;
 mod import;
 mod menu;
 mod network;
+mod paste;
 mod relations;
+mod rows;
 mod script;
 mod tree;
 
@@ -43,8 +45,12 @@ actions!(
     [
         ViewDatabase,
         ExecuteQuery,
+        StopQuery,
         AddSqliteSource,
+        AddRow,
+        DuplicateRows,
         DeleteRows,
+        SubmitChanges,
         EditFilterCriteria,
         EditOrdering,
         GoToRelatedRows,
@@ -168,6 +174,8 @@ pub struct Console {
     /// The run failed as a whole (the connection, not a statement).
     pub error: Option<String>,
     pub running: bool,
+    /// The run Stop cancels.
+    request: Option<RequestId>,
     grid: Entity<Grid>,
     result: Option<QueryResult>,
     /// The statement `result` came from: Export reads the cells it shows cut short again from it.
@@ -184,6 +192,12 @@ impl Console {
         let editor =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("SQL: Ctrl+Enter runs the statement at the caret"));
         let grid = cx.new(|cx| Grid::new(backend.clone(), source.driver, false, cx));
+        cx.subscribe(&grid, |this, _, event: &GridEvent, cx| {
+            if let GridEvent::CopyWhole(what) = event {
+                this.copy_whole(*what, cx)
+            }
+        })
+        .detach();
         cx.subscribe(&editor, |this, _, event: &InputEvent, cx| match event {
             InputEvent::PressEnter { secondary: true, .. } => this.execute(cx),
             InputEvent::Change => this.update_hints(cx),
@@ -192,6 +206,7 @@ impl Console {
         .detach();
         // A transaction, temporary table or setting keeps a connection of its own for the console: let go of it.
         cx.on_release(|this, cx| {
+            this.stop();
             let id = this.source.id.clone();
             let console = console_key(&id);
             this.backend
@@ -208,6 +223,7 @@ impl Console {
             outcomes: Vec::new(),
             error: None,
             running: false,
+            request: None,
             grid,
             result: None,
             result_statement: None,
@@ -303,13 +319,14 @@ impl Console {
     fn run(&mut self, statements: Vec<SqlStatement>, cx: &mut Context<Self>) {
         let id = self.source.id.clone();
         let console = console_key(&id);
-        self.running = true;
+        let request = RequestId::next();
+        (self.running, self.request) = (true, Some(request));
         cx.notify();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             ops::db::db_execute(
                 &host,
                 &w,
-                RequestId::next(),
+                request,
                 id,
                 statements,
                 0,
@@ -324,7 +341,7 @@ impl Console {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.running = false;
+                (this.running, this.request) = (false, None);
                 match result {
                     Ok(outcomes) => {
                         let last = outcomes.iter().rev().find_map(|o| {
@@ -344,6 +361,17 @@ impl Console {
             .ok();
         })
         .detach();
+    }
+
+    pub fn is_stoppable(&self) -> bool {
+        self.request.is_some()
+    }
+
+    /// Stop: cancels the running statements in the database.
+    pub fn stop(&self) {
+        if let Some(request) = self.request {
+            self.backend.host.cancel_request(request);
+        }
     }
 
     /// Export to CSV: the rows shown, with every cell whole (cells shown cut short are read again first). When the
@@ -459,6 +487,11 @@ impl Render for Console {
                     .disabled(self.running)
                     .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
             )
+            .child(
+                grid::tool_button("db-console-stop", "stop", "Stop", cx)
+                    .when(self.request.is_none(), |d| d.opacity(0.4).cursor_default())
+                    .on_click(cx.listener(|this, _, _, _| this.stop())),
+            )
             .child(div().text_color(p.fg_muted).child(self.source.name.clone()))
             .child(div().flex_1())
             .child(Grid::coloring_button(&self.grid, "db-console-coloring", cx))
@@ -517,6 +550,7 @@ impl Render for Console {
             .key_context("DbConsole")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ExecuteQuery, _, cx| this.execute(cx)))
+            .on_action(cx.listener(|this, _: &StopQuery, _, _| this.stop()))
             .on_action(cx.listener(|this, _: &ExpandColumnList, window, cx| this.expand_columns(window, cx)))
             .size_full()
             .flex()
@@ -561,6 +595,8 @@ pub struct TableView {
     filter: filter::Filter,
     /// The column to show once the rows are there.
     column: Option<String>,
+    /// The added rows, while the grid shows related rows of another table.
+    parked: Vec<Vec<rows::NewCell>>,
 }
 
 impl TableView {
@@ -573,9 +609,17 @@ impl TableView {
         cx: &mut Context<Self>,
     ) -> Self {
         let grid = cx.new(|cx| Grid::new(backend.clone(), source.driver, !source.read_only, cx));
+        grid.update(cx, |g, _| g.target = Some(rows::Target { schema: schema.clone(), table: table.clone() }));
         cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| match event {
             GridEvent::Commit(row, col, value) => this.update_cell(*row, *col, value.clone(), cx),
+            GridEvent::AddRow => this.add_row(window, cx),
+            GridEvent::DuplicateRows => this.duplicate_rows(window, cx),
             GridEvent::DeleteRows => this.ask_delete(window, cx),
+            GridEvent::CopyWhole(_) => {}
+            GridEvent::Refused(why) => {
+                this.error = Some(locale::text(why).into());
+                cx.notify();
+            }
         })
         .detach();
         cx.observe(&grid, |_, _, cx| cx.notify()).detach();
@@ -585,6 +629,7 @@ impl TableView {
         let mut this = Self {
             filter,
             column: None,
+            parked: Vec::new(),
             nav: Default::default(),
             refresh: 0,
             backend,
@@ -642,7 +687,7 @@ impl TableView {
                 this.loading = false;
                 match result {
                     Ok(page) => {
-                        this.grid.update(cx, |g, cx| g.set(Some(&page.result), cx));
+                        this.show(&page.result, cx);
                         this.page = Some(page);
                         this.error = None;
                         this.remember_filter(cx);
@@ -674,14 +719,18 @@ impl TableView {
 
     /// The rows Delete Rows would delete: the selected ones of the table's own page.
     fn deletable(&self, cx: &App) -> Option<RangeInclusive<usize>> {
-        let rows = self.page.as_ref()?.result.rows.len();
-        let writable = self.nav.current.is_none() && !self.nav.diagram && !self.source.read_only && !self.loading;
-        self.grid.read(cx).selected_rows().filter(|r| writable && *r.end() < rows)
+        self.grid.read(cx).selected_rows().filter(|_| self.writable())
     }
 
     /// Delete Rows: asks first, as the rows leave the database at once.
     pub fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.deleting = self.deletable(cx);
+        let first = self.grid.read(cx).first_added();
+        // Rows not in the database yet go without a question.
+        if let Some(rows) = self.deleting.clone().filter(|rows| *rows.end() >= first) {
+            self.deleting = (*rows.start() < first).then(|| *rows.start()..=first - 1);
+            self.grid.update(cx, |g, cx| g.drop_added(rows, cx));
+        }
         if self.deleting.is_some() {
             window.focus(&self.confirm, cx);
         }
@@ -698,25 +747,7 @@ impl TableView {
         let Some(rows) = self.deleting.take() else { return };
         self.grid.update(cx, |g, cx| g.focus(window, cx));
         let edits = rows.map(|r| DbRowEdit::Delete { key: self.key(r) }).collect();
-        let (id, schema, table) = (self.source.id.clone(), self.schema.clone(), self.table.clone());
-        self.loading = true;
-        cx.notify();
-        let task = self.backend.call_trusted(cx, move |host, w| async move {
-            ops::db::db_apply_edits(&host, &w, id, schema, table, edits).await
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.loading = false;
-                match result {
-                    Ok(_) => this.reload(cx),
-                    Err(e) => this.error = Some(e.message),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.write(edits, false, cx);
     }
 
     /// The question above the grid before rows are deleted: Enter deletes, Escape keeps them.
@@ -798,6 +829,22 @@ impl TableView {
         .detach();
     }
 
+    /// The table's path in the Database tree, for the status bar.
+    pub fn crumbs(&self) -> Vec<crate::deco_ui::Crumb> {
+        let node = Node::Table(self.source.id.clone(), self.schema.clone(), self.table.clone());
+        let crumb = |label: &str, icon, node| crate::deco_ui::Crumb { label: label.into(), icon, at: None, node };
+        let mut path = vec![crumb(
+            &self.source.name,
+            tree::source_icon(self.source.driver),
+            node.parent().and_then(|n| n.parent()),
+        )];
+        if !self.schema.is_empty() {
+            path.push(crumb(&self.schema, "db-schema", node.parent()));
+        }
+        path.push(crumb(&self.table, "db-table", Some(node)));
+        path
+    }
+
     pub fn csv(&self) -> Option<String> {
         let r = &self.page.as_ref()?.result;
         Some(to_csv(&r.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), &r.rows))
@@ -833,6 +880,11 @@ impl Render for TableView {
                     })),
             )
             .child(
+                grid::tool_button("db-add-row", "plus", "Add Row", cx)
+                    .when(!self.writable(), |d| d.opacity(0.4).cursor_default())
+                    .on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx))),
+            )
+            .child(
                 grid::tool_button("db-delete-rows", "minus", "Delete Rows", cx)
                     .when(self.deletable(cx).is_none(), |d| d.opacity(0.4).cursor_default())
                     .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
@@ -843,6 +895,7 @@ impl Render for TableView {
             } else {
                 "Double-click a cell to edit it; Enter saves"
             }))
+            .children(self.pending_buttons(cx))
             .child(div().flex_1())
             .child(Grid::coloring_button(&self.grid, "db-table-coloring", cx))
             .child(Grid::details_button(&self.grid, "db-table-details", cx))
@@ -868,6 +921,9 @@ impl Render for TableView {
             )
             .on_action(cx.listener(|this, _: &EditOrdering, window, cx| this.edit_field(Field::OrderBy, window, cx)))
             .on_action(cx.listener(|this, _: &GoToRelatedRows, _, cx| this.related_rows(cx)))
+            .on_action(cx.listener(|this, _: &AddRow, window, cx| this.add_row(window, cx)))
+            .on_action(cx.listener(|this, _: &DuplicateRows, window, cx| this.duplicate_rows(window, cx)))
+            .on_action(cx.listener(|this, _: &SubmitChanges, _, cx| this.submit(cx)))
             .flex()
             .flex_col()
             .bg(p.island)
@@ -908,6 +964,15 @@ impl Node {
     pub fn source(&self) -> &str {
         match self {
             Node::Source(id) | Node::Schema(id, _) | Node::Table(id, ..) | Node::Column(id, ..) => id,
+        }
+    }
+
+    pub fn parent(&self) -> Option<Node> {
+        match self {
+            Node::Source(_) => None,
+            Node::Schema(id, _) => Some(Node::Source(id.clone())),
+            Node::Table(id, schema, _) => Some(Node::Schema(id.clone(), schema.clone())),
+            Node::Column(id, schema, table, _) => Some(Node::Table(id.clone(), schema.clone(), table.clone())),
         }
     }
 }

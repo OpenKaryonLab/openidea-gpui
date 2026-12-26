@@ -27,7 +27,8 @@ pub struct ProjectInfo {
 }
 
 pub fn info(project: &Project) -> ProjectInfo {
-    let settings = project.settings.effective();
+    // What plugins contribute stays out of what the window shows and writes back.
+    let settings = project.settings.own();
     let custom = settings.general.project_name.trim();
     let primary = if custom.is_empty() {
         project.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -74,11 +75,12 @@ pub fn close_project(host: &Host, window: &str) {
     host.close_project(window);
 }
 
-/// Effective settings for the window's project, or global settings without one.
+/// Effective settings for the window's project, or global settings without one. What plugins
+/// contribute (`project-structure.set`) is left out: the Settings dialog writes from these.
 #[command(trust = always, desktop_body = sync, remote = local)]
 pub fn settings_get(host: &Host, window: &str) -> Settings {
     host.with_proxy_password(match host.project(window) {
-        Ok(p) => p.settings.effective(),
+        Ok(p) => p.settings.own(),
         Err(_) => host.global_settings.effective(),
     })
 }
@@ -505,6 +507,15 @@ pub fn set_settings(
             value = serde_json::json!(ide_build::maven::normalize_linked_poms(&project.root, &poms));
         }
     }
+    // Each project's selected Android build variants before the write: a global value changes only
+    // the projects that don't override it.
+    let variants_before: VariantsBefore = if crate::android_env::affects_setting(key, "languages.android.buildVariants")
+    {
+        let projects = if project_scope { current.iter().cloned().collect() } else { host.projects() };
+        projects.iter().map(|p| (p.root.clone(), p.settings.effective().languages.android.build_variants)).collect()
+    } else {
+        Vec::new()
+    };
     let settings = match &current {
         Some(p) if project_scope => p.settings.set(scope, key, value)?,
         Some(p) => {
@@ -516,9 +527,12 @@ pub fn set_settings(
     if let Some(p) = &current {
         p.documents.set_settings_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
     }
-    let roots_changed = apply_written(host, current, project_scope, key);
+    let roots_changed = apply_written(host, current, project_scope, key, variants_before);
     Ok(SettingsApplied { settings: host.with_proxy_password(settings), project_scope, roots_changed })
 }
+
+/// Each project with the Android build variants it selected before a write.
+type VariantsBefore = Vec<(PathBuf, std::collections::BTreeMap<String, String>)>;
 
 /// The keys two effective settings differ in, one level below the top (`editor.fontSize`, `languages.java`).
 pub fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
@@ -544,7 +558,14 @@ pub fn changed_keys(before: &Settings, after: &Settings) -> Vec<String> {
 pub fn apply_file_edit(host: &Host, window: &str, before: &Settings, after: &Settings) {
     let current = host.project(window).ok();
     for key in changed_keys(before, after) {
-        if let Some(root) = apply_written(host, current.clone(), current.is_some(), &key) {
+        let variants = before.languages.android.build_variants.clone();
+        let variants_before = match &current {
+            Some(p) if crate::android_env::affects_setting(&key, "languages.android.buildVariants") => {
+                vec![(p.root.clone(), variants)]
+            }
+            _ => Vec::new(),
+        };
+        if let Some(root) = apply_written(host, current.clone(), current.is_some(), &key, variants_before) {
             host.window_sink(window).emit(IdeEvent::ProjectRootsChanged { root });
         }
     }
@@ -591,6 +612,7 @@ fn apply_written(
     current: Option<Arc<Project>>,
     project_scope: bool,
     key: &str,
+    variants_before: VariantsBefore,
 ) -> Option<ide_core::IpcPath> {
     let is_proxy = key == "proxy" || key.starts_with("proxy.");
     // A global value reaches every other open project too.
@@ -618,7 +640,7 @@ fn apply_written(
         });
     }
     // File type associations re-detect open documents (off the command thread).
-    if key == "files" || key.starts_with("files.fileType") {
+    if key == "files" || key.starts_with("files.fileType") || key.starts_with("files.customFileTypes") {
         let affected = affected();
         host.runtime.spawn_blocking(move || {
             for project in affected {
@@ -661,6 +683,23 @@ fn apply_written(
         // An untrusted project keeps no Xcode of its own (see `xcode_env`).
         for project in affected().into_iter().filter(|p| p.is_trusted()) {
             host.runtime.spawn(async move { crate::xcode_env::apply_and_restart(&project).await });
+        }
+    }
+    // A trusted project's Android SDK reaches its children through the project environment; a new
+    // build variant changes the source sets kotlin-lsp / jdtls import.
+    if crate::android_env::is_sdk_key(key) || !variants_before.is_empty() {
+        for project in affected() {
+            let before = variants_before.iter().find(|(root, _)| *root == project.root).map(|(_, v)| v.clone());
+            let key = key.to_owned();
+            host.runtime.spawn(async move {
+                let changed = before.is_some_and(|before| {
+                    let after = project.settings.reload().languages.android.build_variants;
+                    crate::android_env::variants_changed(&key, Some(&before), &after)
+                });
+                if crate::android_env::apply(&project) || changed {
+                    crate::android_env::restart_servers(&project).await;
+                }
+            });
         }
     }
     // `flutter daemon` and DevTools run on the Flutter SDK; the next request starts DevTools again.
@@ -721,7 +760,9 @@ fn apply_written(
         || key.starts_with("projectStructure.")
         || "languages.java.maven.unlinkedProjects".starts_with(key)
         || "languages.java.maven.linkedProjects".starts_with(key)
-        || "languages.java.gradle.linkedProjects".starts_with(key);
+        || "languages.java.gradle.linkedProjects".starts_with(key)
+        // The selected Android build variants decide which source sets are roots.
+        || crate::android_env::affects_setting(key, "languages.android.buildVariants");
     // Content roots and excludes (files.exclude, ignored names, excluded folders) reach the
     // index and the watchers without reopening the project (the rescan runs in the background).
     if roots_changed || key == "files" || key.starts_with("files.") {
@@ -733,6 +774,8 @@ fn apply_written(
         {
             affected.extend(host.projects().into_iter().filter(|p| p.member_excludes.read().contains_key(&own.root)));
         }
+        // A global value reaches every project, and no project's settings_set answer reports it.
+        let notify = roots_changed && !project_scope;
         host.runtime.spawn_blocking(move || {
             for project in affected {
                 project.refresh_index_scope();
@@ -740,10 +783,29 @@ fn apply_written(
                 if roots_changed {
                     project.refresh_repositories();
                 }
+                if notify {
+                    project.sink.emit(IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
+                }
             }
         });
     }
     current.as_ref().filter(|_| roots_changed && project_scope).map(|p| p.root.clone().into())
+}
+
+/// Applies a changed Project Structure no settings file holds (what plugins contribute) as
+/// `settings_set` applies `projectStructure`: language servers, index scope, the windows' roots.
+pub(crate) fn apply_contributed_structure(host: &Host, project: &Arc<Project>) {
+    project.invalidate_scans();
+    if let Some(bridge) = &project.kotlin_bridge {
+        bridge.schedule();
+    }
+    let lsp = project.lsp.clone();
+    host.runtime.spawn(async move { lsp.reconfigure().await });
+    let project = project.clone();
+    host.runtime.spawn_blocking(move || {
+        project.refresh_index_scope();
+        project.sink.emit(IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
+    });
 }
 
 /// Reads the GitHub CLI (`gh`) keyring accounts and which account applies to `window`'s project.

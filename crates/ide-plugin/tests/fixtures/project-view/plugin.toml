@@ -1,7 +1,7 @@
 id = "test.project-view"
 name = "Project view fixture"
 version = "0.1.0"
-engines.openidea = "^1.21"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 
 [capabilities]
@@ -18,6 +18,10 @@ title = "Show Branch"
 [[contributes.commands]]
 id = "compare"
 title = "Compare Commits"
+
+[[contributes.commands]]
+id = "commits"
+title = "Inspect Commits"
 
 [[contributes.menus]]
 menu = "git.branch.context"
@@ -40,3 +44,8 @@ menu = "projectView.context"
 command = "where"
 when = "projectViewId == 'plugin:test.project-view:grouped'"
 projectViewContext = true
+
+[[contributes.menus]]
+menu = "git.log.context"
+command = "commits"
+submenu = "History"

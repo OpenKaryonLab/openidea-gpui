@@ -426,7 +426,6 @@ src/c.ts(2,1): error TS2345: Argument of type 'string' is not assignable to para
     #[cfg(unix)]
     #[test]
     fn the_projects_tsc_reports_until_cancelled() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(root, "app/tsconfig.json", "{}");
@@ -440,7 +439,7 @@ src/c.ts(2,1): error TS2345: Argument of type 'string' is not assignable to para
              echo '1:00:00 PM - Found 1 error. Watching for file changes.'\nexec sleep 30\n",
         );
         let bin = root.join("node_modules/.bin/tsc");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&bin);
         let cancel = CancellationToken::new();
         let mut compilations = Vec::new();
         let started = std::time::Instant::now();

@@ -203,8 +203,10 @@ async fn debug_and_run_see_the_same_values_from_dotenv_yaml_and_json() {
     let mut debug = ops::run::run_env_files(&host, "main", config.clone()).await.unwrap();
     debug.extend(config.env.clone());
     let mut run = ide_run::resolved_env(&root, &config).unwrap();
-    // A run adds this for Python; it is not part of the files.
-    assert_eq!(run.remove("PYTHONUNBUFFERED").as_deref(), Some("1"));
+    // A run adds these for Python; they are not part of the files.
+    for (name, value) in ide_run::PYTHON_ENV {
+        assert_eq!(run.remove(name).as_deref(), Some(value));
+    }
     assert_eq!(debug, run);
     let get = |k: &str| debug.get(k).map(String::as_str);
     assert_eq!((get("A"), get("B"), get("C")), (Some("env"), Some("yaml"), Some("config")));

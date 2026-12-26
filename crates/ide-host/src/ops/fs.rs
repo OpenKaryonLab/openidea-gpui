@@ -10,7 +10,11 @@ use std::sync::Arc;
 #[command(trust = always)]
 pub async fn fs_entry_kind(host: &Host, path: PathBuf) -> IdeResult<ide_vfs::EntryKind> {
     host.blocking(move || {
-        let meta = std::fs::metadata(path)?;
+        let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+            // A parent folder was replaced by a file.
+            std::io::ErrorKind::NotADirectory => IdeError::invalid(e.to_string()),
+            _ => e.into(),
+        })?;
         Ok(if meta.is_dir() { ide_vfs::EntryKind::Dir } else { ide_vfs::EntryKind::File })
     })
     .await
@@ -381,17 +385,20 @@ pub async fn fs_create_project_file(host: &Host, window: &str, path: PathBuf, da
 }
 
 #[command(trust = always)]
-pub fn fs_create_dir(host: &Host, path: PathBuf) -> IdeResult<()> {
-    ide_vfs::create_dir(&path)
+pub async fn fs_create_dir(path: PathBuf) -> IdeResult<()> {
+    super::blocking(move || ide_vfs::create_dir(&path)).await
 }
 
 /// The scratch files' folder of this host (`<data dir>/scratches`), created. A remote window
 /// keeps its scratches on the server, where its file commands run.
 #[command(trust = always)]
-pub fn fs_scratches_dir(host: &Host) -> IdeResult<ide_core::IpcPath> {
+pub async fn fs_scratches_dir(host: &Host) -> IdeResult<ide_core::IpcPath> {
     let dir = host.data_dir.join("scratches");
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir.into())
+    host.blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir.into())
+    })
+    .await
 }
 
 /// Toggle Read-only Attribute: sets the writable bit (and the open document's
@@ -620,6 +627,17 @@ mod tests {
         assert!(!inside_any_root(Path::new("/work/app2/spec.pdf"), &roots));
         assert!(!inside_any_root(Path::new("/home/me/.ssh/id_rsa"), &roots));
         assert!(!inside_any_root(Path::new("/work/spec.pdf"), &[]));
+    }
+
+    #[tokio::test]
+    async fn an_entry_below_a_file_is_reported_as_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = Host::new(HostConfig::for_test(tmp.path()));
+        let file = tmp.path().join("config");
+        std::fs::write(&file, "").unwrap();
+        let below = super::fs_entry_kind(&host, file.join("values")).await.unwrap_err();
+        // Windows says `NotFound`.
+        assert!(matches!(below.kind, ErrorKind::InvalidInput | ErrorKind::NotFound));
     }
 
     #[tokio::test]

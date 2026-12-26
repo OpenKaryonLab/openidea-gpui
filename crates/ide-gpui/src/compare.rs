@@ -87,6 +87,19 @@ impl Workspace {
         self.focus_comparison(window, cx);
     }
 
+    pub(crate) fn compare_test_values(
+        &mut self,
+        path: PathBuf,
+        values: crate::testcompare::Comparison,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (left, right) = values.labels.unwrap_or(("Expected", "Actual"));
+        let name = |label| crate::locale::text(label).to_string();
+        self.open_texts_diff(path, (values.expected, values.actual), (name(left), name(right)), cx);
+        self.focus_comparison(window, cx);
+    }
+
     fn focus_comparison(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((tab, true)) = self.editors().read(cx).diff_tab() {
             window.focus(&tab.read(cx).focus_handle(cx), cx);

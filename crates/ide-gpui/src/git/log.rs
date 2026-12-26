@@ -9,6 +9,7 @@ use super::{Git, GitEvent, LogFilter, RepoState, date, day_range, range_label};
 use crate::ctxpop::{self, Row};
 use crate::difftab::ChainFile;
 use crate::icons;
+use crate::plugins::ui;
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
@@ -21,7 +22,7 @@ use gpui_kit::*;
 use ide_host::ops::vcs::commands as vcs;
 use ide_vcs::{Branch, ChangeKind, LogOrder};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -41,8 +42,12 @@ fn bind_keys(cx: &mut App) {
 }
 
 pub const ROW: f32 = 26.;
+/// The height of a branch or tag chip.
+const CHIP: f32 = 18.;
 /// `--log-subject-min` of the web, 10ch.
 const SUBJECT_MIN: f32 = 70.;
+/// The least the commit column keeps, chips and message: in a narrow window the text columns give way to it.
+const COMMIT_MIN: f32 = 140.;
 pub const LANE: f32 = 14.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +118,8 @@ enum Menu {
     Containing(Point<Pixels>),
     Filter(FilterKind, Point<Pixels>),
     Commit(String, Point<Pixels>),
+    /// The picked changed files of a commit that still exist in it.
+    Files(Vec<PathBuf>, Point<Pixels>),
     Sort(Point<Pixels>),
     View(Point<Pixels>),
     Column(Col, Point<Pixels>),
@@ -263,6 +270,8 @@ pub struct LogPanel {
 const TAG_DELETE: usize = 200;
 const TAG_PUSH: usize = 1000;
 const TAG_REMOTES: usize = 32;
+/// Rows from here on are the plugins'.
+const PLUGIN: usize = 1_000_000;
 
 fn tag_push(tag: usize, remote: usize) -> usize {
     TAG_PUSH + tag * TAG_REMOTES + remote
@@ -570,6 +579,11 @@ impl LogPanel {
             Row::item(7, "Go to Child Commit"),
         ];
         rows.extend(tag_rows);
+        let entries = ui::git_menu(ui::GIT_LOG, &git.backend, cx);
+        if !entries.is_empty() {
+            rows.push(Row::Sep);
+            rows.extend(ui::rows(&entries, PLUGIN));
+        }
         rows
     }
 
@@ -643,6 +657,13 @@ impl LogPanel {
                 let browser = cx.new(|cx| RevisionBrowser::new(&git, id.clone(), window, cx));
                 self.browser = Some(browser.clone());
                 window.open_dialog(cx, move |dialog, _, _| dialog.title(title.clone()).child(browser.clone()));
+            }
+            n if n >= PLUGIN => {
+                let ids = self.selection_of(&id);
+                let git = git.read(cx);
+                if let Some(entry) = ui::git_menu(ui::GIT_LOG, &git.backend, cx).get(n - PLUGIN) {
+                    self.git.clone().update(cx, |g, cx| g.run_plugin_commits(entry, &ids, window, cx));
+                }
             }
             n if n >= TAG_PUSH => {
                 let (tag, remote) = ((n - TAG_PUSH) / TAG_REMOTES, (n - TAG_PUSH) % TAG_REMOTES);
@@ -730,6 +751,8 @@ impl LogPanel {
                 };
                 div()
                     .flex_none()
+                    .h(px(CHIP))
+                    .line_height(px(CHIP - 2.))
                     .px(px(5.))
                     .rounded(px(3.))
                     .border_1()
@@ -778,14 +801,24 @@ impl LogPanel {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(COMMIT_MIN))
                         .overflow_hidden()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(4.))
                         .child(
-                            div().flex().flex_row().gap(px(4.)).max_w(relative(0.7)).overflow_hidden().children(chips),
+                            // A chip that does not fit wraps out of the row's height: it is left out whole, not cut.
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(4.))
+                                .content_start()
+                                .h(px(CHIP))
+                                .max_w(relative(0.7))
+                                .overflow_hidden()
+                                .children(chips),
                         )
                         .child(
                             div()
@@ -839,7 +872,7 @@ impl LogPanel {
                         Col::Hash => (short.clone(), p.fg_muted),
                         Col::Signature | Col::Checks | Col::Pipelines => unreachable!(),
                     };
-                    div().w(px(self.width(col))).flex_none().truncate().text_color(color).child(text).into_any_element()
+                    div().w(px(self.width(col))).min_w_0().truncate().text_color(color).child(text).into_any_element()
                 }))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     let m = e.modifiers();
@@ -1162,7 +1195,7 @@ impl LogPanel {
                 cx.notify();
             }))
             .child(div().w(px(graph_width)).flex_none())
-            .child(div().flex_1().child("Commit"))
+            .child(div().flex_1().min_w(px(COMMIT_MIN)).child("Commit"))
             .children(self.shown().into_iter().map(|col| {
                 div()
                     .id(col.id().replace("resize", "col"))
@@ -1172,8 +1205,9 @@ impl LogPanel {
                     .h_full()
                     .flex()
                     .items_center()
-                    .flex_none()
-                    .child(col.title())
+                    .min_w_0()
+                    .when(!matches!(col, Col::Author | Col::Date | Col::Hash), |d| d.flex_none())
+                    .child(div().min_w_0().truncate().child(col.title()))
                     .child(self.handle(col, cx))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1289,11 +1323,13 @@ impl LogPanel {
             .gap_1()
             .px_2()
             .h(px(32.))
-            .overflow_hidden()
+            // In a narrow window the last buttons are reached by scrolling.
+            .id("git-filter-bar")
+            .overflow_x_scroll()
             .debug_selector(|| "git-filter-bar".to_owned())
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_1().min_w(px(80.)).child(Input::new(&self.text)))
+            .child(div().flex_1().min_w(px(110.)).child(Input::new(&self.text)))
             .child(
                 Button::new("git-filter-regex")
                     .ghost()
@@ -1744,6 +1780,11 @@ impl LogPanel {
                         cx,
                     ))
                     .child(div().truncate().child(name))
+                    // A local branch says which branch it tracks.
+                    .when(!b.remote, |d| match b.upstream.clone() {
+                        Some(upstream) => d.tooltip(theme::tooltip_raw(upstream)),
+                        None => d.tooltip(theme::tooltip("No tracking branch")),
+                    })
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.click_branch(full.clone(), e, cx)))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -1849,6 +1890,22 @@ impl LogPanel {
                 })
                 .collect(),
         );
+        // The files each row stands for, a folder for all below it; deleted ones are gone.
+        let paths: Rc<Vec<Vec<PathBuf>>> = Rc::new(
+            file_rows
+                .iter()
+                .map(|(lead, file)| match file {
+                    Some((_, _, at)) => std::slice::from_ref(&files[*at]).iter().collect::<Vec<_>>(),
+                    None => {
+                        let dir = lead.trim_end_matches('/');
+                        files.iter().filter(|f| f.path.rsplit_once('/').is_some_and(|(d, _)| d == dir)).collect()
+                    }
+                })
+                .map(|of| {
+                    of.into_iter().filter(|f| f.kind != ChangeKind::Deleted).map(|f| base.join(&f.path)).collect()
+                })
+                .collect(),
+        );
         let file_list = uniform_list(
             "git-details-files",
             count,
@@ -1865,7 +1922,28 @@ impl LogPanel {
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
-                            .when(this.file_picked(&commit_id, n), |d| d.bg(p.selected));
+                            .when(this.file_picked(&commit_id, n), |d| d.bg(p.selected))
+                            .on_mouse_down(MouseButton::Right, {
+                                let (id, paths) = (commit_id.clone(), paths.clone());
+                                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    if !this.file_picked(&id, n) {
+                                        this.pick_file(&id, n, Modifiers::default(), window, cx);
+                                    }
+                                    let mut picked: Vec<PathBuf> = Vec::new();
+                                    for (_, of) in paths.iter().enumerate().filter(|(i, _)| this.file_picked(&id, *i)) {
+                                        of.iter().for_each(|p| {
+                                            if !picked.contains(p) {
+                                                picked.push(p.clone())
+                                            }
+                                        });
+                                    }
+                                    let backend = &this.git.read(cx).backend;
+                                    if !ui::changes_menu(ui::LOG_CHANGES, &picked, backend, cx).is_empty() {
+                                        this.menu = Some(Menu::Files(picked, e.position));
+                                    }
+                                    cx.notify();
+                                })
+                            });
                         match file {
                             None => {
                                 let id = commit_id.clone();
@@ -1942,7 +2020,10 @@ impl LogPanel {
                     )))
                     .children(committed.map(|t| div().child(t))),
             )
-            .child(div().mt_2().flex_none().text_color(p.fg_secondary).child(format!("{} files", files.len())))
+            .child(div().mt_2().flex_none().text_color(p.fg_secondary).child(match files.len() {
+                1 => crate::locale::text("1 file").to_string(),
+                n => crate::locale::message("{count} files", "count", &n.to_string()),
+            }))
             .child(
                 div()
                     .flex_1()
@@ -2021,7 +2102,7 @@ impl LogPanel {
                         me.update(cx, |t, cx| t.run_picked_branches(id, window, cx)).ok();
                     })
                 };
-                let rows = self.picked_branch_rows();
+                let rows = self.picked_branch_rows(cx);
                 Some(ctxpop::menu("git-branches-menu", *at, &rows, pick, close, cx).into_any_element())
             }
             Menu::BranchesView(at) | Menu::Containing(at) => {
@@ -2110,6 +2191,23 @@ impl LogPanel {
                     })
                 };
                 Some(ctxpop::menu("git-column-menu", *at, &rows, pick, close, cx).into_any_element())
+            }
+            Menu::Files(files, at) => {
+                let entries = ui::changes_menu(ui::LOG_CHANGES, files, &self.git.read(cx).backend, cx);
+                let rows = ui::rows(&entries, 0);
+                let files = files.clone();
+                let pick = move |id: usize| -> ctxpop::Pick {
+                    let (me, run) = (me.clone(), entries[id].action(None, &files));
+                    Box::new(move |_, window, cx| {
+                        me.update(cx, |t, cx| {
+                            t.menu = None;
+                            cx.notify();
+                        })
+                        .ok();
+                        window.dispatch_action(run.boxed_clone(), cx);
+                    })
+                };
+                Some(ctxpop::menu("git-files-menu", *at, &rows, pick, close, cx).into_any_element())
             }
             Menu::Commit(commit, at) => {
                 let rows = self.commit_rows(commit, cx);

@@ -19,7 +19,6 @@ pub struct Follow {
 }
 
 fn parsed<R>(language: &str, text: &str, f: impl FnOnce(Node<'_>, &str) -> Option<R>) -> Option<R> {
-    static SYNTAX: std::sync::LazyLock<ide_language::Syntax> = std::sync::LazyLock::new(ide_language::Syntax::new);
     // A big buffer is parsed again on every key; leave it alone.
     if !is_jsx(language) || text.len() > 1 << 20 {
         return None;
@@ -29,7 +28,7 @@ fn parsed<R>(language: &str, text: &str, f: impl FnOnce(Node<'_>, &str) -> Optio
         "jsx" => "javascriptreact",
         other => other,
     });
-    SYNTAX.with_parsed(&lang, text, &|| false, |p| f(p.tree.root_node(), text)).ok().flatten()
+    crate::literals::SYNTAX.with_parsed(&lang, text, &|| false, |p| f(p.tree.root_node(), text)).ok().flatten()
 }
 
 fn ancestors(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {

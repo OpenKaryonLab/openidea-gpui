@@ -1714,7 +1714,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mac_launch_script_builds_then_runs_the_executable_until_stopped() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let stub = |path: &Path, then: &str| {
@@ -1722,7 +1721,7 @@ mod tests {
                 "#!/bin/sh\nprintf '%s' \"${{0##*/}}\" >> \"$LOG\"; printf ' [%s]' \"$@\" >> \"$LOG\"; echo >> \"$LOG\"\n{then}"
             );
             fs::write(path, body).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(path);
         };
         stub(&dir.path().join("xcodebuild"), "echo \"hashing=$SWIFT_DETERMINISTIC_HASHING\" >> \"$LOG\"\n");
         let exe = dir.path().join("My App");
@@ -1761,7 +1760,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn launch_script_builds_installs_launches_and_stops_the_app() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let stub = |tool: &str, then: &str| {
@@ -1770,7 +1768,7 @@ mod tests {
                 "#!/bin/sh\nprintf '{tool}' >> \"$LOG\"; printf ' [%s]' \"$@\" >> \"$LOG\"; echo >> \"$LOG\"\n{then}"
             );
             fs::write(&path, body).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         };
         stub("xcodebuild", "echo \"hashing=$SWIFT_DETERMINISTIC_HASHING\" >> \"$LOG\"\n");
         stub("open", "");
@@ -1826,7 +1824,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stop_ends_a_launch_that_ignores_sigterm() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
@@ -1836,7 +1833,7 @@ mod tests {
                 "#!/bin/sh\nprintf '{tool}' >> \"$LOG\"; printf ' [%s]' \"$@\" >> \"$LOG\"; echo >> \"$LOG\"\n{then}"
             );
             fs::write(&path, body).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         };
         stub("xcodebuild", "");
         stub("open", "");
@@ -1876,7 +1873,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn device_launch_script_installs_launches_and_explains_a_failed_launch() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let stub = |tool: &str, then: &str| {
@@ -1885,7 +1881,7 @@ mod tests {
                 "#!/bin/sh\nprintf '{tool}' >> \"$LOG\"; printf ' [%s]' \"$@\" >> \"$LOG\"; echo >> \"$LOG\"\n{then}"
             );
             fs::write(&path, body).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         };
         stub("xcodebuild", "");
         // `launch` writes its JSON result to the path after `--json-output` ($8), then either
@@ -1953,12 +1949,11 @@ mod tests {
     #[test]
     fn a_debug_launch_waits_for_the_debugger_and_prints_the_apps_pid() {
         use std::io::{BufRead, BufReader};
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = |tool: &str, body: &str| {
             let path = dir.path().join(tool);
             fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         };
         stub("xcodebuild", "");
         stub("open", "");
@@ -1998,21 +1993,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_run_ends_with_how_the_app_ended() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let reports = dir.path().join("Library/Logs/DiagnosticReports");
         fs::create_dir_all(&reports).unwrap();
         let stub = |tool: &str, body: &str| {
             let path = dir.path().join(tool);
             fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         };
         stub("xcodebuild", "");
         stub("open", "");
         // `log stream` prints its header and an earlier copy of the app (pid 40); once the app
         // was launched, its start (pid 42), the end of the earlier copy (the install closed it)
         // and `$EXIT_LINE`. The crashed app's report (and one of another pid) show up in the
-        // reports folder.
+        // reports folder; it is newer than the launch, which file times that advance in steps of some
+        // milliseconds do not show at once.
         stub(
             "xcrun",
             "case \"$2\" in\n\
@@ -2026,7 +2021,8 @@ mod tests {
              launch) touch \"$HOME/launched\"; echo 'Fatal error: Index out of range' >&2\n\
              [ -z \"$REPORT\" ] || {\n\
              printf '{}\\n{\\n  \"pid\" : 4200,\\n}' > \"$HOME/Library/Logs/DiagnosticReports/Other.ips\"\n\
-             printf '{}\\n{\\n  \"pid\" : 42,\\n}' > \"$HOME/Library/Logs/DiagnosticReports/$REPORT\"; }\n\
+             report=\"$HOME/Library/Logs/DiagnosticReports/$REPORT\"\n\
+             until [ \"$report\" -nt \"$HOME/launched\" ]; do printf '{}\\n{\\n  \"pid\" : 42,\\n}' > \"$report\"; done; }\n\
              exit \"$SIMCTL_STATUS\" ;;\n\
              esac\n",
         );
@@ -2109,13 +2105,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_log_stream_ends_with_a_failed_or_stopped_build() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::{CommandExt, ExitStatusExt};
         let dir = tempfile::tempdir().unwrap();
         let stub = |tool: &str, body: &str| {
             let path = dir.path().join(tool);
             fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         };
         stub("xcrun", "[ \"$2\" = spawn ] || exit 0\necho $$ > \"$HOME/watcher\"\nwhile :; do sleep 0.05; done\n");
         // Ends on SIGINT as xcodebuild does. Without the trap, bash (macOS's sh) would carry on when the

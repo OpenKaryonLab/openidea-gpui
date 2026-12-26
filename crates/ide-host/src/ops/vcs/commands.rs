@@ -508,10 +508,10 @@ fn per_repo(
 ) -> IdeResult<()> {
     let groups = project.repos().group(paths);
     if groups.is_empty() {
-        return project.with_repo_recorded(None, recorded, |r| f(r, paths));
+        return project.with_repo_paths_recorded(None, paths, recorded, |r| f(r, paths));
     }
     for (repo, paths) in groups {
-        project.with_repo_recorded(Some(repo.root()), recorded, |r| f(r, &paths))?;
+        project.with_repo_paths_recorded(Some(repo.root()), &paths, recorded, |r| f(r, &paths))?;
     }
     Ok(())
 }
@@ -2345,7 +2345,23 @@ pub async fn vcs_revert_resolved(host: &Host, window: &str, paths: Vec<PathBuf>)
 pub async fn vcs_mark_resolved(host: &Host, window: &str, paths: Vec<PathBuf>) -> IdeResult<()> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    blocking(move || per_backend(&project, &paths, Some("Mark resolved"), |b, paths| b.mark_resolved(paths))).await
+    blocking(move || mark_resolved(&project, &paths)).await
+}
+
+fn mark_resolved(project: &Project, paths: &[PathBuf]) -> IdeResult<()> {
+    per_backend(project, paths, Some("Mark resolved"), |b, paths| b.mark_resolved(paths))
+}
+
+/// [`vcs_mark_resolved`] for a plugin's merge editor (`vcs.mark-resolved`, API 1.26): one file,
+/// which must be in conflict, so the call can't stage other changes.
+pub(crate) fn mark_conflict_resolved(project: &Project, path: &Path) -> IdeResult<()> {
+    let paths = [path.to_path_buf()];
+    let status = project.with_backend_of(path, |b| b.status_paths(&paths))?;
+    let conflicted = |kind: Option<ChangeKind>| kind == Some(ChangeKind::Conflicted);
+    if !status.iter().any(|s| s.path.0 == path && (conflicted(s.staged) || conflicted(s.unstaged))) {
+        return Err(ide_core::IdeError::invalid(format!("{} is not in conflict", path.display())));
+    }
+    mark_resolved(project, &paths)
 }
 
 /// The conflicts of `path` the merge editor does not show (property and tree conflicts of
@@ -2434,14 +2450,21 @@ pub async fn vcs_clone_with(
 }
 
 /// `git init` in `dir` (VCS › Create Git Repository…): with the git of the window's project when
-/// it is trusted, the default one in a window without a project. The project's repositories are
-/// detected again before it returns, so the new one is known to the next command.
+/// it is trusted, the default one in a window without a project. An unfinished `.git` is completed
+/// in a trusted project only, as Git reads its config. The project's repositories are detected
+/// again before it returns, so the new one is known to the next command.
 #[command(trust = always)]
 pub async fn vcs_init(host: &Host, window: &str, dir: PathBuf) -> IdeResult<()> {
     host.ensure_git_enabled(window)?;
     let project = host.project(window).ok();
     let git = project.as_ref().and_then(|p| p.git_executable());
+    let trusted = project.as_ref().is_some_and(|p| p.is_trusted());
     blocking(move || {
+        if !trusted && dir.join(".git").symlink_metadata().is_ok() {
+            return Err(ide_core::IdeError::unavailable(
+                "This folder already contains .git. Open the folder as a trusted project to create the repository",
+            ));
+        }
         ide_vcs::with_git_executable(git.as_deref(), || ide_vcs::init(&dir))?;
         if let Some(p) = project {
             p.refresh_repositories();
@@ -2473,8 +2496,10 @@ pub async fn vcs_git_version(host: &Host, window: &str, path: String) -> IdeResu
 
 /// The auto-detected git executable (shown as the field's placeholder).
 #[command(trust = always)]
-pub fn vcs_detected_git() -> Option<String> {
-    ide_vcs::detected_git_executable().map(|p| p.to_string_lossy().into_owned())
+pub async fn vcs_detected_git() -> Option<String> {
+    crate::ops::blocking_value(|| ide_vcs::detected_git_executable().map(|p| p.to_string_lossy().into_owned()))
+        .await
+        .unwrap_or_default()
 }
 
 /// `git config --get <key>` in the project repository; `None` when unset.

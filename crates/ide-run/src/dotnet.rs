@@ -17,14 +17,16 @@ pub struct Project {
 }
 
 #[derive(Default)]
-struct Element {
-    name: String,
-    attrs: BTreeMap<String, String>,
-    text: String,
+pub(crate) struct Element {
+    pub name: String,
+    pub attrs: BTreeMap<String, String>,
+    pub text: String,
+    /// The element it is in, by its place in the list.
+    pub parent: Option<usize>,
     conditional: bool,
 }
 
-fn elements(xml: &str) -> Option<Vec<Element>> {
+pub(crate) fn elements(xml: &str) -> Option<Vec<Element>> {
     let mut reader = Reader::from_str(xml);
     let mut out: Vec<Element> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -47,6 +49,7 @@ fn elements(xml: &str) -> Option<Vec<Element>> {
                 out.push(Element {
                     name: tag.local_name().as_ref().to_owned(),
                     attrs,
+                    parent: stack.last().copied(),
                     conditional,
                     ..Default::default()
                 });
@@ -90,6 +93,11 @@ pub fn parse_project(xml: &str) -> Option<Project> {
 /// (following MSBuild's rule: stop at the nearest `Directory.Build.props` unless it chains upward
 /// with `GetPathOfFileAbove`).
 pub fn parse_project_file(path: &Path, root: &Path) -> Option<Project> {
+    parse_project_tags(&project_tags(path, root)?)
+}
+
+/// The elements of a project file after those of the `Directory.Build.props` files it gets.
+pub(crate) fn project_tags(path: &Path, root: &Path) -> Option<Vec<Element>> {
     let xml = fs::read_to_string(path).ok()?;
     let project_tags = elements(&xml)?;
     if project_tags.first()?.name != "Project" {
@@ -113,15 +121,12 @@ pub fn parse_project_file(path: &Path, root: &Path) -> Option<Project> {
         }
         dir = d.parent();
     }
-    if props.is_empty() {
-        return parse_project_tags(&project_tags);
+    let mut combined: Vec<Element> = Vec::new();
+    for tags in props.into_iter().rev().chain([project_tags]) {
+        let before = combined.len();
+        combined.extend(tags.into_iter().map(|t| Element { parent: t.parent.map(|p| p + before), ..t }));
     }
-    let mut combined = Vec::new();
-    for tags in props.into_iter().rev() {
-        combined.extend(tags);
-    }
-    combined.extend(project_tags);
-    parse_project_tags(&combined)
+    Some(combined)
 }
 
 fn parse_project_tags(tags: &[Element]) -> Option<Project> {

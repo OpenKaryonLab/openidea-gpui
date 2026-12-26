@@ -56,6 +56,7 @@ impl Run {
     pub(crate) fn can_auto_run(&self) -> bool {
         self.tabs.get(self.active).is_some_and(|t| {
             (t.config.is_test || t.tests.is_some())
+                && !crate::testtree::imported(&t.config)
                 && !watches(&t.config.args)
                 && !t.config.extras.params.values().any(|value| watches(&split_args(value)))
         })

@@ -323,6 +323,29 @@ pub struct PluginIcon {
     pub dark: Option<String>,
 }
 
+/// A plugin version's screenshots: a zip the IDE reads when the listing is opened, so the
+/// index stays small and nothing is requested from the author's site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotBundle {
+    /// Relative to the index, or an absolute URL.
+    pub download: String,
+    /// SHA-256 of the file, hex.
+    pub sha256: String,
+    pub images: Vec<IndexScreenshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexScreenshot {
+    /// Its name in the bundle.
+    pub file: String,
+    pub alt: String,
+    /// Localized `alt` keyed by BCP 47 language tag.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alt_locales: BTreeMap<String, String>,
+}
+
 /// A published plugin version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -368,11 +391,21 @@ pub struct IndexEntry {
     /// Downloads of the plugin's packages, as counted by whoever serves them.
     #[serde(default)]
     pub downloads: Option<u64>,
+    /// The manifest's `[[screenshots]]`, in a file of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshots: Option<ScreenshotBundle>,
+    /// First listing of this plugin in the registry, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<u64>,
+    /// First listing of this particular version, in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
     /// Picked by the marketplace's maintainers.
     #[serde(default)]
     pub featured: bool,
     /// Project-relative paths whose presence makes the plugin worth suggesting
-    /// (`pom.xml`, `config/routes.rb`).
+    /// (`pom.xml`, `config/routes.rb`), or `*.<extension>` patterns matching files
+    /// in any folder (`*.pio`).
     #[serde(default)]
     pub suggest: Vec<String>,
 }
@@ -745,9 +778,23 @@ mod tests {
             notes: None,
             notes_locales: BTreeMap::new(),
             downloads: None,
+            screenshots: None,
+            published_at: None,
+            updated_at: None,
             featured: false,
             suggest: Vec::new(),
         }
+    }
+
+    #[test]
+    fn listing_dates_round_trip_through_the_index() {
+        let mut json = serde_json::to_value(entry("acme.a", "acme")).unwrap();
+        assert!(json.get("publishedAt").is_none() && json.get("updatedAt").is_none());
+        json["publishedAt"] = 1700000000.into();
+        json["updatedAt"] = 1700010000.into();
+        let plugin: IndexEntry = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!((plugin.published_at, plugin.updated_at), (Some(1700000000), Some(1700010000)));
+        assert_eq!(serde_json::to_value(plugin).unwrap(), json);
     }
 
     #[test]

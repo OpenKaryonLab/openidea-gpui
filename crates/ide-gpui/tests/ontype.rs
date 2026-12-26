@@ -318,11 +318,10 @@ fn closing_the_tab_with_a_request_pending_cancels_it(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui_kit::test]
 fn the_trigger_never_runs_an_external_formatter_but_saving_does(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
     let stub = std::env::temp_dir().join(format!("ontype-prettier-{}.sh", std::process::id()));
     let runs = stub.with_extension("log");
     std::fs::write(&stub, format!("#!/bin/sh\necho run >> {}\ncat\n", runs.display())).unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&stub);
     let _ = std::fs::remove_file(&runs);
     let settings = Box::leak(
         format!(

@@ -3,6 +3,8 @@ use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::select::Select;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -68,27 +70,47 @@ impl ConnectWindow {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.fg_strong)
-                    .child(locale::text("Connect over SSH")),
+                    .child(locale::text(if self.wsl { "Open a WSL Folder" } else { "Connect over SSH" })),
             )
-            .child(locale::text("Host"))
-            .child(field("remote-host", &self.host, ready))
-            .when(!self.hosts.is_empty(), |d| {
-                d.child(div().id("ssh-hosts").max_h(px(100.)).overflow_y_scroll().children(hosts))
+            .when(self.distros.is_some(), |d| {
+                d.child(
+                    div().debug_selector(|| "remote-through".into()).child(
+                        RadioGroup::horizontal("remote-through")
+                            .child(Radio::new("remote-through-ssh").label("SSH"))
+                            .child(Radio::new("remote-through-wsl").label("WSL"))
+                            .selected_index(Some(usize::from(self.wsl)))
+                            .disabled(!ready)
+                            .on_click(
+                                cx.listener(|this, ix: &usize, window, cx| this.choose_wsl(*ix == 1, window, cx)),
+                            ),
+                    ),
+                )
             })
-            .child(
-                div().debug_selector(|| "ssh-password".into()).child(
-                    Checkbox::new("ssh-password")
-                        .label(locale::text("Use password authentication"))
-                        .checked(self.password)
-                        .on_click(cx.listener(move |this, on: &bool, window, cx| {
-                            if ready {
-                                this.change_auth(*on, window, cx);
-                            }
-                        })),
+            .map(|d| match self.distros.as_ref().filter(|_| self.wsl) {
+                Some(distros) => d.child(locale::text("WSL distribution")).child(
+                    div().debug_selector(|| "remote-distro".into()).child(Select::new(distros).disabled(!ready)),
                 ),
-            )
-            .child(locale::text(if self.password { "Password" } else { "Key passphrase (optional)" }))
-            .child(field("remote-secret", &self.secret, ready))
+                None => d
+                    .child(locale::text("Host"))
+                    .child(field("remote-host", &self.host, ready))
+                    .when(!self.hosts.is_empty(), |d| {
+                        d.child(div().id("ssh-hosts").max_h(px(100.)).overflow_y_scroll().children(hosts))
+                    })
+                    .child(
+                        div().debug_selector(|| "ssh-password".into()).child(
+                            Checkbox::new("ssh-password")
+                                .label(locale::text("Use password authentication"))
+                                .checked(self.password)
+                                .on_click(cx.listener(move |this, on: &bool, window, cx| {
+                                    if ready {
+                                        this.change_auth(*on, window, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                    .child(locale::text(if self.password { "Password" } else { "Key passphrase (optional)" }))
+                    .child(field("remote-secret", &self.secret, ready)),
+            })
             .child(locale::text("Remote folder"))
             .child(
                 div().flex().items_center().gap_2().child(field("remote-path", &self.path, ready).flex_1()).child(
@@ -97,7 +119,14 @@ impl ConnectWindow {
                 ),
             )
             .when(!self.folders.is_empty(), |d| {
-                d.child(div().id("ssh-folders").max_h(px(130.)).overflow_y_scroll().children(folders))
+                d.child(
+                    div()
+                        .id("ssh-folders")
+                        .debug_selector(|| "remote-folders".into())
+                        .max_h(px(130.))
+                        .overflow_y_scroll()
+                        .children(folders),
+                )
             })
             .into_any_element()
     }
@@ -134,6 +163,14 @@ impl Render for ConnectWindow {
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.trust_project(true, window, cx))),
             ]
+        } else if self.pending_rebuild.is_some() {
+            vec![
+                button("remote-open-existing", "Open Existing Container", false)
+                    .on_click(cx.listener(|this, _, window, cx| this.rebuild(false, window, cx))),
+                button("remote-rebuild", "Rebuild", false)
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.rebuild(true, window, cx))),
+            ]
         } else if let Some(target) = self.failed.clone() {
             vec![button("remote-retry", "Try Again", self.busy).primary().on_click(
                 cx.listener(move |this, _, window, cx| this.attempt(target.clone(), Action::Connect, window, cx)),
@@ -141,13 +178,17 @@ impl Render for ConnectWindow {
         } else if self.container {
             Vec::new()
         } else {
-            vec![
+            let mut footer = vec![
                 button("remote-test", "Test Connection", self.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.begin(Action::Test, window, cx))),
                 button("remote-connect", "Connect", self.busy)
                     .primary()
                     .on_click(cx.listener(|this, _, window, cx| this.begin(Action::Connect, window, cx))),
-            ]
+            ];
+            if self.wsl {
+                footer.remove(0);
+            }
+            footer
         };
         div()
             .size_full()

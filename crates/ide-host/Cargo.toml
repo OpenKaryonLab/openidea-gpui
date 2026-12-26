@@ -37,6 +37,7 @@ ide-heap.workspace = true
 ide-jvm-attach.workspace = true
 ide-jvm-inspect.workspace = true
 ide-streams.workspace = true
+ide-android.workspace = true
 ide-build.workspace = true
 ide-analysis.workspace = true
 ide-coverage.workspace = true
@@ -55,6 +56,7 @@ ide-ssh.workspace = true
 ide-remote.workspace = true
 ide-web.workspace = true
 ide-jsonrpc.workspace = true
+ide-ai.workspace = true
 ide-agent.workspace = true
 ide-notebook.workspace = true
 ide-extension.workspace = true
@@ -73,10 +75,14 @@ specta-typescript.workspace = true
 bytes = "1"
 flate2.workspace = true
 http-body-util = "0.1"
+# The type and size of plugin screenshots.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 tokio = { workspace = true, features = ["io-std", "net", "signal"] }
 tracing.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go = "0.25.0"
 url = "2"
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
@@ -101,7 +107,7 @@ criterion = { version = "0.5", default-features = false }
 rustix = { version = "1.1", features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
 
 [[bench]]
 name = "plugins"

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Rig, git_cli, rig};
-use gpui_kit::{Entity, TestAppContext};
+use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext};
 use ide_gpui::git::{Git, RepoState};
 use ide_gpui::workspace::Workspace;
 use std::path::PathBuf;
@@ -142,4 +142,36 @@ fn new_worktree_sees_a_branch_checked_out_elsewhere_without_the_worktrees_tab(cx
     rig.until("a new branch for the taken one", |cx| dialog.read_with(cx, |d, _| d.creates_branch()));
     let location = dialog.read_with(&rig.cx, |d, cx| d.location(cx));
     assert_eq!(PathBuf::from(location), dir.parent().unwrap().join("project-topic-worktree"));
+}
+
+#[gpui_kit::test]
+fn the_menu_of_a_worktree_copies_its_name_branch_and_path(cx: &mut TestAppContext) {
+    use ide_gpui::workspace::ToolId;
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    let path = dir.parent().unwrap().join("wt-topic");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.add_worktree(path.clone(), "topic".into(), None, false, cx)));
+    wait(&mut rig, &git, "the worktree", |g| g.worktrees.len() == 2);
+    rig.cx.update(|_, cx| {
+        rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Git, cx));
+        git.update(cx, |g, cx| g.show_worktrees(cx));
+    });
+    rig.cx.run_until_parked();
+    let row = git.read_with(&rig.cx, |g, _| g.worktrees.iter().position(|w| !w.main).unwrap());
+    let row: &'static str = format!("git-worktree-{row}").leak();
+    let shown = git.read_with(&rig.cx, |g, _| g.worktrees.iter().find(|w| !w.main).unwrap().path.display().to_string());
+    for (item, copied) in
+        [("git-worktree-menu-0", "wt-topic"), ("git-worktree-menu-1", "topic"), ("git-worktree-menu-2", &shown)]
+    {
+        let at = rig.cx.debug_bounds(row).expect("the row").center();
+        rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        rig.cx.run_until_parked();
+        let at = rig.cx.debug_bounds(item).unwrap_or_else(|| panic!("no {item}")).center();
+        rig.cx.simulate_click(at, Modifiers::none());
+        let text = rig.cx.update(|_, cx| cx.read_from_clipboard()).and_then(|c| c.text());
+        assert_eq!(text.as_deref(), Some(copied));
+        rig.cx.run_until_parked();
+        assert!(rig.cx.debug_bounds(item).is_none(), "a choice closes the menu");
+    }
 }

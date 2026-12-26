@@ -491,8 +491,10 @@ impl LogcatPanel {
         }));
     }
 
-    /// Keeps the filter in the box in the history (Enter, or picking one from the history).
+    /// Applies the filter in the box again and keeps it in the history (Enter, or picking one from the history):
+    /// `age:` counts back from now, while the lines being read stay in view until then.
     pub fn remember_filter(&mut self, cx: &mut Context<Self>) {
+        self.query_changed(cx);
         let text = self.filter_text(cx);
         // Another window may have remembered one since: add to what is stored, not to this window's copy.
         self.reload_history(cx);
@@ -738,6 +740,8 @@ impl LogcatPanel {
         }
         if self.serial != serial {
             self.clear(cx);
+            // Another device's log: `age:` counts anew.
+            self.compiled = query::compile(&self.filter_text(cx));
         }
         let resume = self.serial == serial && !self.lines.is_empty();
         self.serial = serial.clone();
@@ -861,7 +865,7 @@ impl LogcatPanel {
 
     /// Whether a line passes the filters of the window.
     fn passes(&self, line: &LogcatLine) -> bool {
-        let lookup = query::Lookup { processes: Some(&self.processes), mine: &self.mine };
+        let lookup = query::Lookup { processes: Some(&self.processes), mine: &self.mine, now: None };
         query::at_least(line.level, self.level) && self.compiled.test(line, &lookup)
     }
 
@@ -1146,6 +1150,7 @@ fn tool_button(id: &'static str, icon: &'static str, tip: &'static str, pressed:
         .id(id)
         .debug_selector(move || id.to_owned())
         .size(px(22.))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
@@ -1189,6 +1194,7 @@ impl Render for LogcatPanel {
             .flex_row()
             .items_center()
             .gap_1()
+            .min_w_0()
             .max_w(px(260.))
             .rounded(metrics::control_radius())
             .cursor_pointer()

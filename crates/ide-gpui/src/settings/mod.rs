@@ -56,11 +56,17 @@ pub fn pages(cx: &mut App) -> Vec<PageSpec> {
     pages::ensure_builtins(cx);
     let mut pages = cx.default_global::<Registry>().pages.clone();
     pages.extend(crate::plugins::settings::pages(cx));
+    // Its choices follow the plugins, unlike the built-in pages, which are made once.
+    if let Some(section) = pages.iter_mut().find(|p| p.id == "vcs.confirmation").and_then(|p| p.sections.first_mut()) {
+        section.options.push(crate::plugins::merge::setting(cx));
+    }
     pages.sort_by(|a, b| {
         (spec::group_rank(&a.group), a.order, &a.title).cmp(&(spec::group_rank(&b.group), b.order, &b.title))
     });
     pages
 }
+
+const BACKGROUND: &str = "appearance.backgroundImage";
 
 /// `editor.fontSize` → `/editor/fontSize`.
 pub fn pointer(key: &str) -> String {
@@ -95,6 +101,8 @@ pub struct Draft {
     error: Option<String>,
     /// Why Apply and OK do nothing while a page holds input it cannot stage.
     blocking: Option<String>,
+    /// This project only: the background image of the project's own file is edited, not the user's.
+    background_here: bool,
     /// Counts Resets, for a page that keeps its own copy of what it edits.
     resets: u64,
     applying: bool,
@@ -114,6 +122,7 @@ impl Draft {
             files: BTreeMap::new(),
             error: None,
             blocking: None,
+            background_here: false,
             resets: 0,
             applying: false,
         };
@@ -131,12 +140,49 @@ impl Draft {
             .as_ref()
             .map(|p| serde_json::to_value(p.settings.layer(SettingsScope::Project)).unwrap_or_default())
             .unwrap_or_default();
-        let effective = project.map_or_else(|| host.global_settings.effective(), |p| p.settings.effective());
+        self.background_here = self.background_edit().unwrap_or_else(|| self.background_saved());
+        let effective = project.map_or_else(|| host.global_settings.own(), |p| p.settings.own());
         self.saved =
             [serde_json::to_value(global).unwrap_or_default(), serde_json::to_value(effective).unwrap_or_default()];
         if !self.has_project {
             self.scope = SettingsScope::Global;
         }
+    }
+
+    /// Whether the project's own file has a background image, also one equal to the user's.
+    fn background_saved(&self) -> bool {
+        let project = self.backend.host.project(&self.backend.window);
+        project.is_ok_and(|p| p.settings.project_has(BACKGROUND).unwrap_or(false))
+    }
+
+    /// The unapplied answer to This project only.
+    fn background_edit(&self) -> Option<bool> {
+        self.pending[1].get(BACKGROUND).map(|v| !v.is_null())
+    }
+
+    pub fn background_here(&self) -> bool {
+        self.background_here
+    }
+
+    /// Gives the project a background image of its own, first the one the page shows, or takes it away.
+    pub fn set_background_here(&mut self, here: bool, cx: &mut Context<Self>) {
+        if here == self.background_here || !self.has_project {
+            return;
+        }
+        let shown = ["path", "opacity", "fill", "anchor"]
+            .map(|field| (field.to_owned(), self.get(&format!("{BACKGROUND}.{field}"), PageScope::Global)));
+        let pending = &mut self.pending[1];
+        pending.retain(|key, _| !key.starts_with(BACKGROUND));
+        self.background_here = here;
+        match (here, self.background_saved()) {
+            (true, false) => {
+                drop(self.pending[1].insert(BACKGROUND.to_owned(), Json::Object(shown.into_iter().collect())))
+            }
+            (false, true) => drop(self.pending[1].insert(BACKGROUND.to_owned(), Json::Null)),
+            _ => {}
+        }
+        self.error = None;
+        cx.notify();
     }
 
     pub fn backend(&self) -> &Backend {
@@ -167,6 +213,7 @@ impl Draft {
             "spelling.ideWords" | "languages.python.interpreterPaths" | "languages.python.hiddenInterpreters" => {
                 PageScope::Global
             }
+            _ if self.background_here && key.starts_with(BACKGROUND) => PageScope::Project,
             "spelling.projectWords" | "inspections.profile" => PageScope::Project,
             _ => page,
         };
@@ -190,7 +237,12 @@ impl Draft {
 
     /// The value the dialog shows for `key`: an unapplied edit, else the saved value.
     pub fn get(&self, key: &str, page: PageScope) -> Json {
-        match self.pending[index(self.scope_of(key, page))].get(key) {
+        let pending = &self.pending[index(self.scope_of(key, page))];
+        let field = key.strip_prefix(BACKGROUND).and_then(|k| k.strip_prefix('.'));
+        if let Some(value) = field.and_then(|f| pending.get(BACKGROUND)?.get(f)) {
+            return value.clone();
+        }
+        match pending.get(key) {
             Some(v) => v.clone(),
             None => self.saved(key, page),
         }
@@ -205,7 +257,11 @@ impl Draft {
     pub fn set(&mut self, key: &str, value: Json, page: PageScope, cx: &mut Context<Self>) {
         let saved = self.saved(key, page);
         let pending = &mut self.pending[index(self.scope_of(key, page))];
-        if value == saved {
+        let field = key.strip_prefix(BACKGROUND).and_then(|k| k.strip_prefix('.'));
+        if let Some((field, Json::Object(whole))) = field.zip(pending.get_mut(BACKGROUND)) {
+            // The project's new image is written as a whole.
+            whole.insert(field.to_owned(), value);
+        } else if value == saved {
             pending.remove(key);
         } else {
             pending.insert(key.to_owned(), value);
@@ -263,6 +319,9 @@ impl Draft {
     /// A project map starts from the effective one: it keeps the entries the project file already holds
     /// and those that differ from the user's, not the ones only inherited.
     fn stored(&self, scope: SettingsScope, key: &str, value: &Json) -> Json {
+        if key == BACKGROUND {
+            return value.clone();
+        }
         let p = pointer(key);
         let (Json::Object(map), SettingsScope::Project, Some(Json::Object(global))) =
             (value, scope, self.saved[0].pointer(&p))
@@ -293,6 +352,7 @@ impl Draft {
         self.files.clear();
         self.error = None;
         self.blocking = None;
+        self.background_here = self.background_saved();
         self.resets += 1;
         cx.notify();
     }

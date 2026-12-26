@@ -133,6 +133,37 @@ impl PluginWorkspace for HostWorkspace {
         Ok(host.runtime.block_on(project.agents.create(request)).map_err(failed)?.id)
     }
 
+    fn agent_usage_limits(
+        &self,
+        client: Option<&str>,
+        provider: &str,
+    ) -> Result<Vec<ide_plugin::AgentUsageLimit>, HostError> {
+        let host = self.0.upgrade().ok_or(HostError::Cancelled)?;
+        let convert = |limits: Vec<ide_agent::AgentLimit>| -> Vec<ide_plugin::AgentUsageLimit> {
+            limits
+                .into_iter()
+                .map(|l| ide_plugin::AgentUsageLimit {
+                    window: l.window,
+                    used_percent: l.used_percent,
+                    resets_ms: l.resets_ms,
+                })
+                .collect()
+        };
+        if let Some(client) = client {
+            let Ok(project) = host.project(client) else {
+                return Ok(Vec::new());
+            };
+            return Ok(convert(project.agents.usage_limits(provider)));
+        }
+        for project in host.projects() {
+            let limits = project.agents.usage_limits(provider);
+            if !limits.is_empty() {
+                return Ok(convert(limits));
+            }
+        }
+        Ok(Vec::new())
+    }
+
     fn buffer_text_in(&self, client: Option<&str>, path: &Path) -> Option<String> {
         client
             .and_then(|w| self.0.upgrade()?.project(w).ok()?.documents.text_of(path))
@@ -431,6 +462,56 @@ impl PluginWorkspace for HostWorkspace {
         crate::plugins::build_graph::discover_sdks(&host, &project.root, &settings, kind)
     }
 
+    fn set_project_structure(
+        &self,
+        plugin: &str,
+        root: &Path,
+        structure: ide_core::settings::ProjectStructureSettings,
+    ) -> Result<(), HostError> {
+        let host = self.0.upgrade().ok_or(HostError::Cancelled)?;
+        let project = self
+            .projects()
+            .into_iter()
+            .find(|p| p.root == root && !p.light)
+            .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
+        if project.settings.set_contribution(plugin, structure) {
+            crate::ops::project::apply_contributed_structure(&host, &project);
+        }
+        Ok(())
+    }
+
+    fn set_script_libraries(
+        &self,
+        plugin: &str,
+        root: &Path,
+        libraries: ide_lsp::ScriptLibraries,
+    ) -> Result<(), HostError> {
+        let project = self
+            .projects()
+            .into_iter()
+            .find(|p| p.root == root && !p.light)
+            .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
+        project.lsp.set_script_libraries(plugin, libraries);
+        Ok(())
+    }
+
+    fn retain_script_libraries(&self, plugin: &str, keep: &dyn Fn(&Path) -> bool) {
+        for project in self.projects() {
+            if !keep(&project.root) {
+                project.lsp.set_script_libraries(plugin, Default::default());
+            }
+        }
+    }
+
+    fn clear_project_structure(&self, plugin: &str) {
+        let Some(host) = self.0.upgrade() else { return };
+        for project in self.projects() {
+            if project.settings.set_contribution(plugin, Default::default()) {
+                crate::ops::project::apply_contributed_structure(&host, &project);
+            }
+        }
+    }
+
     fn artifacts(&self, root: &Path) -> Result<Vec<ide_plugin::ArtifactInfo>, HostError> {
         let project = HostWorkspace::project_covering(self, root)
             .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
@@ -444,7 +525,26 @@ impl PluginWorkspace for HostWorkspace {
         // A root can also be open in a LightEdit window. A root-only callback
         // cannot borrow the trust of a different window on the same directory.
         let mut projects = self.projects_covering(root).peekable();
-        projects.peek().is_some() && projects.all(|p| !p.light && p.is_trusted())
+        projects.peek().is_some()
+            && projects.all(|p| {
+                !p.light
+                    && p.is_trusted()
+                    && (p.root == root || p.member_trust.read().get(root).copied().unwrap_or(false))
+            })
+    }
+
+    fn open_project_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> =
+            self.projects().into_iter().filter(|p| !p.light && p.is_trusted()).map(|p| p.root.clone()).collect();
+        roots.sort();
+        roots.dedup();
+        roots.into_iter().filter(|r| self.trusted(r)).collect()
+    }
+
+    fn invalidate_run_configs(&self, root: &Path) {
+        for project in self.projects_covering(root) {
+            project.run_configs_flight.invalidate();
+        }
     }
 
     fn repositories(&self, root: &Path) -> Result<ide_vcs::Repos, HostError> {
@@ -475,6 +575,37 @@ impl PluginWorkspace for HostWorkspace {
             Some(project) => project.git_enabled(),
             None => self.0.upgrade().is_none_or(|host| host.global_settings.read_effective(|s| s.vcs.git.enabled)),
         }
+    }
+
+    fn vcs_backend_at(&self, client: Option<&str>, root: &Path) -> Option<Arc<dyn ide_vcs::Backend>> {
+        let host = self.0.upgrade()?;
+        let project = host.project(client?).ok()?;
+        if !project.is_trusted() {
+            return None;
+        }
+        let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        // Only the invoking window's project: another project's exclusive working copy is not
+        // this window's to commit, and a nested backend does not guess a parent selection.
+        project.backend_at(Some(&root))
+    }
+    fn vcs_mark_resolved(&self, client: Option<&str>, root: &Path, path: &Path) -> Result<PathBuf, HostError> {
+        let project = self
+            .project_for(client, root)
+            .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
+        if !project.is_trusted() {
+            return Err(HostError::Denied("the project is not trusted".into()));
+        }
+        // `path` is a real path; the repositories know the file under the project root.
+        let path = dunce::canonicalize(&project.root)
+            .ok()
+            .and_then(|real| Some(project.root.join(path.strip_prefix(real).ok()?)))
+            .unwrap_or_else(|| path.to_path_buf());
+        crate::ops::vcs::commands::mark_conflict_resolved(&project, &path).map_err(|e| match e.kind {
+            ide_core::error::ErrorKind::InvalidInput => HostError::Invalid(e.message),
+            ide_core::error::ErrorKind::Unavailable => HostError::NotFound(e.message),
+            _ => failed(e.message),
+        })?;
+        Ok(path)
     }
 
     fn project_of(&self, window: &str) -> Option<PathBuf> {

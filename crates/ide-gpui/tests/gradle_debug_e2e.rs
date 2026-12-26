@@ -216,7 +216,7 @@ async fn debug_of_gradle_run_with_kotlin_and_java_breakpoints() {
         c.extras.module = Some("app".into());
         c
     };
-    let resolved = ide_gpui::javarun::resolve(&host, WINDOW, &root, main_config, true).await;
+    let resolved = ide_gpui::javarun::resolve(&host, WINDOW, &root, main_config).await;
     let resolved = resolved.map(|r| r.map(|r| r.info.class_paths.len()));
     println!("classpath of the Kotlin main: {resolved:?}");
     assert!(matches!(resolved, Ok(Ok(_))), "{resolved:?}");
@@ -377,7 +377,7 @@ async fn gutter_run_of_the_kotlin_main_before_any_build() {
     main_config.cwd = Some(PathBuf::from("app").into());
     main_config.is_test = false;
     main_config.extras.module = Some("app".into());
-    let resolved = ide_gpui::javarun::resolve(&host, WINDOW, &root, main_config, false).await.unwrap();
+    let resolved = ide_gpui::javarun::resolve(&host, WINDOW, &root, main_config).await.unwrap();
     let resolved = resolved.unwrap_or_else(|why| panic!("refused: {why}"));
     let args = resolved.config.args.join(" ");
     println!("java {args}");

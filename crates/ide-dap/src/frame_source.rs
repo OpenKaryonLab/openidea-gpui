@@ -145,6 +145,7 @@ mod tests {
             presentation_hint: None,
             instruction_pointer_reference: None,
             adapter_source: true,
+            missing_source: None,
         };
         let resolved = sources.hit(1, Some(7), &frame("/proj/_docs/test/src/main/java/com/example/DemoMain.java"));
         assert_eq!(resolved.as_deref(), Some(hit_path.as_path()));
@@ -170,6 +171,7 @@ mod tests {
             presentation_hint: None,
             instruction_pointer_reference: None,
             adapter_source: false,
+            missing_source: None,
         };
         assert_eq!(sources.hit(1, Some(7), &frame), None);
     }

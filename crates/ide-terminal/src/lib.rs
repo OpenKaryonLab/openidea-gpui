@@ -729,7 +729,8 @@ fn busy_sessions(sessions: &[Arc<Session>]) -> Vec<bool> {
             }
             #[cfg(windows)]
             {
-                runs_command(&processes, pid, session.launcher)
+                let at_prompt = session.output.lock().scrollback.at_prompt;
+                runs_command(&processes, pid, session.launcher, at_prompt)
             }
             #[cfg(not(any(unix, windows)))]
             {
@@ -741,10 +742,15 @@ fn busy_sessions(sessions: &[Arc<Session>]) -> Vec<bool> {
 }
 
 /// Whether the shell `pid` runs a command, given every process as `(pid, parent pid)`: it
-/// has a child. A `launcher` runs the real shell as its only child, whose children count.
+/// has a child. A `launcher` runs the real shell as its only child, whose children count, unless
+/// that shell says it is `at_prompt`: Git Bash's prompt forks (`__git_ps1`), and Windows still lists
+/// such a child for a moment after the prompt is drawn.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn runs_command(processes: &[(u32, u32)], pid: u32, launcher: bool) -> bool {
+fn runs_command(processes: &[(u32, u32)], pid: u32, launcher: bool, at_prompt: bool) -> bool {
     let children = |parent: u32| processes.iter().filter(move |&&(p, pp)| pp == parent && p != parent).map(|&(p, _)| p);
+    if launcher && at_prompt {
+        return false;
+    }
     if launcher {
         let mut direct = children(pid);
         if let (Some(shell), None) = (direct.next(), direct.next()) {
@@ -2050,17 +2056,21 @@ mod shell_start_on_every_platform {
     fn a_shell_runs_a_command_while_it_has_a_child() {
         // (pid, parent): 10 is an idle shell, 20 runs 21, 30 is a launcher of 31.
         let processes = [(10, 1), (20, 1), (21, 20), (30, 1), (31, 30)];
-        assert!(!runs_command(&processes, 10, false));
-        assert!(runs_command(&processes, 20, false));
+        assert!(!runs_command(&processes, 10, false, false));
+        assert!(runs_command(&processes, 20, false, false));
         // The launcher's own shell child is not a command; that shell's children are.
-        assert!(runs_command(&processes, 30, false));
-        assert!(!runs_command(&processes, 30, true));
+        assert!(runs_command(&processes, 30, false, false));
+        assert!(!runs_command(&processes, 30, true, false));
         let running = [(30, 1), (31, 30), (32, 31)];
-        assert!(runs_command(&running, 30, true));
+        assert!(runs_command(&running, 30, true, false));
         // A launcher that started more than its shell runs something.
-        assert!(runs_command(&[(30, 1), (31, 30), (33, 30)], 30, true));
+        assert!(runs_command(&[(30, 1), (31, 30), (33, 30)], 30, true, false));
+        // At its prompt no child counts: Windows still lists what the prompt itself forked.
+        assert!(!runs_command(&running, 30, true, true));
+        // Only a launched Git Bash is believed: other shells may mark prompts but not commands.
+        assert!(runs_command(&processes, 20, false, true));
         // A process listed as its own parent (the idle process) is not its child.
-        assert!(!runs_command(&[(0, 0)], 0, false));
+        assert!(!runs_command(&[(0, 0)], 0, false, false));
     }
 
     #[test]

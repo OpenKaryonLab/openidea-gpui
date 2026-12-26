@@ -1,6 +1,6 @@
 ---
 title: "Live Templates 与宏"
-description: "展开缩写、包围代码、使用后缀补全和 Emmet、编写自己的模板，以及录制编辑器宏。"
+description: "展开缩写、包围代码、使用后缀补全、编写自己的模板，以及录制编辑器宏。"
 ---
 
 ## 实时模板
@@ -16,6 +16,8 @@ description: "展开缩写、包围代码、使用后缀补全和 Emmet、编写
 展开后光标位于第一个字段，`⇥` / `Tab` 跳到下一个字段，同名字段会同步变化，`Esc` 退出模板。
 
 内置模板覆盖 Rust、JavaScript / TypeScript、Python、Go、Java、Kotlin、PHP 和 SQL，另有几个通用模板（`todo`、`fixme`、`hack`、`date`）。**插入实时模板…** 列出在光标处适用的模板。默认情况下模板只在代码中展开，在注释和字符串中不会展开。
+
+`.http` 文件有一组 HTTP 请求模板，参见[创建请求文件](/zh/guide/http-client#创建请求文件)。
 
 ### 从 JetBrains 导入
 
@@ -41,10 +43,6 @@ items.for         →  for (var item : items) { … }
 后缀模板支持 JavaScript / TypeScript、Rust、Python、Go、Java 和 Kotlin。常用关键字有 `if`、`else`、`not`、`var`、`return`、`for`、`fori`、`nn`（非空判断）、`null`、`par`（加括号）和 `try`；各语言还有自己的关键字，例如 Rust 的 `match`、`ok`、`some`，Java 和 Kotlin 的 `sout`，Kotlin 的 `when`，JavaScript / TypeScript 和 Python 的 `await`。
 
 在 **设置 › 编辑器 › 常规 › 后缀补全** 中可以开关后缀补全和单个模板，设置是否用 `Tab` 展开，以及是否在补全列表中显示后缀模板。
-
-## Emmet
-
-在 HTML、Vue、Svelte、JSX、TSX 文件以及 CSS、SCSS、Less、Sass 中，`⇥` / `Tab` 会展开 Emmet 缩写，例如 `ul>li*3` 或 `m10`。在标记语言文件中，编辑器右键菜单还提供 **使用 Emmet 更新标签**，用一个缩写改写光标所在的标签。
 
 ## 编写自己的模板
 

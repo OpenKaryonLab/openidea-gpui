@@ -188,6 +188,8 @@ pub fn with_kotlin_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
 pub fn with_go_items(mut v: Vec<Entry>, read_only: bool) -> Vec<Entry> {
     let at = v.iter().position(|e| e.label() == Some("Generate\u{2026}")).map_or(v.len(), |i| i + 1);
     v.insert(at, Entry::Item("JSON to Go Struct\u{2026}".into(), Box::new(crate::gojson::JsonToGoStruct), read_only));
+    let playground = Box::new(crate::goplayground::OpenInGoPlayground);
+    v.extend([Entry::Sep, Entry::Item("Open in Go Playground\u{2026}".into(), playground, false)]);
     v
 }
 
@@ -321,6 +323,25 @@ pub fn shortcut(window: &Window, action: &dyn Action, focus: Option<&FocusHandle
     Some(binding.keystrokes().iter().map(|k| keystroke_label(k.inner())).collect::<Vec<_>>().join(" "))
 }
 
+/// The keys of `action` wherever it is bound, for a label drawn without a window.
+pub fn keys(action: &dyn Action, cx: &App) -> Option<String> {
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let mut bindings = keymap.bindings_for_action(action);
+    let first = bindings.next()?;
+    // Off macOS `cmd` is the Windows/Super key: another binding is the one people use.
+    let meta = |b: &KeyBinding| b.keystrokes().iter().any(|k| k.modifiers().platform);
+    let binding =
+        if cfg!(target_os = "macos") || !meta(first) { first } else { bindings.find(|b| !meta(b)).unwrap_or(first) };
+    Some(binding.keystrokes().iter().map(|k| keystroke_label(k.inner())).collect::<Vec<_>>().join(" "))
+}
+
+/// A button's tooltip: its name and the keys of `action`.
+pub fn tip(label: &str, action: &dyn Action, cx: &App) -> String {
+    let label = crate::locale::text(label);
+    keys(action, cx).map_or_else(|| label.to_string(), |keys| format!("{label} ({keys})"))
+}
+
 fn rows(entries: Vec<Entry>, window: &Window, focus: &FocusHandle, actions: &mut Vec<Box<dyn Action>>) -> Vec<Row> {
     entries
         .into_iter()
@@ -343,16 +364,16 @@ fn rows(entries: Vec<Entry>, window: &Window, focus: &FocusHandle, actions: &mut
 }
 
 /// The plugins' entries of the editor menu, each running with the focused editor, and their Open In entries.
-fn plugin_rows(view: &DocView, selection: bool, actions: &mut Vec<Box<dyn Action>>, cx: &App) -> Vec<Row> {
+pub fn plugin_rows(view: &DocView, selection: bool, actions: &mut Vec<Box<dyn Action>>, cx: &App) -> Vec<Row> {
     use crate::plugins::ui;
-    if !ui::declares("menus", cx) {
+    if !ui::declares("menus", &view.backend.window, cx) {
         return Vec::new();
     }
     let mut facts = ui::facts(&view.backend, cx);
     facts.extend(ui::editor_facts(&view.path, &view.language, view.read_only, selection));
     let paths = [view.path.clone()];
-    let list = ui::menu("editor.context", &facts, &[], cx);
-    let open_in = ui::menu("openIn", &facts, &[ui::resource_facts(&paths, false)], cx);
+    let list = ui::menu("editor.context", &facts, &[ui::resource_facts(&paths, false)], &view.backend.window, cx);
+    let open_in = ui::menu("openIn", &facts, &[ui::resource_facts(&paths, false)], &view.backend.window, cx);
     let mut rows = Vec::new();
     ui::extend_file_menu(&mut rows, &list, &open_in, actions.len());
     actions.extend(list.iter().map(|e| Box::new(e.action(None, &[])) as Box<dyn Action>));
@@ -385,6 +406,14 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             let focus = view.state.read(cx).focus_handle(cx);
             let python = view.language == "python";
             let mut list = entries(selection, view.read_only, python);
+            if crate::jsonpath::is_json(&view.language)
+                && let Some(Entry::Sub(_, copies)) = list.iter_mut().find(|e| e.label() == Some("Copy / Paste Special"))
+            {
+                copies.insert(
+                    1,
+                    Entry::Item("Copy JSON Pointer".into(), Box::new(crate::actions::CopyJsonPointer), false),
+                );
+            }
             list.push(Entry::Item(
                 "Compare with Clipboard".into(),
                 Box::new(crate::actions::CompareWithClipboard),
@@ -405,6 +434,12 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
             if let Some(target) = view.context_target(cx) {
                 let debug = crate::decor::native_kotlin(view, &target, cx).is_none_or(|n| n.jvm);
                 list = with_run_items(list, &crate::targets::label(&target), debug);
+            }
+            if window.is_action_available(&crate::debug::AddInlineWatch, cx) {
+                list.extend([
+                    Entry::Sep,
+                    Entry::Item("Add Inline Watch".into(), Box::new(crate::debug::AddInlineWatch), false),
+                ]);
             }
             let root = view.root.clone();
             if let Some(manifest) = crate::installdeps::Manifest::of(&view.path, root.as_deref()) {
@@ -529,8 +564,23 @@ pub fn menu_view(view: &DocView, window: &Window, cx: &mut Context<DocView>) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::keystroke_label;
+    use super::{Entry, entries, keystroke_label};
     use gpui_kit::Keystroke;
+
+    /// A refactoring that is only in the menu could not be searched for or given a shortcut.
+    #[test]
+    fn every_refactoring_of_the_menu_is_an_action_with_the_same_name() {
+        let actions = crate::keymap::keymap_actions();
+        let menu = entries(false, false, false).into_iter().find_map(|e| match e {
+            Entry::Sub(label, items) if label.as_ref() == "Refactor" => Some(items),
+            _ => None,
+        });
+        for item in menu.unwrap() {
+            let Entry::Item(label, action, _) = item else { continue };
+            let known = actions.iter().find(|a| a.action.name() == action.name());
+            assert_eq!(known.map(|a| a.label), Some(label.as_ref()));
+        }
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]

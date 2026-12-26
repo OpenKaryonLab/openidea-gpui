@@ -145,6 +145,13 @@ impl Git {
         })
     }
 
+    /// The names of the repositories at `roots` as the lists show them, for a message.
+    pub fn repository_names(&self, roots: &[PathBuf]) -> String {
+        let labels = self.repository_labels();
+        let named = self.roots.iter().zip(labels).filter(|(r, _)| roots.contains(&r.root.0));
+        named.map(|(_, (name, _))| name).collect::<Vec<_>>().join(", ")
+    }
+
     /// The label of a repository in the lists: its folder, and the branch or the commit it is on.
     pub fn repository_labels(&self) -> Vec<(String, String)> {
         let base = self.key.clone().unwrap_or_default();

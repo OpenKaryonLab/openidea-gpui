@@ -240,6 +240,8 @@ pub struct Entry {
 
 #[derive(Clone, Copy)]
 enum Row {
+    /// The result of an arithmetic query, above every match.
+    Result,
     Head(Sec),
     Entry(Sec, usize),
     More(Sec),
@@ -285,6 +287,8 @@ pub fn action_titles() -> Vec<(String, &'static str)> {
     fn walk(menu: &Menu, out: &mut Vec<(String, &'static str)>) {
         for item in &menu.items {
             match item {
+                // Plugins' commands are listed as such.
+                MenuItem::Action { action, .. } if action.as_any().is::<crate::plugins::ui::RunCommand>() => {}
                 MenuItem::Action { name, action, .. } => {
                     out.push((name.trim_end_matches('\u{2026}').to_string(), action.name()))
                 }
@@ -296,6 +300,17 @@ pub fn action_titles() -> Vec<(String, &'static str)> {
     let mut out = Vec::new();
     crate::menus::menus().iter().for_each(|m| walk(m, &mut out));
     out
+}
+
+/// The actions of the keymap that no menu has and that do something where the focus is (the editor's refactorings).
+fn focused_titles(window: &Window, cx: &App) -> Vec<(String, &'static str)> {
+    let listed: HashSet<_> = action_titles().into_iter().map(|(_, name)| name).collect();
+    crate::keymap::keymap_actions()
+        .into_iter()
+        .filter(|a| !listed.contains(a.action.name()) && window.is_action_available(a.action.as_ref(), cx))
+        .filter(|a| cx.build_action(a.action.name(), None).is_ok())
+        .map(|a| (crate::locale::text(a.label.trim_end_matches('\u{2026}')).to_string(), a.action.name()))
+        .collect()
 }
 
 /// [`match_text`] for an action's title in the interface language, or else by its English name, with nothing to mark then.
@@ -405,9 +420,12 @@ pub struct Everywhere {
     tab: Tab,
     open: bool,
     sections: [Section; 9],
+    result: Option<String>,
     rows: Vec<Row>,
     selected: usize,
     recent_actions: Vec<&'static str>,
+    /// [`focused_titles`] of the place the popup was opened from.
+    here: Vec<(String, &'static str)>,
     tasks: [Option<Task<()>>; 9],
     scroll: UniformListScrollHandle,
     restore: Option<FocusHandle>,
@@ -457,9 +475,11 @@ impl Everywhere {
             tab: Tab::All,
             open: false,
             sections: Default::default(),
+            result: None,
             rows: Vec::new(),
             selected: 0,
             recent_actions: Vec::new(),
+            here: Vec::new(),
             tasks: Default::default(),
             scroll: UniformListScrollHandle::new(),
             restore: None,
@@ -617,12 +637,20 @@ impl Everywhere {
         &self.sections[sec.index()].entries
     }
 
+    /// The calculator's result, shown above the matches.
+    pub fn result(&self) -> Option<&str> {
+        self.result.as_deref()
+    }
+
     pub fn titles(&self) -> Vec<&'static str> {
         self.rows.iter().filter_map(|r| if let Row::Head(s) = r { Some(s.title()) } else { None }).collect()
     }
 
     pub fn show(&mut self, tab: Tab, active: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.restore = window.focused(cx).filter(|_| !self.open);
+        if !self.open {
+            self.here = focused_titles(window, cx);
+        }
         self.tab = tab;
         self.active = active;
         self.open = true;
@@ -681,6 +709,7 @@ impl Everywhere {
             })
             .collect();
         let listing = !section.entries.is_empty();
+        self.result = (self.tab == Tab::All).then(|| crate::calculator::calculate(&query)).flatten();
         let wanted = if listing {
             Vec::new()
         } else if directories(self.tab, &query).is_some() {
@@ -727,7 +756,7 @@ impl Everywhere {
         match sec {
             Sec::Commands => {}
             Sec::RecentActions => {
-                let titles = action_titles();
+                let titles: Vec<_> = action_titles().into_iter().chain(self.here.clone()).collect();
                 let entries = self
                     .recent_actions
                     .iter()
@@ -739,6 +768,7 @@ impl Everywhere {
             Sec::Actions => {
                 let mut hits: Vec<_> = action_titles()
                     .into_iter()
+                    .chain(self.here.clone())
                     .filter_map(|(title, name)| {
                         match_title(&title, &query).map(|(score, at)| {
                             (
@@ -784,9 +814,9 @@ impl Everywhere {
                         hits.push((score, entry));
                     }
                 }
-                let facts = crate::plugins::ui::facts(&backend, cx);
+                let (facts, window) = (crate::plugins::ui::facts(&backend, cx), backend.window.clone());
                 let offered = |c: &crate::plugins::PluginCommand| crate::plugins::ui::offered(c, &facts);
-                hits.extend(crate::plugins::commands(cx).into_iter().filter(offered).filter_map(|c| {
+                hits.extend(crate::plugins::ui::commands(&window, cx).into_iter().filter(offered).filter_map(|c| {
                     let title = c.title();
                     match_text(&title, &query).map(|(score, at)| {
                         let marks = marks_of(&title, &at.iter().map(|&a| a as u32).collect::<Vec<_>>());
@@ -973,6 +1003,7 @@ impl Everywhere {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.rows.clear();
+        self.rows.extend(self.result.is_some().then_some(Row::Result));
         for sec in SECTIONS {
             let section = &self.sections[sec.index()];
             if section.entries.is_empty() {
@@ -987,8 +1018,9 @@ impl Everywhere {
             }
         }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-        if !matches!(self.rows.get(self.selected), Some(Row::Entry(..))) {
-            self.selected = self.rows.iter().position(|r| matches!(r, Row::Entry(..))).unwrap_or(0);
+        let picks = |r: &Row| matches!(r, Row::Entry(..) | Row::Result);
+        if !self.rows.get(self.selected).is_some_and(picks) {
+            self.selected = self.rows.iter().position(picks).unwrap_or(0);
         }
         cx.notify();
     }
@@ -1010,6 +1042,10 @@ impl Everywhere {
 
     pub fn choose(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.rows.get(row).copied() {
+            Some(Row::Result) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.result.clone().unwrap_or_default()));
+                self.close(window, cx);
+            }
             Some(Row::More(sec)) => {
                 let query = self.input.read(cx).value().trim().to_owned();
                 let step = if self.tab == Tab::All { MORE_ALL } else { MORE_TAB };
@@ -1230,6 +1266,32 @@ impl Render for Everywhere {
                             .text_size(metrics::fs_small())
                             .text_color(p.fg_secondary)
                             .child(crate::locale::text(sec.title()))
+                            .into_any_element(),
+                        Row::Result => div()
+                            .id(("result", i))
+                            .debug_selector(|| "calculator-result".to_owned())
+                            .w_full()
+                            .h(metrics::row())
+                            .px_2()
+                            .rounded(metrics::control_radius())
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .when(i == this.selected, |d| d.bg(p.selected))
+                            .when(i != this.selected, |d| d.hover(|d| d.bg(p.hover)))
+                            .child(crate::icons::icon("evaluate-expression", metrics::ICON, cx))
+                            .child(
+                                crate::locale::text("Result: {}")
+                                    .replace("{}", this.result.as_deref().unwrap_or_default()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics::fs_small())
+                                    .text_color(p.fg_secondary)
+                                    .child(crate::locale::text("Copy to Clipboard")),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| this.choose(i, window, cx)))
                             .into_any_element(),
                         Row::More(_) => div()
                             .id(("more", i))

@@ -340,7 +340,7 @@ fn gradle_tests_without_async_profiler_offer_it_and_a_gradle_run_records_with_jf
 
     // The build is a script that notes its arguments: the init script of the recording comes first.
     let gradlew = write(&rig, "gradlew", "#!/bin/sh\necho \"$*\" > args.txt\n");
-    std::fs::set_permissions(&gradlew, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&gradlew);
     let run = config("run", &gradlew.to_string_lossy(), &["run"], &project);
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| profiler::run(w, run, ProfileMode::Cpu, cx)));
     let noted = project.join("args.txt");

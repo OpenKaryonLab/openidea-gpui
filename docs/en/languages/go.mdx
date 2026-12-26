@@ -42,6 +42,10 @@ GOROOT and the module cache appear under **External Libraries** in the Project v
 
 **Code › JSON to Go Struct…**, the editor's context menu in a Go file and Find Action (`go.jsonToStruct`, no default shortcut) turn a JSON sample into Go structs. The sample starts as the selected text when that is JSON; the clipboard is not read. The dialog shows the sample in an editable field (a syntax error is shown with its line and column), a name for each inferred type (renaming one renames every use; names the file already declares are refused), and a preview formatted as gofmt prints it. Keys become exported field names (`user_id` gives `UserID`, `html_url` gives `HTMLURL`) with a `json:"<key>"` tag; a key that `encoding/json` cannot hold in a tag is left out with a comment. A field missing from some list items becomes a pointer with `omitempty`, one that is `null` in some becomes a pointer; **Keep as a plain value** changes that per field. Fields the sample does not decide (only `null`, an empty list, mixed types, an integer beyond `int64`) need a type picked, and Insert stays disabled until each has one. Insert adds the code after the declaration at the caret (or at a blank caret line, never before the package clause or the imports), adds `encoding/json` to the imports when the code needs it, and is one edit, so one undo removes both. Nothing is sent anywhere.
 
+## Go Playground
+
+**Open in Go Playground…** in the editor's context menu, the Code menu and Find Action shares the selected Go code, or the whole file with nothing selected, on [go.dev/play](https://go.dev/play/). OpenIDEA asks before uploading: anyone with the link can read the code. The snippet then opens in the browser. The Playground refuses code over 64 KB.
+
 ## Run and test
 
 OpenIDEA detects run configurations for each module (every `go.mod` in the project, or the modules listed in `go.work`):

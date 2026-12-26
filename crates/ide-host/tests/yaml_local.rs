@@ -149,7 +149,10 @@ async fn gitlab_jobs_from_local_includes_navigate_and_complete() {
     let found: Vec<_> = found.into_iter().map(|l| (std::path::PathBuf::from(&*l.path), l.range)).collect();
     let base = Range::new(Pos::new(1, 0), Pos::new(1, 5));
     assert_eq!(found, [(root.join("ci/base.yml"), base)], "`.base` from the included file");
-    let items = ops::lsp::lsp_completion(&host, "main", RequestId(3), doc, Pos::new(4, 10), None).await.unwrap();
+    let items =
+        ops::lsp::lsp_completion(&host, "main", RequestId(3), doc, Pos::new(4, 10), None, ops::Channel::new(|_| {}))
+            .await
+            .unwrap();
     let labels: Vec<_> = items.items.into_iter().map(|i| i.label).collect();
     assert!(labels.iter().any(|l| l == "lint"), "a job of a file included in turn: {labels:?}");
     assert!(!labels.iter().any(|l| l == ".base"), "`needs` takes no hidden job: {labels:?}");

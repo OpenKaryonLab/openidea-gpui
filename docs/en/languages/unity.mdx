@@ -123,6 +123,15 @@ The package listens on the loopback interface only, so other computers cannot co
 
 When the running Editor also has Unity's `com.unity.pipeline` service, the Unity icon's menu and tooltip say what the Editor does (Play mode, compiling, reloading scripts), and **Recompile Scripts** saves all files, has Unity compile the scripts and lists the compiler errors in the Problems tool window. You can cancel it in the status bar. The IDE reaches the service on the loopback interface with the token Unity writes to `Library/Pipeline`, and only in a trusted project.
 
+### Test Runner and Console
+
+These use the same `com.unity.pipeline` service and are run configurations of a Unity project, so they appear in the run widget and in the **Run** tool window. The Editor does the work; the IDE starts no process.
+
+- **Unity EditMode Tests** and **Unity PlayMode Tests** run the tests in the open Editor and show the results in the test tree, with each failure's message, stack and source line. Stop cancels the run. **Rerun Failed Tests** and the Run icon beside a `[Test]` or `[UnityTest]` in a C# file run those tests only; Unity selects tests by one text in their names, so several tests run by the part of the name they share. The icon picks PlayMode when the assembly definition of the file is not for the Editor alone.
+- **Unity Console** follows what the Editor writes to its Console, errors in red and warnings in yellow. Click a stack frame to open its source.
+
+**Run Unity EditMode Tests**, **Run Unity PlayMode Tests**, **Filter Unity Tests…**, **Clear Unity Test Filter** and **Unity Console** are in the Unity icon's menu, in **Run › Unity** and in **Find Action…**. The filter applies to the two test actions until you clear it; a configuration of your own keeps its filter in **Test name filter**. Tests cannot be started with Debug: attach the debugger to the Editor, then run them.
+
 ## Debugging
 
 OpenIDEA picks the debugger from the editor version in `ProjectSettings/ProjectVersion.txt`:

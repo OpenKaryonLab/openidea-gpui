@@ -117,6 +117,29 @@ fn the_scripted_agent_echoes_edits_and_fails(cx: &mut TestAppContext) {
     assert_eq!(a.received("session/prompt").len(), 2);
 }
 
+/// The next message an agent suggests shows in the empty composer; Tab puts it there to edit, and the next turn takes it
+/// away.
+#[gpui_kit::test]
+fn tab_accepts_the_suggested_next_message(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    a.cx().update(|_, cx| ide_gpui::keymap::bind(cx));
+    a.turn("suggest echo the tests");
+    rig::refresh(a.cx());
+    let hint = |a: &AgentRig| a.read(|p, _| p.suggested.clone());
+    assert_eq!(hint(&a).as_deref(), Some("echo the tests"));
+    // Typed text hides it, and Tab then leaves the text alone.
+    a.type_keys("x");
+    assert!(a.read(|p, cx| p.suggestion(cx).is_none()));
+    a.cx().simulate_keystrokes("backspace");
+    rig::refresh(a.cx());
+    a.cx().simulate_keystrokes("tab");
+    assert_eq!(a.composer_text(), "echo the tests");
+    a.turn_typed("the suggested turn");
+    assert_eq!(a.replies().last().unwrap(), "You said: the tests");
+    rig::refresh(a.cx());
+    assert_eq!(hint(&a), None);
+}
+
 /// A real agent CLI, when `OPENIDEA_TEST_AGENT` names its provider (it must be installed and signed in).
 #[gpui_kit::test]
 fn a_real_agent_cli_replies(cx: &mut TestAppContext) {
@@ -244,7 +267,7 @@ fn the_conversation_renders_markdown_folds_tools_follows_and_finds(cx: &mut Test
         p.selected
             .as_ref()
             .and_then(|id| p.entries.get(id))
-            .is_some_and(|e| e.iter().any(|e| matches!(e, AgentEntry::Agent { text } if text.contains("tick 10"))))
+            .is_some_and(|e| e.iter().any(|e| matches!(e, AgentEntry::Agent { text, .. } if text.contains("tick 10"))))
     });
     let scroller = a.read(|p, _| p.scroller().clone());
     rig::refresh(a.cx());
@@ -262,7 +285,7 @@ fn the_conversation_renders_markdown_folds_tools_follows_and_finds(cx: &mut Test
         entries.map_or(0, |e| {
             e.iter()
                 .map(|e| match e {
-                    AgentEntry::Agent { text } => text.matches("tick").count(),
+                    AgentEntry::Agent { text, .. } => text.matches("tick").count(),
                     _ => 0,
                 })
                 .sum::<usize>()
@@ -474,6 +497,38 @@ fn a_late_file_search_does_not_reopen_completion_after_deleting_the_token(cx: &m
     release.send(()).unwrap();
     a.cx().run_until_parked();
     assert!(a.read(|p, _| p.completion.is_none()));
+}
+
+/// `@` typed while the project is still being scanned lists the file once the scan is over, unless it was closed.
+#[gpui_kit::test]
+fn a_file_found_by_a_later_scan_appears_in_the_open_completion(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.cx().update(|_, cx| ide_gpui::keymap::bind(cx));
+    let backend = a.rig.ws.read_with(&a.rig.cx, |w, _| w.backend().clone());
+    let index = backend.host.project(&backend.window).unwrap().index.clone();
+    let scan = |hidden: bool| {
+        index.set_scope(Vec::new(), if hidden { vec!["**/README.md".into()] } else { Vec::new() });
+        assert!(index.wait_idle(std::time::Duration::from_secs(20)));
+        assert_eq!(index.files_named("README.md").is_empty(), hidden);
+    };
+    for closed in [false, true] {
+        scan(true);
+        a.rig.settle(std::time::Duration::from_millis(300));
+        a.type_keys("@REA");
+        a.rig.settle(std::time::Duration::from_millis(300));
+        assert!(a.read(|p, _| p.completion.is_none()), "the file is not known yet");
+        if closed {
+            a.update(|p, _, cx| p.cancel_completion(cx));
+        }
+        scan(false);
+        if closed {
+            a.rig.settle(std::time::Duration::from_millis(300));
+            assert!(a.read(|p, _| p.completion.is_none()), "a closed list stays closed");
+        } else {
+            a.wait("the file", |p| p.completion.as_ref().is_some_and(|c| c.items[0].label == "README.md"));
+            a.cx().simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a backspace" } else { "ctrl-a backspace" });
+        }
+    }
 }
 
 /// #247: `/` and `@` complete in the composer; the session's model and effort change through the agent; `!` runs a
@@ -910,6 +965,7 @@ fn wait_ask(a: &mut AgentRig, what: &str) -> usize {
 #[gpui_kit::test]
 fn questions_and_forms_are_answered_in_the_conversation(cx: &mut TestAppContext) {
     let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    a.cx().update(|_, cx| ide_gpui::keymap::bind(cx));
 
     // AskUserQuestion: Blue is clicked, then 1 picks Red instead and Enter submits; the agent names the answer.
     a.send("ask");
@@ -922,6 +978,18 @@ fn questions_and_forms_are_answered_in_the_conversation(cx: &mut TestAppContext)
     assert!(!said(&a, "Blue"), "{:?}", a.replies());
     let answered = a.entries()[i].clone();
     assert!(matches!(answered, AgentEntry::Permission { chosen: Some(_), .. }), "{answered:?}");
+
+    // Other takes an answer of several lines: digits and Enter are part of it, the chat's send key submits.
+    a.send("ask");
+    let i = wait_ask(&mut a, "the question to answer freely");
+    click(a.cx(), &format!("agent-question-{i}-0-other"));
+    a.cx().simulate_input("1 green");
+    a.cx().simulate_keystrokes("enter");
+    a.cx().simulate_input("2 grey");
+    assert!(matches!(&a.entries()[i], AgentEntry::Permission { chosen: None, .. }), "{:?}", a.entries()[i]);
+    a.cx().simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" });
+    a.settled("the free answer");
+    assert!(said(&a, "1 green\\n2 grey"), "{:?}", a.replies());
 
     // Skip answers without a choice.
     a.send("ask");
@@ -985,7 +1053,7 @@ fn questions_and_forms_are_answered_in_the_conversation(cx: &mut TestAppContext)
 }
 
 fn reply_index(a: &AgentRig, text: &str) -> usize {
-    a.entries().iter().position(|e| matches!(e, AgentEntry::Agent { text: t } if t.contains(text))).unwrap()
+    a.entries().iter().position(|e| matches!(e, AgentEntry::Agent { text: t, .. } if t.contains(text))).unwrap()
 }
 
 fn user_texts(a: &AgentRig) -> Vec<String> {
@@ -1091,6 +1159,29 @@ fn the_working_row_meters_limits_and_background_tasks_show_what_the_agent_does(c
     let first = seconds(&a).unwrap();
     a.wait("more seconds", |p| p.working_text().is_some_and(|t| t.ends_with("2s") || t.ends_with("3s")));
     assert!(seconds(&a).unwrap() > first);
+    // Quiet for a minute, it says when the last news came; the next one takes that away.
+    a.update(|p, _, _| {
+        let long_ago = p.news[&task] - 90_000.;
+        p.news.insert(task.clone(), long_ago);
+        for entry in p.entries.get_mut(&task).unwrap().iter_mut().rev() {
+            match entry {
+                AgentEntry::User { .. } => break,
+                AgentEntry::Agent { sent_ms, .. } => *sent_ms = Some(long_ago),
+                _ => {}
+            }
+        }
+    });
+    assert!(a.read(|p, _| p.working_text()).unwrap().ends_with("\u{b7} Updated 1m ago"));
+    // A step long after the one before it has the time between them.
+    let last = a.entries().len() - 1;
+    a.update(|p, _, cx| {
+        let entries = p.entries.get_mut(&task).unwrap();
+        let Some(AgentEntry::Agent { sent_ms, .. }) = entries.last_mut() else { panic!("{entries:?}") };
+        *sent_ms = sent_ms.map(|ms| ms + 3_600_000.);
+        cx.notify();
+    });
+    rig::refresh(a.cx());
+    assert!(rig::shown(a.cx(), &format!("agent-time-{last}")));
     release();
     a.settled("the slow turn");
     assert_eq!(a.read(|p, _| p.working_text()), None);
@@ -1230,6 +1321,13 @@ fn a_tasks_changes_are_listed_diffed_rolled_back_and_accepted(cx: &mut TestAppCo
     a.update(|p, _, cx| p.set_changes_view(ide_agent::AgentChangesView::LastTurn, cx));
     a.wait("the last turn's changes", |p| p.changes.as_ref().is_some_and(|c| !c.loading && c.files.len() == 1));
 
+    // Its context menu has the file's own actions.
+    rig::right_click(a.cx(), "agent-change-src/a.txt");
+    assert_eq!(a.read(|p, _| p.file_menu.as_ref().map(|(path, _)| path.clone())), Some(file.clone()));
+    click(a.cx(), "agent-file-menu-2");
+    let copied = a.cx().update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied, Some(file.display().to_string()));
+
     // Enter opens it: the old line on the left, the new one on the right.
     a.cx().simulate_keystrokes("enter");
     let ws = a.rig.ws.clone();
@@ -1317,6 +1415,17 @@ fn requests_are_pinned_answered_by_keys_and_follow_command_rules(cx: &mut TestAp
     a.settled("the allowed turn");
     assert!(said(&a, "Done."), "{:?}", a.replies());
     assert_eq!(last_permission(&a).as_deref(), Some("Allow"));
+
+    // What the user's own hook wants confirmed says why.
+    send_typed(&mut a, "confirm");
+    a.wait("the hook's request", asking);
+    rig::refresh(a.cx());
+    assert!(rig::shown(a.cx(), "agent-pending-reason"));
+    assert_eq!(a.read(|p, _| p.pending().and_then(|p| p.reason)).as_deref(), Some("confirm this command"));
+    past_key_grace(&mut a);
+    a.cx().simulate_keystrokes("enter");
+    a.settled("the confirmed turn");
+    assert!(said(&a, "Confirmed: allow."), "{:?}", a.replies());
 
     // Escape rejects.
     send_typed(&mut a, "Say hi");
@@ -1637,6 +1746,15 @@ fn sessions_from_other_apps_are_imported_and_forked(cx: &mut TestAppContext) {
     until(a.cx(), "the copied id", |cx| {
         cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).as_deref() == Some(older)
     });
+    // Export as Markdown writes the conversation, never a tool's output.
+    let exported = old_file.with_file_name("exported.md");
+    let target = exported.clone();
+    a.update(|p, window, cx| p.task_command(&task, 11, window, cx));
+    until(a.cx(), "the save dialog", |cx| cx.did_prompt_for_new_path());
+    a.cx().simulate_new_path_selection(move |_| Some(target));
+    until(a.cx(), "the exported file", |_| exported.exists());
+    let text = std::fs::read_to_string(&exported).unwrap();
+    assert!(text.starts_with("# Fix the parser\n\n- **Agent:** ") && text.contains("\n\n## You\n\n"), "{text}");
     a.update(|p, window, cx| p.delete(&task, window, cx));
     rig::refresh(a.cx());
     click(a.cx(), "prompt-option");
@@ -1909,6 +2027,41 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
     }
 }
 
+/// A signed-in Claude Code names its account on its card, whose Sign In then switches it; the account is read again
+/// when the sign-in tab ends.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_claude_card_shows_the_account_its_sessions_use(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    let fake = a.rig.dir.path().join("fake-claude");
+    let account = a.rig.dir.path().join("account");
+    std::fs::write(&account, "one@example.org").unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$*\" = \"auth status\" ]; then\n  \
+         printf '{{\"loggedIn\": true, \"email\": \"%s\"}}' \"$(cat {0:?})\"\nelse\n  \
+         printf two@example.org > {0:?}\nfi\n",
+        account.display().to_string()
+    );
+    std::fs::write(&fake, script).unwrap();
+    common::make_executable(&fake);
+    click(a.cx(), "agent-settings");
+    click(a.cx(), "agent-agents-search");
+    a.cx().simulate_input("claude");
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-agents-configure-claude");
+    click(a.cx(), "agent-agents-details-reset");
+    click(a.cx(), "agent-agents-details-command");
+    a.cx().simulate_input(&fake.display().to_string());
+    click(a.cx(), "agent-agents-details-apply");
+    let email = |p: &ide_gpui::agent::AgentPanel| {
+        p.agents.as_ref().and_then(|g| g.accounts.get("claude")).and_then(|s| s.email.clone())
+    };
+    a.wait("the account", |p| email(p).as_deref() == Some("one@example.org"));
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-agents-sign-in-claude");
+    a.wait("the account signed in to", |p| email(p).as_deref() == Some("two@example.org"));
+}
+
 /// Duplicate adds a copy of a built-in agent under a free name with its own environment; the copy runs its base's
 /// command, its environment is edited in Configure, and Remove takes only the copy away.
 #[gpui_kit::test]
@@ -1943,6 +2096,112 @@ fn a_built_in_agent_is_duplicated_with_its_own_environment(cx: &mut TestAppConte
     a.answer(None, "Remove");
     a.wait("the removal", |p| !p.providers.iter().any(|q| q.id == "claude-code-2"));
     assert!(find(&a, "claude").is_some());
+}
+
+/// Providers adds a provider, lists its models with the key and keeps the key out of what the app reads back. A Claude
+/// Code copy then runs on one of the models, and removing the provider names the agent and frees it.
+#[gpui_kit::test]
+fn a_provider_is_added_tested_chosen_by_an_agent_and_removed(cx: &mut TestAppContext) {
+    use std::io::{BufRead as _, Write as _};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let (seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            let lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let head: Vec<String> = lines.map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+            seen.send(head.join("\n").to_lowercase()).ok();
+            let body = r#"{"data":[{"id":"big-model"},{"id":"small-model"}]}"#;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+            write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).ok();
+        }
+    });
+    let mut a = agent_rig(cx, &[], false);
+    click(a.cx(), "agent-settings");
+    click(a.cx(), "agent-settings-tab-providers");
+    let catalog =
+        |p: &AgentPanel| p.model_providers.as_ref()?.catalog.as_ref()?.as_ref().ok().map(|c| c.services.len());
+    a.wait("the providers", |p| catalog(p) == Some(0));
+    a.update(|p, window, cx| p.provider_add("custom", window, cx));
+    rig::refresh(a.cx());
+    // The address is what a custom provider lacks, so it has the focus.
+    a.cx().simulate_input(&url);
+    click(a.cx(), "agent-providers-key");
+    a.cx().simulate_input("sk-test-only");
+    a.update(|p, _, cx| {
+        let form = p.model_providers.as_mut().unwrap().form.as_mut().unwrap();
+        form.protocol = ide_ai::AiProtocol::Anthropic;
+        cx.notify();
+    });
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-providers-test");
+    a.wait("the models found", |p| {
+        let form = p.model_providers.as_ref().unwrap().form.as_ref().unwrap();
+        assert_eq!(form.error, None);
+        !form.found.is_empty()
+    });
+    let request = requests.recv().unwrap();
+    assert!(request.starts_with("get /v1/models") && request.contains("x-api-key: sk-test-only"), "{request}");
+    rig::refresh(a.cx());
+    for model in ["big-model", "small-model"] {
+        click(a.cx(), &format!("agent-providers-found-{model}"));
+        rig::refresh(a.cx());
+        assert!(!rig::shown(a.cx(), &format!("agent-providers-found-{model}")), "a listed model is not offered again");
+    }
+    click(a.cx(), "agent-providers-apply");
+    a.wait("the saved provider", |p| catalog(p) == Some(1));
+    let saved = |a: &AgentRig| {
+        a.read(|p, _| {
+            let catalog = p.model_providers.as_ref().unwrap().catalog.as_ref().unwrap().as_ref().unwrap();
+            serde_json::to_value(catalog).unwrap()
+        })
+    };
+    let service = saved(&a)["services"][0].clone();
+    assert_eq!((&service["hasKey"], &service["apiKey"]), (&true.into(), &serde_json::Value::Null));
+    assert_eq!(service["models"][1]["id"], "small-model");
+
+    // Configure offers the models; Apply saves the choice.
+    click(a.cx(), "agent-settings-tab-agents");
+    a.wait("the agents", |p| p.agents.is_some() && !p.providers.is_empty());
+    click(a.cx(), "agent-agents-search");
+    a.cx().simulate_input("claude");
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-agents-configure-claude");
+    a.wait("the providers for Configure", |p| catalog(p) == Some(1));
+    rig::refresh(a.cx());
+    assert!(rig::shown(a.cx(), "agent-agents-details-provider"));
+    let offered = a.read(|p, _| {
+        let claude = p.providers.iter().find(|q| q.id == "claude").unwrap();
+        let catalog = p.model_providers.as_ref().unwrap().catalog.as_ref().unwrap().as_ref().unwrap();
+        ide_gpui::agent::providers::choices(catalog, claude)
+    });
+    let labels: Vec<&str> = offered.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(labels, ["Custom \u{b7} big-model", "Custom \u{b7} small-model"]);
+    let model = offered[0].1.clone();
+    a.update(|p, _, cx| p.agent_choose_model(Some(model), cx));
+    rig::refresh(a.cx());
+    assert!(rig::shown(a.cx(), "agent-agents-details-alias-haiku"));
+    a.update(|p, _, cx| p.agent_choose_alias("haiku", Some("small-model".into()), cx));
+    assert!(saved(&a)["bindings"].as_object().unwrap().is_empty(), "nothing is saved before Apply");
+    click(a.cx(), "agent-agents-details-apply");
+    a.wait("the applied settings", |p| p.agents.as_ref().is_some_and(|g| g.details.is_none()));
+
+    click(a.cx(), "agent-settings-tab-providers");
+    a.wait("the choice", |p| {
+        let catalog = p.model_providers.as_ref().unwrap().catalog.as_ref().unwrap().as_ref().unwrap();
+        catalog
+            .bindings
+            .get("agent/claude")
+            .is_some_and(|b| b.model == "big-model" && b.overrides["haiku"] == "small-model")
+    });
+    rig::refresh(a.cx());
+    click(a.cx(), "agent-providers-remove-Custom");
+    let asked = a.rig.ws.read_with(&a.rig.cx, |w, cx| w.overlay().read(cx).body().unwrap_or_default().to_owned());
+    assert!(asked.contains("Claude Code"), "{asked}");
+    a.answer(None, "Remove");
+    a.wait("the removal", |p| catalog(p) == Some(0));
+    assert!(saved(&a)["bindings"].as_object().unwrap().is_empty());
 }
 
 /// #260: with a local ACP Registry index, Agents offers its agent under Available. Install runs npm on the agent's
@@ -3071,7 +3330,7 @@ fn a_running_task_forks_up_to_a_finished_turn(cx: &mut TestAppContext) {
     a.send("stream 12");
     a.wait("the running turn", |p| {
         let entries = p.selected.as_ref().and_then(|id| p.entries.get(id));
-        entries.is_some_and(|e| matches!(e.last(), Some(AgentEntry::Agent { text }) if text.contains("tick")))
+        entries.is_some_and(|e| matches!(e.last(), Some(AgentEntry::Agent { text, .. }) if text.contains("tick")))
     });
     let running = a.entries().len() - 1;
     let offers = |a: &AgentRig, i: usize| {

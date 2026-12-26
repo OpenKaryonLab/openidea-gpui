@@ -464,8 +464,7 @@ mod tests {
         std::fs::write(&gh, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&gh);
         }
         assert_eq!(ide_core::tool_path::find_gh_in(None, &search, &[]), Some(gh.clone()));
 
@@ -473,8 +472,7 @@ mod tests {
         std::fs::write(&explicit, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&explicit, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&explicit);
         }
         assert_eq!(ide_core::tool_path::find_gh_in(Some(&explicit), &search, &[]), Some(explicit));
 

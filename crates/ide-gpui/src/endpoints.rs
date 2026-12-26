@@ -1,6 +1,6 @@
-//! The Endpoints tool window: the HTTP endpoints the project declares (Spring, JAX-RS, Flask, FastAPI, Laravel, Symfony,
-//! ASP.NET Core, Express, …) by module or by file, the request each one takes, and its callers. The same actions are
-//! offered in the editor by the gutter icon of a Spring mapping and by Actions for URL.
+//! The Endpoints tool window: the HTTP endpoints the project declares (Spring, Micronaut, JAX-RS, Flask, FastAPI, Django,
+//! Laravel, Symfony, ASP.NET Core, Express, Gin, …) by module or by file, the request each one takes, and its callers. The
+//! same actions are offered in the editor by the gutter icon of a Spring mapping and by Actions for URL.
 
 use crate::backend::{Backend, BackendEvent};
 use crate::ctxpop::{self, Row as MenuRow};
@@ -786,7 +786,7 @@ impl Workspace {
     fn endpoint_request(&mut self, endpoint: Endpoint, cx: &mut Context<Self>) -> Task<IdeResult<(PathBuf, String)>> {
         let env = self.http_env().map(str::to_owned);
         self.backend().call_trusted(cx, move |host, w| async move {
-            let dir = ide_host::ops::fs::fs_scratches_dir(&host)?.into_path_buf();
+            let dir = ide_host::ops::fs::fs_scratches_dir(&host).await?.into_path_buf();
             let file = dir.join(REQUESTS_FILE);
             let block = routes::routes_request(&host, &w, endpoint, file.into(), env).await?;
             Ok((dir, block))
@@ -801,14 +801,22 @@ impl Workspace {
                 self.editors().clone().update(cx, |a, cx| a.reveal_source(path, at, window, cx));
             }
             EndpointsEvent::Submit(text) => {
-                let dir = ide_host::ops::fs::fs_scratches_dir(&self.backend().host);
-                match dir {
-                    Ok(dir) => {
-                        let path = dir.into_path_buf().join(REQUESTS_FILE);
-                        self.http_send(httpclient::Source { path, text: text.clone(), index: 0 }, window, cx)
-                    }
-                    Err(e) => self.notify(Level::Error, e.message, cx),
-                }
+                let text = text.clone();
+                let dir = self
+                    .backend()
+                    .call(cx, move |host, _| async move { ide_host::ops::fs::fs_scratches_dir(&host).await });
+                cx.spawn_in(window, async move |this, cx| {
+                    let dir = dir.await;
+                    this.update_in(cx, |this, window, cx| match dir {
+                        Ok(dir) => {
+                            let path = dir.into_path_buf().join(REQUESTS_FILE);
+                            this.http_send(httpclient::Source { path, text, index: 0 }, window, cx)
+                        }
+                        Err(e) => this.notify(Level::Error, e.message, cx),
+                    })
+                    .ok();
+                })
+                .detach();
             }
             EndpointsEvent::Generate(e) => self.generate_request(e.clone(), window, cx),
             EndpointsEvent::Clients(e) => self.find_clients(e.clone(), cx),
@@ -819,6 +827,19 @@ impl Workspace {
     /// Adds the endpoint's request to the generated requests and opens them there.
     pub fn generate_request(&mut self, endpoint: Endpoint, window: &mut Window, cx: &mut Context<Self>) {
         let task = self.endpoint_request(endpoint, cx);
+        self.add_request(task, window, cx);
+    }
+
+    /// Adds a GET request to `url` to the generated requests and opens it there.
+    pub fn generate_url_request(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let block = format!("### GET {url}\nGET {url}\n");
+        let task = self.backend().call(cx, move |host, _| async move {
+            Ok((ide_host::ops::fs::fs_scratches_dir(&host).await?.into_path_buf(), block))
+        });
+        self.add_request(task, window, cx);
+    }
+
+    fn add_request(&mut self, task: Task<IdeResult<(PathBuf, String)>>, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let (dir, block) = match task.await {
                 Ok(found) => found,

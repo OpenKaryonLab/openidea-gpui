@@ -375,14 +375,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shims_without_the_tool_are_missing() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let shims = tmp.path().join("mise/shims");
         std::fs::create_dir_all(&shims).unwrap();
         let script = |name: &str, body: &str| {
             let p = shims.join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&p);
             p
         };
         let search = OsString::from("/usr/bin:/bin");
@@ -401,14 +400,13 @@ mod tests {
         // Only shims are probed.
         let plain = tmp.path().join("ruby-lsp");
         std::fs::write(&plain, "#!/bin/sh\necho 'No version is set for' >&2; exit 1\n").unwrap();
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&plain);
         assert_eq!(reject_dead_shim(plain.clone(), &search, tmp.path()), Some(plain));
     }
 
     #[cfg(unix)]
     #[test]
     fn servers_from_the_project_environment_are_found() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("project");
         let devshell = tmp.path().join("nix-store-devshell/bin");
@@ -416,7 +414,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let server = devshell.join("openidea-test-nil");
         std::fs::write(&server, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&server);
         let mut config: LanguageServerConfig =
             toml::from_str("name = \"nil\"\ncommand = \"openidea-test-nil\"").unwrap();
         config.requires_env = vec!["OPENIDEA_TEST_IN_DEVSHELL".into()];
@@ -477,8 +475,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn dead_shim_falls_through_to_later_path_entry() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let shims = tmp.path().join("shims");
         let managed = tmp.path().join("managed");
@@ -488,11 +484,11 @@ mod tests {
         let dead = shims.join("vue-language-server");
         std::fs::write(&dead, "#!/bin/sh\necho 'No version is set for command vue-language-server' >&2\nexit 1\n")
             .unwrap();
-        std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&dead);
 
         let real = managed.join("vue-language-server");
         std::fs::write(&real, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&real);
 
         let mut config: LanguageServerConfig =
             toml::from_str("name = \"vue-language-server\"\ncommand = \"vue-language-server\"").unwrap();
@@ -522,13 +518,12 @@ mod proxy_tests {
     #[cfg(unix)]
     #[test]
     fn cargo_installed_servers_are_not_rustup_proxies() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("Program files/Rust/.cargo/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("asm-lsp");
         std::fs::write(&exe, "#!/bin/sh\nexit 2\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&exe);
         assert_eq!(resolve_rustup_proxy("asm-lsp", exe.clone(), tmp.path()), Some(exe.clone()));
         // The path chosen in settings, as Windows writes it: no `/` in it.
         let chosen = r"D:\Program files\Rust\.cargo\bin\asm-lsp.exe";

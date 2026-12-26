@@ -16,6 +16,9 @@ pub struct VcsSettings {
     pub restore_branch_context: bool,
     /// Diffs the user opens show in an editor tab; off, in a separate window.
     pub diff_as_editor_tab: bool,
+    /// The plugin whose `[[contributes.mergeEditor]]` resolves conflicts; empty for the
+    /// built-in merge editor, which also opens while that plugin is not enabled.
+    pub merge_editor: String,
     /// Stop file history (Show History) after `history_limit` commits.
     pub limit_history: bool,
     pub history_limit: u32,
@@ -125,6 +128,7 @@ impl Default for VcsSettings {
             create_changelists_automatically: false,
             restore_branch_context: false,
             diff_as_editor_tab: true,
+            merge_editor: String::new(),
             limit_history: true,
             history_limit: 1000,
             git: GitSettings::default(),
@@ -561,6 +565,8 @@ pub struct BuildSettings {
     /// Maximum heap (MB) of the IDE's resident javac server. Unset keeps the project's JVM options.
     #[specta(optional)]
     pub javac_heap_mb: Option<u32>,
+    /// JVM options for the IDE's resident javac server, after the project's `.mvn/jvm.config`.
+    pub javac_vm_options: String,
     /// Extra `javac` arguments for projects built from their Project Structure.
     pub javac_options: String,
     /// Build an Xcode project in the background when xcode-build-server has no build log to read
@@ -575,6 +581,7 @@ impl Default for BuildSettings {
             open_tool_window: "onError".into(),
             focus_tool_window: "never".into(),
             javac_heap_mb: None,
+            javac_vm_options: String::new(),
             javac_options: String::new(),
             xcode_index_build: true,
         }

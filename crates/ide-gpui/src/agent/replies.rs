@@ -43,7 +43,7 @@ pub fn reply_turns(entries: &[AgentEntry]) -> HashMap<usize, ReplyTurn> {
                     }
                 }
             }
-            AgentEntry::Agent { text } if !text.trim().is_empty() => {
+            AgentEntry::Agent { text, .. } if !text.trim().is_empty() => {
                 let Some(c) = current else { continue };
                 if let Some(at) = previous.take() {
                     out.remove(&at);
@@ -88,7 +88,7 @@ pub struct Operations {
 }
 
 pub fn operations(task: &AgentTask, reply: &ReplyTurn, prompt: &AgentEntry, turn_count: u32) -> Operations {
-    let idle = task.status != AgentStatus::Archived && !busy(task);
+    let idle = task.status != AgentStatus::Archived && !in_turn(task);
     let latest = reply.turn + 1 == turn_count;
     let caps = &task.capabilities;
     let plain = match prompt {
@@ -104,6 +104,11 @@ pub fn operations(task: &AgentTask, reply: &ReplyTurn, prompt: &AgentEntry, turn
             && task.status != AgentStatus::Archived
             && if idle { caps.rollback || latest } else { caps.rollback && !latest },
     }
+}
+
+/// Whether the task's own turn runs or waits; not when only a subagent left at work waits for an answer.
+fn in_turn(task: &AgentTask) -> bool {
+    busy(task) && !task.turn_ended
 }
 
 /// An action on a message of the conversation.
@@ -158,7 +163,7 @@ impl AgentPanel {
         let Some(entries) = self.entries.get(&task.id) else { return (Vec::new(), false) };
         let archived = task.status == AgentStatus::Archived;
         match entries.get(index) {
-            Some(AgentEntry::Agent { text }) if !text.trim().is_empty() => {
+            Some(AgentEntry::Agent { text, .. }) if !text.trim().is_empty() => {
                 let mut out = vec![MessageAction::Copy];
                 if !archived {
                     out.push(MessageAction::Quote);
@@ -182,7 +187,7 @@ impl AgentPanel {
                 if !text.trim().is_empty() {
                     out.push(MessageAction::Copy);
                 }
-                if !steered && !archived && !busy(task) && task.capabilities.rollback {
+                if !steered && !archived && !in_turn(task) && task.capabilities.rollback {
                     out.push(MessageAction::RollBack);
                 }
                 (out, false)
@@ -198,7 +203,7 @@ impl AgentPanel {
         let Some(entries) = self.entries.get(&task).cloned() else { return };
         let Some(entry) = entries.get(index).cloned() else { return };
         let text = match &entry {
-            AgentEntry::Agent { text } | AgentEntry::User { text, .. } => text.clone(),
+            AgentEntry::Agent { text, .. } | AgentEntry::User { text, .. } => text.clone(),
             _ => return,
         };
         match action {
@@ -341,6 +346,11 @@ impl AgentPanel {
         }
         let p = *theme::palette(cx);
         let copied = self.copied == Some(index);
+        let time = self
+            .selected
+            .as_ref()
+            .and_then(|task| self.entries.get(task))
+            .and_then(|e| super::timing::message_time(e, index, super::now_ms(), &jiff::tz::TimeZone::system()));
         Some(
             div()
                 .absolute()
@@ -357,6 +367,16 @@ impl AgentPanel {
                 .invisible()
                 .group_hover("agent-row", |s| s.visible())
                 .when(copied, |d| d.visible())
+                .items_center()
+                .children(time.map(|time| {
+                    let selector = format!("agent-message-time-{index}");
+                    div()
+                        .debug_selector(move || selector)
+                        .px_1()
+                        .text_size(metrics::fs_small())
+                        .text_color(p.fg_muted)
+                        .child(time)
+                }))
                 .children(actions.into_iter().map(|action| {
                     let selector = format!("agent-{}-{index}", action.id());
                     let (icon, tip) = match action {
@@ -441,7 +461,7 @@ mod tests {
     }
 
     fn agent(text: &str) -> AgentEntry {
-        AgentEntry::Agent { text: text.into() }
+        AgentEntry::Agent { text: text.into(), sent_ms: None }
     }
 
     #[test]
@@ -449,6 +469,21 @@ mod tests {
         assert_eq!(quote_text("a\n\nb\n"), "> a\n>\n> b\n\n");
         assert_eq!(with_quote("  ", "x"), "> x\n\n");
         assert_eq!(with_quote("hello \n", "x"), "hello\n\n> x\n\n");
+    }
+
+    #[test]
+    fn an_ended_turn_is_open_while_a_subagent_waits() {
+        let mut task: AgentTask = serde_json::from_value(json!({
+            "id": "t", "title": "t", "provider": "p", "model": null, "status": "needsInput", "isolation": "local",
+            "cwd": "/work/shop", "branch": null, "base": null, "baseCommit": null, "error": null,
+            "createdMs": 1., "updatedMs": 1., "config": [], "commands": [], "usage": null, "queue": []
+        }))
+        .unwrap();
+        task.capabilities.rollback = true;
+        let reply = ReplyTurn { turn: 0, prompt: 0, steered: false };
+        assert!(!operations(&task, &reply, &user("one", false), 1).regenerate);
+        task.turn_ended = true;
+        assert!(operations(&task, &reply, &user("one", false), 1).regenerate);
     }
 
     #[test]

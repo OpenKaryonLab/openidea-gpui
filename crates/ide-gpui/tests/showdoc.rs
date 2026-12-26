@@ -18,12 +18,7 @@ fn a_shown_document_opens_with_its_range_selected(cx: &mut TestAppContext) {
     });
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
-    let executor = rig.cx.executor();
-    rig.until("the selection", |cx| {
-        // The selection waits for the host to hold the text, retrying on a timer.
-        executor.advance_clock(std::time::Duration::from_millis(100));
-        state.read_with(cx, |s, _| !s.selected_range().is_empty())
-    });
+    rig.until_clocked("the selection", |cx| state.read_with(cx, |s, _| !s.selected_range().is_empty()));
     let selected = state.read_with(&rig.cx, |s, _| s.text().slice(s.selected_range()).to_string());
     assert_eq!(selected, "value");
     assert!(!view.read_with(&rig.cx, |v, _| v.read_only), "a file of the project stays editable");
@@ -51,9 +46,7 @@ fn show_document_without_focus_keeps_the_active_tab_and_selects_the_utf16_range(
         window.focus(&focus, cx);
         events.update(cx, |_, cx| cx.emit(BackendEvent::Ide(event)));
     });
-    let executor = rig.cx.executor();
-    rig.until("the background selection", |cx| {
-        executor.advance_clock(std::time::Duration::from_millis(100));
+    rig.until_clocked("the background selection", |cx| {
         ws.read_with(cx, |w, cx| {
             w.editors().read(cx).tabs().iter().any(|tab| {
                 let view = tab.read(cx);

@@ -13,6 +13,8 @@ use std::time::Duration;
 const MANIFEST: &[u8] = b"[package]\nname = \"lint\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n";
 const MAIN: &[u8] =
     b"fn main() {\n    let v: Vec<i32> = Vec::new();\n    if v.len() == 0 {\n        println!(\"empty\");\n    }\n}\n";
+/// Runs in every check and takes a while: the status bar shows only tasks that last.
+const BUILD: &[u8] = b"fn main() {\n    println!(\"cargo:rerun-if-changed=missing\");\n    std::thread::sleep(std::time::Duration::from_secs(2));\n}\n";
 
 fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()))
@@ -38,7 +40,7 @@ fn clippy_chosen_with_extra_arguments_reports_its_lint_on_save_and_alt_enter_app
         println!("skipped: rust-analyzer or cargo clippy is not installed");
         return;
     }
-    let mut rig = common::rig_with(cx, &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN)]);
+    let mut rig = common::rig_with(cx, &[("Cargo.toml", MANIFEST), ("build.rs", BUILD), ("src/main.rs", MAIN)]);
     rig.trust();
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
 

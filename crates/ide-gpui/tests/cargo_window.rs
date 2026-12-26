@@ -121,7 +121,6 @@ touch "$d/done-$extra"
 #[cfg(unix)]
 #[gpui_kit::test]
 fn only_the_latest_reloads_result_is_shown(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let settings = b"[languages.rust]\ntoolchain = \"fakebin\"\n";
     let files: &[(&str, &[u8])] =
         &[("Cargo.toml", MANIFEST), ("src/main.rs", MAIN), (".openidea/settings.toml", settings)];
@@ -129,7 +128,7 @@ fn only_the_latest_reloads_result_is_shown(cx: &mut TestAppContext) {
         let bin = project.join("fakebin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("cargo"), FAKE_CARGO).unwrap();
-        std::fs::set_permissions(bin.join("cargo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&bin.join("cargo"));
     });
     rig.trust();
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.show_tool(ToolId::Cargo, cx)));

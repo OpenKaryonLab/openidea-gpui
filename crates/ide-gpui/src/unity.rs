@@ -5,13 +5,13 @@ use crate::backend::Backend;
 use crate::ctxpop::{self, Row};
 use crate::icons;
 use crate::locale::{message, text};
-use crate::prompt::Level;
+use crate::prompt::{Choice, Level, Prompt};
 use crate::theme::{self, metrics};
-use crate::workspace::Workspace;
+use crate::workspace::{ToolId, Workspace};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::error::ErrorKind;
-use ide_core::event::{UnityEditorState, UnityPipelineState, UnityPlayMode, UnityRecompileResult};
+use ide_core::event::{UnityEditorState, UnityPipelineState, UnityPlayMode, UnityRecompileResult, UnityTestMode};
 use ide_core::{IdeEvent, RequestId};
 use ide_host::ops;
 use ide_workspace::unity::editor::UnityCommand;
@@ -19,6 +19,10 @@ use ide_workspace::unity::package::UnityPackage;
 use std::path::PathBuf;
 
 actions!(unity, [PlayInUnity, PauseInUnity, StepInUnity, RefreshUnityAssets, RecompileUnityScripts, AddUnityPackage]);
+actions!(
+    unity,
+    [RunUnityEditModeTests, RunUnityPlayModeTests, FilterUnityTests, ClearUnityTestFilter, ShowUnityConsole]
+);
 
 const REFRESH: usize = 0;
 const ATTACH: usize = 1;
@@ -27,6 +31,11 @@ const SETTINGS: usize = 3;
 const MODEL: usize = 4;
 const RECOMPILE: usize = 5;
 const STATUS: usize = 6;
+const EDIT_TESTS: usize = 7;
+const PLAY_TESTS: usize = 8;
+const FILTER: usize = 9;
+const CLEAR_FILTER: usize = 10;
+const CONSOLE: usize = 11;
 
 pub struct UnityBar {
     backend: Backend,
@@ -38,6 +47,8 @@ pub struct UnityBar {
     /// The Editor's com.unity.pipeline service, which recompiles scripts and says what the Editor does.
     pipeline: UnityPipelineState,
     recompiling: Option<RequestId>,
+    /// The part of a test name the test actions run; empty runs all.
+    test_filter: String,
     menu: Option<Point<Pixels>>,
 }
 
@@ -86,6 +97,7 @@ impl UnityBar {
             state,
             pipeline: UnityPipelineState::NotConnected,
             recompiling: None,
+            test_filter: String::new(),
             menu: None,
         }
     }
@@ -94,6 +106,7 @@ impl UnityBar {
     pub fn set_project(&mut self, project: Option<(PathBuf, bool, UnityPackage)>, cx: &mut Context<Self>) {
         (self.state, self.menu) = (UnityEditorState::NotRunning, None);
         self.stop_recompile();
+        self.test_filter.clear();
         self.package = project.as_ref().map_or(UnityPackage::Installed, |p| p.2);
         self.project = project.map(|(root, trusted, _)| (root, trusted));
         self.follow(cx);
@@ -156,7 +169,21 @@ impl UnityBar {
     }
 
     pub fn can_recompile(&self) -> bool {
-        self.trusted() && self.recompiling.is_none() && matches!(self.pipeline, UnityPipelineState::Connected { .. })
+        self.recompiling.is_none() && self.can_test()
+    }
+
+    /// Whether the Editor's service, which also runs the tests, answers.
+    pub fn can_test(&self) -> bool {
+        self.trusted() && matches!(self.pipeline, UnityPipelineState::Connected { .. })
+    }
+
+    pub fn test_filter(&self) -> &str {
+        &self.test_filter
+    }
+
+    pub fn set_test_filter(&mut self, filter: &str, cx: &mut Context<Self>) {
+        self.test_filter = filter.trim().to_owned();
+        cx.notify();
     }
 
     /// Runs `then` once the files are saved: Unity reads them on disk.
@@ -241,7 +268,7 @@ impl UnityBar {
         self.project.is_some()
     }
 
-    fn trusted(&self) -> bool {
+    pub fn trusted(&self) -> bool {
         self.project.as_ref().is_some_and(|p| p.1)
     }
 
@@ -430,6 +457,13 @@ impl Render for UnityBar {
             rows.extend([
                 Row::item(RECOMPILE, "Recompile Scripts").when(self.can_recompile()),
                 Row::item(REFRESH, "Refresh Unity Assets").when(self.connected()),
+                Row::Sep,
+                Row::item(EDIT_TESTS, "Run Unity EditMode Tests").when(self.can_test()),
+                Row::item(PLAY_TESTS, "Run Unity PlayMode Tests").when(self.can_test()),
+                Row::item(FILTER, "Filter Unity Tests\u{2026}"),
+                Row::item(CLEAR_FILTER, "Clear Unity Test Filter").when(!self.test_filter.is_empty()),
+                Row::item(CONSOLE, "Unity Console").when(self.trusted()),
+                Row::Sep,
                 Row::item(ATTACH, "Attach to Process\u{2026}").when(self.trusted()),
                 Row::item(PACKAGE, "Add or Update OpenIDEA Package").when(self.can_add_package()),
                 Row::item(MODEL, "Show Unity Project Model"),
@@ -455,6 +489,11 @@ impl Render for UnityBar {
                             }
                         });
                         match id {
+                            EDIT_TESTS => window.dispatch_action(RunUnityEditModeTests.boxed_clone(), cx),
+                            PLAY_TESTS => window.dispatch_action(RunUnityPlayModeTests.boxed_clone(), cx),
+                            FILTER => window.dispatch_action(FilterUnityTests.boxed_clone(), cx),
+                            CLEAR_FILTER => window.dispatch_action(ClearUnityTestFilter.boxed_clone(), cx),
+                            CONSOLE => window.dispatch_action(ShowUnityConsole.boxed_clone(), cx),
                             MODEL => window.dispatch_action(crate::unitymodel::ShowUnityProjectModel.boxed_clone(), cx),
                             ATTACH => window.dispatch_action(crate::debug::AttachToProcess.boxed_clone(), cx),
                             SETTINGS => {
@@ -477,6 +516,38 @@ impl Render for UnityBar {
         });
         div().flex().flex_row().items_center().gap(px(2.)).children(buttons).child(connection).children(menu)
     }
+}
+
+/// Run Unity EditMode Tests and Run Unity PlayMode Tests, with the filter of Filter Unity Tests.
+pub fn run_tests(ws: &mut Workspace, mode: UnityTestMode, cx: &mut Context<Workspace>) {
+    let filter = ws.unity().read(cx).test_filter().to_owned();
+    ws.show_tool(ToolId::Run, cx);
+    let run = ws.run_bar().read(cx).run().clone();
+    cx.defer(move |cx| run.update(cx, |run, cx| run.run_unity_tests(mode, &filter, cx)));
+}
+
+pub fn show_console(ws: &mut Workspace, cx: &mut Context<Workspace>) {
+    ws.show_tool(ToolId::Run, cx);
+    let run = ws.run_bar().read(cx).run().clone();
+    cx.defer(move |cx| run.update(cx, |run, cx| run.show_unity_console(cx)));
+}
+
+/// Asks for the part of the test names the next test runs of the Unity actions are limited to.
+pub fn filter_tests(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let bar = ws.unity().clone();
+    let prompt = Prompt {
+        title: "Filter Unity Tests".into(),
+        body: "Test name contains:".into(),
+        input: Some(bar.read(cx).test_filter().to_owned()),
+        choices: vec![
+            Choice::new("OK", move |filter, _, cx| {
+                bar.update(cx, |b, cx| b.set_test_filter(filter.as_deref().unwrap_or_default(), cx));
+            })
+            .primary(),
+            Choice::cancel(),
+        ],
+    };
+    ws.overlay().clone().update(cx, |o, cx| o.ask(prompt, window, cx));
 }
 
 #[cfg(test)]

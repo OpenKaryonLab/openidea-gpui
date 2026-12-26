@@ -296,3 +296,44 @@ fn typing_a_closing_bracket_over_the_auto_closed_one_closes_the_list(cx: &mut Te
     assert_eq!(text(&rig, &state), ("(d)".into(), 3..3));
     assert!(!state.read_with(&rig.cx, |s, _| s.completion_menu_state().open), "the list closed");
 }
+
+fn open_named(rig: &mut Rig, name: &str) -> Entity<EditorState> {
+    let file = rig.project().join(name);
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", move |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    state
+}
+
+#[gpui_kit::test]
+fn a_go_error_postfix_returns_what_the_function_returns(cx: &mut TestAppContext) {
+    let source = "package a\n\nfunc f() (int, string, error) {\n\terr.rr\n}\n";
+    let mut rig = rig_with(cx, &[("a.go", source.as_bytes())]);
+    let state = open_named(&mut rig, "a.go");
+    let caret = source.find(".rr").unwrap() + 3;
+    state.update(&mut rig.cx, |s, cx| s.set_selected_range(caret..caret, cx));
+    rig.cx.simulate_keystrokes("tab");
+    let s = state.clone();
+    rig.until_clocked("the expansion", move |cx| s.read_with(cx, |s, _| s.text() != source));
+    let expected = "package a\n\nfunc f() (int, string, error) {\n\tif err != nil {\n\t\treturn 0, \"\", err\n\t}\n}\n";
+    assert_eq!(text(&rig, &state).0, expected);
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+}
+
+#[gpui_kit::test]
+fn surrounding_ruby_code_takes_the_text_of_its_heredoc_along(cx: &mut TestAppContext) {
+    let source = "a\nx = <<~X\n  text\nX\n";
+    let mut rig = rig_with(cx, &[("a.rb", source.as_bytes())]);
+    let state = open_named(&mut rig, "a.rb");
+    state.update(&mut rig.cx, |s, cx| s.set_selected_range(0..source.find("\n  text").unwrap(), cx));
+    rig.cx.simulate_keystrokes("cmd-alt-t");
+    rig.until_clocked("the popup", |cx| cx.debug_bounds("surround-menu-0").is_some());
+    rig.cx.simulate_keystrokes("down enter");
+    rig.cx.run_until_parked();
+    assert_eq!(text(&rig, &state).0, "if \n  a\n  x = <<~X\n    text\n  X\nend\n");
+    rig.cx.executor().advance_clock(Duration::from_secs(1));
+}

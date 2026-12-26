@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::{defs, parse};
+use crate::catalog::{def, defs, parse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -184,7 +184,7 @@ fn command_lines() {
 fn package_steps_use_the_chosen_runner() {
     let def = def("vite").unwrap();
     let step = &def.steps[0];
-    let mut values = with_defaults(def, "web", &Values::new());
+    let mut values = with_defaults(&def, "web", &Values::new());
     assert_eq!(argv(step, &values)[..3], ["npx", "--yes", "create-vite@latest"]);
     values.insert("pm".into(), "pnpm".into());
     assert_eq!(argv(step, &values)[..3], ["pnpm", "dlx", "create-vite@latest"]);
@@ -195,7 +195,7 @@ fn package_steps_use_the_chosen_runner() {
 #[test]
 fn create_vue_runs_without_prompting() {
     let def = def("vue").unwrap();
-    let mut values = with_defaults(def, "My App", &Values::new());
+    let mut values = with_defaults(&def, "My App", &Values::new());
     // A valid package name, or create-vue asks for one.
     assert_eq!(argv(&def.steps[0], &values)[2..], ["create-vue@latest", "my-app", "--ts"]);
     values.insert("ts".into(), "false".into());
@@ -209,7 +209,7 @@ fn create_vue_runs_without_prompting() {
 #[test]
 fn hono_and_elysia_run_without_prompting() {
     let hono = def("hono").unwrap();
-    let mut values = with_defaults(hono, "api", &Values::new());
+    let mut values = with_defaults(&hono, "api", &Values::new());
     assert_eq!(
         argv(&hono.steps[0], &values),
         ["npx", "--yes", "create-hono@latest", "api", "--template", "nodejs", "--pm", "npm", "--install"]
@@ -222,7 +222,7 @@ fn hono_and_elysia_run_without_prompting() {
     );
 
     let elysia = def("elysia").unwrap();
-    let mut values = with_defaults(elysia, "api", &Values::new());
+    let mut values = with_defaults(&elysia, "api", &Values::new());
     assert_eq!(argv(&elysia.steps[0], &values), ["bun", "create", "--no-install", "--no-git", "elysia", "api"]);
     assert!(elysia.after[0].applies(&values));
     values.insert("install".into(), "false".into());
@@ -233,7 +233,7 @@ fn hono_and_elysia_run_without_prompting() {
 #[test]
 fn gleam_creates_either_target_with_gleam_alone() {
     let def = def("gleam").unwrap();
-    let mut values = with_defaults(def, "web-demo", &Values::new());
+    let mut values = with_defaults(&def, "web-demo", &Values::new());
     values.insert("target".into(), "javascript".into());
     values.insert("package".into(), "web_app".into());
     assert_eq!(argv(&def.steps[0], &values), ["gleam", "new", ".", "--name", "web_app", "--template", "javascript"]);
@@ -248,7 +248,7 @@ fn gleam_creates_either_target_with_gleam_alone() {
 #[test]
 fn conditional_arguments() {
     let def = def("python").unwrap();
-    let mut values = with_defaults(def, "app", &Values::new());
+    let mut values = with_defaults(&def, "app", &Values::new());
     assert!(!argv(&def.steps[0], &values).contains(&"--python".to_owned()));
     values.insert("python".into(), "3.13".into());
     assert!(argv(&def.steps[0], &values).ends_with(&["--python".to_owned(), "3.13".to_owned()]));
@@ -264,9 +264,9 @@ fn dotnet_pins_the_sdk_and_creates_a_solution() {
     assert!(def.steps.is_empty(), "dotnet commands must run after writing global.json");
     let render = |pairs: &[(&str, &str)]| {
         let given = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let values = with_defaults(def, "Shop", &given);
+        let values = with_defaults(&def, "Shop", &given);
         let project = tempfile::tempdir().unwrap();
-        write_files(def, &values, project.path()).unwrap();
+        write_files(&def, &values, project.path()).unwrap();
         let pin = std::fs::read_to_string(project.path().join("global.json"))
             .ok()
             .map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap());
@@ -288,6 +288,11 @@ fn dotnet_pins_the_sdk_and_creates_a_solution() {
     let (pin, lines) = render(&[("solution", "false")]);
     assert_eq!(pin, None);
     assert_eq!(lines, ["dotnet new console --name Shop --output . --language C#", "dotnet new gitignore"]);
+
+    // A project for an open solution: no solution, pin or .gitignore of its own.
+    let (pin, lines) = render(&[("solution", "existing"), ("sdk", "8.0.404")]);
+    assert_eq!(pin, None);
+    assert_eq!(lines, ["dotnet new console --name Shop --output . --language C#"]);
 
     // With the installed templates listed, the chosen template's options follow, and the fixed
     // language field (hidden then, so it renders empty) is replaced by the template's own.
@@ -312,19 +317,18 @@ fn dotnet_pins_the_sdk_and_creates_a_solution() {
     // Rider and Visual Studio; without a solution `solution-name` isn't sent and it is the project's.
     let folder = |pairs: &[(&str, &str)]| {
         let given = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        project_folder(def, "Shop", &with_defaults(def, "Shop", &given))
+        project_folder(&def, "Shop", &with_defaults(&def, "Shop", &given))
     };
     assert_eq!(folder(&[("solution-name", "Store")]), "Store");
     assert_eq!(folder(&[]), "Shop");
     assert_eq!(folder(&[("solution", "false")]), "Shop");
+    assert_eq!(folder(&[("solution", "existing")]), "Shop");
     assert_eq!(folder(&[("solution-name", " ")]), "Shop");
 }
 
 #[cfg(unix)]
 #[test]
 fn dotnet_templates_see_the_selected_sdk_before_running() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = tempfile::tempdir().unwrap();
     let inherited = r#"{"sdk":{"version":"8.0.100","rollForward":"disable"}}"#;
     let parent_pin = tmp.path().join("global.json");
@@ -335,7 +339,7 @@ fn dotnet_templates_see_the_selected_sdk_before_running() {
         "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 10.0.400; exit 0; fi\ngrep -q '10.0.400' global.json\n",
     )
     .unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&tool);
 
     let mut def = source_def("dotnet");
     def.requires[0].program = tool.to_string_lossy().into_owned();
@@ -358,18 +362,20 @@ fn dotnet_templates_see_the_selected_sdk_before_running() {
 #[cfg(unix)]
 #[test]
 fn a_failing_version_command_does_not_meet_a_minimum() {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let tool = bin.path().join("fake-dotnet");
     std::fs::write(&tool, "#!/bin/sh\necho 'No .NET SDKs were found. Install 8.0 from the site.'\nexit 145\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&tool);
     let search = bin.path().as_os_str().to_owned();
     let def = |min: &str| -> RequireDef { toml::from_str(&format!("program = \"fake-dotnet\"\n{min}")).unwrap() };
-    let req = requirement(&def(r#"min = "8.0""#), &Values::new(), &search);
+    let (req, denied) = check_requirement(&def(r#"min = "8.0""#), &Values::new(), &search, None);
     assert!(!req.satisfied);
     assert_eq!(req.found, None);
+    assert_eq!(denied, None);
     // Only a minimum asks for a usable version; the program alone is found.
-    assert!(requirement(&def(""), &Values::new(), &search).satisfied);
+    let (req, denied) = check_requirement(&def(""), &Values::new(), &search, None);
+    assert!(req.satisfied);
+    assert_eq!(denied, None);
 }
 
 /// New Project › Ruby with a Ruby chosen in Settings: its folder comes before `PATH` for the requirement check and
@@ -377,12 +383,11 @@ fn a_failing_version_command_does_not_meet_a_minimum() {
 #[cfg(unix)]
 #[test]
 fn tool_dirs_come_before_path_for_requirements_and_steps() {
-    use std::os::unix::fs::PermissionsExt;
     let bin = tempfile::tempdir().unwrap();
     let tool = bin.path().join("openidea-fake-tool");
     std::fs::write(&tool, "#!/bin/sh\n[ \"$1\" = --version ] || echo 9.8.7 > from-tool-dirs.txt\necho 9.8.7\n")
         .unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&tool);
     let def = failing_def(
         r#"
 [[requires]]
@@ -397,10 +402,10 @@ program = "openidea-fake-tool"
     let dirs = [bin.path().to_path_buf()];
     let search = search_path_with(&dirs);
     assert_eq!(std::env::split_paths(&search).next().as_deref(), Some(bin.path()));
-    let found = requirement(&def.requires[0], &Values::new(), &search);
+    let (found, _) = check_requirement(&def.requires[0], &Values::new(), &search, None);
     assert!(found.satisfied);
     assert_eq!(found.found.as_deref(), Some("9.8.7"));
-    assert!(!requirement(&def.requires[0], &Values::new(), &search_path()).satisfied);
+    assert!(!check_requirement(&def.requires[0], &Values::new(), &search_path(), None).0.satisfied);
 
     let tmp = tempfile::tempdir().unwrap();
     let err = create_with(&def, &request("t", tmp.path(), "p", &[]), &CancellationToken::new(), &|_| {}).unwrap_err();

@@ -157,12 +157,7 @@ fn frame(index: u32, rest: &str, root: Option<&Path>, cwd: Option<&Path>) -> Fra
 
 pub(crate) fn in_project(file: &str, root: Option<&Path>, cwd: Option<&Path>) -> bool {
     let Some(root) = root else { return false };
-    let path = Path::new(file);
-    let path = match (path.is_absolute(), cwd) {
-        (true, _) => path.to_path_buf(),
-        (false, Some(cwd)) => cwd.join(path),
-        (false, None) => root.join(path),
-    };
+    let path = ide_core::host_path::join(cwd.unwrap_or(root), file);
     path.starts_with(root) && path.is_file()
 }
 

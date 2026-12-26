@@ -76,7 +76,7 @@ pub fn resolved(config: &RunConfig, info: &JavaLaunchInfo) -> RunConfig {
 }
 
 /// The module (relative to the project root) of a JVM source file (`jvmModuleDir` without a build model).
-fn module_of(rel: &str) -> Option<String> {
+pub fn module_of(rel: &str) -> Option<String> {
     let rel = rel.replace('\\', "/");
     let parts: Vec<&str> = rel.split('/').collect();
     (0..parts.len().saturating_sub(3)).find_map(|i| {
@@ -162,14 +162,7 @@ pub struct Resolved {
 }
 
 /// Builds the module and resolves the classpath: the configuration to start, or the reason it cannot start.
-/// `debug` asks the host for the debug build of the module (`prepareJavaLaunch`).
-pub async fn resolve(
-    host: &Host,
-    window: &str,
-    root: &Path,
-    config: RunConfig,
-    debug: bool,
-) -> IdeResult<Result<Resolved, String>> {
+pub async fn resolve(host: &Host, window: &str, root: &Path, config: RunConfig) -> IdeResult<Result<Resolved, String>> {
     let (main, test) = main_class(&config.args);
     let Some(main) = main.map(str::to_owned) else {
         return Ok(Err(format!(
@@ -190,7 +183,6 @@ pub async fn resolve(
         window,
         PathBuf::from(&module),
         test == Some(true),
-        debug,
         policy,
         RequestId::next(),
         // As Spring Boot's own run does, a launch of its main class sees the `provided` dependencies.
@@ -244,9 +236,9 @@ mod tests {
 
     fn info() -> JavaLaunchInfo {
         serde_json::from_value(serde_json::json!({
-            "build": null, "projectRoot": null, "classPaths": ["/m/target/classes", "/m/lib/a.jar"], "modulePaths": [],
+            "build": null, "projectRoot": null, "classPaths": ["/m/target/classes", "/m/lib/a.jar"], "modulePaths": [], "outputDirs": [], "writtenClasses": [],
             "pathListSeparator": ":", "javaHome": null, "javaExec": "/jdk/bin/java", "shortenCommandLine": null,
-            "errors": [], "errorCount": 0, "hints": []
+            "errors": [], "errorCount": 0, "hints": [], "writtenClasses": []
         }))
         .unwrap()
     }

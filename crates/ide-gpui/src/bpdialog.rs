@@ -216,6 +216,7 @@ impl Render for BreakpointsDialog {
             let (toggle_path, remove_path, go_path, edit_path) =
                 (path.clone(), path.clone(), path.clone(), path.clone());
             let detail = [
+                bp.description.clone(),
                 bp.condition.as_deref().filter(|c| !c.is_empty()).map(|c| format!("if {c}")),
                 bp.hit_condition
                     .as_deref()

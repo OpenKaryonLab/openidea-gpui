@@ -7,10 +7,12 @@
 pub mod build_jobs;
 pub mod cli_process;
 pub mod cmake_file_api;
+pub mod container;
 pub mod editor_settings;
 pub mod error;
 pub mod event;
 pub mod go;
+pub mod host_path;
 pub mod ids;
 pub mod ignored;
 pub mod input;
@@ -34,7 +36,8 @@ pub mod proxy_settings;
 pub mod pty;
 pub mod real_path;
 pub mod remote_settings;
-#[cfg(all(unix, feature = "testing"))]
+pub mod replace;
+#[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod script;
 pub mod settings;

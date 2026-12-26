@@ -76,8 +76,10 @@ fn alive(pid: u32) -> bool {
 /// The pid of the fake's `logcat` for `serial`, once it runs.
 fn stream_pid(rig: &mut Rig, serial: &str) -> u32 {
     let file = fake().join(format!("logcat-{serial}.pid"));
-    rig.until("the logcat process", |_| file.exists());
-    std::fs::read_to_string(&file).unwrap().trim().parse().unwrap()
+    // The file exists before the fake has written the number.
+    let pid = || -> Option<u32> { std::fs::read_to_string(&file).ok()?.trim().parse().ok() };
+    rig.until("the logcat process", |_| pid().is_some());
+    pid().unwrap()
 }
 
 fn gone(pid: u32) {
@@ -130,6 +132,10 @@ fn the_window_lists_the_devices_and_shows_the_log_of_the_first_online_one(cx: &m
     rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.select(Some("emulator-5554".into()), cx)));
     let p = panel.clone();
     rig.until("the emulator's lines", move |cx| p.read_with(cx, |p, _| p.lines().len() == 14));
+    rig.cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)));
+    rig.cx.run_until_parked();
+    let last = rig.cx.debug_bounds("logcat-refresh").expect("the last button");
+    assert!(last.right() <= gpui_kit::px(900.), "a long device name leaves room for the buttons: {last:?}");
     let lines = panel.read_with(&rig.cx, |p, _| p.shown());
     assert!(lines.iter().all(|l| !l.message.contains("hello from the phone")), "another device's lines are cleared");
     assert_eq!(lines[0].level, LogcatLevel::Unknown);
@@ -163,6 +169,38 @@ fn logcat_is_made_when_it_is_first_shown_and_kept_after_that(cx: &mut TestAppCon
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_tool(ToolId::Logcat, cx)));
     rig.cx.run_until_parked();
     assert_eq!(open(&mut rig).entity_id(), panel.entity_id(), "hiding keeps the lines and the device");
+}
+
+#[gpui_kit::test]
+fn age_counts_from_when_the_filter_was_applied_and_enter_counts_anew(cx: &mut TestAppContext) {
+    let _guard = lock();
+    let mut rig = rig(cx);
+    let panel = open(&mut rig);
+    let p = panel.clone();
+    rig.until("the phone's lines", move |cx| p.read_with(cx, |p, _| p.lines().len() == 2));
+    let shown =
+        |rig: &Rig| panel.read_with(&rig.cx, |p, _| p.shown().into_iter().map(|l| l.message).collect::<Vec<_>>());
+    let written = jiff::Zoned::now().datetime().saturating_add(jiff::SignedDuration::from_secs(1));
+    let fresh = LogcatLine { time: written.strftime("%m-%d %H:%M:%S%.3f").to_string(), ..line(1) };
+    rig.cx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.append(vec![fresh], cx);
+            p.set_filter("age:1s", window, cx);
+        })
+    });
+    assert_eq!(shown(&rig), ["line 1"]);
+
+    let aged = written.saturating_add(jiff::SignedDuration::from_millis(1100));
+    while jiff::Zoned::now().datetime() < aged {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Another filter runs over the lines again: what was being read stays.
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.set_level(LogcatLevel::Info, cx)));
+    assert_eq!(shown(&rig), ["line 1"]);
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.focus_filter(window, cx)));
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(shown(&rig), Vec::<String>::new());
 }
 
 #[gpui_kit::test]
@@ -467,7 +505,7 @@ fn a_package_filter_keeps_the_lines_of_that_apps_processes(cx: &mut TestAppConte
     assert_eq!(app(&rig).len(), 11);
 
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.set_filter("package:mine level:error", window, cx)));
-    assert_eq!(app(&rig).len(), 4, "the app's E and F lines");
+    assert_eq!(app(&rig).len(), 5, "the app's E and F lines");
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.set_filter("-package:mine", window, cx)));
     let others = panel.read_with(&rig.cx, |p, _| p.shown());
     assert!(others.iter().all(|l| l.pid != 4242 && l.pid != 4290), "{others:#?}");

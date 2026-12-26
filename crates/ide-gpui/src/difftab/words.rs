@@ -1,6 +1,6 @@
 //! The words that differ between the two versions of a change.
 
-use super::Hunk;
+use super::{Highlight, Hunk, Ignore};
 use similar::{Algorithm, DiffOp, capture_diff_slices_deadline};
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -8,6 +8,21 @@ use std::time::{Duration, Instant};
 /// A change with a longer side is shown without word marks.
 const MAX_LENGTH: usize = 100_000;
 const DEADLINE: Duration = Duration::from_millis(200);
+
+/// Every character on its own, a run of blanks as one.
+fn characters(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut blank = false;
+    for (at, c) in text.char_indices() {
+        let end = at + c.len_utf8();
+        match out.last_mut() {
+            Some(token) if blank && matches!(c, ' ' | '\t') => token.end = end,
+            _ => out.push(at..end),
+        }
+        blank = matches!(c, ' ' | '\t');
+    }
+    out
+}
 
 /// Runs of letters, digits and `_`, runs of blanks, and every other character on its own.
 fn tokens(text: &str) -> Vec<Range<usize>> {
@@ -32,6 +47,10 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 /// The byte ranges of the old and of the new text that were replaced, removed or added. Nothing when the two have no
 /// word in common: marking all of it would say no more than the colour of the lines does.
 pub fn changed_words(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    changed(old, new, tokens)
+}
+
+fn changed(old: &str, new: &str, tokens: fn(&str) -> Vec<Range<usize>>) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let mut out = (Vec::new(), Vec::new());
     if old.len() > MAX_LENGTH || new.len() > MAX_LENGTH {
         return out;
@@ -58,22 +77,28 @@ pub fn changed_words(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usiz
     out
 }
 
-/// [`changed_words`] of every change that has lines on both sides, as ranges of the whole texts; with
-/// `ignore_whitespace` a range of blanks alone is no difference.
+/// What `highlight` marks in every change that has lines on both sides, as ranges of the whole texts. With whitespace
+/// ignored a range of blanks alone is no difference.
 pub(super) fn of_hunks(
     old: &str,
     new: &str,
     hunks: &[Hunk],
-    ignore_whitespace: bool,
+    ignore: Ignore,
+    highlight: Highlight,
 ) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let (os, ns) = (super::panes::starts(old), super::panes::starts(new));
     let mut out = (Vec::new(), Vec::new());
+    let tokens = match highlight {
+        Highlight::Lines => return out,
+        Highlight::Words => tokens,
+        Highlight::Characters => characters,
+    };
     for h in hunks.iter().filter(|h| !h.old.is_empty() && !h.new.is_empty()) {
         let (a, b) = (super::panes::span(&os, &h.old), super::panes::span(&ns, &h.new));
-        let (left, right) = changed_words(&old[a.clone()], &new[b.clone()]);
+        let (left, right) = changed(&old[a.clone()], &new[b.clone()], tokens);
         let shift = |text: &str, base: usize, found: Vec<Range<usize>>, out: &mut Vec<Range<usize>>| {
             let moved = found.into_iter().map(|r| base + r.start..base + r.end);
-            out.extend(moved.filter(|r| !ignore_whitespace || !text[r.clone()].trim().is_empty()));
+            out.extend(moved.filter(|r| ignore == Ignore::None || !text[r.clone()].trim().is_empty()));
         };
         shift(old, a.start, left, &mut out.0);
         shift(new, b.start, right, &mut out.1);
@@ -99,11 +124,22 @@ mod tests {
     #[test]
     fn ranges_count_from_the_start_of_the_file_and_blanks_can_be_ignored() {
         let (old, new) = ("top\nключ = one\nend\n", "top\nключ  = two\nend\n");
-        let hunks = hunk_ranges(old, new, false);
+        let hunks = hunk_ranges(old, new, Ignore::None);
         let text = |s: &str, r: &[Range<usize>]| r.iter().map(|r| s[r.clone()].to_owned()).collect::<Vec<_>>();
-        let (a, b) = of_hunks(old, new, &hunks, false);
+        let (a, b) = of_hunks(old, new, &hunks, Ignore::None, Highlight::Words);
         assert_eq!((text(old, &a), text(new, &b)), (vec![" ".into(), "one".into()], vec!["  ".into(), "two".into()]));
-        let (a, b) = of_hunks(old, new, &hunks, true);
+        let (a, b) = of_hunks(old, new, &hunks, Ignore::Whitespace, Highlight::Words);
         assert_eq!((text(old, &a), text(new, &b)), (vec!["one".to_owned()], vec!["two".to_owned()]));
+    }
+    #[test]
+    fn characters_are_marked_inside_a_word_and_lines_mark_nothing() {
+        let (old, new) = ("let value1 = 2;\n", "let value23 = 2;\n");
+        let hunks = hunk_ranges(old, new, Ignore::None);
+        let text = |s: &str, r: &[Range<usize>]| r.iter().map(|r| s[r.clone()].to_owned()).collect::<Vec<_>>();
+        let (a, b) = of_hunks(old, new, &hunks, Ignore::None, Highlight::Characters);
+        assert_eq!((text(old, &a), text(new, &b)), (vec!["1".to_owned()], vec!["23".to_owned()]));
+        let (a, b) = of_hunks(old, new, &hunks, Ignore::None, Highlight::Words);
+        assert_eq!((text(old, &a), text(new, &b)), (vec!["value1".to_owned()], vec!["value23".to_owned()]));
+        assert_eq!(of_hunks(old, new, &hunks, Ignore::None, Highlight::Lines), (vec![], vec![]));
     }
 }

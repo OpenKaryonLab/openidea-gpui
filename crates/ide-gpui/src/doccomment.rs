@@ -103,13 +103,53 @@ macro_rules! regex {
 
 regex!(
     C_SPECIFIERS,
-    r"^(static|inline|extern|virtual|explicit|constexpr|consteval|friend|const|volatile|unsigned|signed|long|short|struct|enum|union|\[\[[^\]]*\]\])\s+"
+    r"^(static|inline|extern|virtual|explicit|constexpr|consteval|friend|const|volatile|struct|enum|union|\[\[[^\]]*\]\])\s+"
 );
 // `Type name`, `Type *name`, `Type Class::name`, or a lone `Name` / `~Name` for constructors.
 regex!(C_HEAD, r"^(?:([\w:<>,\s*&]+?)\s*([*&]+\s*|\s+))?((?:[\w:]*(?:<[^()]*>)?::)?~?\w+)$");
 regex!(C_STATEMENT, r"^(return|if|while|for|switch|sizeof|case|else|do|new|delete|throw|goto)$");
-regex!(C_TAIL, r"^\s*(const\s*)?(noexcept\s*)?(override\s*)?(->\s*[^{;]+)?(:[^{;]*)?\s*(\{|;|$)");
-regex!(PARAM_NAME, r"(\w+)\s*(\[[^\]]*\]\s*)*$");
+regex!(
+    C_TAIL,
+    r"^\s*(const\s*)?(noexcept\s*)?(override\s*)?(final\s*)?(->\s*[^{;]+)?(:[^{;]*)?(=\s*(0|default|delete)\s*)?\s*(\{|;|$)"
+);
+regex!(PARAM_NAME, r"(\w+)\s*(?:\[[^\]]*\]\s*)*$");
+// Words of a parameter that alone are not its type, so what follows them may be: `const Foo`, `_In_ HWND`.
+regex!(
+    C_QUALIFIER,
+    r"^(?:const|volatile|register|restrict|__restrict|__restrict__|_Nonnull|_Nullable|_Atomic|_[A-Z]\w*_|struct|enum|union|class|typename)$"
+);
+// Words that end an unnamed parameter's type: `unsigned int`.
+regex!(
+    C_BUILTIN_TYPE,
+    r"^(?:void|bool|_Bool|char|wchar_t|char8_t|char16_t|char32_t|short|int|long|float|double|signed|unsigned|__int64|__int128|auto)$"
+);
+// `int (*cmp)(int, int)`, `int (&row)[3]`, `int (Foo::*method)(int)`, `void (^done)(int)`.
+regex!(C_NESTED_NAME, r"^[^(]*\(\s*(?:[\w:]+\s*)?[*&^]([\w\s*&^]*)(?:\[[^\]]*\]\s*)*\)\s*[(\[]");
+regex!(C_COMMENT_OR_ATTRIBUTE, r"(?s)/\*.*?\*/|//[^\n]*|\[\[.*?\]\]");
+regex!(C_TEMPLATE_ARGUMENTS, r"<[^<>]*>");
+
+/// The name of the C / C++ parameter `param`; none for `const Foo` or `int (*)(int)`.
+fn c_param_name(param: &str) -> Option<String> {
+    let mut s = param.to_owned();
+    // Template arguments hold types and expressions of their own.
+    while C_TEMPLATE_ARGUMENTS.is_match(&s) {
+        s = C_TEMPLATE_ARGUMENTS.replace_all(&s, " ").into_owned();
+    }
+    let s = s.split('=').next().unwrap_or("").trim();
+    if let Some(nested) = C_NESTED_NAME.captures(s) {
+        let name = nested[1].trim_end().rsplit(|c: char| !c.is_alphanumeric() && c != '_').next()?.to_owned();
+        return (!name.is_empty() && !C_QUALIFIER.is_match(&name)).then_some(name);
+    }
+    let found = PARAM_NAME.captures(s)?;
+    let name = &found[1];
+    if C_QUALIFIER.is_match(name) || C_BUILTIN_TYPE.is_match(name) {
+        return None;
+    }
+    let kind = &s[..found.get(1)?.start()];
+    let typed =
+        kind.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| !w.is_empty() && !C_QUALIFIER.is_match(w));
+    (typed && !kind.ends_with("::")).then(|| name.to_owned())
+}
 
 /// Index just past the bracket matching the one at `open` (`(`, `<` or `[`).
 fn closing(text: &str, open: usize) -> Option<usize> {
@@ -156,7 +196,10 @@ fn split_top_level(params: &str, angles: bool) -> Vec<&str> {
 /// (default values and arrays dropped, `void` and `...` skipped) and `@return` unless it returns `void` or
 /// is a constructor / destructor. A type, a call or a statement gets none.
 pub fn c_doc_tags(text: &str) -> Vec<String> {
-    let mut s = text.trim_start();
+    // Brackets and commas in a default value's string or in a comment are no part of the signature.
+    let masked = crate::cppgen::mask_code(text);
+    let plain = C_COMMENT_OR_ATTRIBUTE.replace_all(&masked, " ");
+    let mut s = plain.trim_start();
     if s.starts_with("template") && s["template".len()..].trim_start().starts_with('<') {
         let Some(end) = closing(s, s.find('<').unwrap_or(0)) else { return vec![] };
         s = s[end..].trim_start();
@@ -175,18 +218,13 @@ pub fn c_doc_tags(text: &str) -> Vec<String> {
     if !C_TAIL.is_match(&s[end..]) {
         return vec![];
     }
-    let mut tags: Vec<String> = split_top_level(&s[open + 1..end - 1], true)
-        .into_iter()
-        .filter_map(|p| {
-            let t = p.split('=').next().unwrap_or("").trim();
-            if t.is_empty() || t == "void" || t == "..." {
-                return None;
-            }
-            // A parameter without a name (`int`) has nothing to document.
-            let name = PARAM_NAME.captures(t)?.get(1)?.as_str();
-            t.contains([' ', '\t', '\n', '*', '&']).then(|| format!("@param {name}"))
-        })
-        .collect();
+    let list = split_top_level(&s[open + 1..end - 1], true);
+    // `unsigned count(0);` is a variable.
+    if list.iter().any(|p| p.trim_start().starts_with(|c: char| c.is_ascii_digit() || "-\"'".contains(c))) {
+        return vec![];
+    }
+    let mut tags: Vec<String> =
+        list.into_iter().filter_map(c_param_name).map(|name| format!("@param {name}")).collect();
     let returns = group(1).trim();
     if !returns.is_empty() && !(returns == "void" && !group(2).contains('*')) {
         tags.push("@return".into());
@@ -223,7 +261,17 @@ pub(crate) fn stubs_on(view: &DocView) -> bool {
     }
 }
 
-/// Enter in a C# `///` line: the next line stays documentation and takes what is after the caret, as a split
+/// Whether the `///` line around `caret` is a comment of a Java file and not a line of a text block.
+fn in_java_comment(text: &str, caret: usize) -> bool {
+    let start = line_start(text, caret);
+    let at = start + text[start..].len() - text[start..].trim_start_matches([' ', '\t']).len();
+    let comment = |root: tree_sitter::Node<'_>| {
+        root.descendant_for_byte_range(at, at + 3).filter(|n| n.kind() == "line_comment").map(|_| ())
+    };
+    crate::smartkeys::parsed("java", text, comment).is_some()
+}
+
+/// Enter in a C# or Java `///` line: the next line stays documentation and takes what is after the caret, as a split
 /// `<summary></summary>` needs.
 pub fn in_xml_doc(text: &str, caret: usize) -> Option<Enter> {
     let (start, end) = (line_start(text, caret), line_end(text, caret));
@@ -240,10 +288,13 @@ pub fn in_xml_doc(text: &str, caret: usize) -> Option<Enter> {
 }
 
 /// Enter in the editor: the stub after `/**` (Smart Keys › Insert documentation comment stub), else the
-/// asterisks of a block comment. False when neither applies and Enter breaks the line as usual.
+/// asterisks of a block comment; in YAML and JavaScript, the indent the editor's rules do not know. False when neither
+/// applies and Enter breaks the line as usual.
 pub(crate) fn enter(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) -> bool {
-    let csharp = view.language == "csharp";
-    if view.read_only || !(csharp || crate::lsp::is_c_family(&view.path)) {
+    let (csharp, java) = (view.language == "csharp", view.language == "java");
+    let yaml = view.language == "yaml";
+    let script = crate::jschain::has_scripts(&view.language);
+    if view.read_only || !(csharp || java || yaml || script || crate::lsp::is_c_family(&view.path)) {
         return false;
     }
     let (text, caret) = {
@@ -257,6 +308,12 @@ pub(crate) fn enter(view: &mut DocView, window: &mut Window, cx: &mut Context<Do
     let path = view.path.clone();
     let edit = if csharp {
         in_xml_doc(&text, caret)
+    } else if java {
+        in_xml_doc(&text, caret).filter(|_| in_java_comment(&text, caret))
+    } else if yaml {
+        crate::yamlenter::enter(&text, caret, &view.indent.unit())
+    } else if script {
+        crate::jschain::enter(&view.language, &text, caret, &view.indent.unit())
     } else {
         stubs_on(view).then(|| after_opener(&text, caret, |code| tags_for(&path, code))).flatten().or_else(|| {
             let is_code = |open: usize| crate::cppgen::mask_code(&format!("{}x", &text[..open])).ends_with('x');
@@ -317,6 +374,9 @@ mod tests {
             assert_eq!(split(no), None, "{no}");
         }
         assert!(opens_xml_doc("a\n\t///\nint A;", 6));
+        let java = "class A {\n  /// text\n  String s = \"\"\"\n    /// text\n    \"\"\";\n}";
+        assert!(in_java_comment(java, java.find("text").unwrap()));
+        assert!(!in_java_comment(java, java.rfind("text").unwrap()), "a line of a text block");
         for (text, at) in [("////", 4), ("x ///", 5), ("///a", 3), ("//", 2)] {
             assert!(!opens_xml_doc(text, at), "{text}");
         }
@@ -345,9 +405,56 @@ mod tests {
         assert_eq!(c_doc_tags("Widget(int w) {}"), ["@param w"]);
         assert_eq!(c_doc_tags("~Widget();"), Vec::<String>::new());
         assert_eq!(c_doc_tags("int add(int a, int b = 2);"), ["@param a", "@param b", "@return"]);
+        assert_eq!(
+            c_doc_tags("int f(char open = '(', const char *sep = \"),(\", /* a (note, */ int n = 0) {"),
+            ["@param open", "@param sep", "@param n", "@return"]
+        );
         assert!(c_doc_tags("struct S { int a; };").is_empty());
         assert!(c_doc_tags("return add(a, b);").is_empty());
         assert!(c_doc_tags("printf(\"%d\", x);").is_empty());
+    }
+
+    #[test]
+    fn a_c_stub_lists_only_the_named_parameters() {
+        for (code, names) in [
+            ("void f(unsigned int, const Foo, struct S, const ns::Foo &, long long, char *const, Args &&...);", ""),
+            ("void f(std::map<int, Foo>, const std::vector<int>, [[maybe_unused]] Foo);", ""),
+            (
+                "void f(unsigned flags, const Foo foo, struct S s, ns::Foo &&ref, char *const p, Args &&...args);",
+                "flags foo s ref p args",
+            ),
+            (
+                "void f([[maybe_unused]] int n, std::enable_if_t<N == 1, int> m, const std::map<int, Foo>&byId);",
+                "n m byId",
+            ),
+            ("void f(int (*cmp)(int, int), int n);", "cmp n"),
+            ("void f(int (*const table[4])(void), int (&row)[3], int (Foo::*method)(int) const);", "table row method"),
+            ("void f(void (^done)(int code), void (*)(int code), int (*)[3]);", "done"),
+            ("void f(std::function<void (*(int))(int)> make, void (*cb)(int) = nullptr);", "make cb"),
+            ("void f(decltype((*fn)()) result, int each(int (*inner)(int)), int n);", "result n"),
+            ("void f(_In_ HINSTANCE /*app*/, _In_opt_ HINSTANCE, _In_ LPWSTR cmd /*line*/);", "cmd"),
+            ("void f(int a /* in */, sqlite3 **db /* out, may be 0 */\n);", "a db"),
+            ("void f(int a, // in\n  int b // out (may be 0)\n);", "a b"),
+        ] {
+            let expected: Vec<String> = names.split_whitespace().map(|n| format!("@param {n}")).collect();
+            assert_eq!(c_doc_tags(code), expected, "{code}");
+        }
+        for code in [
+            "unsigned f(int a);",
+            "static long f(int a) {",
+            "short f(int a);",
+            "unsigned long long f(int a);",
+            "virtual int f(int a) const = 0;",
+            "int f(int a) const noexcept override final;",
+        ] {
+            assert_eq!(c_doc_tags(code), ["@param a", "@return"], "{code}");
+        }
+        assert_eq!(c_doc_tags("Widget(const Widget &other) = delete;"), ["@param other"]);
+        for code in
+            ["unsigned x = f(a);", "static unsigned count(0);", "std::string s(\"a\", n);", "unsigned (*f)(int a);"]
+        {
+            assert!(c_doc_tags(code).is_empty(), "{code}");
+        }
     }
 
     #[test]

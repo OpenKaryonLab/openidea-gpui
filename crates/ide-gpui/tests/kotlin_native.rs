@@ -8,7 +8,6 @@ use common::{Rig, rig_fake_with};
 use gpui_kit::{Modifiers, MouseButton, TestAppContext, point, px};
 use ide_gpui::kotlinnative::host;
 use serde_json::json;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const MAIN: &str = "app/src/commonMain/kotlin/Main.kt";
@@ -30,7 +29,7 @@ fn layout(project: &Path) {
         "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10-bin.zip\n",
     );
     write("gradlew", "#!/bin/sh\necho \"GRADLEW $*\"\necho \"$*\" >> \"$(dirname \"$0\")/args.log\"\n");
-    std::fs::set_permissions(project.join("gradlew"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&project.join("gradlew"));
     write(MAIN, "fun main() {\n}\n");
     write(NATIVE, "fun main() {\n}\n");
     write(JVM, "fun main() {\n}\n");
@@ -138,7 +137,7 @@ fn fake_jdk(rig: &mut Rig) {
     std::fs::create_dir_all(home.join("bin")).unwrap();
     std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.1\"\n").unwrap();
     std::fs::write(home.join("bin/java"), "#!/bin/sh\necho 'openjdk version \"21.0.1\"' >&2\n").unwrap();
-    std::fs::set_permissions(home.join("bin/java"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&home.join("bin/java"));
     ide_sdk::java::rescan_jdks();
 }
 

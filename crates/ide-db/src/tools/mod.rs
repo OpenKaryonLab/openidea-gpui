@@ -62,9 +62,10 @@ impl DbTool {
 }
 
 /// Whether `executable` is MariaDB's client (`mariadb`, `mariadb-dump`), whose SSL options differ
-/// from MySQL's.
+/// from MySQL's. MariaDB's packages link the MySQL names (`mysqldump`) to its own tools.
 fn is_mariadb(executable: &Path) -> bool {
-    executable.file_stem().and_then(OsStr::to_str).is_some_and(|s| s.starts_with("mariadb"))
+    let named = |path: &Path| path.file_stem().and_then(OsStr::to_str).is_some_and(|s| s.starts_with("mariadb"));
+    named(executable) || executable.canonicalize().is_ok_and(|target| named(&target))
 }
 
 /// An installed copy of a tool.
@@ -573,6 +574,17 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_mysql_name_linked_to_mariadb_takes_its_options() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mariadb-dump"), "").unwrap();
+        std::fs::write(dir.path().join("mysql"), "").unwrap();
+        std::os::unix::fs::symlink("mariadb-dump", dir.path().join("mysqldump")).unwrap();
+        assert!(is_mariadb(&dir.path().join("mysqldump")));
+        assert!(!is_mariadb(&dir.path().join("mysql")));
+    }
+
     #[test]
     fn connects_like_the_data_source_without_prompting() {
         let (args, env) = connection(DbTool::PgDump, Path::new("pg_dump"), &pg());
@@ -638,7 +650,7 @@ mod tests {
             read_only: true,
             ..DataSource::default()
         };
-        let (args, env) = connection(DbTool::Mysql, Path::new("/usr/bin/mysql"), &source);
+        let (args, env) = connection(DbTool::Mysql, Path::new("/no/such/mysql"), &source);
         assert_eq!(
             args,
             [
@@ -752,7 +764,6 @@ mod tests {
     /// from `PGPASSWORD` or a MySQL option file.
     #[cfg(unix)]
     fn echo_tool(dir: &Path, tool: DbTool) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(tool.program());
         std::fs::write(
             &path,
@@ -765,7 +776,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&path);
         path
     }
 

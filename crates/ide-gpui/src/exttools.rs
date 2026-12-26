@@ -52,6 +52,11 @@ static CLASS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|\s)(?:class|object|interface|enum|record|trait)\s+([\p{L}_$][\w$]*)").unwrap());
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)//[^\n]*|/\*.*?\*/").unwrap());
 
+/// `path` from `root`; a path outside it stays absolute.
+fn relative<'a>(path: &'a Path, root: &Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
 impl Macros {
     /// The build file of the module `file` is in, up to the project's folder.
     fn module_file(&self) -> Option<PathBuf> {
@@ -98,7 +103,7 @@ impl Macros {
                 let name = file?.file_name()?.to_string_lossy().into_owned();
                 name.split('.').next().unwrap_or_default().to_owned()
             }
-            "FileRelativeDir" => text(file?.parent()?.strip_prefix(self.project.as_deref()?).ok()?),
+            "FileRelativeDir" => text(relative(file?.parent()?, self.project.as_deref()?)),
             "ModuleFileDir" | "MODULE_DIR" | "MODULE_WORKING_DIR" | "ContentRoot" => text(&self.module_dir()?),
             "ModuleFilePath" => text(&self.module_file()?),
             "ModuleName" => {
@@ -109,7 +114,7 @@ impl Macros {
                     dir.file_name()?.to_string_lossy().into_owned()
                 }
             }
-            "FilePathRelativeToProjectRoot" => text(file?.strip_prefix(self.module_dir()?).ok()?),
+            "FilePathRelativeToProjectRoot" => text(relative(file?, &self.module_dir()?)),
             "FileFQPackage" => self.declared()?.0,
             "FilePackage" => self.declared()?.0.rsplit('.').next().unwrap_or_default().to_owned(),
             "FileClass" => {
@@ -223,7 +228,7 @@ pub fn config(tool: &ExternalTool, macros: &Macros) -> Result<RunConfig, String>
     let dir = macros.expand(tool.working_directory.trim())?;
     let cwd = match (dir.is_empty(), &macros.project) {
         (true, project) => project.clone(),
-        (false, Some(project)) => Some(project.join(dir)),
+        (false, Some(project)) => Some(ide_core::host_path::join(project, dir)),
         (false, None) => Some(PathBuf::from(dir)),
     };
     Ok(RunConfig {
@@ -409,6 +414,14 @@ mod tests {
         assert_eq!(m.expand("cost $5 and $Unknown$ $").unwrap(), "cost $5 and $Unknown$ $", "not a macro stays");
         let none = Macros { file: None, caret: None, ..macros() };
         assert_eq!(none.expand("$FilePath$").unwrap_err(), "$FilePath$ has no value: no file is open");
+    }
+
+    #[test]
+    fn a_file_outside_the_project_keeps_its_full_path() {
+        let m = Macros { file: Some("/work/app2/lib/a.rs".into()), ..macros() };
+        assert_eq!(m.expand("$FilePathRelativeToProjectRoot$").unwrap(), "/work/app2/lib/a.rs");
+        assert_eq!(m.expand("$FileRelativeDir$").unwrap(), "/work/app2/lib");
+        assert_eq!(macros().expand("$FilePathRelativeToProjectRoot$ $FileRelativeDir$").unwrap(), "src/main.rs src");
     }
 
     #[test]

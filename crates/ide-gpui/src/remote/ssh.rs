@@ -1,6 +1,6 @@
 //! SSH is used only to reach an explicitly chosen host, bootstrap its server and forward selected ports.
 
-use super::client;
+use super::{client, windows};
 use ide_core::remote_settings::{SshAuth, SshConfiguration};
 use ide_core::{IdeError, IdeResult};
 use ide_host::Host;
@@ -102,27 +102,38 @@ impl Target {
             Arc::new(host.ssh.connect(&self.id(), &SshTarget::from(&self.config), self.secret.as_deref()).await?);
         let sftp = session.sftp().await?;
         let path = self.path.strip_prefix("~/").unwrap_or(&self.path);
-        let canonical = sftp.canonicalize(if path.is_empty() || path == "~" { "." } else { path }).await;
+        let drive = ide_ssh::windows::drive_path(path);
+        let path = drive.as_deref().unwrap_or(if path.is_empty() || path == "~" { "." } else { path });
+        let canonical = sftp.canonicalize(path).await;
         sftp.close().await.ok();
         let root = canonical.map_err(|e| IdeError::invalid(format!("Cannot resolve the remote folder: {e}")))?;
-        if !client::absolute(&root) {
+        let drive = windows::folder(&session, &root).await?;
+        let windows = drive.is_some();
+        let root = drive.unwrap_or(root);
+        if !client::folder(&root) {
             return Err(IdeError::invalid("Invalid remote folder"));
         }
         let location =
             serde_json::json!([{"kind": "ssh", "config": self.label(), "address": session.label()}, root]).to_string();
-        Ok(Prepared { session, root, location })
+        Ok(Prepared { session, root, location, windows })
     }
 
     pub async fn folders(&self, host: &Host) -> IdeResult<Vec<String>> {
         let prepared = self.prepare(host).await?;
         let fs = RemoteFs::new(prepared.session.sftp().await?);
-        let children = fs.list(&prepared.root).await;
+        let listed = if prepared.windows { format!("/{}", prepared.root) } else { prepared.root.clone() };
+        let children = fs.list(&listed).await;
         fs.close().await;
         let mut folders: Vec<_> = children?.into_iter().filter(|e| e.is_dir).map(|e| e.path).collect();
+        if prepared.windows {
+            folders.iter_mut().for_each(|path| *path = path.trim_start_matches('/').to_owned());
+        }
         folders.sort();
         folders.insert(0, prepared.root.clone());
         if let Some(parent) = ide_ssh::sftp::parent(&prepared.root) {
-            folders.insert(0, parent.to_owned());
+            // `C:` alone is not the drive's root.
+            let root = if prepared.windows && !parent.contains('/') { "/" } else { "" };
+            folders.insert(0, format!("{parent}{root}"));
         }
         Ok(folders)
     }
@@ -132,28 +143,35 @@ pub struct Prepared {
     pub session: Arc<Session>,
     pub root: String,
     pub location: String,
+    pub windows: bool,
 }
 
 impl Prepared {
-    /// Installs the server when needed and opens the folder in `remote`, the host of `window`.
+    /// Installs the server when needed and opens the folder in `remote`, the host of `window`. Returns the folder as the server
+    /// names it.
     pub async fn connect(
         self,
         host: &Host,
         data: PathBuf,
         remote: &Arc<Host>,
         window: &str,
-    ) -> IdeResult<Arc<Session>> {
+    ) -> IdeResult<(String, Arc<Session>)> {
         client::check_trust(&host.trust, &self.location)?;
-        let bin = ensure_server(&self.session, &data).await?;
-        let cmd = format!("{} --attach {} 2>&1", quote(&bin), quote(&self.root));
+        let command = if self.windows {
+            windows::attach_command(&self.session, &data, &self.root).await?
+        } else {
+            let bin = ensure_server(&self.session, &data).await?;
+            ide_ssh::shell::posix_command(&format!("{} --attach {} 2>&1", quote(&bin), quote(&self.root)))
+        };
         let stream = self
             .session
-            .exec_stream(&cmd)
+            .exec_stream_raw(&command)
             .await
             .map_err(|e| IdeError::unavailable(format!("Cannot start openidea-server: {e}")))?;
         let (reader, writer) = tokio::io::split(stream);
-        client::open(remote, window, &self.root, |handler| Ok(Peer::connect(reader, writer, handler))).await?;
-        Ok(self.session)
+        let root =
+            client::open(remote, window, &self.root, |handler| Ok(Peer::connect(reader, writer, handler))).await?;
+        Ok((root, self.session))
     }
 }
 
@@ -164,6 +182,7 @@ pub(super) fn server_binary(data: &Path, uname: &str) -> Option<Server> {
     let os = match parts.next()? {
         "Darwin" => "macos",
         "Linux" => "linux",
+        "Windows" => "windows",
         _ => return None,
     };
     let arch = match parts.next()? {
@@ -177,7 +196,12 @@ pub(super) fn server_binary(data: &Path, uname: &str) -> Option<Server> {
             if os != std::env::consts::OS || arch != std::env::consts::ARCH {
                 return None;
             }
-            Some(std::env::current_exe().ok()?.with_file_name("openidea-server")).filter(|p| p.is_file())
+            Some(
+                std::env::current_exe()
+                    .ok()?
+                    .with_file_name(format!("openidea-server{}", std::env::consts::EXE_SUFFIX)),
+            )
+            .filter(|p| p.is_file())
         })
         .or_else(|| {
             Some(ide_tools::server::cached_path(data, env!("CARGO_PKG_VERSION"), os, arch)).filter(|p| p.is_file())
@@ -233,18 +257,26 @@ fn speaks_protocol(version: &str) -> bool {
     protocol.and_then(|n| n.parse().ok()) == Some(ide_host::rpc::PROTOCOL_VERSION)
 }
 
-async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
-    let probe = session
-        .exec("uname -sm; command -v openidea-server || true", None)
-        .await?
-        .into_stdout("checking the server")?;
-    let mut lines = probe.lines();
-    let server = server_binary(data, lines.next().unwrap_or_default());
-    let installed = lines.find(|s| client::absolute(s)).map(String::from);
-    let server = match (server, installed) {
-        (Some(Server::Local(path)), _) => Server::Local(path),
+/// The server a host gets.
+pub(super) enum Choice {
+    /// Its own, at this path over there.
+    Installed(String),
+    /// The build at this path here.
+    Upload(PathBuf),
+}
+
+/// Picks between the server `installed` on a machine that calls itself `uname` and a build to upload; `version`
+/// answers what the installed one prints for `--version`.
+pub(super) async fn choose_server(
+    data: &Path,
+    uname: &str,
+    installed: Option<String>,
+    version: impl AsyncFnOnce(String) -> IdeResult<String>,
+) -> IdeResult<Choice> {
+    let server = match (server_binary(data, uname), installed) {
+        (Some(Server::Local(path)), _) => return Ok(Choice::Upload(path)),
         (None, installed) => {
-            return installed.ok_or_else(|| {
+            return installed.map(Choice::Installed).ok_or_else(|| {
                 IdeError::unavailable(
                     "Install openidea-server on the host or set OPENIDEA_SERVER_BINARY to a compatible local binary.",
                 )
@@ -252,15 +284,32 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
         }
         // A download can wait long behind a firewall: a server already there that speaks this protocol comes first.
         (Some(release), Some(bin)) => {
-            let version = session.exec(&format!("{} --version", quote(&bin)), None).await?;
-            if version.success() && speaks_protocol(&version.stdout_str()) {
-                return Ok(bin);
+            if speaks_protocol(&version(bin.clone()).await?) {
+                return Ok(Choice::Installed(bin));
             }
             release
         }
         (Some(release), None) => release,
     };
-    let path = server.path(data).await?;
+    server.path(data).await.map(Choice::Upload)
+}
+
+async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
+    let probe = session
+        .exec("uname -sm; command -v openidea-server || true", None)
+        .await?
+        .into_stdout("checking the server")?;
+    let mut lines = probe.lines();
+    let uname = lines.next().unwrap_or_default();
+    let installed = lines.find(|s| client::absolute(s)).map(String::from);
+    let version = async |bin: String| {
+        let version = session.exec(&format!("{} --version", quote(&bin)), None).await?;
+        Ok(if version.success() { version.stdout_str() } else { String::new() })
+    };
+    let path = match choose_server(data, uname, installed, version).await? {
+        Choice::Installed(bin) => return Ok(bin),
+        Choice::Upload(path) => path,
+    };
     let fs = RemoteFs::new(session.sftp().await?);
     let home = fs.resolve("~").await;
     fs.close().await;
@@ -278,6 +327,16 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
     session.exec(&cmd, None).await?.into_stdout("installing the server")?;
     Ok(bin)
 }
+
+/// Installs the server on its stdin as the build `$1` and prints its path.
+pub(super) const INSTALL: &str = r#"set -eu
+d="$HOME/.openidea/server/$1"
+mkdir -p "$d"
+p="$d/openidea-server.part.$$"
+cat > "$p"
+chmod 700 "$p"
+mv -f "$p" "$d/openidea-server"
+printf '%s' "$d/openidea-server""#;
 
 pub(super) const PORTS: &str = "if command -v ss >/dev/null && command -v awk >/dev/null; then ss -H -lnt | awk '{print $4}'; \
      elif [ -r /proc/net/tcp ]; then cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null || true; \

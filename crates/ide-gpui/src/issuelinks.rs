@@ -84,9 +84,9 @@ pub fn linked_text(id: impl Into<ElementId>, text: String, issue_links: &[IssueL
     let styled = StyledText::new(text).with_highlights(ranges.iter().map(|r| (r.clone(), style)));
     let urls: Vec<String> = found.into_iter().map(|(_, u)| u).collect();
     InteractiveText::new(id, styled)
-        .on_click(ranges, move |i, _, cx| {
+        .on_click(ranges, move |i, window, cx| {
             if let Some(url) = urls.get(i) {
-                cx.open_url(url);
+                gpui_kit::component::open_link(url, window, cx);
             }
         })
         .into_any_element()

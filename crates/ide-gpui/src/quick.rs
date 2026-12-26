@@ -91,7 +91,20 @@ fn listed(i: &Item, q: &str) -> bool {
 static LOCATION: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"^(.*?)(?::(\d+)(?::(\d+))?|\((\d+)(?:[,:](\d+))?\)):?$").unwrap());
 
-/// The file name of a query and the place it asks for: `name:12`, `name:12:3`, `name(12,3)`. The name, or all of it,
+/// More forms, with the name, the line and the column in their groups. A bracket counts only after an extension
+/// (`data[1]` can be a folder), a repository link only after a path or an extension (`CacheLevel#L2` names a member).
+static OTHER_LOCATIONS: LazyLock<[regex::Regex; 4]> = LazyLock::new(|| {
+    [
+        r#"^(.*\.[a-z0-9]\w*["']?)\[([0-9]+)(?:[,:]([0-9]+))?\]:?$"#,
+        r#"^(.*(?:[/\\][^/\\?\#]+|\.[a-z0-9]\w*)["']?)(?:\?[^?\#]*)?\#L([0-9]+)(?:C([0-9]+))?(?:-L?[0-9]+(?:C[0-9]+)?)?$"#,
+        r"^(.+)\?l=([0-9]+)$",
+        r"^(.+) (?i:on|at) (?i:line) ([0-9]+)$",
+    ]
+    .map(|source| regex::Regex::new(source).unwrap())
+});
+
+/// The file name of a query and the place it asks for: `name:12`, `name:12:3`, `name(12,3)`, `name[12]`, `name#L12C3`
+/// (a range opens at its start), `name?l=12`, `name on line 12`. The name, or all of it,
 /// may stand in quotes, as programs print it.
 pub fn split_location(query: &str) -> (&str, Option<Pos>) {
     let strip = |s: &str| {
@@ -99,7 +112,13 @@ pub fn split_location(query: &str) -> (&str, Option<Pos>) {
         usize::from(quoted)..s.len() - usize::from(quoted)
     };
     let query = &query[strip(query)];
-    let Some(found) = LOCATION.captures(query) else { return (query, None) };
+    let Some(found) = LOCATION.captures(query) else {
+        let Some(found) = OTHER_LOCATIONS.iter().find_map(|l| l.captures(query)) else { return (query, None) };
+        let number = |i: usize| found.get(i).and_then(|m| m.as_str().parse::<u32>().ok()).filter(|n| *n > 0);
+        let Some(line) = number(2) else { return (query, None) };
+        let name = found.get(1).map_or("", |m| m.as_str());
+        return (&name[strip(name)], Some(Pos::new(line - 1, number(3).unwrap_or(1) - 1)));
+    };
     let number = |a: usize, b: usize| found.get(a).or(found.get(b)).and_then(|m| m.as_str().parse::<u32>().ok());
     let Some(line) = number(2, 4) else { return (query, None) };
     let name = found.get(1).map_or("", |m| m.as_str());
@@ -740,5 +759,47 @@ mod tests {
         assert_eq!(split_location("a:b"), ("a:b", None));
         assert_eq!(split_location("\""), ("\"", None));
         assert_eq!(split_location(":3"), ("", at(2, 0)));
+    }
+
+    #[test]
+    fn a_query_takes_the_line_of_a_link_and_of_a_message() {
+        let at = |line, col| Some(ide_core::Pos::new(line, col));
+        for (query, name, pos) in [
+            ("src/a.ts#L42", "src/a.ts", at(41, 0)),
+            ("src/a.ts#L42C5", "src/a.ts", at(41, 4)),
+            ("docs/README.md?plain=1#L42", "docs/README.md", at(41, 0)),
+            ("build/Makefile#L7", "build/Makefile", at(6, 0)),
+            ("\"My File.ts\"#L7", "My File.ts", at(6, 0)),
+            ("src/a.ts#L42-L50", "src/a.ts", at(41, 0)),
+            ("src/a.ts#L42-50", "src/a.ts", at(41, 0)),
+            ("src/a.ts#L42C5-L50C9", "src/a.ts", at(41, 4)),
+            ("Foo.kt[12]", "Foo.kt", at(11, 0)),
+            ("Foo.kt[12,5]", "Foo.kt", at(11, 4)),
+            ("foo.ts?l=5", "foo.ts", at(4, 0)),
+            ("foo.py on line 3", "foo.py", at(2, 0)),
+            ("\"src/my foo.py\" at line 3", "src/my foo.py", at(2, 0)),
+        ] {
+            assert_eq!(split_location(query), (name, pos), "{query}");
+        }
+        for name in [
+            "app/[id]/page.tsx",
+            "[slug]",
+            "[12]",
+            "#L42",
+            "data[1]",
+            "app/[12]",
+            "a.ts[0]",
+            "CacheLevel#L2",
+            "com.acme.CacheLevel#L2",
+            "a.ts#L0",
+            "Foo#Label",
+            "a.ts#L4x",
+            "a.ts#section",
+            "?l=5",
+            "draw on line",
+            "online 3",
+        ] {
+            assert_eq!(split_location(name), (name, None));
+        }
     }
 }

@@ -1,7 +1,11 @@
 //! The in-window menus answer the keyboard as the web's: arrows, Right and Left for submenus, typed text filters, Enter, Escape.
 
-use gpui_kit::{AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, WindowOptions};
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, MouseButton, ParentElement as _, Styled as _, TestAppContext,
+    VisualTestContext, WindowOptions,
+};
 use ide_gpui::backend::{Backend, Dirs};
+use ide_gpui::ctxpop::{self, Row};
 use ide_gpui::workspace::Workspace;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -106,4 +110,58 @@ fn a_menu_is_driven_by_arrows_a_letter_enter_and_escape(cx: &mut TestAppContext)
     rig.keys("enter");
     assert!(!rig.shown("tree-menu-10"), "Enter runs the row and closes the menu");
     rig.until("the file", |r| r.active().as_deref() == Some("b.txt"));
+}
+
+/// An open menu that tells which row ran.
+struct Menu {
+    rows: Vec<Row>,
+    picked: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl gpui_kit::Render for Menu {
+    fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
+        let picked = self.picked.clone();
+        gpui_kit::div().size_full().child(ctxpop::menu(
+            "own-keys",
+            gpui_kit::point(gpui_kit::px(20.), gpui_kit::px(20.)),
+            &self.rows,
+            move |id| {
+                let picked = picked.clone();
+                Box::new(move |_, _, _| picked.set(id))
+            },
+            |_, _| {},
+            cx,
+        ))
+    }
+}
+
+#[gpui_kit::test]
+fn a_shortcut_shown_in_the_open_menu_runs_its_row(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let picked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let label = |keys: &'static str| ide_gpui::ctxmenu::keystroke_label(&gpui_kit::Keystroke::parse(keys).unwrap());
+    let inner = vec![Row::item(3, "Inner").hint(&label("ctrl-alt-9"))];
+    let rows = vec![
+        Row::item(1, "Rename").hint(&label("f2")),
+        Row::item(2, "Off").hint(&label("f7")).when(false),
+        Row::Sub { label: "More".into(), rows: inner },
+    ];
+    let view = {
+        let picked = picked.clone();
+        rig.cx.update(|window, cx| window.replace_root(cx, |_, _| Menu { rows, picked }))
+    };
+    let mut press = |keys: &str| {
+        picked.set(0);
+        view.update(&mut rig.cx, |_, cx| cx.notify());
+        rig.cx.run_until_parked();
+        rig.cx.simulate_keystrokes(keys);
+    };
+    press("f2");
+    assert_eq!(picked.get(), 1);
+    press("f7");
+    assert_eq!(picked.get(), 0, "a disabled row does not run");
+    press("ctrl-alt-9");
+    assert_eq!(picked.get(), 0, "a closed submenu has no visible row");
+    press("up right ctrl-alt-9");
+    assert_eq!(picked.get(), 3);
 }

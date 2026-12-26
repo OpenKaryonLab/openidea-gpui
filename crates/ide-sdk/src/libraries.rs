@@ -12,7 +12,7 @@
 //! JDK's `src.zip` and the Maven / Gradle dependency jars (source attachments resolved by JDT).
 
 use crate::exe;
-use crate::exec::{query_in, query_in_cancellable, which};
+use crate::exec::{QueryOutcome, query_in, query_in_cancellable, query_in_cancellable_outcome, which};
 use ide_core::CancellationToken;
 use ide_core::settings::Settings;
 use quick_xml::{Reader, XmlVersion, events::Event};
@@ -32,6 +32,12 @@ pub struct LibraryGroup {
     /// `python` | `jdk` | `nodeModules` | `nodeCore` | `rust` | `cargo` | `go` | `goModules` | `maven` | `gradle` | `classpath` | `zig` | `zigPackages`.
     pub kind: String,
     pub roots: Vec<LibraryRoot>,
+    /// Grey text after the name (a JDK's full version, `17.0.9+9`).
+    #[specta(optional)]
+    pub detail: Option<String>,
+    /// Untranslated grey text after `detail` (a JDK's home).
+    #[specta(optional)]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -125,21 +131,11 @@ pub fn project_libraries_stream(
                     continue;
                 }
                 let bin = crate::apply::rust_bin(dir, &settings).map(|(bin, _)| bin);
-                let workspace = tool(bin, "cargo")
-                    .and_then(|cargo| {
-                        query_in_cancellable(
-                            &cargo,
-                            &["locate-project", "--workspace", "--message-format", "plain"],
-                            dir,
-                            &[],
-                            QUERY_TIMEOUT,
-                            cancel,
-                        )
-                    })
-                    .map(PathBuf::from)
-                    .filter(|manifest| manifest.is_file())
-                    .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
-                    .unwrap_or_else(|| dir.clone());
+                let workspace =
+                    tool(bin, "cargo").map(|cargo| cargo_workspace(dir, &cargo, cancel)).unwrap_or_else(|| dir.clone());
+                if cancel.is_cancelled() {
+                    break;
+                }
                 if !seen.insert(workspace.clone()) {
                     continue;
                 }
@@ -180,6 +176,29 @@ pub fn project_libraries_stream(
                 .collect(),
         )
     })
+}
+
+/// The groups that are no dependency graph: the interpreters and SDKs with their own libraries, Gems, Zig
+/// packages, `.classpath` entries and Project Structure libraries. Runs the toolchains: call it off the UI thread.
+pub fn sdk_groups(root: &Path, settings: &Settings, cancel: &CancellationToken) -> Vec<LibraryGroup> {
+    let roots = library_project_roots(root, cancel);
+    let settings = module_settings(root, settings);
+    let detectors = [jdk_groups, python_groups, ruby_groups, go_groups, zig_groups];
+    let mut groups: Vec<LibraryGroup> = std::thread::scope(|s| {
+        let detect = |d: fn(&Path, &Path, &Settings, &CancellationToken) -> Vec<LibraryGroup>| {
+            let (roots, settings) = (&roots, &settings);
+            s.spawn(move || {
+                let open = roots.iter().take_while(|_| !cancel.is_cancelled());
+                open.flat_map(|dir| d(dir, root, settings, cancel)).collect::<Vec<_>>()
+            })
+        };
+        let handles: Vec<_> = detectors.into_iter().map(|d| detect(d as _)).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    groups.extend(classpath_groups(&roots));
+    groups.extend(project_structure_groups(root, &settings));
+    groups.retain(|g| g.kind != "goModules");
+    merge_groups(groups)
 }
 
 fn library_project_roots(root: &Path, cancel: &CancellationToken) -> Vec<PathBuf> {
@@ -308,6 +327,236 @@ struct Cached {
 
 static CACHE: LazyLock<Mutex<HashMap<(PathBuf, &'static str), Cached>>> = LazyLock::new(Default::default);
 
+struct CachedWorkspace {
+    stamp: Stamp,
+    workspace: Option<PathBuf>,
+}
+
+static CARGO_WORKSPACE_CACHE: LazyLock<Mutex<HashMap<(PathBuf, PathBuf), CachedWorkspace>>> =
+    LazyLock::new(Default::default);
+
+struct FailedCargo {
+    key: String,
+    stamp: Stamp,
+}
+
+static FAILED_CARGO_CACHE: LazyLock<Mutex<HashMap<PathBuf, FailedCargo>>> = LazyLock::new(Default::default);
+
+type JavaScanKey = (PathBuf, Vec<PathBuf>);
+
+static JAVA_SOURCES_CACHE: LazyLock<Mutex<HashMap<JavaScanKey, bool>>> = LazyLock::new(Default::default);
+
+/// Actively watched project roots (refcounted across open windows). Caches whose validity
+/// depends on filesystem notifications (`has_java_sources`, failed `cargo metadata`) are
+/// only populated for directories under a registered watched root and invalidated by the
+/// watcher rather than by time-based TTLs.
+static WATCHED_ROOTS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+/// Guard keeping `root` registered as watcher-backed for library probe caches until dropped.
+pub struct WatchedLibraryRoot {
+    root: PathBuf,
+}
+
+impl Drop for WatchedLibraryRoot {
+    fn drop(&mut self) {
+        let mut watched = WATCHED_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let remove = match watched.get_mut(&self.root) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                watched.remove(&self.root);
+                true
+            }
+            None => false,
+        };
+        drop(watched);
+        if remove {
+            clear_watched_caches(&self.root);
+        }
+    }
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    if let Ok(real) = dunce::canonicalize(path) {
+        return real;
+    }
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) {
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+        tail.push(name);
+        if let Ok(mut real) = dunce::canonicalize(&existing) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Registers `root` as actively watched by a healthy filesystem watcher, enabling
+/// watcher-invalidated library probe caches for paths under `root`.
+pub fn watch_library_root(root: &Path) -> WatchedLibraryRoot {
+    let root = canonical_or_owned(root);
+    let mut watched = WATCHED_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    *watched.entry(root.clone()).or_insert(0) += 1;
+    WatchedLibraryRoot { root }
+}
+
+fn is_watched_path(path: &Path) -> bool {
+    let path = canonical_or_owned(path);
+    WATCHED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).keys().any(|root| path.starts_with(root))
+}
+
+fn all_watched(dirs: &[PathBuf]) -> bool {
+    let watched = WATCHED_ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if watched.is_empty() {
+        return false;
+    }
+    dirs.iter().all(|dir| {
+        let canon = canonical_or_owned(dir);
+        watched.keys().any(|root| canon.starts_with(root))
+    })
+}
+
+fn clear_watched_caches(root: &Path) {
+    JAVA_SOURCES_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, dirs), _| !dirs.iter().any(|d| d.starts_with(root) || root.starts_with(d)));
+    FAILED_CARGO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).retain(|ws, _| !ws.starts_with(root));
+    CARGO_WORKSPACE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(dir, _), entry| entry.workspace.is_some() || !canonical_or_owned(dir).starts_with(root));
+}
+
+fn is_java_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("java"))
+}
+
+fn is_cargo_input(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    CARGO_MANIFESTS.contains(&name)
+        || (matches!(name, "config" | "config.toml")
+            && path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some(".cargo"))
+}
+
+/// Invalidates watcher-backed library probe caches for `root` after a watcher batch.
+///
+/// Pass `invalidate_all = true` when ignore rules or excluded directories changed.
+pub fn invalidate_watched_paths(
+    root: &Path,
+    created: &[PathBuf],
+    modified: &[PathBuf],
+    removed: &[PathBuf],
+    invalidate_all: bool,
+) {
+    let root = canonical_or_owned(root);
+    if invalidate_all {
+        clear_watched_caches(&root);
+        return;
+    }
+    let java_paths: Vec<PathBuf> = created
+        .iter()
+        .filter(|p| is_java_file(p) || p.is_dir())
+        .chain(modified.iter().filter(|p| is_java_file(p)))
+        .chain(removed.iter())
+        .map(|p| canonical_or_owned(p))
+        .collect();
+    if !java_paths.is_empty() {
+        JAVA_SOURCES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, dirs), _| {
+            !dirs.iter().any(|dir| java_paths.iter().any(|p| dir.starts_with(p) || p.starts_with(dir)))
+        });
+    }
+    let cargo_changed = created.iter().any(|p| is_cargo_input(p) || p.is_dir())
+        || modified.iter().any(|p| is_cargo_input(p))
+        || !removed.is_empty();
+    if cargo_changed {
+        FAILED_CARGO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).retain(|ws, _| !ws.starts_with(&root));
+        CARGO_WORKSPACE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(dir, _), entry| entry.workspace.is_some() || !canonical_or_owned(dir).starts_with(&root));
+    }
+}
+
+fn cargo_workspace(dir: &Path, cargo: &Path, cancel: &CancellationToken) -> PathBuf {
+    let mut files = vec![cargo.to_path_buf()];
+    files.extend(dir.ancestors().map(|ancestor| ancestor.join("Cargo.toml")));
+    let now = stamp(&files);
+    let id = (dir.to_path_buf(), cargo.to_path_buf());
+    if let Some(entry) = CARGO_WORKSPACE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&id)
+        && entry.stamp == now
+        && (entry.workspace.is_some() || is_watched_path(dir))
+    {
+        return entry.workspace.clone().unwrap_or_else(|| dir.to_path_buf());
+    }
+    let outcome = query_in_cancellable_outcome(
+        cargo,
+        &["locate-project", "--workspace", "--message-format", "plain"],
+        dir,
+        &[],
+        QUERY_TIMEOUT,
+        cancel,
+    );
+    match outcome {
+        QueryOutcome::Ok(out) => {
+            let manifest = PathBuf::from(out);
+            let workspace = manifest.is_file().then(|| manifest.parent().map(Path::to_path_buf)).flatten();
+            CARGO_WORKSPACE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, CachedWorkspace { stamp: now, workspace: workspace.clone() });
+            workspace.unwrap_or_else(|| dir.to_path_buf())
+        }
+        QueryOutcome::Failed => {
+            if is_watched_path(dir) {
+                CARGO_WORKSPACE_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, CachedWorkspace { stamp: now, workspace: None });
+            }
+            dir.to_path_buf()
+        }
+        QueryOutcome::TimedOut | QueryOutcome::Cancelled => dir.to_path_buf(),
+    }
+}
+
+fn cargo_home_dir(root: &Path) -> Option<PathBuf> {
+    let home = ide_core::process::host_var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(crate::home_dir()?.join(".cargo")))?;
+    Some(root.join(home))
+}
+
+/// Files and cache directories whose modification can turn an offline `cargo metadata`
+/// failure into a success (manifests, `.cargo/config*`, `cargo` binary, and `$CARGO_HOME`
+/// registry/git cache directories updated by `cargo fetch` / `cargo build`).
+fn cargo_failure_stamp(root: &Path, cargo: &Path, manifests: &[PathBuf], cargo_home: Option<&Path>) -> Stamp {
+    let mut paths: Vec<PathBuf> = manifests.to_vec();
+    paths.push(cargo.to_path_buf());
+    paths.push(root.join(".cargo/config.toml"));
+    paths.push(root.join(".cargo/config"));
+    if let Some(home) = cargo_home {
+        for rel in ["registry/src", "registry/cache", "git/checkouts"] {
+            let dir = home.join(rel);
+            paths.push(dir.clone());
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                paths.extend(children);
+            }
+        }
+    }
+    stamp(&paths)
+}
+
 pub fn invalidate_go(root: &Path) {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(root.to_path_buf(), "go"));
 }
@@ -383,7 +632,7 @@ fn manifests(root: &Path, names: &[&str]) -> Option<Vec<PathBuf>> {
 }
 
 fn group(name: impl Into<String>, kind: &str, roots: Vec<LibraryRoot>) -> Option<LibraryGroup> {
-    (!roots.is_empty()).then(|| LibraryGroup { name: name.into(), kind: kind.into(), roots })
+    (!roots.is_empty()).then(|| LibraryGroup { name: name.into(), kind: kind.into(), roots, detail: None, note: None })
 }
 
 /// A configured toolchain `bin` dir's `name`, else `name` on the search path.
@@ -406,7 +655,7 @@ fn python_groups(root: &Path, project: &Path, s: &Settings, cancel: &Cancellatio
     let user = outside_folders(crate::apply::interpreter_user_paths(&python, s), &folders);
     let key = std::iter::once(&python).chain(&user).map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
     cached_cancellable(root, "python", key, &files, cancel, || {
-        let mut group = python_libraries(&python, Some(root), &folders);
+        let mut group = python_libraries_cancellable(&python, Some(root), &folders, cancel);
         if let Some(group) = &mut group {
             group.roots.extend(library_roots(user));
         }
@@ -423,11 +672,32 @@ fn outside_folders(paths: Vec<PathBuf>, folders: &[PathBuf]) -> Vec<PathBuf> {
 /// Standard library and site-packages folders of a Python interpreter, then the other folders on
 /// its `sys.path` (other site dirs, `lib-dynload`, `.pth` entries) outside the project's `folders`.
 pub fn python_libraries(python: &Path, root: Option<&Path>, folders: &[PathBuf]) -> Option<LibraryGroup> {
+    python_libraries_cancellable(python, root, folders, &CancellationToken::new())
+}
+
+fn python_libraries_cancellable(
+    python: &Path,
+    root: Option<&Path>,
+    folders: &[PathBuf],
+    cancel: &CancellationToken,
+) -> Option<LibraryGroup> {
     // In a neutral directory and without the IDE's own `PYTHONPATH`: the working directory comes
     // first on `sys.path` for `-c`, and neither belongs to the interpreter.
     let dir = crate::python::neutral_dir();
-    let out =
-        query_in(python, &["-c", PYTHON_PATHS], dir.as_ref().map(|d| d.path()), &[("PYTHONPATH", "")], QUERY_TIMEOUT)?;
+    let out = match dir.as_ref() {
+        Some(dir) => query_in_cancellable(
+            python,
+            &["-c", PYTHON_PATHS],
+            dir.path(),
+            &[("PYTHONPATH", "")],
+            QUERY_TIMEOUT,
+            cancel,
+        )?,
+        None => query_in(python, &["-c", PYTHON_PATHS], None, &[("PYTHONPATH", "")], QUERY_TIMEOUT)?,
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
     let name = crate::discover::python_sdk(python, "system", root).map(|s| s.name).unwrap_or_else(|| "Python".into());
     group(name, "python", library_roots(python_library_paths(&out, folders)))
 }
@@ -512,7 +782,7 @@ fn jdk_groups(root: &Path, project: &Path, s: &Settings, cancel: &CancellationTo
             let java = [".classpath", ".project"].iter().any(|f| root.join(f).is_file())
                 || idea_java_project(root)
                 || !s.project_structure.libraries.is_empty()
-                || has_java_sources(root, project, s);
+                || has_java_sources(root, project, s, cancel);
             if !java {
                 return Vec::new();
             }
@@ -529,17 +799,64 @@ fn jdk_groups(root: &Path, project: &Path, s: &Settings, cancel: &CancellationTo
 
 /// A `.java` file in a Project Structure source root or in `root`. Source roots are marked in
 /// any project (a Rust crate's `src` too), so only the files they hold say the module is Java.
-/// Bounded like jdtls's trigger search; gitignored and hidden folders (`target`, `.git`) are skipped.
-fn has_java_sources(root: &Path, project: &Path, s: &Settings) -> bool {
-    let source_roots = s.project_structure.source_roots.iter().filter_map(|r| crate::apply::setting_path(project, r));
-    source_roots.chain([root.to_path_buf()]).filter(|dir| dir.is_dir()).any(|dir| {
-        ignore::WalkBuilder::new(dir)
+/// Bounded like jdtls's trigger search; gitignored, hidden, and skipped dependency/build folders
+/// (`target`, `node_modules`, `venv`, `.git`) are skipped. Results are cached only when every
+/// scanned directory is covered by an active watcher (`watch_library_root`), and invalidated by
+/// watcher events rather than by time.
+fn has_java_sources(root: &Path, project: &Path, s: &Settings, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let root_canon = canonical_or_owned(root);
+    let mut scan_dirs: Vec<PathBuf> = s
+        .project_structure
+        .source_roots
+        .iter()
+        .filter_map(|r| crate::apply::setting_path(project, r))
+        .map(|p| canonical_or_owned(&p))
+        .collect();
+    scan_dirs.push(root_canon.clone());
+    scan_dirs.retain(|dir| dir.is_dir());
+    if scan_dirs.is_empty() {
+        return false;
+    }
+    let use_cache = all_watched(&scan_dirs);
+    let cache_key = (root_canon, scan_dirs.clone());
+    if use_cache && let Some(&found) = JAVA_SOURCES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
+        return found;
+    }
+    let mut found = false;
+    'dirs: for dir in &scan_dirs {
+        let walker = ignore::WalkBuilder::new(dir)
             .max_depth(Some(32))
-            .build()
-            .take(4000)
-            .filter_map(Result::ok)
-            .any(|e| e.file_type().is_some_and(|t| t.is_file()) && e.path().extension().is_some_and(|x| x == "java"))
-    })
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_some_and(|t| t.is_dir()) {
+                    let name = entry.file_name().to_string_lossy();
+                    return !ide_core::project_roots::is_skipped_dir(&name) && name != "__pycache__";
+                }
+                true
+            })
+            .build();
+        for entry in walker.take(4000) {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            if let Ok(e) = entry
+                && e.file_type().is_some_and(|t| t.is_file())
+                && e.path().extension().is_some_and(|x| x == "java")
+            {
+                found = true;
+                break 'dirs;
+            }
+        }
+    }
+    if use_cache && !cancel.is_cancelled() {
+        JAVA_SOURCES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, found);
+    }
+    found
 }
 
 /// The class roots of Project Structure library entry `entry`: `dir/*.jar` and `dir/**/*.jar` list the
@@ -594,7 +911,7 @@ fn project_structure_groups(root: &Path, s: &Settings) -> Vec<LibraryGroup> {
         }
         if !roots.is_empty() {
             let name = if lib.name.trim().is_empty() { roots[0].name.clone() } else { lib.name.trim().to_owned() };
-            out.push(LibraryGroup { name, kind: "library".into(), roots });
+            out.push(LibraryGroup { name, kind: "library".into(), roots, detail: None, note: None });
         }
     }
     out
@@ -628,7 +945,7 @@ fn classpath_groups(roots: &[PathBuf]) -> Vec<LibraryGroup> {
                 .file_name()
                 .map(|n| format!(".classpath ({})", n.to_string_lossy()))
                 .unwrap_or_else(|| ".classpath".into());
-            out.push(LibraryGroup { name, kind: "classpath".into(), roots: entries });
+            out.push(LibraryGroup { name, kind: "classpath".into(), roots: entries, detail: None, note: None });
         }
     }
     out
@@ -701,12 +1018,80 @@ fn idea_java_project(root: &Path) -> bool {
 }
 
 pub(crate) fn jdk_library(jdk: &crate::java::Jdk) -> Option<LibraryGroup> {
-    let name = jdk_name(&jdk.home).unwrap_or_else(|| format!("JDK {}", jdk.major));
-    let mut roots = named_roots(vec![(name.clone(), jdk.home.clone())]);
-    if let Some(src) = ["lib/src.zip", "src.zip"].iter().map(|r| jdk.home.join(r)).find(|p| p.is_file()) {
-        roots.push(LibraryRoot { name: "src.zip".into(), path: ide_vfs::archive_root(&src).into() });
-    }
-    group(name, "jdk", roots)
+    // IDEA lists an SDK by its name (`< temurin-21 >`) and puts its modules/packages
+    // directly below it, with no JDK-home or src.zip container row in between.
+    let release = std::fs::read_to_string(jdk.home.join("release")).unwrap_or_default();
+    let name =
+        jdk_suggested_name(&release).or_else(|| jdk_name(&jdk.home)).unwrap_or_else(|| format!("JDK {}", jdk.major));
+    let src = ["lib/src.zip", "src.zip"].iter().map(|r| jdk.home.join(r)).find(|p| p.is_file());
+    let roots = match src {
+        Some(src) => {
+            let mut modules: Vec<LibraryRoot> = ide_vfs::read_dir(&ide_vfs::archive_root(&src), &[])
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| e.kind == ide_vfs::EntryKind::Dir)
+                .map(|e| LibraryRoot { name: e.name.clone(), path: ide_vfs::archive_entry_path(&src, &e.name).into() })
+                .collect();
+            modules.sort_by(|a, b| a.name.cmp(&b.name));
+            if modules.is_empty() {
+                // An unreadable/empty src.zip still leaves the JDK home browsable.
+                named_roots(vec![(name.clone(), jdk.home.clone())])
+            } else {
+                modules
+            }
+        }
+        None => named_roots(vec![(name.clone(), jdk.home.clone())]),
+    };
+    let version = release_value(&release, "JAVA_RUNTIME_VERSION")
+        .or_else(|| release_value(&release, "JAVA_VERSION"))
+        .unwrap_or_else(|| jdk.major.to_string());
+    group(name, "jdk", roots).map(|g| LibraryGroup {
+        detail: Some(version),
+        note: Some(jdk.home.display().to_string()),
+        ..g
+    })
+}
+
+fn release_value(release: &str, key: &str) -> Option<String> {
+    let line = release.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))?;
+    Some(line.trim().trim_matches('"').to_owned()).filter(|v| !v.is_empty())
+}
+
+/// IDEA's name for a detected JDK, from its `release` file: the vendor's short name and the
+/// feature version (`temurin-17`, `corretto-21`, `corretto-1.8`); `None` for an unknown vendor.
+pub(crate) fn jdk_suggested_name(release: &str) -> Option<String> {
+    let implementor = release_value(release, "IMPLEMENTOR").unwrap_or_default();
+    let implementor_version = release_value(release, "IMPLEMENTOR_VERSION").unwrap_or_default();
+    let vendor = match implementor.as_str() {
+        "Eclipse Adoptium" => "temurin",
+        "Amazon.com Inc." => "corretto",
+        "Azul Systems, Inc." => "azul",
+        "BellSoft" => "liberica",
+        "Microsoft" => "ms",
+        "SAP SE" => "sap",
+        "JetBrains s.r.o." => "jbr",
+        "Alibaba" => "dragonwell",
+        "Tencent" => "kona",
+        "GraalVM Community" => "graalvm-ce",
+        "AdoptOpenJDK" if release_value(release, "JVM_VARIANT").is_some_and(|v| v.eq_ignore_ascii_case("openj9")) => {
+            "adopt-openj9"
+        }
+        "AdoptOpenJDK" => "adopt",
+        "International Business Machines Corporation" | "IBM Corporation" if implementor_version.contains("Semeru") => {
+            "semeru"
+        }
+        "International Business Machines Corporation" | "IBM Corporation" => "ibm",
+        "Oracle Corporation" if release.contains("GRAALVM_VERSION") => "graalvm",
+        "Oracle Corporation" if release_value(release, "BUILD_TYPE").as_deref() == Some("commercial") => "oracle",
+        "Oracle Corporation" => "openjdk",
+        _ => return None,
+    };
+    let version = release_value(release, "JAVA_VERSION")?;
+    let feature = match version.strip_prefix("1.") {
+        Some(rest) => format!("1.{}", rest.split(['.', '_']).next()?),
+        None => version.split(['.', '+', '-']).next()?.to_owned(),
+    };
+    (!feature.is_empty()).then(|| format!("{vendor}-{feature}"))
 }
 
 /// `temurin-21` for `…/temurin-21.jdk/Contents/Home` (macOS bundles) or `…/temurin-21`.
@@ -979,23 +1364,53 @@ fn rust_groups(
         out
     });
     if let Some(cargo) = tool(bin, "cargo") {
-        let graph = cached_optional(root, "cargo", r.toolchain.clone(), &files, || {
+        let mut cargo_files = files.clone();
+        cargo_files.push(cargo.clone());
+        let workspace_canon = canonical_or_owned(root);
+        let cargo_home = cargo_home_dir(root);
+        let cache_failures = is_watched_path(project) && is_watched_path(&workspace_canon);
+        let failure_key = format!(
+            "{}\n{locked}\n{}",
+            r.toolchain,
+            cargo_home.as_ref().map(|h| h.display().to_string()).unwrap_or_default()
+        );
+        let graph = cached_optional(root, "cargo", r.toolchain.clone(), &cargo_files, || {
+            let failure_stamp =
+                cache_failures.then(|| cargo_failure_stamp(root, &cargo, &files, cargo_home.as_deref()));
+            if let Some(now) = &failure_stamp
+                && let Some(failed) = FAILED_CARGO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&workspace_canon)
+                && failed.key == failure_key
+                && failed.stamp == *now
+            {
+                return None;
+            }
             let mut args = vec!["metadata", "--format-version", "1", "--offline"];
             if locked {
                 args.push("--locked");
             }
-            let json = query_in_cancellable(&cargo, &args, root, &[], GRAPH_TIMEOUT, cancel)?;
-            let roots = outside_project(parse_cargo_metadata(&json)?, project);
-            Some(group("Cargo dependencies", "cargo", named_roots(roots)).into_iter().collect())
+            match query_in_cancellable_outcome(&cargo, &args, root, &[], GRAPH_TIMEOUT, cancel) {
+                QueryOutcome::Ok(json) => {
+                    FAILED_CARGO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).remove(&workspace_canon);
+                    let roots = outside_project(parse_cargo_metadata(&json)?, project);
+                    Some(group("Cargo dependencies", "cargo", named_roots(roots)).into_iter().collect())
+                }
+                QueryOutcome::Failed => {
+                    if let Some(now) = failure_stamp {
+                        FAILED_CARGO_CACHE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(workspace_canon.clone(), FailedCargo { key: failure_key, stamp: now });
+                    }
+                    None
+                }
+                QueryOutcome::TimedOut | QueryOutcome::Cancelled => None,
+            }
         });
         // An edited manifest that names crates not downloaded yet fails offline until the next
         // resolution writes Cargo.lock: the last graph stays meanwhile, as a failed sync keeps the model.
         let graph = graph.or_else(|| last_found(root, "cargo", &r.toolchain));
         out.extend(graph.unwrap_or_else(|| {
-            let home = ide_core::process::host_var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .or_else(|| Some(crate::home_dir()?.join(".cargo")));
-            let roots = home.map(|home| cargo_lock_roots(root, &root.join(home))).unwrap_or_default();
+            let roots = cargo_home.map(|home| cargo_lock_roots(root, &home)).unwrap_or_default();
             group("Cargo dependencies", "cargo", named_roots(roots)).into_iter().collect()
         }));
     }
@@ -1435,7 +1850,6 @@ mod go_cache_tests {
     #[cfg(unix)]
     #[test]
     fn cancelled_sdk_queries_do_not_poison_the_next_refresh() {
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Instant;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1451,7 +1865,7 @@ mod go_cache_tests {
         ] {
             let path = bin.join(name);
             std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         }
         let mut settings = Settings::default();
         settings.languages.rust.toolchain = "tools".into();
@@ -1504,7 +1918,6 @@ mod go_cache_tests {
     #[cfg(unix)]
     #[test]
     fn failed_cargo_queries_are_retried_without_manifest_changes() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['members/*']\n").unwrap();
@@ -1516,7 +1929,7 @@ mod go_cache_tests {
         for name in ["cargo", "rustc"] {
             let path = bin.join(name);
             std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         }
         let mut settings = Settings::default();
         settings.languages.rust.toolchain = "tools".into();
@@ -1553,7 +1966,6 @@ mod go_cache_tests {
     #[cfg(unix)]
     #[test]
     fn cargo_metadata_writes_no_lock_file_for_a_crate_outside_the_workspace() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['app']\nexclude=['vendored']\n").unwrap();
@@ -1573,7 +1985,7 @@ mod go_cache_tests {
         );
         for (name, script) in [("cargo", cargo.as_str()), ("rustc", "#!/bin/sh\nexit 1\n")] {
             std::fs::write(bin.join(name), script).unwrap();
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&bin.join(name));
         }
         let mut settings = Settings::default();
         settings.languages.rust.toolchain = "tools".into();
@@ -1597,7 +2009,6 @@ mod go_cache_tests {
     #[cfg(unix)]
     #[test]
     fn libraries_publish_node_and_maven_while_cargo_is_running_and_cancel_it() {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::mpsc;
         use std::time::Instant;
 
@@ -1622,7 +2033,7 @@ mod go_cache_tests {
         ] {
             let path = bin.join(name);
             std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         }
         let mut settings = Settings::default();
         settings.languages.rust.toolchain = "tools".into();
@@ -1777,6 +2188,110 @@ mod go_cache_tests {
         assert_eq!(count.get(), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cargo_locate_project_and_watched_failed_metadata_are_cached_and_invalidated() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='app'\nversion='0.1.0'\n").unwrap();
+        let bin = root.join("tools");
+        std::fs::create_dir(&bin).unwrap();
+        let locate_calls = root.join("locate-calls");
+        let meta_calls = root.join("meta-calls");
+        let cargo = format!(
+            "#!/bin/sh\nif [ \"$1\" = locate-project ]; then echo x >> '{}'; echo '{}'; exit 0; fi\necho x >> '{}'\nexit 101\n",
+            locate_calls.display(),
+            root.join("Cargo.toml").display(),
+            meta_calls.display(),
+        );
+        for (name, script) in [("cargo", cargo.as_str()), ("rustc", "#!/bin/sh\nexit 1\n")] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut settings = Settings::default();
+        settings.languages.rust.toolchain = "tools".into();
+
+        // While watched, both locate-project and deterministic metadata failures are cached.
+        let guard = watch_library_root(&root);
+        assert!(project_libraries(&root, &settings, &[]).is_empty());
+        assert_eq!(std::fs::read_to_string(&locate_calls).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&meta_calls).unwrap().lines().count(), 1);
+
+        assert!(project_libraries(&root, &settings, &[]).is_empty());
+        assert_eq!(std::fs::read_to_string(&locate_calls).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&meta_calls).unwrap().lines().count(), 1);
+
+        // Watcher notification for a Cargo.toml change clears the failure cache immediately
+        // (e.g. a previously missing path dependency appearing elsewhere in the workspace).
+        let sibling_manifest = root.join("deps/missing/Cargo.toml");
+        invalidate_watched_paths(&root, std::slice::from_ref(&sibling_manifest), &[], &[], false);
+        assert!(project_libraries(&root, &settings, &[]).is_empty());
+        assert_eq!(std::fs::read_to_string(&locate_calls).unwrap().lines().count(), 1);
+        assert_eq!(std::fs::read_to_string(&meta_calls).unwrap().lines().count(), 2);
+
+        // Editing Cargo.toml invalidates locate-project as well.
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname='app'\nversion='0.2.0'\n# edited\n").unwrap();
+        assert!(project_libraries(&root, &settings, &[]).is_empty());
+        assert_eq!(std::fs::read_to_string(&locate_calls).unwrap().lines().count(), 2);
+        assert_eq!(std::fs::read_to_string(&meta_calls).unwrap().lines().count(), 3);
+
+        // Dropping the watch guard disables and clears watcher-backed caches immediately.
+        drop(guard);
+        assert!(project_libraries(&root, &settings, &[]).is_empty());
+        assert_eq!(std::fs::read_to_string(&meta_calls).unwrap().lines().count(), 4);
+    }
+
+    #[test]
+    fn has_java_sources_skips_dependency_dirs_honours_cancel_and_invalidates_via_watcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for skipped in ["node_modules", "target", "venv", "__pycache__"] {
+            let file = root.join(skipped).join("Ignored.java");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "class Ignored {}").unwrap();
+        }
+        let settings = Settings::default();
+        let _guard = watch_library_root(root);
+        assert!(!has_java_sources(root, root, &settings, &CancellationToken::new()));
+
+        // Adding a `.java` file two levels down does not change `root`'s mtime;
+        // watcher invalidation must immediately clear the cached negative result.
+        let nested = root.join("src/com/example/App.java");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, "class App {}").unwrap();
+        invalidate_watched_paths(root, std::slice::from_ref(&nested), &[], &[], false);
+        assert!(has_java_sources(root, root, &settings, &CancellationToken::new()));
+
+        // Removing the nested `.java` file invalidates the cached positive result too.
+        std::fs::remove_file(&nested).unwrap();
+        invalidate_watched_paths(root, &[], &[], std::slice::from_ref(&nested), false);
+        assert!(!has_java_sources(root, root, &settings, &CancellationToken::new()));
+
+        // A cancelled walk returns false and never poisons the cache.
+        let java_dir = tempfile::tempdir().unwrap();
+        let _java_guard = watch_library_root(java_dir.path());
+        std::fs::write(java_dir.path().join("Main.java"), "class Main {}").unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(!has_java_sources(java_dir.path(), java_dir.path(), &settings, &cancelled));
+        assert!(has_java_sources(java_dir.path(), java_dir.path(), &settings, &CancellationToken::new()));
+    }
+
+    #[test]
+    fn has_java_sources_checks_project_source_roots_for_every_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        std::fs::create_dir_all(project.join("java-src")).unwrap();
+        std::fs::write(project.join("java-src/App.java"), "class App {}").unwrap();
+        std::fs::create_dir_all(project.join("module")).unwrap();
+        let mut settings = Settings::default();
+        settings.project_structure.source_roots = vec!["java-src".into()];
+        let module = project.join("module");
+        assert!(has_java_sources(&module, project, &settings, &CancellationToken::new()));
+    }
+
     #[test]
     fn classpath_entries_resolve_lib_paths_against_the_module() {
         let dir = tempfile::tempdir().unwrap();
@@ -1923,7 +2438,6 @@ mod zig_tests {
     #[cfg(unix)]
     #[test]
     fn zig_libraries_list_the_stdlib_and_fetched_packages() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let stdlib = root.join("stdlib");
@@ -1959,7 +2473,7 @@ mod zig_tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&zig, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&zig);
         let mut settings = Settings::default();
         settings.languages.zig.zig = "tools".into();
         let groups = zig_groups(root, root, &settings, &CancellationToken::new());

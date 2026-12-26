@@ -7,14 +7,15 @@ use futures::StreamExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::{IdeResult, Pos, RequestId};
-use ide_host::ops::{self, Channel, search::SearchEvent};
+use ide_core::{IdeResult, Pos, RequestId, TextEdit};
+use ide_host::ops::{self, Channel, search::SearchEvent, syntax::FunctionExtent};
 use ide_lsp::types::ReferenceAccess;
-use ide_search::{ProjectFileSet, ReplaceEvent, ReplaceTarget, SearchContext, SearchQuery, SearchScope};
-use std::collections::HashSet;
+use ide_search::{LineMatch, ProjectFileSet, ReplaceEvent, ReplaceTarget, SearchContext, SearchQuery, SearchScope};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,6 +31,44 @@ pub struct Hit {
     pub ranges: Vec<(u32, u32)>,
     pub offset: u32,
     pub access: Option<ReferenceAccess>,
+    /// Checksum of what the last match has after `text`; the replace compares it with the file.
+    rest: Option<u32>,
+}
+
+impl Hit {
+    /// Where each match starts in the file.
+    fn starts(&self) -> impl Iterator<Item = Pos> + '_ {
+        self.ranges.iter().map(|r| Pos::new(self.line, self.offset + r.0))
+    }
+}
+
+/// Where `positions` of a text are after `edits` of it (disjoint, in document order, in the original coordinates).
+/// A position inside replaced text is dropped.
+fn moved(positions: &HashSet<Pos>, edits: &[TextEdit]) -> HashSet<Pos> {
+    let mut sorted: Vec<Pos> = positions.iter().copied().collect();
+    sorted.sort();
+    // The end of the last edit before the position, in the old and in the new text.
+    let (mut before, mut after) = (Pos::new(0, 0), Pos::new(0, 0));
+    let shift = |pos: Pos, before: Pos, after: Pos| {
+        let col = if pos.line == before.line { pos.col + after.col - before.col } else { pos.col };
+        Pos::new(pos.line + after.line - before.line, col)
+    };
+    let mut edits = edits.iter().peekable();
+    let mut out = HashSet::new();
+    for pos in sorted {
+        while let Some(edit) = edits.next_if(|e| e.range.end <= pos) {
+            let start = shift(edit.range.start, before, after);
+            let text = edit.new_text.replace("\r\n", "\n").replace('\r', "\n");
+            let (lines, last) = (text.matches('\n').count() as u32, text.rsplit('\n').next().unwrap_or_default());
+            let from = if lines == 0 { start.col } else { 0 };
+            before = edit.range.end;
+            after = Pos::new(start.line + lines, from + last.encode_utf16().count() as u32);
+        }
+        if edits.peek().is_none_or(|e| e.range.start > pos) {
+            out.insert(shift(pos, before, after));
+        }
+    }
+    out
 }
 
 /// Whether the line begins an import statement: `import a.b.C;`, `from a import C`.
@@ -65,6 +104,23 @@ pub struct Group {
 }
 
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
+/// Rows that only pass by while the list scrolls ask for no function names.
+pub const FUNCTIONS_AFTER: Duration = Duration::from_millis(80);
+/// Files whose functions are asked for at once: more than a screen of rows.
+const MAX_FUNCTION_FILES: usize = 60;
+/// Files whose functions are remembered from one search to the next.
+const MAX_KNOWN_FUNCTIONS: usize = 200;
+
+/// The innermost of `functions` (enclosing ones first) at `at`. A syntax node can start after the first words of its
+/// line (`export function`, `const f = () =>`): those belong to the function too.
+fn enclosing_function(functions: &[FunctionExtent], at: Pos) -> Option<&str> {
+    let around = functions.iter().rfind(|f| f.range.start <= at && at < f.range.end);
+    let declared = functions
+        .iter()
+        .find(|f| f.range.start.line == at.line && f.range.start.col > at.col)
+        .filter(|_| around.is_none_or(|f| f.range.start.line != at.line));
+    declared.or(around).map(|f| f.name.as_str())
+}
 const PREVIEW_BEFORE: u32 = 4;
 const PREVIEW_AFTER: u32 = 8;
 
@@ -224,6 +280,8 @@ pub struct SearchPanel {
     title: Option<String>,
     origin: Option<(PathBuf, Pos)>,
     excluded: HashSet<(usize, usize)>,
+    /// Excluded matches of the list before a replace, at their new places: the search after it excludes them again.
+    carried: HashMap<PathBuf, HashSet<Pos>>,
     /// Show read, show write accesses (the usages window's two buttons).
     access: (bool, bool),
     /// Show import statements (the button next to them).
@@ -245,6 +303,11 @@ pub struct SearchPanel {
     open_files: Vec<PathBuf>,
     preview: Option<Preview>,
     preview_task: Option<Task<()>>,
+    /// The functions of the files in the popup's list. A new search asks again; until then the old answer shows.
+    functions: HashMap<PathBuf, Vec<FunctionExtent>>,
+    functions_asked: HashSet<PathBuf>,
+    functions_wanted: Vec<PathBuf>,
+    functions_task: Option<Task<()>>,
     debounce: Option<Task<()>>,
     request: Option<RequestId>,
     task: Option<Task<()>>,
@@ -330,6 +393,7 @@ impl SearchPanel {
             title: None,
             origin: None,
             excluded: HashSet::new(),
+            carried: HashMap::new(),
             access,
             imports,
             usage_scope: UsageScope::All,
@@ -348,6 +412,10 @@ impl SearchPanel {
             open_files: Vec::new(),
             preview: None,
             preview_task: None,
+            functions: HashMap::new(),
+            functions_asked: HashSet::new(),
+            functions_wanted: Vec::new(),
+            functions_task: None,
             debounce: None,
             request: None,
             task: None,
@@ -695,7 +763,14 @@ impl SearchPanel {
         self.origin = None;
         self.listed = None;
         self.excluded.clear();
+        self.carried.clear();
         self.preview = None;
+        self.functions_asked.clear();
+        self.functions_wanted.clear();
+        self.functions_task = None;
+        if self.functions.len() > MAX_KNOWN_FUNCTIONS {
+            self.functions.clear();
+        }
     }
 
     /// The list was not made by what the fields hold now, or is still being made.
@@ -775,8 +850,24 @@ impl SearchPanel {
                 let hits: Vec<Hit> = file
                     .matches
                     .into_iter()
-                    .map(|m| Hit { line: m.line, text: m.text, ranges: m.ranges, offset: m.text_offset, access: None })
+                    .map(|m| Hit {
+                        line: m.line,
+                        text: m.text,
+                        ranges: m.ranges,
+                        offset: m.text_offset,
+                        access: None,
+                        rest: m.rest,
+                    })
                     .collect();
+                let g = self.groups.len();
+                if let Some(carried) = self.carried.get_mut(&*file.path) {
+                    for (h, hit) in hits.iter().enumerate() {
+                        let out = hit.starts().filter(|at| carried.remove(at)).count();
+                        if out > 0 {
+                            self.excluded.insert((g, h));
+                        }
+                    }
+                }
                 self.matches += hits.iter().map(|h| h.ranges.len().max(1) as u32).sum::<u32>();
                 self.push_group(Group { path: file.path.to_path_buf(), rel: file.rel_path, hits, test: None });
                 if !matches!(self.rows.get(self.selected), Some(Row::Hit(..)))
@@ -792,6 +883,50 @@ impl SearchPanel {
             }
         }
         cx.notify();
+    }
+
+    /// Asks for the functions of the files of `rows`, which are on the screen.
+    fn want_functions(&mut self, rows: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let before = self.functions_wanted.len();
+        for row in rows {
+            let Some(Row::Hit(g, _)) = self.rows.get(row) else { continue };
+            let path = &self.groups[*g].path;
+            if !self.functions_asked.contains(path) && !self.functions_wanted.contains(path) {
+                self.functions_wanted.push(path.clone());
+            }
+        }
+        if self.functions_wanted.len() == before {
+            return;
+        }
+        self.functions_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FUNCTIONS_AFTER).await;
+            this.update(cx, |this, cx| {
+                let wanted = std::mem::take(&mut this.functions_wanted);
+                for path in wanted.into_iter().rev().take(MAX_FUNCTION_FILES) {
+                    this.functions_asked.insert(path.clone());
+                    let of = path.clone();
+                    let call = this
+                        .backend
+                        .call(cx, move |host, w| async move { ops::syntax::syntax_functions(&host, &w, of).await });
+                    cx.spawn(async move |this, cx| {
+                        let Ok(functions) = call.await else { return };
+                        this.update(cx, |this, cx| {
+                            this.functions.insert(path, functions);
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// The function or method a match is in, as the popup's rows show it.
+    pub fn function_of(&self, g: usize, h: usize) -> Option<&str> {
+        let group = &self.groups[g];
+        enclosing_function(self.functions.get(&group.path)?, group.hits[h].starts().next()?)
     }
 
     fn push_group(&mut self, group: Group) {
@@ -1231,28 +1366,55 @@ impl SearchPanel {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
+    /// Where the excluded matches start, also of those that the list has no longer.
+    fn excluded_starts(&self) -> HashMap<PathBuf, HashSet<Pos>> {
+        let mut out = self.carried.clone();
+        for &(g, h) in &self.excluded {
+            let group = &self.groups[g];
+            out.entry(group.path.clone()).or_default().extend(group.hits[h].starts());
+        }
+        out.retain(|_, starts| !starts.is_empty());
+        out
+    }
+
     fn do_replace(&mut self, with: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(query) = self.listed.clone().filter(|_| !self.stale(cx)) else {
             let text = "The search fields changed since the list was made. Search again first.";
             return self.overlay.update(cx, |o, cx| o.notify(Level::Warning, text, cx));
         };
-        let targets: Vec<ReplaceTarget> = self
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|(g, group)| (0..group.hits.len()).any(|h| !self.excluded.contains(&(*g, h))))
-            .map(|(g, group)| {
-                let skip: Vec<Pos> = group
-                    .hits
-                    .iter()
-                    .enumerate()
-                    .filter(|(h, _)| self.excluded.contains(&(g, *h)))
-                    .flat_map(|(_, hit)| hit.ranges.iter().map(|r| Pos::new(hit.line, hit.offset + r.0)))
-                    .collect();
-                ReplaceTarget { path: group.path.clone().into(), only: None, skip: (!skip.is_empty()).then_some(skip) }
-            })
-            .collect();
-        let all = self.limit_hit && self.excluded.is_empty();
+        let all = self.limit_hit;
+        let targets: Vec<ReplaceTarget> = if all {
+            // Every match in the scope is replaced; one can be excluded without being in the refreshed list.
+            let target = |(path, skip): (PathBuf, HashSet<Pos>)| ReplaceTarget {
+                path: path.into(),
+                only: None,
+                skip: Some(skip.into_iter().collect()),
+                found: None,
+            };
+            self.excluded_starts().into_iter().map(target).collect()
+        } else {
+            let target = |(g, group): (usize, &Group)| {
+                let excluded = &self.excluded;
+                let kept = || (0..group.hits.len()).filter(move |h| !excluded.contains(&(g, *h)));
+                let found = |h: usize| {
+                    let hit = &group.hits[h];
+                    LineMatch {
+                        line: hit.line,
+                        text: hit.text.clone(),
+                        ranges: hit.ranges.clone(),
+                        text_offset: hit.offset,
+                        rest: hit.rest,
+                    }
+                };
+                ReplaceTarget {
+                    path: group.path.clone().into(),
+                    only: Some(kept().flat_map(|h| group.hits[h].starts()).collect()),
+                    skip: None,
+                    found: Some(kept().map(found).collect()),
+                }
+            };
+            self.groups.iter().enumerate().map(target).collect()
+        };
         let preserve_case = self.preserve_case;
         let replaced = query.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -1274,23 +1436,39 @@ impl SearchPanel {
             .await
         });
         cx.spawn_in(window, async move |this, cx| {
-            let mut summary = None;
+            let (mut summary, mut applied) = (None, Vec::new());
             while let Some(event) = rx.next().await {
-                if let ReplaceEvent::Done { summary: done } = event {
-                    summary = Some(done);
+                match event {
+                    ReplaceEvent::Done { summary: done } => summary = Some(done),
+                    ReplaceEvent::File { path, edits, .. } | ReplaceEvent::Failed { path, edits, .. } => {
+                        applied.push((path.to_path_buf(), edits));
+                    }
                 }
             }
             let result: IdeResult<()> = call.await;
             this.update_in(cx, |this, window, cx| {
+                let skipped = summary.as_ref().map_or(0, |s| s.skipped);
+                let level = if skipped > 0 { Level::Warning } else { Level::Info };
                 let text = match (result, summary) {
                     (Err(e), _) => format!("Replace failed: {}", e.message),
+                    (Ok(()), Some(s)) if s.skipped > 0 => format!(
+                        "Replaced {} matches in {} files, {} skipped because the file changed",
+                        s.replacements, s.files, s.skipped
+                    ),
                     (Ok(()), Some(s)) => format!("Replaced {} matches in {} files", s.replacements, s.files),
                     (Ok(()), None) => "Replace finished".into(),
                 };
-                this.overlay.update(cx, |o, cx| o.notify(Level::Info, text, cx));
+                this.overlay.update(cx, |o, cx| o.notify(level, text, cx));
                 let live = this.listed.as_ref();
                 if same(live, &replaced) || same(live, &this.query_for(cx)) {
+                    let mut carried = this.excluded_starts();
+                    for (path, edits) in applied {
+                        if let Some(positions) = carried.get_mut(&path) {
+                            *positions = moved(positions, &edits);
+                        }
+                    }
                     this.start(window, cx);
+                    this.carried = carried;
                 }
                 // A list opened meanwhile (usages, another tab) stays. The replaced one then waits in a tab of its own
                 // and no longer matches the files: it asks for a new search before another replace.
@@ -1328,19 +1506,26 @@ fn references_in(
 ) -> Vec<Group> {
     locations.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
     let mut groups: Vec<Group> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
+    let mut file = String::new();
+    // The line `rest` starts at: the locations of a file come in order, so its text is walked once.
+    let (mut at, mut rest) = (0, 0);
     for (path, range, access) in locations {
         if groups.last().is_none_or(|g| g.path != path) {
-            lines = crate::backend::read_text(host, &path).unwrap_or_default().lines().map(str::to_owned).collect();
+            file = crate::backend::read_text(host, &path).unwrap_or_default();
+            (at, rest) = (0, 0);
             let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
             let inside = path.strip_prefix(root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
             let test = roots.zip(inside).map(|(roots, rel)| roots.is_test(&rel));
             groups.push(Group { path: path.clone(), rel, hits: Vec::new(), test });
         }
-        let text: String =
-            lines.get(range.start.line as usize).cloned().unwrap_or_default().chars().take(300).collect();
+        while at < range.start.line && rest < file.len() {
+            rest = file[rest..].find('\n').map_or(file.len(), |i| rest + i + 1);
+            at += 1;
+        }
+        let text: String = file[rest..].lines().next().unwrap_or_default().chars().take(300).collect();
         let end = if range.end.line == range.start.line { range.end.col } else { text.encode_utf16().count() as u32 };
-        let hit = Hit { line: range.start.line, text, ranges: vec![(range.start.col, end)], offset: 0, access };
+        let hit =
+            Hit { line: range.start.line, text, ranges: vec![(range.start.col, end)], offset: 0, access, rest: None };
         groups.last_mut().expect("a group was just pushed").hits.push(hit);
     }
     groups
@@ -1698,6 +1883,9 @@ impl Render for SearchPanel {
             "search-rows",
             self.rows.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                if popup {
+                    this.want_functions(range.clone(), cx);
+                }
                 let theme = cx.theme();
                 range
                     .filter_map(|i| this.rows.get(i).copied().map(|row| (i, row)))
@@ -1773,7 +1961,28 @@ impl Render for SearchPanel {
                                     )
                                 })
                                 .child(div().text_color(theme.muted_foreground).child(format!("{}", hit.line + 1)))
-                                .child(StyledText::new(trimmed.to_owned()).with_highlights(marks))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(StyledText::new(trimmed.to_owned()).with_highlights(marks)),
+                                )
+                                .children(this.function_of(g, h).filter(|_| popup).map(|name| {
+                                    let name: SharedString = name.to_owned().into();
+                                    div()
+                                        .id(("hit-function", i))
+                                        .debug_selector(move || format!("search-function-{i}"))
+                                        .flex_none()
+                                        .max_w(relative(0.2))
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .tooltip({
+                                            let name = name.clone();
+                                            move |window, cx| Tooltip::new(name.clone()).build(window, cx)
+                                        })
+                                        .child(name)
+                                }))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     window.focus(&this.focus, cx);
                                     if popup {
@@ -1849,5 +2058,28 @@ mod tests {
         for line in ["Bean b;", "const m = await import(\"./m\");", "import(\"./m\")", "important(1)", "from(x)", ""] {
             assert!(!is_import_statement(line), "{line}");
         }
+    }
+
+    #[test]
+    fn a_match_is_in_the_innermost_function_around_it() {
+        let function = |name: &str, from: (u32, u32), to: (u32, u32)| FunctionExtent {
+            name: name.to_owned(),
+            range: ide_core::Range { start: Pos::new(from.0, from.1), end: Pos::new(to.0, to.1) },
+        };
+        let functions = [
+            function("outer", (1, 7), (9, 1)),
+            function("inner", (3, 14), (5, 3)),
+            function("one", (11, 0), (11, 10)),
+            function("two", (11, 11), (11, 20)),
+        ];
+        let name = |line, col| enclosing_function(&functions, Pos::new(line, col));
+        assert_eq!(name(0, 0), None);
+        assert_eq!(name(1, 0), Some("outer"), "`export` of `export function outer`");
+        assert_eq!(name(2, 4), Some("outer"));
+        assert_eq!(name(3, 8), Some("inner"), "the name of `const inner = () =>`");
+        assert_eq!(name(5, 3), Some("outer"), "after its end");
+        assert_eq!(name(9, 1), None);
+        assert_eq!(name(11, 4), Some("one"));
+        assert_eq!(name(11, 12), Some("two"));
     }
 }

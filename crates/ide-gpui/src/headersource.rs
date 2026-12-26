@@ -5,8 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const HEADERS: &[&str] = &["h", "hh", "hpp", "hxx", "h++", "cuh"];
-const SOURCES: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "m", "mm", "cu"];
+pub const HEADERS: &[&str] = &["h", "hh", "hpp", "hxx", "h++", "cuh"];
+pub const SOURCES: &[&str] = &["c", "cc", "cpp", "cxx", "c++", "m", "mm", "cu"];
 
 pub const NOT_FOUND: &str = "No header or source file found";
 

@@ -21,7 +21,6 @@ pub fn package_of(rel: &str) -> Option<(String, String, bool)> {
 /// LLDB's function breakpoint spelling for the declaration on a zero-based line. Qualify methods
 /// with their enclosing types, including extensions, to avoid stopping in a different type.
 pub fn method_at(path: &Path, text: &str, row: u32) -> Option<String> {
-    static SYNTAX: std::sync::LazyLock<ide_language::Syntax> = std::sync::LazyLock::new(ide_language::Syntax::new);
     if path.extension()? != "swift" || text.len() > crate::targets::MAX_SCAN {
         return None;
     }
@@ -29,7 +28,7 @@ pub fn method_at(path: &Path, text: &str, row: u32) -> Option<String> {
     if !line.contains("func") {
         return None;
     }
-    SYNTAX
+    crate::literals::SYNTAX
         .with_parsed(&ide_core::LanguageId::new("swift"), text, &|| false, |p| {
             line.match_indices("func").find_map(|(col, _)| {
                 let point = tree_sitter::Point::new(row as usize, col);

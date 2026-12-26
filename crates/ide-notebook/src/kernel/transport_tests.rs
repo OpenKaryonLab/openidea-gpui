@@ -129,3 +129,33 @@ fn only_dated_execution_messages_are_timed() {
         assert_eq!(reply.content["status"], status);
     }
 }
+
+/// The listener that reserved the port can still accept while another program is being started, and resets then.
+#[tokio::test]
+async fn a_connection_reset_before_the_kernel_listens_is_made_again() {
+    use zeromq::Socket;
+
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("tcp://{}", reserved.local_addr().unwrap());
+    let attempts = std::cell::Cell::new(0);
+    let client = connected(|| async {
+        attempts.set(attempts.get() + 1);
+        let mut socket = zeromq::DealerSocket::new();
+        socket.connect(&endpoint).await?;
+        Ok(socket)
+    });
+    let kernel = async {
+        // The connection waits in the queue of the listener; closing that one resets it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(reserved);
+        let mut socket = zeromq::RouterSocket::new();
+        while socket.bind(&endpoint).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        socket
+    };
+    let (client, _kernel) =
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(client, kernel) }).await.unwrap();
+    client.unwrap();
+    assert!(attempts.get() > 1, "the first connection was reset");
+}

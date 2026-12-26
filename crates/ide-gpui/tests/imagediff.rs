@@ -154,7 +154,7 @@ fn a_changed_png_shows_as_pictures_with_swipe_and_onion_skin(cx: &mut TestAppCon
     for shown in ["image-old", "image-new", "image-mode-swipe"] {
         assert!(rig.cx.debug_bounds(shown).is_some(), "{shown}");
     }
-    assert!(rig.cx.debug_bounds("diff-words").is_none(), "the text options are hidden");
+    assert!(rig.cx.debug_bounds("diff-options").is_none(), "the text options are hidden");
     assert!(rig.cx.debug_bounds("diff-editor").is_none(), "an image never opens in the editor");
 
     click(&mut rig, "image-mode-swipe");

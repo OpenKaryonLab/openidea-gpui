@@ -6,7 +6,6 @@ mod common;
 use common::rig_with;
 use gpui_kit::TestAppContext;
 use ide_gpui::decor::MarkKind;
-use std::time::Duration;
 
 const COMMON: &str = "package shop.time\n\nexpect fun now(): Long\n\nexpect class Clock {\n    fun tick(): Int\n}\n";
 const JVM: &str = "package shop.time\n\nactual fun now(): Long = System.currentTimeMillis()\n\nactual class Clock {\n    actual fun tick(): Int = 1\n}\n";
@@ -38,10 +37,7 @@ fn expect_and_actual_point_at_each_other_and_the_status_bar_names_the_source_set
 
     let view = open(&mut rig, "src/commonMain/kotlin/shop/time/Clock.kt");
     let v = view.clone();
-    rig.until("the expect arrows", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(100));
-        v.read_with(cx, |v, _| v.decor.marks.nth(4, 0).is_some())
-    });
+    rig.until_clocked("the expect arrows", |cx| v.read_with(cx, |v, _| v.decor.marks.nth(4, 0).is_some()));
     for (row, line) in [(2, 2), (4, 4)] {
         match view.read_with(&rig.cx, |v, _| v.decor.marks.nth(row, 0)).map(|m| m.kind) {
             Some(MarkKind::Implemented(places)) => {
@@ -55,10 +51,7 @@ fn expect_and_actual_point_at_each_other_and_the_status_bar_names_the_source_set
 
     let view = open(&mut rig, "src/jvmMain/kotlin/shop/time/Clock.jvm.kt");
     let v = view.clone();
-    rig.until("the actual arrows", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(100));
-        v.read_with(cx, |v, _| v.decor.marks.nth(2, 0).is_some())
-    });
+    rig.until_clocked("the actual arrows", |cx| v.read_with(cx, |v, _| v.decor.marks.nth(2, 0).is_some()));
     match view.read_with(&rig.cx, |v, _| v.decor.marks.nth(2, 0)).map(|m| m.kind) {
         Some(MarkKind::Overrides(places)) => assert_eq!(places, vec![(common_file.clone(), ide_core::Pos::new(2, 11))]),
         other => panic!("{other:?}"),

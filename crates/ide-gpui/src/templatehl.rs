@@ -1,5 +1,5 @@
 //! Highlighting for languages without a grammar of their own: templates whose tags stand in HTML (Twig, Blade) or
-//! in plain text (T4), Unity's shaders and Unity's YAML assets. Like Helm templates, a language's constructs are
+//! in plain text (T4), Unity's shaders and YAML assets, and HTTP request files. Like Helm templates, a language's constructs are
 //! blanked out before the text around them is parsed, and coloured on their own.
 
 use crate::helm::{Split, Token, ident_len, layered_factory, string_end};
@@ -11,11 +11,13 @@ pub fn factory(language: &str) -> Option<InputHighlighterFactory> {
     let (language, base, split): (&'static str, &'static str, Split) = match language {
         crate::helm::LANGUAGE => return Some(crate::helm::highlighter_factory()),
         "twig" => ("twig", "html", twig),
+        "gohtml" => ("gohtml", "html", crate::helm::split),
         "blade" => ("blade", "html", blade),
         "t4" => ("t4", "text", t4),
         "hlsl" => ("hlsl", "text", hlsl),
         "shaderlab" => ("shaderlab", "text", shaderlab),
         "unity-yaml" => ("unity-yaml", "yaml", unity_yaml),
+        "http" => ("http", "text", http),
         _ => return None,
     };
     Some(layered_factory(language, base, split))
@@ -29,6 +31,8 @@ struct Code {
     line_comments: &'static [&'static str],
     /// `#if` and `#include` lines.
     directives: bool,
+    /// `` `text` `` over several lines.
+    backticks: bool,
 }
 
 struct Lexer<'a> {
@@ -89,8 +93,13 @@ impl<'a> Lexer<'a> {
 
     /// `open` code `close` at `start`: the delimiters and the code between them. Returns where it ends.
     fn tag(&mut self, start: usize, open: usize, close: &str, code: &Code) -> usize {
-        let (body_end, closed) = self.close_code(start + open, close);
-        let end = if closed { body_end + close.len() } else { body_end };
+        let body_end = self.close_code(start + open, close).0;
+        self.tag_to(start, open, body_end, close.len(), code)
+    }
+
+    /// As [`Self::tag`] with the place of the closing delimiter known: the end of the text when there is none.
+    fn tag_to(&mut self, start: usize, open: usize, body_end: usize, close: usize, code: &Code) -> usize {
+        let end = (body_end + close).min(self.text.len());
         self.region(start..end);
         self.token(start..start + open, "punctuation.special");
         self.code(start + open..body_end, code);
@@ -130,6 +139,7 @@ impl<'a> Lexer<'a> {
                         (i + 1, "")
                     }
                     b'"' | b'\'' => (string_end(bytes, i), "string"),
+                    b'`' if code.backticks => (string_end(bytes, i), "string"),
                     b'0'..=b'9' => {
                         let len = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'));
                         (i + len.count(), "number")
@@ -248,6 +258,7 @@ const PHP: Code = Code {
     constant: |w| ["true", "false", "null", "self", "parent"].iter().any(|k| k.eq_ignore_ascii_case(w)),
     line_comments: &["//", "#"],
     directives: false,
+    backticks: false,
 };
 
 fn twig_keyword(word: &str) -> bool {
@@ -305,6 +316,7 @@ const TWIG: Code = Code {
     constant: |w| matches!(w, "true" | "false" | "null" | "none" | "_self" | "_context" | "_charset" | "loop"),
     line_comments: &[],
     directives: false,
+    backticks: false,
 };
 
 const CSHARP: Code = Code {
@@ -388,6 +400,7 @@ const CSHARP: Code = Code {
     constant: |w| matches!(w, "true" | "false" | "null"),
     line_comments: &["//"],
     directives: false,
+    backticks: false,
 };
 
 const HLSL: Code = Code {
@@ -461,6 +474,7 @@ const HLSL: Code = Code {
     },
     line_comments: &["//"],
     directives: true,
+    backticks: false,
 };
 
 /// `float`, `float3`, `float4x4`, ... and the buffer, texture and sampler types.
@@ -565,6 +579,7 @@ const SHADERLAB: Code = Code {
     },
     line_comments: &["//"],
     directives: true,
+    backticks: false,
 };
 
 fn twig(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
@@ -576,104 +591,75 @@ fn twig(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
         let open = 2 + usize::from(matches!(text.as_bytes().get(start + 2), Some(b'-' | b'~')));
         at = match text.as_bytes().get(start + 1) {
             Some(b'#') => lexer.comment(start, 2, "#}"),
-            Some(b'{') => lexer.tag(start, open, "}}", &TWIG),
-            Some(b'%') => lexer.tag(start, open, "%}", &TWIG),
+            Some(b'{') => {
+                let body_end =
+                    twig_close(text, start + open, "}}").unwrap_or_else(|| lexer.close_code(start + open, "}}").0);
+                lexer.tag_to(start, open, body_end, 2, &TWIG)
+            }
+            Some(b'%') => {
+                let body_end =
+                    twig_close(text, start + open, "%}").unwrap_or_else(|| lexer.close_code(start + open, "%}").0);
+                let end = lexer.tag_to(start, open, body_end, 2, &TWIG);
+                // The text up to the closing tag is printed as it is written.
+                let raw = text[start + open..body_end].trim_matches(|c: char| c.is_whitespace() || "-~".contains(c));
+                if raw == "verbatim" { twig_verbatim_end(text, end) } else { end }
+            }
             _ => start + 1,
         };
     }
     lexer.finish()
 }
 
-/// Blade's directives; other `@words` (an e-mail address, Alpine's `@click`) are HTML.
-fn blade_directive(word: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "append",
-        "auth",
-        "aware",
-        "break",
-        "can",
-        "canany",
-        "cannot",
-        "case",
-        "checked",
-        "choice",
-        "class",
-        "component",
-        "componentFirst",
-        "continue",
-        "csrf",
-        "dd",
-        "default",
-        "disabled",
-        "dump",
-        "each",
-        "else",
-        "elseauth",
-        "elsecan",
-        "elsecanany",
-        "elsecannot",
-        "elseenv",
-        "elseguest",
-        "elseif",
-        "empty",
-        "env",
-        "error",
-        "extends",
-        "extendsFirst",
-        "for",
-        "foreach",
-        "forelse",
-        "fragment",
-        "guest",
-        "hasSection",
-        "if",
-        "include",
-        "includeFirst",
-        "includeIf",
-        "includeUnless",
-        "includeWhen",
-        "inject",
-        "isset",
-        "js",
-        "json",
-        "lang",
-        "livewire",
-        "livewireScripts",
-        "livewireStyles",
-        "method",
-        "once",
-        "overwrite",
-        "parent",
-        "php",
-        "prepend",
-        "prependOnce",
-        "production",
-        "props",
-        "push",
-        "pushIf",
-        "pushOnce",
-        "readonly",
-        "required",
-        "section",
-        "sectionMissing",
-        "selected",
-        "session",
-        "show",
-        "slot",
-        "stack",
-        "stop",
-        "style",
-        "switch",
-        "unless",
-        "use",
-        "verbatim",
-        "vite",
-        "viteReactRefresh",
-        "while",
-        "yield",
-    ];
-    let known = |w: &str| WORDS.contains(&w);
-    known(word) || word.strip_prefix("end").is_some_and(|w| known(w) || w == "componentClass" || w == "PushOnce")
+/// Where the delimiter `close` of a Twig tag stands; not in a string, nor within brackets: `{{ {a: {b: 1}} }}`.
+fn twig_close(text: &str, from: usize, close: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut i, mut depth) = (from, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            _ if depth == 0 && bytes[i..].starts_with(close.as_bytes()) => return Some(i),
+            b'"' | b'\'' => {
+                i = string_end(bytes, i);
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the `{% endverbatim %}` after `from` starts.
+fn twig_verbatim_end(text: &str, from: usize) -> usize {
+    text[from..]
+        .match_indices("{%")
+        .find(|(at, _)| {
+            let tag = text[from + at + 2..].trim_start_matches(['-', '~']).trim_start();
+            tag.strip_prefix("endverbatim").is_some_and(|rest| ident_len(rest.as_bytes()) == 0)
+        })
+        .map_or(text.len(), |(at, _)| from + at)
+}
+
+/// Laravel's own directives, in lower case: it finds them by PHP method name, so `@endIf` and `@endif` are the same.
+const BLADE_DIRECTIVES: &str = "append auth aware bool break can canany cannot case checked choice class component componentfirst continue csrf \
+    dd default disabled dump each else elseauth elsecan elsecanany elsecannot elseguest elseif elsepush \
+    elsepushif empty endauth endcan endcanany endcannot endcomponent endcomponentclass endcomponentfirst endcontext \
+    endempty endenv enderror endfor endforeach endforelse endfragment endguest endif endisset endlang endonce \
+    endprepend endprependonce endproduction endpush endpushif endpushonce endsection endsession endslot endswitch \
+    endunless endwhile env error extends extendsfirst fonts for foreach forelse fragment guest hassection hasstack \
+    if include includefirst includeif includeisolated includeunless includewhen inject isset js json lang method \
+    once overwrite parent php prepend prependonce production props push pushif pushonce readonly required section \
+    sectionmissing selected session show slot stack stop style switch unless unset use vite vitereactrefresh while \
+    yield";
+
+/// Whether `word` is one of Blade's directives; other `@words` (an e-mail address, Alpine's `@click`) are HTML.
+fn blade_directive(word: &str, arguments: bool) -> bool {
+    // Matched by their exact name: raw blocks and those Livewire registers.
+    const EXACT: &[&str] = &["endphp", "endverbatim", "livewire", "livewireScripts", "livewireStyles", "verbatim"];
+    let lower = word.to_ascii_lowercase();
+    // `@context` on its own is the JSON-LD key.
+    EXACT.contains(&word) || BLADE_DIRECTIVES.split(' ').any(|w| w == lower) || arguments && lower == "context"
 }
 
 fn blade(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
@@ -697,7 +683,8 @@ fn blade(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
             if close.is_empty() { start + 2 } else { lexer.close(start, close).0 }
         } else if bytes[start] == b'@' && !bytes[..start].last().is_some_and(|b| b.is_ascii_alphanumeric()) {
             let end = start + 1 + ident_len(&bytes[start + 1..]);
-            if blade_directive(&text[start + 1..end]) { directive(&mut lexer, start, end) } else { end }
+            let arguments = text[end..].trim_start_matches([' ', '\t']).starts_with('(');
+            if blade_directive(&text[start + 1..end], arguments) { directive(&mut lexer, start, end) } else { end }
         } else {
             start + 1
         };
@@ -845,6 +832,241 @@ fn unity_yaml(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
     lexer.finish()
 }
 
+const JAVASCRIPT: Code = Code {
+    keyword: |w| {
+        const WORDS: &[&str] = &[
+            "async",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "extends",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "in",
+            "instanceof",
+            "let",
+            "new",
+            "of",
+            "return",
+            "static",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "yield",
+        ];
+        WORDS.contains(&w)
+    },
+    ty: none,
+    constant: |w| matches!(w, "true" | "false" | "null" | "undefined" | "NaN" | "Infinity"),
+    line_comments: &["//"],
+    directives: false,
+    backticks: true,
+};
+
+/// Where the inline script that `line` opens starts (after `< {%` or `> {%`), and which of the two it is.
+pub(crate) fn script_open(line: &str) -> Option<(usize, char)> {
+    let rest = line.trim_start();
+    let kind = rest.chars().next().filter(|c| matches!(c, '<' | '>'))?;
+    let after = &rest[1..];
+    let code = after.trim_start().strip_prefix("{%")?;
+    after.starts_with(char::is_whitespace).then(|| (line.len() - code.len(), kind))
+}
+
+/// `METHOD` of a request line: a standard one, or an extension method before an address.
+pub(crate) fn request_method(line: &str) -> Option<&str> {
+    let (method, target) = line.split_once(char::is_whitespace)?;
+    let mut bytes = method.bytes();
+    let custom = bytes.next().is_some_and(|b| b.is_ascii_uppercase())
+        && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    let standard = ide_http::parse::METHODS.contains(&method) && !target.trim().is_empty();
+    (standard || custom && address(target.trim_start())).then_some(method)
+}
+
+/// Whether an address without a method starts here.
+pub(crate) fn address(text: &str) -> bool {
+    ["http://", "https://", "{{"].iter().any(|p| text.starts_with(p))
+        || text.starts_with('/') && !text.starts_with("//")
+}
+
+#[derive(PartialEq)]
+enum Part {
+    Preamble,
+    Headers,
+    Body,
+}
+
+impl Lexer<'_> {
+    /// `range` as `name`, its `{{variables}}` apart.
+    fn with_variables(&mut self, range: Range<usize>, name: &'static str) {
+        let mut at = range.start;
+        while let Some(open) = self.text[at..range.end].find("{{").map(|i| at + i) {
+            let end = self.text[open..range.end].find("}}").map_or(range.end, |i| open + i + 2);
+            self.token(at..open, name);
+            self.token(open..end, "variable.special");
+            at = end;
+        }
+        self.token(at..range.end, name);
+    }
+
+    /// The target of a request from `start`, a protocol version at its end apart.
+    fn request_target(&mut self, start: usize, end: usize) {
+        let target = self.text[start..end].trim_end();
+        let version = target.rfind(char::is_whitespace).filter(|i| target[i + 1..].starts_with("HTTP/"));
+        let url_end = version.map_or(end, |i| start + i);
+        self.with_variables(start..url_end, "link_uri");
+        self.token(url_end..end, "keyword");
+    }
+
+    /// A line of a JSON body; `{{variables}}` may stand anywhere in it.
+    fn json_line(&mut self, range: Range<usize>) {
+        let (text, bytes) = (self.text, &self.text.as_bytes()[..range.end]);
+        let mut i = range.start;
+        while i < range.end {
+            let rest = &text[i..range.end];
+            let (end, name) = match bytes[i] {
+                b'{' if rest.starts_with("{{") => {
+                    (rest.find("}}").map_or(range.end, |at| i + at + 2), "variable.special")
+                }
+                b'"' => {
+                    let end = string_end(bytes, i).min(range.end);
+                    let key = text[end..range.end].trim_start().starts_with(':');
+                    self.with_variables(i..end, if key { "property" } else { "string" });
+                    i = end;
+                    continue;
+                }
+                b'-' | b'0'..=b'9' => {
+                    let number = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-');
+                    (i + bytes[i..].iter().take_while(|b| number(b)).count(), "number")
+                }
+                c if c.is_ascii_alphabetic() => (i + ident_len(&bytes[i..]), "constant.builtin"),
+                _ => (i + rest.chars().next().map_or(1, char::len_utf8), ""),
+            };
+            self.token(i..end, name);
+            i = end;
+        }
+    }
+}
+
+/// `.http` files: the requests, and the JavaScript of their scripts.
+pub(crate) fn http(text: &str) -> (String, Vec<Range<usize>>, Vec<Token>) {
+    let mut lexer = Lexer::new(text);
+    lexer.region(0..text.len());
+    let mut part = Part::Preamble;
+    let mut json: Option<bool> = None;
+    // The target so far ends in `?` or `&`: an indented line goes on with it.
+    let mut target_open = false;
+    let mut start = 0;
+    while start < text.len() {
+        let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+        let line = &text[start..line_end];
+        let next = line_end + 1;
+        let trimmed = line.trim_start();
+        let at = line_end - trimmed.len();
+        let comment = trimmed.starts_with('#') || trimmed.starts_with("//");
+        if trimmed.starts_with("###") {
+            lexer.token(start..line_end, "title");
+            (part, json, target_open) = (Part::Preamble, None, false);
+        } else if let Some((open, _)) = script_open(line) {
+            let from = start + open;
+            // The first `%}` closes a script, even inside a string; a separator always does.
+            let separator = text[line_end..].match_indices('\n').map(|(i, _)| line_end + i + 1);
+            let limit = separator
+                .take_while(|i| *i < text.len())
+                .find(|i| text[*i..].trim_start_matches([' ', '\t']).starts_with("###"))
+                .unwrap_or(text.len());
+            let close = text[from..limit].find("%}").map(|i| from + i);
+            lexer.token(at..from, "punctuation.special");
+            lexer.code(from..close.unwrap_or(limit), &JAVASCRIPT);
+            let Some(close) = close else {
+                start = limit;
+                continue;
+            };
+            let end = text[close..].find('\n').map_or(text.len(), |i| close + i);
+            lexer.token(close..end, "punctuation.special");
+            start = end + 1;
+            continue;
+        } else if trimmed.trim_end().is_empty() {
+            if part == Part::Headers {
+                part = Part::Body;
+            }
+        } else if part == Part::Preamble {
+            let directive = ["import", "run"]
+                .iter()
+                .find(|d| line.strip_prefix(**d).is_some_and(|rest| rest.starts_with([' ', '\t'])));
+            if comment {
+                lexer.token(at..line_end, "comment");
+            } else if let (true, Some(eq)) = (trimmed.starts_with('@'), trimmed.find('=')) {
+                lexer.token(at..at + eq, "variable.special");
+                lexer.token(at + eq..at + eq + 1, "operator");
+                lexer.with_variables(at + eq + 1..line_end, "string");
+            } else if let Some(directive) = directive {
+                lexer.token(start..start + directive.len(), "keyword");
+                lexer.with_variables(start + directive.len()..line_end, "link_uri");
+            } else {
+                let method = request_method(trimmed).map_or(0, str::len);
+                if method > 0 || address(trimmed) {
+                    lexer.token(at..at + method, "keyword");
+                    lexer.request_target(at + method, line_end);
+                    target_open = trimmed.trim_end().ends_with(['?', '&']);
+                    part = Part::Headers;
+                }
+            }
+        } else if part == Part::Headers {
+            if at > start && (trimmed.starts_with(['?', '&', '/']) && !comment || target_open) {
+                lexer.request_target(at, line_end);
+                target_open = trimmed.trim_end().ends_with(['?', '&']);
+            } else if comment {
+                lexer.token(at..line_end, "comment");
+            } else if let Some(colon) = line.find(':').filter(|i| !line[..*i].contains(char::is_whitespace)) {
+                if line[..colon].eq_ignore_ascii_case("content-type") {
+                    let media = line[colon + 1..].split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+                    json = Some(media.ends_with("/json") || media.ends_with("+json"));
+                }
+                lexer.token(start..start + colon, "property");
+                lexer.with_variables(start + colon + 1..line_end, "string");
+            }
+        } else if ["<> ", ">> ", ">>! ", "> ", "< ", "<@"].iter().any(|m| trimmed.starts_with(m)) {
+            lexer.token(at..line_end, "punctuation.special");
+        } else if *json.get_or_insert_with(|| trimmed.starts_with(['[', '{']) && !trimmed.starts_with("{{")) {
+            lexer.json_line(start..line_end);
+        } else {
+            lexer.with_variables(start..line_end, "");
+        }
+        start = next;
+    }
+    let (masked, regions, tokens) = lexer.finish();
+    // The pieces cover the whole text.
+    let mut covered = Vec::with_capacity(tokens.len() * 2);
+    let mut at = 0;
+    for (range, name) in tokens {
+        if at < range.start {
+            covered.push((at..range.start, ""));
+        }
+        at = range.end;
+        covered.push((range, name));
+    }
+    if at < text.len() {
+        covered.push((at..text.len(), ""));
+    }
+    (masked, regions, covered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +1094,20 @@ mod tests {
     }
 
     #[test]
+    fn go_html_actions_leave_the_markup_around_them() {
+        let text = "<p class=\"a\">{{/* note */}}{{ if .Name }}{{ .Name }}{{ end }}</p>";
+        let tokens = named(crate::helm::split, text);
+        assert!(tokens.contains(&("{{/* note */}}".to_owned(), "comment")), "{tokens:?}");
+        assert!(
+            tokens.contains(&("if".to_owned(), "keyword")) && tokens.contains(&(".Name".to_owned(), "variable")),
+            "{tokens:?}"
+        );
+        let (masked, ..) = crate::helm::split(text);
+        assert_eq!(masked.trim_end_matches("</p>").trim_end(), "<p class=\"a\">");
+        assert!(factory("gohtml").is_some());
+    }
+
+    #[test]
     fn twig_tags_expressions_and_comments() {
         let text = "<p>{{ user.name|upper }}</p>\n{% if ok and path('home') == \"%}\" %}é{% endif %}{# off #}";
         let tokens = named(twig, text);
@@ -889,6 +1125,36 @@ mod tests {
         let (masked, ..) = twig(text);
         assert!(masked.starts_with("<p>                    "), "{masked:?}");
         assert!(masked.contains("</p>") && masked.contains('é') && !masked.contains("endif"));
+    }
+
+    #[test]
+    fn a_twig_tag_ends_after_its_brackets_and_verbatim_text_is_plain() {
+        let tokens = named(twig, "{{ include('a', {b: {c: 1}}) }}<b>{% set x = {y: {z: 2}} %} {{ last }}");
+        for (t, n) in [("c", "variable"), ("1", "number"), ("set", "keyword"), ("2", "number"), ("last", "variable")] {
+            has(&tokens, t, n);
+        }
+        let (masked, ..) = twig("{{ {b: {c: 1}} }}<b>x</b>");
+        assert_eq!(masked.trim_start(), "<b>x</b>");
+        let raw = "{% verbatim %}{{ raw }}{% endverbatim %} {{ after }}";
+        let tokens = named(twig, raw);
+        assert!(!tokens.iter().any(|(t, _)| t == "raw") && twig(raw).0.contains("{{ raw }}"), "{tokens:?}");
+        has(&tokens, "endverbatim", "keyword");
+        has(&tokens, "after", "variable");
+        // An open bracket does not take the rest of the file.
+        has(&named(twig, "{{ f( }}<b>{{ next }}"), "next", "variable");
+    }
+
+    #[test]
+    fn blade_directives_are_laravels_whatever_their_case() {
+        for name in
+            ["bool", "elsePushIf", "fonts", "hasStack", "includeIsolated", "unset", "endForeach", "IF", "context"]
+        {
+            let tokens = named(blade, &format!("<p>@{name}($a, 'b')</p>"));
+            has(&tokens, &format!("@{name}"), "keyword");
+            has(&tokens, "$a", "variable");
+        }
+        let text = "{\"@context\": \"https://schema.org\"} @string($a) @comments($a) @elseenv($a) @@bool($a) @Verbatim";
+        assert_eq!(named(blade, text), []);
     }
 
     #[test]
@@ -977,6 +1243,57 @@ mod tests {
             for split in [twig as Split, blade, t4, hlsl, shaderlab, unity_yaml] {
                 named(split, text);
             }
+        }
+    }
+
+    #[test]
+    fn http_requests_and_their_scripts() {
+        let text = "@host = x.y\n### Next {{n}}\n# @name a\n< {%\nconst p = `/x`; // done\n%}\n\
+            POST https://{{host}}/a HTTP/1.1\n    ?q=1&\n    r=2\nContent-Type: application/json\n// off\n\n\
+            {\"id\": \"{{id}}\", \"n\": -1.5, \"ok\": true}\n\
+            > {% client.test(\"%}\n> {% /* open\n### Last\nPROPFIND /b\n\ntext \"a\": 1\nrun #a\n###\nrun #a\n";
+        let tokens = named(http, text);
+        for (t, n) in [
+            ("@host", "variable.special"),
+            ("x.y", "string"),
+            ("### Next {{n}}", "title"),
+            ("# @name a", "comment"),
+            ("const", "keyword"),
+            ("`/x`", "string"),
+            ("// done", "comment"),
+            ("POST", "keyword"),
+            ("{{host}}", "variable.special"),
+            ("HTTP/1.1", "keyword"),
+            ("?q=1&", "link_uri"),
+            ("r=2", "link_uri"),
+            ("Content-Type", "property"),
+            ("application/json", "string"),
+            ("// off", "comment"),
+            ("\"id\"", "property"),
+            ("{{id}}", "variable.special"),
+            ("-1.5", "number"),
+            ("true", "constant.builtin"),
+            ("test", "function.method"),
+            ("/* open", "comment"),
+            ("### Last", "title"),
+            ("PROPFIND", "keyword"),
+            ("/b", "link_uri"),
+            ("run", "keyword"),
+            ("#a", "link_uri"),
+        ] {
+            has(&tokens, t, n);
+        }
+        // Neither JSON in a plain body nor `run` in it.
+        assert!(!tokens.iter().any(|(t, _)| t == "\"a\"" || t == "1"), "{tokens:?}");
+        assert_eq!(tokens.iter().filter(|(t, _)| t == "run").count(), 1);
+    }
+
+    #[test]
+    fn unfinished_http_files_are_read() {
+        for text in
+            ["", "\n", "< {%", "> {%\r\n", "{{", "GET", "GET {{", "GET /é\n\n{\"é", "###", "@a=", "<", "POST /\nA:"]
+        {
+            named(http, text);
         }
     }
 }

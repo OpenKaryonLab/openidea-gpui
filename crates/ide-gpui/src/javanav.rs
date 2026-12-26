@@ -112,14 +112,23 @@ pub fn property_key_at(line: &str, col: usize) -> Option<PropertyKey> {
 fn key_in_literal(text: &str, col: usize) -> Option<PropertyKey> {
     static KEY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^[\w-]+(?:\[\d+\])?(?:\.[\w-]+(?:\[\d+\])?)*$").unwrap());
-    static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\{([^}:]*)(?::[^}]*)?\}").unwrap());
-    // Kotlin writes the placeholder `\${key}`.
-    for found in PLACEHOLDER.captures_iter(text) {
-        let (whole, name) = (found.get(0)?, found.get(1)?);
-        if (whole.start()..=whole.end()).contains(&col) {
-            let key = name.as_str().trim();
-            return (col <= name.end() && KEY.is_match(key))
-                .then(|| PropertyKey { key: key.to_owned(), placeholder: true });
+    // Kotlin writes the placeholder `\${key}`. Braces nest (`${a:${b:1}}`), so the first pair to close around `col`
+    // is the innermost placeholder. Each: where its key starts, its first colon, whether a `$` opens it.
+    let mut open: Vec<(usize, Option<usize>, bool)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        match (c, open.last_mut()) {
+            ('{', _) => open.push((i + 1, None, text[..i].ends_with('$'))),
+            (':', Some((_, colon @ None, _))) => *colon = Some(i),
+            ('}', Some(_)) => {
+                let Some((from, colon, true)) = open.pop() else { continue };
+                if (from - 2..=i).contains(&col) {
+                    let end = colon.unwrap_or(i);
+                    let key = text[from..end].trim();
+                    return (col <= end && KEY.is_match(key))
+                        .then(|| PropertyKey { key: key.to_owned(), placeholder: true });
+                }
+            }
+            _ => {}
         }
     }
     KEY.is_match(text).then(|| PropertyKey { key: text.to_owned(), placeholder: false })
@@ -264,6 +273,29 @@ mod tests {
         assert_eq!(at(r#"f("a \" b", "c.d")"#, "c.d"), key("c.d", false));
         assert_eq!(at(r#"f("two words")"#, "words"), None);
         assert_eq!(at(r#"f("x") + name"#, "name"), None);
+    }
+
+    #[test]
+    fn the_innermost_of_nested_placeholders_is_taken() {
+        // `|` is the caret.
+        let at = |text: &str| {
+            let line = format!("@Scheduled(fixedDelayString = \"{text}\")");
+            let col = line.find('|').unwrap();
+            property_key_at(&line.replace('|', ""), col)
+        };
+        let key = |key: &str| Some(PropertyKey { key: key.into(), placeholder: true });
+        assert_eq!(at("${app.de|lay:${common.delay:1000}}"), key("app.delay"));
+        assert_eq!(at("${app.delay:${common.de|lay:1000}}"), key("common.delay"));
+        assert_eq!(at("${app.delay:|${common.delay}}"), key("common.delay"));
+        assert_eq!(at("${a:${b:${c.d|}}}"), key("c.d"));
+        assert_eq!(at("${app.${pro|file}.delay}"), key("profile"));
+        assert_eq!(at("#{'${app.de|lay:{}}'}"), key("app.delay"));
+        assert_eq!(at("${a.b}|${c.d}"), key("c.d"));
+        // A default, a key built from another placeholder, and an unclosed placeholder.
+        assert_eq!(at("${app.delay:${common.delay:10|00}}"), None);
+        assert_eq!(at("${app.delay:${common.delay}10|00}"), None);
+        assert_eq!(at("${ap|p.${profile}.delay}"), None);
+        assert_eq!(at("${app.de|lay:${common.delay}"), None);
     }
 
     #[test]

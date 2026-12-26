@@ -673,3 +673,50 @@ fn issues_are_filtered_by_person_and_their_menu_copies_the_url_and_starts_a_bran
     rig.cx.simulate_keystrokes("enter");
     rig.until("the branch", |cx| git.read_with(cx, |g, _| g.branch_name() == Some("issue-2-crash-on-start")));
 }
+
+#[gpui_kit::test]
+fn issues_are_filtered_by_author_label_and_assignee_and_sorted(cx: &mut TestAppContext) {
+    let mut rig = github_project(cx);
+    let mut state = two_accounts();
+    let issue = |n: u64, by: &str, to: &str, label: &str, comments: u64| {
+        serde_json::json!({"number":n, "title":format!("Issue {n}"), "body":"", "state":"open", "user":{"login":by},
+            "assignees":[{"login":to}], "labels":[{"name":label}], "comments":comments})
+    };
+    let items = [
+        issue(1, "alice", "bob", "good first issue", 1),
+        issue(2, "bob", "alice", "bug", 5),
+        issue(3, "carol", "bob", "bug", 3),
+    ];
+    state["issues"] = serde_json::json!({"me/app": items});
+    state["choices"] = serde_json::json!({"labels":[{"name":"bug"}, {"name":"good first issue"}],
+        "assignees":[{"login":"alice"}, {"login":"bob"}]});
+    let (page, gh) = issues_page(&mut rig, state);
+    let numbers = |rig: &Rig| page.read_with(&rig.cx, |p, _| p.numbers());
+    let pick = |rig: &mut Rig, chip: &'static str, row: &'static str| {
+        click_issues(rig, chip);
+        rig.until("the list of the filter", |cx| {
+            cx.update(|window, _| window.refresh());
+            cx.debug_bounds(row).is_some()
+        });
+        click_issues(rig, row);
+        wait_for_issues(rig, &page);
+    };
+    pick(&mut rig, "issues-filter-1", "issues-filter-menu-2");
+    assert_eq!(numbers(&rig), [1], "a label of several words");
+    pick(&mut rig, "issues-filter-1", "issues-filter-menu-1");
+    assert_eq!(numbers(&rig), [2, 3]);
+    pick(&mut rig, "issues-filter-3", "issues-filter-menu-4");
+    assert_eq!(numbers(&rig), [3, 2], "least commented first");
+    pick(&mut rig, "issues-filter-2", "issues-filter-menu-2");
+    assert_eq!(numbers(&rig), [3], "assigned to bob as well");
+    pick(&mut rig, "issues-filter-1", "issues-filter-menu-0");
+    assert_eq!(numbers(&rig), [1, 3], "Any lifts the label only");
+    pick(&mut rig, "issues-filter-0", "issues-filter-menu-1");
+    assert_eq!(numbers(&rig), [1], "written by alice");
+    let last = gh.read()["searches"].as_array().unwrap().last().unwrap().as_str().unwrap().to_owned();
+    assert!(last.ends_with("state:open author:alice assignee:bob"), "{last}");
+    click_issues(&mut rig, "issues-whose-0");
+    wait_for_issues(&mut rig, &page);
+    let last = gh.read()["searches"].as_array().unwrap().last().unwrap().as_str().unwrap().to_owned();
+    assert!(last.contains("author:@me") && !last.contains("author:alice"), "one author at a time: {last}");
+}

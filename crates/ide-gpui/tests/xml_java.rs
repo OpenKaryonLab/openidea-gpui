@@ -59,3 +59,25 @@ fn a_bean_class_leads_to_the_class_and_its_package_to_the_folder(cx: &mut TestAp
     let folder = rig.project().join("src/main/java/com/acme");
     rig.until_clocked("the package's folder", |cx| tree.read_with(cx, |t, _| t.selected() == Some(folder.as_path())));
 }
+
+#[gpui_kit::test]
+fn a_dtd_is_generated_for_a_writable_xml_file_only(cx: &mut TestAppContext) {
+    let mut rig = common::rig_with(cx, &[("a.xml", b"<r><a/></r>\n".as_slice()), ("b.txt", b"<r/>\n")]);
+    let ws = rig.ws.clone();
+    let open = |rig: &mut common::Rig, name: &str| {
+        let path = rig.project().join(name);
+        let file = path.clone();
+        rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+        rig.until("the file", |cx| {
+            ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == path))
+        });
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.dispatch_action(ide_gpui::xmldtd::GenerateDtd);
+        rig.cx.run_until_parked();
+        ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap().read(cx).text(cx))
+    };
+    let text = open(&mut rig, "a.xml");
+    assert!(text.starts_with("<!DOCTYPE r [\n") && text.ends_with("<!ELEMENT a EMPTY>\n]>\n<r><a/></r>\n"), "{text}");
+    assert_eq!(open(&mut rig, "b.txt"), "<r/>\n");
+}

@@ -257,4 +257,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn literals_end_where_the_language_ends_them() {
+        register_grammars();
+        let mut wrong = Vec::new();
+        // The first text is read as a string, the word `after` past it as code.
+        for (lang, text, string) in [
+            ("kotlin", "val a = \"\"\"say \"hi\"\"\"\"\nval after = 2\n", "say"),
+            ("scala", "val a = \"\"\"say \"hi\"\"\"\"\nval after = 2\n", "say"),
+            ("ruby", "x = <<~SQL.squish\n  it's (\nSQL\nafter = 1\n", "it's"),
+            ("ruby", "foo(<<~A, <<~'B b')\n  it's\nB b\nA\n  two\"\nB b\nafter = 1\n", "two"),
+            ("ruby", "x = %q(a (b) \")\nafter = 1\n", "(b)"),
+            ("ocaml", "let a = '\"' and s = \"text\"\nlet after = 1\n", "text"),
+            ("ocaml", "let a = {x|it's \"|x}\nlet after = 1\n", "it's"),
+            ("fsharp", "let a = '\"'\nlet s = @\"c:\\\"\nlet after = 1\n", "c:"),
+            ("swift", "let a = #\"say \"hi\" \\n\"#\nlet after = 1\n", "say"),
+            ("bash", "(( flags |= 1 << 3 ))\nx='text'\nafter=1\n", "text"),
+            ("bash", "a[1<<2]='text'\nafter=1\n", "text"),
+            ("bash", "x=$((1 << 2)); y='text'\nafter=1\n", "text"),
+        ] {
+            let names = SyntaxHighlighter::try_new(lang).expect(lang).capture_names(&Rope::from_str(text));
+            let quoted = |at: usize| {
+                names.iter().any(|(r, n)| r.contains(&at) && (n.starts_with("string") || n.starts_with("comment")))
+            };
+            if !quoted(text.find(string).unwrap()) || quoted(text.find("after").unwrap()) {
+                wrong.push(format!("{lang}: {text}\n{names:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
 }

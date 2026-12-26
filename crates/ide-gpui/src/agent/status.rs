@@ -194,9 +194,15 @@ impl AgentPanel {
             AgentEntry::User { sent_ms, done_ms: None, steered: false, .. } => *sent_ms,
             _ => None,
         });
-        Some(match since {
+        let text = match since {
             Some(since) => format!("{doing} {}", super::timeline::elapsed(now - since)),
             None => doing,
+        };
+        // A retry says itself what it waits for.
+        let quiet = super::timing::quiet(entries, self.news.get(&task.id).copied(), now);
+        Some(match quiet.filter(|_| task.retry.is_none()) {
+            Some(quiet) => format!("{text} \u{b7} {quiet}"),
+            None => text,
         })
     }
 

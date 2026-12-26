@@ -25,6 +25,8 @@ pub enum Kind {
     Script,
     /// A Makefile rule; `name` holds its goals, separated by spaces when the rule has several.
     Make,
+    /// The first block of a Terraform or OpenTofu file; `name` is the command to run in its folder.
+    Terraform,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +147,17 @@ static GROUP: LazyLock<Regex> =
 static BENCH_FUNCTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:(\w+)\s*)?\.\s*bench_function\(\s*"([^"]*)""#).unwrap());
 
+/// An attribute that makes its function a test: `#[test]`, `#[tokio::test(…)]`, `#[rstest]`, `#[test_case(…)]`.
+static RUST_TEST_ATTR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#\[(?:(?:[\w:]+::)?(?:test|rstest)|test_case(?:::\w+)?)\s*[\](]").unwrap());
+/// The start of an item, which no line inside an attribute's arguments looks like.
+static RUST_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(?:pub\b|impl\b|(?:async|unsafe)\s+(?:extern|fn|unsafe)\b|(?:const|enum|extern|fn|mod|static|struct|trait|type|use)\s+[\w$":])"#,
+    )
+    .unwrap()
+});
+
 /// `loose`: no Cargo package owns the file, so it is its own crate root: its `main` runs it and its tests have no
 /// module prefix of a `src/` folder.
 fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
@@ -179,6 +192,8 @@ fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
     let mut fence: Option<char> = None;
     let mut groups: Vec<(String, String)> = Vec::new();
     let (mut depth, mut attr, mut cfg_test) = (0i32, None::<Kind>, false);
+    // Unclosed `[` of an attribute that spans lines.
+    let mut brackets = 0usize;
     for (row, raw) in text.lines().enumerate() {
         if let Some(doc) = raw.trim_start().strip_prefix("///").filter(|d| !d.starts_with('/')) {
             let d = doc.trim();
@@ -199,20 +214,31 @@ fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
         }
         fence = None;
         let line = code_only(raw);
-        let t = line.trim();
-        if t.starts_with("#[test]")
-            || t.starts_with("#[tokio::test")
-            || t.starts_with("#[rstest")
-            || t.starts_with("#[test_case")
-            || t.starts_with("#[async_std::test")
-        {
-            attr = Some(Kind::Test);
+        let trimmed = line.trim();
+        // The attribute above was never closed.
+        if trimmed.starts_with("#[") || RUST_ITEM.is_match(trimmed) {
+            brackets = 0;
         }
-        if t.starts_with("#[bench]") {
-            attr = Some(Kind::Bench);
-        }
-        if t.starts_with("#[cfg(test)]") {
-            cfg_test = true;
+        // The line after its leading attributes.
+        let mut t = trimmed;
+        while !t.is_empty() && (brackets > 0 || t.starts_with("#[")) {
+            if brackets == 0 {
+                if RUST_TEST_ATTR.is_match(t) {
+                    attr = Some(Kind::Test);
+                } else if t.starts_with("#[bench]") {
+                    attr = Some(Kind::Bench);
+                }
+                cfg_test |= t.starts_with("#[cfg(test)]");
+            }
+            let end = t.char_indices().find_map(|(at, c)| {
+                match c {
+                    '[' => brackets += 1,
+                    ']' => brackets -= 1,
+                    _ => {}
+                }
+                (c == ']' && brackets == 0).then_some(at + 1)
+            });
+            t = t[end.unwrap_or(t.len())..].trim_start();
         }
         if t.starts_with("criterion_main!") {
             let stem = bench_target(rel).unwrap_or_else(|| {
@@ -235,7 +261,9 @@ fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
         let body = strip(body, &["async", "unsafe", "extern"]);
         let body = body.strip_prefix("const ").map(str::trim_start).filter(|b| b.starts_with("fn ")).unwrap_or(body);
         let body = strip(body, &["async", "unsafe", "extern"]);
-        if !doc_fences.is_empty() && !t.is_empty() && !t.starts_with("#[") && !t.starts_with("//") {
+        // Text after an attribute that starts no item (`#[test] /* slow */`) keeps what the attributes said.
+        let code = RUST_ITEM.is_match(t) || !t.is_empty() && t == trimmed;
+        if !doc_fences.is_empty() && code {
             const ITEMS: [&str; 10] =
                 ["fn ", "struct ", "enum ", "union ", "trait ", "type ", "const ", "static ", "mod ", "macro_rules! "];
             let item = ITEMS
@@ -284,7 +312,7 @@ fn rust(text: &str, rel: &str, loose: bool) -> Vec<Target> {
             opening = Some(ty);
             attr = None;
             cfg_test = false;
-        } else if !t.is_empty() && !t.starts_with("#[") && !t.starts_with("//") {
+        } else if code {
             attr = None;
             cfg_test = false;
         }
@@ -320,7 +348,7 @@ fn go(text: &str, rel: &str) -> Vec<Target> {
     crate::gotargets::targets(text).into_iter().filter(|t| t.kind != Kind::Test || test_file).collect()
 }
 
-fn indent_of(line: &str) -> usize {
+pub(crate) fn indent_of(line: &str) -> usize {
     line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
@@ -341,97 +369,6 @@ fn in_test_folder(rel: &str) -> bool {
     folders.any(|f| matches!(f, "test" | "spec"))
 }
 
-/// `describe('name'`, `it.only("name"`, `test.each([..])('name'`, `it.skipIf(cond)('name'` and the rest of web's
-/// `JS_RE`: (suite?, name).
-fn js_call(t: &str) -> Option<(bool, String)> {
-    let end = t.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$')).unwrap_or(t.len());
-    let (word, mut rest) = t.split_at(end);
-    let mut parts = word.split('.');
-    let head = parts.next()?;
-    let (head, suite) = if head == "test" && word.starts_with("test.describe") {
-        parts.next();
-        ("test.describe", true)
-    } else {
-        let base = head.strip_prefix(['f', 'x']).filter(|b| matches!(*b, "describe" | "it")).unwrap_or(head);
-        if !matches!(base, "describe" | "suite" | "context" | "test" | "it" | "specify") {
-            return None;
-        }
-        (head, matches!(base, "describe" | "suite" | "context"))
-    };
-    let _ = head;
-    for m in parts {
-        // Vitest's `it.skipIf(condition)("name"`: the condition's parentheses, balanced.
-        if matches!(m, "skipIf" | "runIf") {
-            let r = rest.trim_start().strip_prefix('(')?;
-            let mut depth = 1;
-            let end = r.char_indices().find(|&(_, c)| {
-                depth += match c {
-                    '(' => 1,
-                    ')' => -1,
-                    _ => 0,
-                };
-                depth == 0
-            })?;
-            rest = r[end.0 + 1..].trim_start();
-            continue;
-        }
-        if m == "each" {
-            let r = rest.trim_start();
-            let r = r.strip_prefix('(').map(|r| (r, ')')).or_else(|| r.strip_prefix('`').map(|r| (r, '`')))?;
-            rest = &r.0[r.0.find(r.1)? + 1..];
-            rest = rest.trim_start();
-            continue;
-        }
-        if !matches!(
-            m,
-            "only"
-                | "skip"
-                | "todo"
-                | "concurrent"
-                | "failing"
-                | "sequential"
-                | "fixme"
-                | "fail"
-                | "serial"
-                | "parallel"
-        ) {
-            return None;
-        }
-    }
-    let rest = rest.trim_start().strip_prefix('(')?.trim_start();
-    let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
-    let mut name = String::new();
-    let mut chars = rest[1..].chars();
-    loop {
-        match chars.next()? {
-            '\\' => name.push(chars.next()?),
-            c if c == quote => break,
-            c => name.push(c),
-        }
-    }
-    Some((suite, name))
-}
-
-fn js(text: &str) -> Vec<Target> {
-    let mut out = Vec::new();
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    for (row, line) in text.lines().enumerate() {
-        let Some((suite, name)) = js_call(line.trim_start()) else { continue };
-        let indent = indent_of(line);
-        while stack.last().is_some_and(|s| s.0 >= indent) {
-            stack.pop();
-        }
-        let mut path: Vec<String> = stack.iter().map(|s| s.1.clone()).collect();
-        path.push(name.clone());
-        let kind = if suite { Kind::Suite } else { Kind::Test };
-        out.push(Target { row: row as u32, kind, name: path.join(" > "), path });
-        if suite {
-            stack.push((indent, name));
-        }
-    }
-    out
-}
-
 fn php(text: &str) -> Vec<Target> {
     // Classes go by their full name, as the results name them.
     let namespace = text
@@ -439,42 +376,16 @@ fn php(text: &str) -> Vec<Target> {
         .find_map(|l| l.trim().strip_prefix("namespace "))
         .map(|n| n.trim_end_matches([';', '{', ' ']))
         .filter(|n| !n.is_empty());
-    let (mut out, mut class, mut marked) = (Vec::new(), None::<String>, false);
-    for (row, line) in text.lines().enumerate() {
-        let row = row as u32;
-        let t = strip(line.trim(), &["final", "abstract", "readonly"]);
-        if let Some(name) = t.strip_prefix("class ").and_then(ident) {
-            let parent = t.split_once(" extends ").and_then(|(_, p)| ident(p.trim_start_matches('\\')));
-            let test =
-                name.ends_with("Test") || name.ends_with("TestCase") || parent.is_some_and(|p| p.ends_with("TestCase"));
-            class = (test && !line.trim_start().starts_with("abstract")).then(|| name.to_owned());
-            if let Some(c) = &class {
-                let full = namespace.map_or_else(|| c.clone(), |n| format!("{n}\\{c}"));
-                out.push(Target { row, kind: Kind::Suite, name: c.clone(), path: vec![full] });
+    let tests = ide_host::mcp::phpunit_tests(text).into_iter();
+    tests
+        .map(|(row, class, method)| {
+            let full = namespace.map_or_else(|| class.clone(), |n| format!("{n}\\{class}"));
+            match method {
+                Some(m) => Target { row, kind: Kind::Test, name: format!("{class}::{m}"), path: vec![full, m] },
+                None => Target { row, kind: Kind::Suite, name: class, path: vec![full] },
             }
-            marked = false;
-            continue;
-        }
-        let Some(c) = &class else { continue };
-        if line.contains("#[Test") || line.contains("#[PHPUnit\\Framework\\Attributes\\Test") || line.contains("@test")
-        {
-            marked = true;
-            continue;
-        }
-        let method = line
-            .trim_start()
-            .strip_prefix("public ")
-            .map(|r| r.trim_start().strip_prefix("static ").unwrap_or(r.trim_start()));
-        let name = method.and_then(|m| m.strip_prefix("function ")).and_then(ident);
-        if let Some(n) = name.filter(|n| marked || n.starts_with("test")) {
-            let full = namespace.map_or_else(|| c.clone(), |ns| format!("{ns}\\{c}"));
-            out.push(Target { row, kind: Kind::Test, name: format!("{c}::{n}"), path: vec![full, n.into()] });
-        }
-        if name.is_some() || ["public", "private", "protected"].iter().any(|w| line.trim_start().starts_with(w)) {
-            marked = false;
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 /// The value of a Ruby string literal or the name of a constant, the way RSpec turns a `describe` argument into a
@@ -700,7 +611,7 @@ fn ruby_config(target: &Target, file: &Path, rel: &str) -> Option<(&'static str,
     // The nearest folder with a Gemfile, Rakefile or `.ruby-version` (a Rails app inside a monorepo), within the
     // project for a project file; else the project root, or the file's folder.
     let marked = |d: &&Path| ["Gemfile", "Rakefile", "gems.rb", ".ruby-version"].iter().any(|m| d.join(m).is_file());
-    let root = if Path::new(rel).is_absolute() {
+    let root = if ide_core::host_path::is_absolute(rel, file) {
         file.parent()?.ancestors().find(marked).or(file.parent())?
     } else {
         let project = file.ancestors().nth(Path::new(rel).components().count())?;
@@ -733,6 +644,7 @@ fn ruby_config(target: &Target, file: &Path, rel: &str) -> Option<(&'static str,
     // A class's tests and those of the classes inside it (`Shelf::BookTest#test_x`, `Shelf::BookTest::Edge#test_y`);
     // a module's classes, declared inside it or as `class Shelf::BookTest`.
     let pattern = match target.kind {
+        _ if crate::minitest::pattern(&target.path).is_some() => full.clone(),
         Kind::Test => format!("{full}#{}", target.path.get(1)?),
         _ => format!("/^{}(#|::)/", crate::testtree::escape_regex(full)),
     };
@@ -778,74 +690,6 @@ fn declares_rake_test(line: &str) -> bool {
     let name = args.strip_prefix("name:").map(str::trim_start).unwrap_or(args);
     let name = name.split([',', ' ', '=']).next().unwrap_or("").trim_matches(|c| c == ':' || c == '"' || c == '\'');
     name == "test"
-}
-
-fn ruby(text: &str) -> Vec<Target> {
-    struct Frame {
-        indent: usize,
-        name: String,
-        test: bool,
-        has: bool,
-    }
-    let (mut frames, mut out): (Vec<Frame>, Vec<(Target, Option<usize>)>) = (Vec::new(), Vec::new());
-    for (row, line) in text.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let indent = indent_of(line);
-        while frames.last().is_some_and(|f| f.indent >= indent) {
-            frames.pop();
-        }
-        let decl =
-            t.strip_prefix("class ").map(|r| (true, r)).or_else(|| t.strip_prefix("module ").map(|r| (false, r)));
-        if let Some((is_class, rest)) = decl.filter(|(_, r)| r.starts_with(|c: char| c.is_ascii_uppercase())) {
-            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':').collect();
-            let sup = rest.split_once('<').map(|(_, s)| s.trim().trim_end_matches(';').to_owned()).unwrap_or_default();
-            let last = name.rsplit("::").next().unwrap_or(&name);
-            let test = is_class
-                && (sup.ends_with("Test")
-                    || sup.ends_with("TestCase")
-                    || sup.ends_with("Spec")
-                    || last.ends_with("Test")
-                    || last.ends_with("Tests")
-                    || last.ends_with("TestCase"));
-            frames.push(Frame { indent, name, test, has: false });
-            let full = frames.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join("::");
-            out.push((
-                Target { row: row as u32, kind: Kind::Suite, name: full.clone(), path: vec![full] },
-                Some(frames.len() - 1),
-            ));
-            continue;
-        }
-        if !frames.last().is_some_and(|f| f.test) {
-            continue;
-        }
-        let method = t.strip_prefix("def test_").map(|r| {
-            format!(
-                "test_{}",
-                r.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '?' | '!')).collect::<String>()
-            )
-        });
-        if let Some(m) = method {
-            frames.iter_mut().for_each(|f| f.has = true);
-            let full = frames.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join("::");
-            out.push((
-                Target { row: row as u32, kind: Kind::Test, name: format!("{full}#{m}"), path: vec![full, m] },
-                None,
-            ));
-        }
-    }
-    let has: Vec<bool> = {
-        let mut flags = vec![false; out.len()];
-        for (i, (t, _)) in out.iter().enumerate() {
-            if t.kind == Kind::Suite {
-                flags[i] = out[i + 1..].iter().any(|(n, _)| n.kind == Kind::Test && n.path[0].starts_with(&t.name));
-            }
-        }
-        flags
-    };
-    out.into_iter().zip(has).filter(|((t, _), h)| t.kind != Kind::Suite || *h).map(|((t, _), _)| t).collect()
 }
 
 /// Java and Kotlin: `@Test` methods, `main`, and their class as the suite; the class name carries the package.
@@ -1053,51 +897,6 @@ pub fn kotest_filter(names: &[String]) -> String {
     names.fold(format!("{}( -- *)?", escape(last)), |inner, n| format!("{}( -- {inner})?", escape(n)))
 }
 
-fn csharp(text: &str) -> Vec<Target> {
-    let ns = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("namespace "))
-        .map(|n| n.trim_end_matches([';', '{', ' ']).to_owned());
-    let (mut out, mut class, mut test) = (Vec::new(), None::<String>, false);
-    for (row, raw) in text.lines().enumerate() {
-        let line = code_only(raw);
-        let t = line.trim();
-        let row = row as u32;
-        let words =
-            strip(t, &["public", "internal", "private", "protected", "static", "sealed", "abstract", "partial"]);
-        if let Some(name) = ["class ", "record ", "struct "].iter().find_map(|k| words.strip_prefix(k)).and_then(ident)
-        {
-            class = Some(ns.iter().cloned().chain([name.to_owned()]).collect::<Vec<_>>().join("."));
-            test = false;
-            continue;
-        }
-        if t.starts_with('[') {
-            test |= ["Fact", "Theory", "Test", "TestCase", "TestCaseSource", "TestMethod", "DataTestMethod"]
-                .iter()
-                .any(|a| t.trim_start_matches('[').starts_with(a));
-            continue;
-        }
-        let Some(c) = &class else { continue };
-        if let Some(m) =
-            words.find('(').and_then(|i| words[..i].split_whitespace().last()).filter(|_| test && !t.is_empty())
-        {
-            if !out.iter().any(|x: &Target| x.kind == Kind::Suite && x.path[0] == *c) {
-                out.push(Target {
-                    row,
-                    kind: Kind::Suite,
-                    name: c.rsplit('.').next().unwrap_or(c).into(),
-                    path: vec![c.clone()],
-                });
-            }
-            out.push(Target { row, kind: Kind::Test, name: m.into(), path: vec![c.clone(), m.into()] });
-            test = false;
-        } else if !t.is_empty() {
-            test = false;
-        }
-    }
-    out
-}
-
 fn cpp(text: &str) -> Vec<Target> {
     let mut out: Vec<Target> = text
         .lines()
@@ -1157,14 +956,14 @@ pub fn native_owner<'a>(kind: Kind, file: &Path, configs: &'a [RunConfig]) -> Op
 }
 
 /// The configuration that runs a C / C++ target (web: `cppTestProduction`): the CMake target, for a test with its
-/// framework's filter for the declaration on `line`.
+/// framework's filter for the declaration that `line` starts with (its arguments may be wrapped into the next lines).
 pub fn native_config(target: &Target, file: &Path, rel: &str, line: &str, configs: &[RunConfig]) -> Option<RunConfig> {
     let owner = native_owner(target.kind, file, configs)?;
     if target.kind != Kind::Test {
         return Some(owner.clone());
     }
     let framework = crate::cpptests::CppFramework::from_runner(owner.extras.test_runner.as_deref()?)?;
-    let test = crate::cpptests::declarations(line).into_iter().next()?;
+    let test = crate::cpptests::declarations(line).into_iter().next().filter(|t| t.line == 0)?;
     let mut config = owner.clone();
     config.id = format!("context:target:{}:{rel}:{}", owner.id, test.path.join("/"));
     config.name = target.name.clone();
@@ -1354,6 +1153,7 @@ pub fn has_language(path: &Path) -> bool {
         || is_native(path)
         || is_gleam(path)
         || crate::compose::is_yaml(path)
+        || crate::terraform::is_terraform(&name)
     {
         return true;
     }
@@ -1476,6 +1276,9 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
     if crate::compose::is_yaml(Path::new(rel)) {
         return compose(rel, text);
     }
+    if crate::terraform::is_terraform(rel) {
+        return crate::terraform::targets(text);
+    }
     match Path::new(rel).extension().and_then(|e| e.to_str()) {
         Some("rs") => rust(text, rel, false),
         Some("go") => go(text, rel),
@@ -1483,7 +1286,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
         Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts")
             if js_is_test_file(rel) || in_test_folder(rel) =>
         {
-            js(text)
+            crate::jstargets::targets(text)
         }
         Some("php") if rel.ends_with("Test.php") || rel.starts_with("test") || rel.contains("/test") => php(text),
         Some("rb") if rel.ends_with("_spec.rb") => rspec(text),
@@ -1493,7 +1296,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
                 || rel.starts_with("test")
                 || rel.contains("/test") =>
         {
-            ruby(text)
+            crate::minitest::targets(text)
         }
         Some("rb") | None if ruby_shebang(text) => {
             vec![Target { row: 0, kind: Kind::Main, name: "main".into(), path: Vec::new() }]
@@ -1514,7 +1317,7 @@ pub fn find(rel: &str, text: &str) -> Vec<Target> {
             std::iter::once(main).chain(jvm(text, true).into_iter().filter(|t| t.kind != Kind::Main)).collect()
         }
         Some("kt") => jvm(text, true),
-        Some("cs") => csharp(text),
+        Some("cs") => crate::csharptargets::targets(text),
         Some("http" | "rest") => http(text),
         Some("gleam") => gleam(text, rel),
         Some("swift") => crate::swift::targets(text, rel),
@@ -1542,7 +1345,7 @@ pub fn title(t: &Target) -> String {
         Kind::Main => "Run 'main'".into(),
         Kind::Generate => "Run 'go generate'".into(),
         Kind::Suite => format!("Run tests of '{}'", t.name),
-        Kind::Test | Kind::Http | Kind::Script | Kind::Make => format!("Run '{}'", t.name),
+        Kind::Test | Kind::Http | Kind::Script | Kind::Make | Kind::Terraform => format!("Run '{}'", t.name),
         Kind::Bench if t.path.is_empty() => format!("Run benchmarks of '{}'", t.name),
         Kind::Bench => format!("Run benchmark '{}'", t.name),
         Kind::Doctest => format!("Run doctest '{}'", t.name),
@@ -1920,7 +1723,7 @@ pub fn js_test_package(file: &Path, rel: &str) -> Option<(PathBuf, JsTestRunner)
         return Some((script_dir(file, rel)?.to_path_buf(), JsTestRunner::NodeTest));
     }
     let depth = Path::new(rel).components().count();
-    let above: Vec<&Path> = if Path::new(rel).is_absolute() {
+    let above: Vec<&Path> = if ide_core::host_path::is_absolute(rel, file) {
         file.ancestors().skip(1).collect()
     } else {
         file.ancestors().skip(1).take(depth).collect()
@@ -1939,18 +1742,28 @@ pub fn js_runner(file: &Path) -> Option<JsTestRunner> {
     js_test_package(file, &file.to_string_lossy()).map(|(_, runner)| runner)
 }
 
-/// The name filter of a test or suite for node:test, Mocha and Jasmine: its full name (describe chain and name, space
-/// separated) as a regular expression, `test.each` placeholders matching anything (web `jsNamePattern`).
-pub fn js_name_pattern(target: &Target) -> String {
+/// The name filter of a test or suite: its full name (the describe chain and the name, joined by `separator`, a
+/// pattern) as a regular expression, `test.each` placeholders (`%s`, `$name`, `$user.name`) matching anything.
+pub fn js_name_pattern(target: &Target, separator: &str) -> String {
     static PLACEHOLDER: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"%[sdifjo#p]|\\\$\\\{[^}]*\\\}|\\\$\w+").unwrap());
-    let pattern = crate::testtree::escape_regex(&target.path.join(" "));
-    let pattern = PLACEHOLDER.replace_all(&pattern, ".*");
+        LazyLock::new(|| regex::Regex::new(r"%[sdifjo#p]|\\\$\\\{[^}]*\\\}|\\\$\w+(?:\\\.\w+)*").unwrap());
+    let names = target.path.iter().map(|name| crate::testtree::escape_regex(name));
+    let names = names.map(|name| PLACEHOLDER.replace_all(&name, ".*").into_owned());
+    let pattern = names.collect::<Vec<_>>().join(separator);
+    // A NUL can't be passed in an argument, nor a line break to npm's `.cmd` script on Windows.
+    let pattern = pattern.chars().fold(String::new(), |mut out, c| {
+        if c.is_control() {
+            out.push_str(&format!("\\x{:02x}", c as u32))
+        } else {
+            out.push(c)
+        }
+        out
+    });
     if target.kind == Kind::Suite { format!("^{pattern}") } else { format!("^{pattern}$") }
 }
 
 /// A JS/TS test, suite or file, run from its package folder with the path relative to it. Vitest and Jest take the
-/// test's name as `-t` and run a suite's whole file; Vitest type test files (`*.test-d.ts`) run with `--typecheck`.
+/// test's name pattern as `-t` and run a suite's whole file; Vitest type test files (`*.test-d.ts`) run with `--typecheck`.
 /// node:test, Mocha and Jasmine select by [`js_name_pattern`] and report through the IDE's reporter (`jsrecords`).
 /// Debugged with js-debug, which attaches to the runner's workers.
 fn js_test_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
@@ -1961,14 +1774,14 @@ fn js_test_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> 
     let mut env = BTreeMap::new();
     let (command, args, test_runner) = match runner {
         JsTestRunner::NodeTest => {
-            crate::jsrecords::with_name_pattern(&mut env, &js_name_pattern(target));
+            crate::jsrecords::with_name_pattern(&mut env, &js_name_pattern(target, " "));
             ("node", vec!["--test".to_owned(), path], "node-test")
         }
         JsTestRunner::Mocha => {
-            ("npx", vec!["mocha".to_owned(), path, "--grep".into(), js_name_pattern(target)], "mocha")
+            ("npx", vec!["mocha".to_owned(), path, "--grep".into(), js_name_pattern(target, " ")], "mocha")
         }
         JsTestRunner::Jasmine => {
-            ("npx", vec!["jasmine".to_owned(), path, format!("--filter={}", js_name_pattern(target))], "jasmine")
+            ("npx", vec!["jasmine".to_owned(), path, format!("--filter={}", js_name_pattern(target, " "))], "jasmine")
         }
         JsTestRunner::Vitest | JsTestRunner::Jest => {
             let vitest = runner == JsTestRunner::Vitest;
@@ -1978,7 +1791,9 @@ fn js_test_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> 
             }
             args.push(path);
             if target.kind == Kind::Test {
-                args.extend(["-t".into(), target.path.join(" ")]);
+                // Vitest 5 joins the names by " > ", earlier versions and Jest by a space.
+                let separator = if vitest { " (?:> )?" } else { " " };
+                args.extend(["-t".into(), js_name_pattern(target, separator)]);
             }
             ("npx", args, if vitest { "vitest" } else { "jest" })
         }
@@ -2006,7 +1821,7 @@ fn js_test_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> 
 fn npm_script_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> {
     let dir = file.parent()?;
     let depth = Path::new(rel).components().count();
-    let root = if Path::new(rel).is_absolute() { dir } else { file.ancestors().nth(depth)? };
+    let root = if ide_core::host_path::is_absolute(rel, file) { dir } else { file.ancestors().nth(depth)? };
     let folder = dir.strip_prefix(root).ok()?;
     let pm = ide_core::project_roots::package_manager(dir);
     let prefix = if folder.as_os_str().is_empty() {
@@ -2060,7 +1875,7 @@ fn npm_script_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfi
 /// Whether the target can be debugged: rustdoc builds and runs a doctest itself, and `go generate` runs commands, without
 /// an executable to debug.
 pub fn debuggable(t: &Target) -> bool {
-    !matches!(t.kind, Kind::Doctest | Kind::Generate | Kind::Compose | Kind::Make)
+    !matches!(t.kind, Kind::Doctest | Kind::Generate | Kind::Compose | Kind::Make | Kind::Terraform)
 }
 
 /// Whether the gutter offers Debug: the target has an executable and `config` names a debugger or runs on the JVM agent.
@@ -2430,6 +2245,9 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
     if target.kind == Kind::Make {
         return crate::makefile::config(target.name.split(' ').next()?, file, rel);
     }
+    if target.kind == Kind::Terraform {
+        return crate::terraform::config(target, file, rel);
+    }
     if target.kind == Kind::Compose {
         return crate::compose::config(file, rel, Some(target.name.as_str()).filter(|n| !n.is_empty()));
     }
@@ -2464,7 +2282,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                     true,
                     None,
                 ),
-                Kind::Http | Kind::Compose | Kind::Script | Kind::Make => return None,
+                Kind::Http | Kind::Compose | Kind::Script | Kind::Make | Kind::Terraform => return None,
                 Kind::Bench => {
                     let mut args = vec!["bench".to_owned()];
                     if let Some(bench) = bench_target(rel) {
@@ -2543,7 +2361,7 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
                     Kind::Test if !spec => format!("{class}#{}", target.path[1]),
                     _ => class.clone(),
                 };
-                let project = if Path::new(rel).is_absolute() {
+                let project = if ide_core::host_path::is_absolute(rel, file) {
                     // The caller knows no project folder: the top of the build is the best guess.
                     let top = |d: &&Path| d.join("settings.gradle").exists() || d.join("settings.gradle.kts").exists();
                     file.ancestors().filter(top).last().unwrap_or(root)
@@ -2577,6 +2395,11 @@ pub fn config_in(target: &Target, file: &Path, rel: &str, text: Option<&str>) ->
             }
             "cs" => {
                 let class = target.path.first()?;
+                let root = file.ancestors().nth(Path::new(rel).components().count());
+                if let Some(config) = root.and_then(|r| crate::run::unity::test_config(r, file, &target.path)) {
+                    let (id, name) = (format!("gutter:{rel}:{}", target.name), format!("Test {}", target.name));
+                    return Some(RunConfig { id, name, ..config });
+                }
                 let filter = match target.kind {
                     Kind::Test => format!("FullyQualifiedName={class}.{}", target.path[1]),
                     _ => format!("FullyQualifiedName~{class}"),
@@ -2733,12 +2556,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_version_probe_uses_the_project_node_before_path() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let node = dir.path().join("node");
         std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ide_core::script::make_executable(&node);
         let version = ask_node_version(dir.path(), Some(&node)).unwrap().unwrap();
         assert_eq!(version, "v22.17.1");
         assert_eq!(node_type_stripping(&version), Some(TsRuntime::NodeFlag));
@@ -2811,16 +2632,16 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         assert_eq!(
             run("packages/a/src/x.test.ts", 1),
-            ("npx".into(), s(&["vitest", "run", "src/x.test.ts", "-t", "cart adds"]), "packages/a".into())
+            ("npx".into(), s(&["vitest", "run", "src/x.test.ts", "-t", "^cart (?:> )?adds$"]), "packages/a".into())
         );
         assert_eq!(run("packages/a/src/x.test.ts", 0).1, s(&["vitest", "run", "src/x.test.ts"]));
         assert_eq!(
             run("packages/a/src/types.test-d.ts", 0).1,
-            s(&["vitest", "run", "--typecheck", "src/types.test-d.ts", "-t", "types"])
+            s(&["vitest", "run", "--typecheck", "src/types.test-d.ts", "-t", "^types$"])
         );
         assert_eq!(
             run("packages/b/test/y.spec.ts", 0),
-            ("npx".into(), s(&["jest", "test/y.spec.ts", "-t", "totals"]), "packages/b".into())
+            ("npx".into(), s(&["jest", "test/y.spec.ts", "-t", "^totals$"]), "packages/b".into())
         );
         // A package without a runner of its own: its folder, and Jest unless Vitest is installed above it.
         assert_eq!(run("packages/c/z.test.ts", 0).1[0], "jest");
@@ -2828,7 +2649,7 @@ mod tests {
         std::fs::write(root.join("node_modules/.bin/vitest"), "").unwrap();
         assert_eq!(
             run("packages/c/z.test.ts", 0),
-            ("npx".into(), s(&["vitest", "run", "z.test.ts", "-t", "z"]), "packages/c".into())
+            ("npx".into(), s(&["vitest", "run", "z.test.ts", "-t", "^z$"]), "packages/c".into())
         );
         assert!(script("src/types.test-d.ts").is_none());
     }
@@ -2868,15 +2689,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_script_built_before_the_node_version_was_known_is_rebuilt_once_it_is() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         let file = dir.path().join("src/a.ts");
         std::fs::write(&file, "").unwrap();
         let node = dir.path().join("node");
         std::fs::write(&node, "#!/bin/sh\ntest \"$1\" = --version && echo v22.17.1\n").unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ide_core::script::make_executable(&node);
         let early = config(&script("src/a.ts").unwrap(), &file, "src/a.ts").unwrap();
         assert!(awaits_node_version(&early));
         // The warm-up answers after the configuration was built, before it starts.
@@ -2993,6 +2812,101 @@ pub mod inner {
     pub const X: u8 = 1;
 }
 "#;
+
+    fn rust_picks(src: &str, rel: &str) -> Vec<(u32, Kind, String)> {
+        find(rel, src).into_iter().map(|t| (t.row, t.kind, t.path.join("/"))).collect()
+    }
+
+    #[test]
+    fn rust_async_main_is_a_program_and_only_test_attributes_make_a_test() {
+        for attr in ["#[tokio::main]", "#[tokio::main(flavor = \"current_thread\")]", "#[async_std::main]"] {
+            let src = format!("{attr}\nasync fn main() {{}}\nfn next() {{}}");
+            assert_eq!(rust_picks(&src, "src/main.rs"), [(1, Kind::Main, String::new())], "{attr}");
+        }
+        assert!(find("src/lib.rs", "#[rstest::fixture]\nfn x() {}").is_empty());
+        for attr in [
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[::core::prelude::v1::test]",
+            "#[rstest]",
+            "#[rstest::rstest]",
+            "#[test_case(1, 2; \"adds\")]",
+            "#[test_case::test_case(1)]",
+        ] {
+            let src = format!("{attr}\nfn x() {{}}");
+            assert_eq!(rust_picks(&src, "src/lib.rs"), [(1, Kind::Test, "x".into())], "{attr}");
+        }
+    }
+
+    #[test]
+    fn rust_attributes_on_the_line_of_their_item() {
+        let src = "#[tokio::main] async fn main() {}\nmod plain {\n    #[test] fn a() {}\n}\n#[cfg(test)] mod checks {\n    #[test] #[ignore] pub fn b() {}\n    #[rstest] #[case([1, 2])] fn c(#[case] v: [u8; 2]) {}\n    #[inline] fn helper() {}\n    #[test] /* slow */\n    fn d() {}\n    #[rstest]\n    #[case(\"](http://x)\")]\n    fn e(#[case] s: &str) {}\n}\n";
+        let expected = [
+            (0, Kind::Main, ""),
+            (2, Kind::Test, "plain/a"),
+            (4, Kind::Suite, "checks"),
+            (5, Kind::Test, "checks/b"),
+            (6, Kind::Test, "checks/c"),
+            (9, Kind::Test, "checks/d"),
+            (12, Kind::Test, "checks/e"),
+        ];
+        assert_eq!(rust_picks(src, "src/main.rs"), expected.map(|(r, k, n)| (r, k, n.to_owned())));
+    }
+
+    #[test]
+    fn rust_attributes_that_span_lines() {
+        let src = [
+            "#[tokio::main(",
+            "    flavor = \"current_thread\"",
+            ")]",
+            "async fn main() {}",
+            "#[cfg(test)]",
+            "#[allow(",
+            "    dead_code,",
+            ")]",
+            "mod checks {",
+            "    #[rstest]",
+            "    #[case(",
+            "        // ünïcode ]",
+            "        Point { x: 1 },",
+            "",
+            "        [[1, 2], [3, 4]],",
+            "    )] #[ignore]",
+            "    fn b(#[case] p: Point, #[case] v: [[u8; 2]; 2]) {}",
+            "    #[test]",
+            "    #[should_panic(",
+            "        expected = \"no\"",
+            "    )] fn c() {}",
+            "    #[allow(",
+            "        dead_code",
+            "    )]",
+            "    fn helper() {}",
+            "    #[test]",
+            "    const N: [u8; 2] = [",
+            "        1, 2",
+            "    ];",
+            "    fn not_a_test() {}",
+            "}",
+        ]
+        .join("\n");
+        let expected = [
+            (3, Kind::Main, ""),
+            (8, Kind::Suite, "checks"),
+            (16, Kind::Test, "checks/b"),
+            (20, Kind::Test, "checks/c"),
+        ];
+        assert_eq!(rust_picks(&src, "src/main.rs"), expected.map(|(r, k, n)| (r, k, n.to_owned())));
+        for src in [
+            "#[test]\n#[allow(\n    dead_code\n)] const N: u8 = 1;\nfn helper() {}",
+            "#[test] const N: u8 = 1;\nfn helper() {}",
+            "#[tokio::test(\nstruct Foo;\nfn helper() {}",
+        ] {
+            assert!(find("src/lib.rs", src).is_empty(), "{src}");
+        }
+        // An attribute left unclosed does not hide the tests below.
+        let open = "#[allow(\nfn a() {}\n#[derive(\n#[test]\nfn b() {}\n#[path(\nmod tests {\n#[test]\nfn c() {}\n}";
+        let expected = [(4, Kind::Test, "b"), (6, Kind::Suite, "tests"), (8, Kind::Test, "tests/c")];
+        assert_eq!(rust_picks(open, "src/lib.rs"), expected.map(|(r, k, n)| (r, k, n.to_owned())));
+    }
 
     #[test]
     fn rust_doc_comment_examples_are_doctests_named_as_rustdoc_names_them() {
@@ -3410,6 +3324,20 @@ criterion_main!(benches);
                 (4, Kind::Test, "FooTest::other".into())
             ]
         );
+        let php = find(
+            "tests/CalcTest.php",
+            "<?php\nnamespace App;\nclass CalcTest extends TestCase\n{\n    function testImplicit() { close('}'); }\n    #[Test] public function attribute() {}\n    /** @test */ function documented() {}\n    /*\n    function testCommented() {}\n    */\n    public function testLast()\n    {\n        function testInner() {}\n    }\n}\n",
+        );
+        assert_eq!(
+            php.iter().map(|t| (t.row, t.path.join("::"))).collect::<Vec<_>>(),
+            [
+                (2, "App\\CalcTest".into()),
+                (4, "App\\CalcTest::testImplicit".into()),
+                (5, "App\\CalcTest::attribute".into()),
+                (6, "App\\CalcTest::documented".into()),
+                (10, "App\\CalcTest::testLast".into())
+            ]
+        );
         let rb =
             find("test/a_test.rb", "class AddTest < Minitest::Test\n  def test_adds\n  end\nend\nclass Plain\nend\n");
         assert_eq!(summary(&rb), [(0, Kind::Suite, "AddTest".into()), (1, Kind::Test, "AddTest::test_adds".into())]);
@@ -3427,7 +3355,33 @@ criterion_main!(benches);
             [(0, Kind::Suite), (1, Kind::Test), (3, Kind::Main)]
         );
         let cs = find("A.cs", "namespace N;\nclass T {\n  [Fact]\n  public void Adds() {}\n}\n");
-        assert_eq!(summary(&cs), [(3, Kind::Suite, "N.T".into()), (3, Kind::Test, "N.T::Adds".into())]);
+        assert_eq!(summary(&cs), [(1, Kind::Suite, "N.T".into()), (3, Kind::Test, "N.T::Adds".into())]);
+    }
+
+    #[test]
+    fn csharp_tests_with_array_arguments_generic_ones_and_nested_classes_are_found() {
+        let paths = |text: &str| -> Vec<(u32, String)> {
+            find("A.cs", text).into_iter().map(|t| (t.row, t.path.join("::"))).collect()
+        };
+        let text = "class Sums {\n  [Theory]\n  [InlineData(new[] { 1, 2 }, 3)]\n  [InlineData(new int[] { 4, 5 },\n    9)]\n  public void Adds(int[] values, int sum) { var all = new[] { 1, 2 }; }\n  [TestCase(new[] { typeof(int[]) }, TestName = \"types\")]\n  public void Types(Type[] types) {}\n  [Test]\n  public void Lengths([Values(new[] { 1 }, new Demo.Color[2] { Color.Red, Color.Blue })] object values) {}\n  public void Helper(int[] values) {}\n}\nclass After {\n  [Fact] public void Runs() {}\n}\n";
+        let expected = [
+            (0, "Sums"),
+            (5, "Sums::Adds"),
+            (7, "Sums::Types"),
+            (9, "Sums::Lengths"),
+            (12, "After"),
+            (13, "After::Runs"),
+        ];
+        assert_eq!(paths(text), expected.map(|(r, p)| (r, p.to_owned())));
+        let text = "namespace N.M {\nclass Generic {\n  [Theory, InlineData(1, \"a\")]\n  public void Two<TKey, TValue>(TKey key, TValue value)\n    where TKey : struct\n    where TValue : class, IComparable<TValue>\n  {}\n  [Fact]\n  public Task<List<int>> Three<T>() where T : new() => Load<T>();\n  public void Helper<T>(T value) where T : class { Call<T>(value); }\n  class Inner { [Fact] public void Runs() {} }\n}\n}\n";
+        let expected = [
+            (1, "N.M.Generic"),
+            (3, "N.M.Generic::Two"),
+            (8, "N.M.Generic::Three"),
+            (10, "N.M.Generic+Inner"),
+            (10, "N.M.Generic+Inner::Runs"),
+        ];
+        assert_eq!(paths(text), expected.map(|(r, p)| (r, p.to_owned())));
     }
 
     #[test]
@@ -4164,7 +4118,7 @@ end
         // A Vite configuration with a `test` section configures Vitest, installed or not.
         let vitest = run("site/test/home.test.js", 1);
         assert_eq!(vitest.command, "npx");
-        assert_eq!(vitest.args, ["vitest", "run", "test/home.test.js", "-t", "home renders"]);
+        assert_eq!(vitest.args, ["vitest", "run", "test/home.test.js", "-t", "^home (?:> )?renders$"]);
         assert_eq!(vitest.extras.test_runner.as_deref(), Some("vitest"));
         assert_eq!(crate::testtree::framework_of(&vitest), Some(crate::testtree::Framework::Js));
         assert_eq!(crate::testtree::framework_of(&mocha), Some(crate::testtree::Framework::Mocha));

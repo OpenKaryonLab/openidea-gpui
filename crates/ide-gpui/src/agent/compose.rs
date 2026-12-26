@@ -10,11 +10,15 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::{
-    AgentCommand, AgentConfigChoice, AgentConfigOption, AgentModelCatalog, AgentPrompt, Isolation, NewAgentTask,
+    AgentCommand, AgentConfigChoice, AgentConfigOption, AgentModelCatalog, AgentPrompt, AgentStatus, Isolation,
+    NewAgentTask,
 };
 use ide_core::RequestId;
 use ide_host::ops;
 use std::path::PathBuf;
+
+/// What the empty composer says.
+pub(super) const HINT: &str = "Ask the agent, or describe a task\u{2026}";
 
 /// Most files an `@` completion lists.
 const FILE_LIMIT: u32 = 12;
@@ -102,6 +106,7 @@ impl AgentPanel {
     }
 
     fn complete_files(&mut self, start: usize, query: String, seq: u64, cx: &mut Context<Self>) {
+        self.files_unfound = Some(seq);
         let call = self
             .backend
             .call(cx, move |host, w| async move { ops::nav::find_files(&host, &w, query, FILE_LIMIT).await });
@@ -122,7 +127,7 @@ impl AgentPanel {
                     return;
                 }
                 let cwd = this.cwd();
-                let items = found
+                let items: Vec<_> = found
                     .into_iter()
                     .filter_map(|f| {
                         let name = f.path.0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -138,10 +143,20 @@ impl AgentPanel {
                         })
                     })
                     .collect();
+                if !items.is_empty() {
+                    this.files_unfound = None;
+                }
                 this.show_completion('@', start, items, cx);
             },
             cx,
         );
+    }
+
+    /// The index is complete: a file search that found nothing is made again, unless the list was closed since.
+    pub(super) fn files_indexed(&mut self, cx: &mut Context<Self>) {
+        if self.files_unfound.take() == Some(self.completion_seq) {
+            self.composer_changed(cx);
+        }
     }
 
     fn show_completion(&mut self, sigil: char, start: usize, items: Vec<CompletionItem>, cx: &mut Context<Self>) {
@@ -187,6 +202,34 @@ impl AgentPanel {
         {
             self.files.push(file);
         }
+        cx.notify();
+    }
+
+    /// The next message the shown task's agent suggests, while the composer is empty.
+    pub fn suggestion(&self, cx: &App) -> Option<String> {
+        let task = self.selected_task().filter(|t| t.status != AgentStatus::Archived)?;
+        let first = task.prompt_suggestions.first()?;
+        self.composer.read(cx).value().is_empty().then(|| first.clone())
+    }
+
+    /// The suggestion in place of the empty composer's hint.
+    pub(super) fn show_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.suggestion(cx);
+        if next == self.suggested {
+            return;
+        }
+        let hint = match &next {
+            Some(text) => crate::locale::message("{suggestion} (Tab to accept)", "suggestion", text),
+            None => crate::locale::text(HINT).to_string(),
+        };
+        self.suggested = next;
+        self.composer.update(cx, |state, cx| state.set_placeholder(hint, window, cx));
+    }
+
+    /// Tab in the empty composer: the suggested message becomes its text, to edit or send.
+    pub fn accept_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.suggestion(cx) else { return };
+        self.composer.update(cx, |state, cx| state.replace(text, window, cx));
         cx.notify();
     }
 

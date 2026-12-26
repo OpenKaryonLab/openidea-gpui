@@ -574,7 +574,7 @@ fn is_unittest_module(text: &str) -> bool {
 /// outside the project (an absolute `rel`), its name in its own folder.
 fn unittest_module(rel: &str) -> Option<String> {
     let path = Path::new(rel);
-    if path.is_absolute() {
+    if ide_core::host_path::is_absolute_anywhere(path) {
         return path.file_stem().map(|s| s.to_string_lossy().into_owned());
     }
     Some(rel.strip_suffix(".py").unwrap_or(rel).replace('/', "."))
@@ -582,7 +582,7 @@ fn unittest_module(rel: &str) -> Option<String> {
 
 /// The project folder of `file` at `rel`, else the file's folder.
 fn project_of<'a>(file: &'a Path, rel: &str) -> Option<&'a Path> {
-    if Path::new(rel).is_absolute() {
+    if ide_core::host_path::is_absolute(rel, file) {
         return file.parent();
     }
     file.ancestors().nth(Path::new(rel).components().count())
@@ -943,7 +943,7 @@ pub fn interpreter_choice(params: &crate::runtypes::Params) -> String {
     if command.is_empty() || is_plain_python(command) {
         return String::new();
     }
-    if Path::new(command).is_absolute() && ide_sdk::apply::is_python_command(command) {
+    if ide_core::host_path::is_absolute_anywhere(command) && ide_sdk::apply::is_python_command(command) {
         command.to_owned()
     } else {
         CUSTOM_INTERPRETER.to_owned()

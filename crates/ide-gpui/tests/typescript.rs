@@ -260,12 +260,10 @@ fn comment_line_in_jsx_children_uses_a_jsx_comment(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui_kit::test]
 fn run_right_after_trust_waits_for_the_project_node(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let mut rig = rig_with(cx, &[("a.ts", b"console.log(1);\n")]);
     let node = rig.project().join("node");
     std::fs::write(&node, "#!/bin/sh\nsleep 0.5\ntest \"$1\" = --version && echo v22.18.0\n").unwrap();
-    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ide_core::script::make_executable(&node);
     let _ = open(&mut rig, "a.ts");
     rig.trust();
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());

@@ -229,7 +229,6 @@ mod tests {
     /// records each start in `starts`, and answers every connection with its pid and the
     /// `DEVELOPER_DIR` it was started with.
     fn fake_lldb_dap(dir: &Path) -> Option<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
         std::process::Command::new("python3").arg("-c").arg("").status().ok()?.success().then_some(())?;
         let path = dir.join("lldb-dap");
         let log = dir.join("starts");
@@ -247,7 +246,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&path);
         Some(path)
     }
 
@@ -397,11 +396,10 @@ mod tests {
     /// An lldb-dap without server mode fails at once, so the caller can start it as before.
     #[tokio::test]
     async fn an_lldb_dap_without_server_mode_fails_fast() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("lldb-dap");
         std::fs::write(&binary, "#!/bin/sh\necho \"unknown option $1\" >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&binary);
         let started = std::time::Instant::now();
         let e = connect_to(slot(), &spec(dir.path()), &binary, LONG).await.err().unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());

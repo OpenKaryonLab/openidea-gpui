@@ -653,7 +653,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ssh_docker_uses_the_login_shell_when_the_exec_path_lacks_docker() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let bin = dir.join("login bin");
@@ -663,7 +662,7 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let executable = |path: &Path, text: &str| {
             std::fs::write(path, text).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(path);
         };
         executable(&bin.join("docker"), "#!/bin/sh\nprintf '%s\\n' \"$*\"\n");
         let shell = dir.join("login shell");

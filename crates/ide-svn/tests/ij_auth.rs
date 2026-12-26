@@ -658,14 +658,13 @@ fn many_info_calls_in_a_row() {
 #[cfg(unix)]
 #[test]
 fn version_output_of_svn_builds() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(dir.path()).unwrap();
     // Each stand-in at a path of its own: versions are cached per executable.
     let version = |name: &str, output: &str| {
         let exe = base.join(name);
         std::fs::write(&exe, format!("#!/bin/sh\ncat <<'EOF'\n{output}\nEOF\n")).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&exe);
         SvnContext::new(Settings { executable: Some(exe), ..Settings::default() }).version()
     };
     assert_eq!(version("plain", "1.8.0").unwrap(), (1, 8));
@@ -688,7 +687,6 @@ fn version_output_of_svn_builds() {
 #[test]
 fn checkout_list_history_commit_and_update_over_each_protocol() {
     use ide_vcs::LogQuery;
-    use std::os::unix::fs::PermissionsExt;
     if !have(&["svnserve"]) {
         return;
     }
@@ -701,7 +699,7 @@ fn checkout_list_history_commit_and_update_over_each_protocol() {
     let (_server, svn_url) = serve(&repo_dir, false);
     let ssh = repo.base.join("fake-ssh");
     std::fs::write(&ssh, format!("#!/bin/sh\nexec svnserve -t -r '{}'\n", repo_dir.display())).unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&ssh);
     let ctx = |env: Vec<(String, String)>| {
         Arc::new(SvnContext::new(Settings { config_dir: Some(config_dir().to_path_buf()), env, ..Settings::default() }))
     };

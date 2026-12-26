@@ -6,8 +6,8 @@
 use crate::backend::Backend;
 use gpui_kit::{App, Global, Hsla};
 use ide_core::settings::{FileColor, FileColorSettings, NamedScope, Settings};
-use ide_search::ScopePattern;
-use ide_workspace::roots::ProjectRoots;
+use ide_search::{ScopeContext, ScopePattern};
+use ide_workspace::roots::{ProjectRoots, RootKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -44,6 +44,24 @@ pub fn css(color: &str) -> Option<Hsla> {
     }
 }
 
+/// A file as the scopes that refer to roots and other scopes see it; `within` are the scopes that led here.
+struct Scoped<'a> {
+    resolver: &'a Resolver,
+    path: &'a Path,
+    in_root: Option<(&'a str, bool)>,
+    within: Vec<&'a str>,
+}
+
+impl ScopeContext for Scoped<'_> {
+    fn in_scope(&self, name: &str) -> bool {
+        !self.within.contains(&name) && self.resolver.scope_holds(name, self.path, &self.within)
+    }
+
+    fn in_root(&self) -> Option<(&str, bool)> {
+        self.in_root
+    }
+}
+
 /// The File Colors of one window's project, ready to ask per file.
 pub struct Resolver {
     settings: FileColorSettings,
@@ -60,6 +78,10 @@ impl Resolver {
 
     /// Whether `path` is in the scope named `scope`: a built-in one or one of the settings.
     pub(crate) fn in_scope(&self, scope: &str, path: &Path) -> bool {
+        self.scope_holds(scope, path, &[])
+    }
+
+    fn scope_holds(&self, scope: &str, path: &Path, within: &[&str]) -> bool {
         let rel = self
             .root
             .as_deref()
@@ -76,13 +98,18 @@ impl Resolver {
             ("Project Files", rel) => rel.is_some(),
             ("Tests", Some(rel)) => test(rel),
             ("Production", Some(rel)) => !test(rel),
-            (_, Some(rel)) if !rel.is_empty() => self
-                .scopes
-                .iter()
-                .find(|(name, _)| name == scope)
-                .and_then(|(_, pattern)| pattern.as_ref())
-                .is_some_and(|p| p.matches(rel)),
-            _ => false,
+            (_, Some("")) => false,
+            (_, rel) => {
+                let Some((name, Some(pattern))) = self.scopes.iter().find(|(name, _)| name == scope) else {
+                    return false;
+                };
+                let in_root = self.roots.as_ref().zip(rel).and_then(|(roots, rel)| {
+                    let root = roots.root_for(rel).filter(|r| r.kind != RootKind::Excluded)?;
+                    Some((rel.strip_prefix(root.path.as_str())?.trim_start_matches('/'), roots.is_test(rel)))
+                });
+                let within = within.iter().copied().chain([name.as_str()]).collect();
+                pattern.matches_in(rel, &Scoped { resolver: self, path, in_root, within })
+            }
         }
     }
 
@@ -173,6 +200,7 @@ pub fn with_own(settings: &Settings, rel: &str, color: Option<&str>) -> Option<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ide_workspace::roots::SourceFolder;
 
     #[test]
     fn the_first_entry_whose_scope_holds_the_file_decides_its_colour() {
@@ -200,6 +228,34 @@ mod tests {
         let r = Resolver::new(&s, Some("/p".into()), None);
         assert_eq!(r.color_name(Path::new("/p/gen/a.rs"), Place::Popups), None);
         assert_eq!(css("Gray"), Some(gpui_kit::rgb(0x8c8c8c).into()));
+    }
+
+    #[test]
+    fn a_scope_can_name_packages_and_other_scopes() {
+        let scope = |name: &str, pattern: &str| NamedScope { name: name.into(), pattern: pattern.into() };
+        let scopes = vec![
+            scope("Orders", "src:com.acme..*"),
+            scope("Docs", "file:*.md"),
+            scope("Both", "$Orders||$Docs && !$Tests"),
+            scope("Loop", "file:a || $Loop 2"),
+            scope("Loop 2", "$Loop"),
+            scope("Gone", "$Removed || file:a"),
+            scope("Outside", "$Non-Project Files && !$Docs"),
+            scope("Not tests", "!$Tests"),
+        ];
+        let root = |path: &str, kind| SourceFolder { path: path.into(), kind, detected_from: None };
+        let detected = vec![root("src/main/java", RootKind::Source), root("src/test/java", RootKind::Test)];
+        let roots = ProjectRoots::compute(detected, &Default::default());
+        let r = Resolver::new(&Settings { scopes, ..Default::default() }, Some("/p".into()), Some(roots));
+        let has = |scope: &str, path: &str| r.in_scope(scope, Path::new(path));
+        assert!(has("Orders", "/p/src/main/java/com/acme/api/Client.java"));
+        assert!(!has("Orders", "/p/src/test/java/com/acme/AppTest.java"));
+        assert!(!has("Orders", "/p/com/acme/App.java"), "in no root");
+        assert!(has("Both", "/p/README.md") && !has("Both", "/p/src/test/java/README.md"));
+        assert!(has("Loop", "/p/a") && has("Loop 2", "/p/a") && !has("Loop", "/p/b"));
+        assert!(has("Gone", "/p/a") && !has("Gone", "/p/b"));
+        assert!(has("Outside", "/lib/a.ts") && !has("Outside", "/p/a.ts"));
+        assert!(has("Not tests", "/p/a.ts") && !has("Not tests", "/lib/a.ts"));
     }
 
     #[test]

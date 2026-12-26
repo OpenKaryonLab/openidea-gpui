@@ -100,6 +100,7 @@ fn http() -> Option<Http> {
         gh: None,
         explicit_github_token: None,
         https_only: false,
+        follow_redirects: true,
         revoke_best_effort: false,
         retry,
         accept: None,

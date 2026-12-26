@@ -42,7 +42,8 @@ fn rake_test_with_coverage_reports_the_library_line_by_line() {
         name: "rake test".into(),
         kind: "rake".into(),
         command: "rake".into(),
-        args: vec!["test".into()],
+        // One test only: what the others cover stays uncovered.
+        args: vec!["test".into(), "TESTOPTS=--name=test_by_author".into()],
         cwd: Some(root.clone().into()),
         env: Default::default(),
         detected: true,
@@ -88,6 +89,9 @@ fn rake_test_with_coverage_reports_the_library_line_by_line() {
     let line_of = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap() as u32;
     let hits = |line: u32| library.lines.iter().find(|l| l.line == line).map(|l| l.hits);
     assert!(hits(line_of("@books << book")).is_some_and(|h| h > 0), "add ran");
+    for line in ["unused = @books.size", "book.classic?(today)"] {
+        assert_eq!(hits(line_of(line)), Some(0), "no test ran `classics`: {line}");
+    }
     assert!(
         suite.files.iter().all(|f| !f.path.starts_with(root.join("test"))),
         "the tests themselves are filtered out"

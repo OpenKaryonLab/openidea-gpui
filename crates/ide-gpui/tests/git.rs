@@ -511,6 +511,41 @@ fn the_resolver_lists_conflicts_resolves_a_block_and_apply_marks_it_resolved(cx:
 }
 
 #[gpui_kit::test]
+fn the_merge_editor_of_a_plugin_resolves_a_file_when_settings_choose_it(cx: &mut TestAppContext) {
+    use ide_workspace::settings::SettingsScope::Global;
+    let mut rig = rig(cx);
+    let (git, dir) = conflicted_repo(&mut rig);
+    let plugins = rig.ws.read_with(&rig.cx, |w, _| w.backend().plugins()).unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/merge-editor");
+    plugins.install_from_dir(&fixture, &ide_host::plugins::Consent::all()).unwrap();
+    let ws = rig.ws.clone();
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.refresh_plugins(cx)));
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.conflicts().clone());
+
+    // Installing it changes nothing.
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.show(window, cx)));
+    rig.until("the built-in editor", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
+    rig.cx.update(|_, cx| dialog.update(cx, |d, cx| d.close(cx)));
+
+    set_setting(&rig, Global, "vcs.mergeEditor", "\"test.merge-editor\"");
+    rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.show(window, cx)));
+    rig.cx.run_until_parked();
+    let button = rig.cx.debug_bounds("conflict-plugin").expect("the button that runs the plugin");
+    assert!(dialog.read_with(&rig.cx, |d, _| d.result().is_none()));
+    rig.cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+    wait(&mut rig, &git, "the file resolved", |g| ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
+    assert!(git_cli(&dir, &["diff", "--name-only", "--diff-filter=U"]).trim().is_empty());
+    assert!(!dialog.read_with(&rig.cx, |d, _| d.is_open()));
+
+    // Without the plugin the built-in one opens again.
+    plugins.set_enabled("test.merge-editor", false).unwrap();
+    rig.cx.update(|_, cx| ws.update(cx, |w, cx| w.refresh_plugins(cx)));
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let chosen = rig.cx.update(|_, cx| ide_gpui::plugins::merge::editor_of(&dir.join("a.txt"), &backend, cx));
+    assert!(chosen.is_none());
+}
+
+#[gpui_kit::test]
 fn a_resolution_is_not_reused_when_the_file_conflicts_again(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir) = repo(&mut rig);
@@ -898,6 +933,20 @@ fn a_commit_with_three_labels_keeps_its_message_and_stays_out_of_the_author_colu
     show_log(&mut rig, &git, false);
     let summary = rig.cx.debug_bounds("git-row-summary-0").expect("the message is laid out");
     assert!(summary.size.width >= gpui_kit::px(60.), "{summary:?}");
+}
+
+#[gpui_kit::test]
+fn in_a_small_window_the_message_keeps_its_place_and_the_other_columns_shrink(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, _dir) = repo(&mut rig);
+    show_log(&mut rig, &git, true);
+    rig.cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)));
+    rig.cx.run_until_parked();
+    let summary = rig.cx.debug_bounds("git-row-summary-0").expect("the message is laid out");
+    let author = rig.cx.debug_bounds("git-col-author").expect("the author column");
+    let column = rig.cx.debug_bounds("git-log-column").expect("the table");
+    assert!(summary.size.width >= gpui_kit::px(70.), "{summary:?} {column:?}");
+    assert!(summary.right() <= author.left(), "the author does not cover the message: {summary:?} {author:?}");
 }
 
 fn commit_on(dir: &Path, file: &str, message: &str, day: &str) {
@@ -2746,4 +2795,27 @@ fn conflicts_of_java_imports_resolve_to_both_sides_when_asked(cx: &mut TestAppCo
     });
     rig.until("the file again", |cx| dialog.read_with(cx, |d, _| d.result().is_some()));
     assert!(dialog.read_with(&rig.cx, |d, _| d.resolves_imports()));
+}
+
+#[gpui_kit::test]
+fn a_resolved_file_leaves_the_conflicts_before_the_repository_is_read_again(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = conflicted_repo(&mut rig);
+    // The conflicts at every notice of the model once the operation is over.
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let _watch = rig.cx.update(|_, cx| {
+        cx.observe(&git, move |git, cx| {
+            let g = git.read(cx);
+            if g.busy.is_none() {
+                log.borrow_mut().push(ide_gpui::git::ConflictsDialog::conflicted(g).len());
+            }
+        })
+    });
+    let a = dir.join("a.txt");
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.accept_side(vec![a.clone()], ide_vcs::ConflictSide::Theirs, cx)));
+    rig.until("the operation", |_| !seen.borrow().is_empty());
+    assert_eq!(seen.borrow()[0], 0, "gone with the operation, not with the refresh after it");
+    wait(&mut rig, &git, "the refresh", |g| ide_gpui::git::ConflictsDialog::conflicted(g).is_empty());
+    assert!(std::fs::read_to_string(&a).unwrap().contains("from side"));
 }

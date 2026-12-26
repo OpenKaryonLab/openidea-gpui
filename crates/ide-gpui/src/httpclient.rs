@@ -1,7 +1,8 @@
 //! HTTP Client (`features/http-client`): a play icon on each request of an `.http` file sends it; the response
 //! opens in an editor tab with its status, headers and body. The environment (`http-client.env.json`) chosen in
 //! the tab or with Select HTTP Environment fills the `{{variables}}`; the history keeps every exchange that ran no
-//! script. The play icon of a `run` line sends the requests it names, one after the other.
+//! script. The play icon of a `run` line sends the requests it names, one after the other. What the tab shows can
+//! be copied, an HTML response opened in the browser, and the cookies kept between requests listed and deleted.
 
 use crate::backend::Backend;
 use crate::prompt::Level;
@@ -19,7 +20,7 @@ use ide_http::{HttpEnvironmentSource, HttpExchange};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-actions!(http_client, [SelectHttpEnvironment, ShowHttpHistory, ConvertToCurl]);
+actions!(http_client, [SelectHttpEnvironment, ShowHttpHistory, ShowHttpCookies, ConvertToCurl]);
 
 pub const TAB_KEY: &str = "http-response";
 
@@ -46,6 +47,7 @@ pub struct State {
     /// Run Again / Environment asked for by the response tab, handled on the next render with a window.
     pub(crate) pending: Option<Source>,
     choose_pending: bool,
+    cookies_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +64,12 @@ pub enum ResponseEvent {
     ChooseEnvironment,
     /// Stop the request on its way.
     Stop(RequestId),
+    /// List the cookies kept between requests.
+    ShowCookies,
+    /// Copy what the pane shows; whether the body was cut short.
+    Copy(String, bool),
+    /// Show the HTML page in the browser.
+    OpenInBrowser(String),
 }
 
 impl EventEmitter<ResponseEvent> for ResponseView {}
@@ -92,6 +100,19 @@ pub fn body_text(exchange: &HttpExchange) -> String {
         return serde_json::to_string_pretty(&v).unwrap_or(body);
     }
     body
+}
+
+/// The headers as they came: a `Name: value` on each line.
+pub fn headers_text(exchange: &HttpExchange) -> String {
+    let headers = exchange.response.iter().flat_map(|r| &r.headers);
+    headers.map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
+}
+
+/// The page of an HTML response.
+pub fn html_page(exchange: &HttpExchange) -> Option<String> {
+    let response = exchange.response.as_ref()?;
+    let html = response.content_type.as_deref().and_then(body_language) == Some("html");
+    response.body.clone().filter(|body| html && !body.is_empty())
 }
 
 /// The grammar a body of `content_type` is coloured with.
@@ -193,6 +214,17 @@ impl ResponseView {
         (&body.lines, &body.styles)
     }
 
+    /// Copy in the toolbar: what the pane shows; none when there is nothing to copy.
+    pub fn shown_text(&self) -> Option<String> {
+        let exchange = self.exchange.as_ref()?;
+        let response = exchange.response.as_ref()?;
+        let text = match self.pane {
+            Pane::Body => response.body.as_ref().map(|_| body_text(exchange))?,
+            Pane::Headers => headers_text(exchange),
+        };
+        Some(text).filter(|text| !text.is_empty())
+    }
+
     pub fn title(&self) -> String {
         match &self.exchange {
             Some(e) => format!("Response: {}", e.entry.name.clone().unwrap_or_else(|| e.entry.method.clone())),
@@ -205,6 +237,16 @@ impl Default for ResponseView {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// An icon button of the response's toolbar.
+fn tool(id: &'static str, icon: &'static str, tip: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .debug_selector(move || id.into())
+        .small()
+        .ghost()
+        .child(crate::icons::icon(icon, metrics::ICON, cx))
+        .tooltip(crate::locale::text(tip))
 }
 
 impl Render for ResponseView {
@@ -224,9 +266,44 @@ impl Render for ResponseView {
                 .disabled(self.source.is_none())
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::Rerun))),
         };
+        let page = self.exchange.as_ref().and_then(html_page);
+        let copied = self.shown_text();
+        let truncated = self.pane == Pane::Body
+            && self.exchange.as_ref().and_then(|e| e.response.as_ref()).is_some_and(|r| r.truncated);
+        let copy = if self.pane == Pane::Body { "Copy Response Body" } else { "Copy Response Headers" };
+        let view = div()
+            .ml_auto()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .children(page.map(|page| {
+                tool("http-open-page", "toolwindow-remote-host", "Open in Browser", cx)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(ResponseEvent::OpenInBrowser(page.clone()))))
+            }))
+            .child(tool("http-copy", "copy", copy, cx).disabled(copied.is_none()).on_click(cx.listener(
+                move |_, _, _, cx| {
+                    if let Some(text) = &copied {
+                        cx.emit(ResponseEvent::Copy(text.clone(), truncated));
+                    }
+                },
+            )))
+            .children([Pane::Body, Pane::Headers].map(|pane| {
+                let label = if pane == Pane::Body { "Body" } else { "Headers" };
+                Button::new(label)
+                    .small()
+                    .when(self.pane == pane, |b| b.primary())
+                    .when(self.pane != pane, |b| b.ghost())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pane = pane;
+                        cx.notify();
+                    }))
+            }));
         let toolbar = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .px_3()
@@ -249,19 +326,15 @@ impl Render for ResponseView {
                     .label("Clear globals")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::ClearGlobals))),
             )
-            .child(div().flex_1())
-            .children([Pane::Body, Pane::Headers].map(|pane| {
-                let label = if pane == Pane::Body { "Body" } else { "Headers" };
-                Button::new(label)
+            .child(
+                Button::new("http-cookies")
+                    .debug_selector(|| "http-cookies".into())
                     .small()
-                    .when(self.pane == pane, |b| b.primary())
-                    .when(self.pane != pane, |b| b.ghost())
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pane = pane;
-                        cx.notify();
-                    }))
-            }));
+                    .ghost()
+                    .label(crate::locale::text("Cookies"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ResponseEvent::ShowCookies))),
+            )
+            .child(view);
         let shown = self.exchange.as_ref().map(|e| e.entry.id.clone());
         let steps: Vec<AnyElement> =
             self.steps
@@ -510,6 +583,12 @@ impl Workspace {
             let me = me.clone();
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_send(source, window, cx)));
         }
+        if std::mem::take(&mut self.http.cookies_pending) {
+            let backend = self.backend().clone();
+            window.defer(cx, move |window, cx| {
+                crate::httpcookies::open(backend, window, cx);
+            });
+        }
         if std::mem::take(&mut self.http.choose_pending) {
             window.defer(cx, move |window, cx| me.update(cx, |this, cx| this.http_choose_environment(window, cx)));
         }
@@ -550,10 +629,35 @@ impl Workspace {
                     cx.notify();
                 }
                 ResponseEvent::Stop(request) => this.backend().host.cancel_request(*request),
+                ResponseEvent::ShowCookies => {
+                    this.http.cookies_pending = true;
+                    cx.notify();
+                }
+                ResponseEvent::Copy(text, truncated) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    if *truncated {
+                        this.notify(Level::Info, crate::locale::text("Copied the response body (truncated)"), cx);
+                    }
+                }
+                ResponseEvent::OpenInBrowser(page) => this.http_open_page(page.clone(), cx),
             })
             .detach();
         }
         view
+    }
+
+    /// Serves an HTML response from the built-in web server of this machine and opens it in the browser.
+    fn http_open_page(&mut self, page: String, cx: &mut Context<Self>) {
+        let url = self.backend().call(cx, |host, _| async move { host.web.html_url(page).await });
+        cx.spawn(async move |this, cx| {
+            let url = url.await;
+            this.update(cx, |this, cx| match url {
+                Ok(url) => cx.open_url(&url),
+                Err(e) => this.notify(Level::Error, e.message, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Sends a request of an `.http` file with the chosen environment and shows the response.
@@ -665,7 +769,16 @@ impl Workspace {
     }
 
     pub fn set_http_env(&mut self, env: Option<String>, cx: &mut Context<Self>) {
+        if self.http.env == env {
+            return;
+        }
         self.http.env = env.clone();
+        if let Some(plugins) = self.backend().plugins() {
+            plugins.set_http_environment(&self.backend().window, env.as_deref());
+        }
+        let path = self.http_file(cx).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let change = ide_plugin::HttpEnvironmentChangedEvent { path, environment: env.clone() };
+        self.post_plugin_event(ide_plugin::WorkbenchEvent::HttpEnvironmentChanged(change), cx);
         if let Some(view) = self.editors().read(cx).extra(TAB_KEY)
             && let Ok(view) = view.downcast::<ResponseView>()
         {
@@ -845,6 +958,30 @@ mod tests {
                 (false, "done".into())
             ]
         );
+    }
+
+    #[test]
+    fn copy_takes_what_the_pane_shows() {
+        let mut view = ResponseView::new();
+        assert_eq!(view.shown_text(), None);
+        view.exchange = Some(exchange("{\"a\":1}", "application/json"));
+        assert_eq!(view.shown_text().as_deref(), Some("{\n  \"a\": 1\n}"));
+        view.pane = Pane::Headers;
+        view.exchange.as_mut().unwrap().response.as_mut().unwrap().headers.push(("X-A".into(), "b: c".into()));
+        assert_eq!(view.shown_text().as_deref(), Some("content-type: application/json\nX-A: b: c"));
+        view.pane = Pane::Body;
+        view.exchange = Some(exchange("", "text/plain"));
+        assert_eq!(view.shown_text(), None);
+        // "(binary body)" is no body.
+        view.exchange.as_mut().unwrap().response.as_mut().unwrap().body = None;
+        assert_eq!(view.shown_text(), None);
+    }
+
+    #[test]
+    fn only_html_responses_are_pages() {
+        assert_eq!(html_page(&exchange("<p>1</p>", "text/html; charset=utf-8")).as_deref(), Some("<p>1</p>"));
+        assert_eq!(html_page(&exchange("{}", "application/json")), None);
+        assert_eq!(html_page(&exchange("", "text/html")), None);
     }
 
     #[test]

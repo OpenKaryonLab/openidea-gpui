@@ -27,7 +27,7 @@ async fn crash_before_the_handshake_reports_what_the_server_printed() {
     let root = dir.path().to_path_buf();
     let script = root.join("fake-jdtls");
     std::fs::write(&script, LAUNCHER).unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&script);
 
     let server: LanguageServerConfig =
         toml::from_str(&format!("name = \"fake\"\ncommand = {:?}", script.to_string_lossy())).unwrap();
@@ -72,7 +72,7 @@ async fn a_request_that_needs_a_crashed_jdtls_reports_why_it_crashed() {
     let root = dir.path().to_path_buf();
     let script = root.join("fake-jdtls");
     std::fs::write(&script, LAUNCHER).unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&script);
 
     let server: LanguageServerConfig =
         toml::from_str(&format!("name = \"jdtls\"\ncommand = {:?}", script.to_string_lossy())).unwrap();

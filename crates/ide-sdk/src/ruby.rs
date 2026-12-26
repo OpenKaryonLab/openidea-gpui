@@ -219,8 +219,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn includes_bundled_gems_installed_inside_the_project() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         let gem = root.join("vendor/bundle/ruby/4.0.0/gems/rake-13.4.0");
@@ -236,7 +234,7 @@ mod tests {
         ] {
             let path = bin.join(name);
             std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         }
 
         let (_, gems) = library_roots(&bin.join("ruby"), Some(&root));
@@ -246,8 +244,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn debug_sessions_use_the_rdbg_of_the_project_ruby_and_its_path() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("ruby/bin");
         let gem_bin = dir.path().join("gems/bin");
@@ -265,7 +261,7 @@ mod tests {
         ];
         for (path, text) in scripts {
             std::fs::write(&path, text).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
         }
         let mut s = ide_core::settings::Settings::default();
         s.languages.ruby.interpreter = bin.join("ruby").to_string_lossy().into_owned();
@@ -278,7 +274,7 @@ mod tests {
         std::fs::create_dir_all(custom_home.join("bin")).unwrap();
         let custom_rdbg = custom_home.join("bin/rdbg");
         std::fs::write(&custom_rdbg, "").unwrap();
-        std::fs::set_permissions(&custom_rdbg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&custom_rdbg);
         let mut env =
             std::collections::BTreeMap::from([("GEM_HOME".into(), custom_home.to_string_lossy().into_owned())]);
         let tools = debug_environment(dir.path(), dir.path(), &s, &mut env);

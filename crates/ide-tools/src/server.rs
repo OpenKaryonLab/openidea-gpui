@@ -28,7 +28,8 @@ impl Default for ReleaseSource {
 }
 
 /// Host platforms with a published server (Rust's `OS`-`ARCH` names).
-pub const PLATFORMS: &[(&str, &str)] = &[("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64")];
+pub const PLATFORMS: &[(&str, &str)] =
+    &[("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64"), ("windows", "x86_64")];
 
 /// The release asset of the server for `os`-`arch` (gzip-compressed binary).
 pub fn asset_name(os: &str, arch: &str) -> String {
@@ -260,8 +261,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let binary = tmp.path().join("openidea-server");
             std::fs::write(&binary, b"#!/bin/sh\necho server\n").unwrap();
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&binary);
             let release = tmp.path().join("releases/v1.2.3");
             let status = std::process::Command::new(root.join("packaging/server.sh"))
                 .args(["linux", "x86_64"])

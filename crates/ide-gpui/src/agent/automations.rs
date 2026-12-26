@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_agent::{
@@ -1220,7 +1220,8 @@ impl AgentPanel {
                         .px_2()
                         .py_0p5()
                         .rounded(metrics::control_radius())
-                        .bg(p.counter_bg)
+                        .border_1()
+                        .border_color(p.border)
                         .text_size(metrics::fs_small())
                         .child(crate::icons::icon(if is_loop { "refresh" } else { "clock" }, px(12.), cx))
                         .child(div().flex_none().text_color(p.fg_strong).child(when))
@@ -1377,8 +1378,8 @@ impl AgentPanel {
             Button::new(id)
                 .debug_selector(move || id.into())
                 .small()
-                .when(page.tab == tab, |b| b.primary())
-                .when(page.tab != tab, |b| b.ghost())
+                .ghost()
+                .selected(page.tab == tab)
                 .label(SharedString::from(label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(page) = this.automations_page.as_mut() {
@@ -1585,7 +1586,8 @@ impl AgentPanel {
                 .flex_none()
                 .px_1()
                 .rounded(metrics::control_radius())
-                .bg(p.counter_bg)
+                .border_1()
+                .border_color(p.border)
                 .text_size(metrics::fs_tiny())
                 .text_color(color)
                 .child(text)

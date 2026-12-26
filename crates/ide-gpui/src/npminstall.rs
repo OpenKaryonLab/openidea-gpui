@@ -4,7 +4,7 @@
 //! workspace's root.
 
 use ide_run::RunConfig;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
@@ -98,16 +98,39 @@ fn pending(root: &Path) -> Option<Pending> {
     Some(Pending { root: root.to_path_buf(), due, manager: ide_core::project_roots::package_manager(root), state })
 }
 
+fn canonical(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The workspace members of the folders looked at in one check: listing them reads every member's `package.json`.
+struct Workspaces<F> {
+    list: F,
+    seen: HashMap<PathBuf, HashSet<PathBuf>>,
+}
+
+impl<F: Fn(&Path) -> Vec<PathBuf>> Workspaces<F> {
+    fn new(list: F) -> Self {
+        Self { list, seen: HashMap::new() }
+    }
+
+    fn install_root(&mut self, dir: &Path, project: &Path) -> PathBuf {
+        let member = canonical(dir);
+        let mut root = dir;
+        for d in dir.ancestors().skip(1).take_while(|d| d.starts_with(project)) {
+            let list = &self.list;
+            let members =
+                self.seen.entry(d.to_path_buf()).or_insert_with(|| list(d).iter().map(|m| canonical(m)).collect());
+            if members.contains(&member) {
+                root = d;
+            }
+        }
+        root.to_path_buf()
+    }
+}
+
 /// Where the package in `dir` installs: the outermost workspace root inside the project that lists it, else `dir`.
 pub fn install_root(dir: &Path, project: &Path) -> PathBuf {
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let member = canonical(dir);
-    dir.ancestors()
-        .skip(1)
-        .take_while(|d| d.starts_with(project))
-        .filter(|d| ide_core::project_roots::node_workspace_members(d).iter().any(|m| canonical(m) == member))
-        .last()
-        .map_or_else(|| dir.to_path_buf(), Path::to_path_buf)
+    Workspaces::new(ide_core::project_roots::node_workspace_members).install_root(dir, project)
 }
 
 /// The project's install roots: its own package and the packages right under it (`web/`, `frontend/`), each mapped
@@ -129,8 +152,9 @@ pub fn install_roots(project: &Path) -> Vec<PathBuf> {
         dirs.extend(children);
     }
     let mut roots: Vec<PathBuf> = Vec::new();
+    let mut workspaces = Workspaces::new(ide_core::project_roots::node_workspace_members);
     for dir in dirs.into_iter().filter(|d| d.join("package.json").is_file()) {
-        let root = install_root(&dir, project);
+        let root = workspaces.install_root(&dir, project);
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -144,9 +168,10 @@ pub fn check(project: &Path, changed: Option<&[PathBuf]>) -> Vec<Pending> {
         None => install_roots(project),
         Some(paths) => {
             let mut roots = Vec::new();
+            let mut workspaces = Workspaces::new(ide_core::project_roots::node_workspace_members);
             for path in paths.iter().filter(|p| watched(p) && p.starts_with(project)) {
                 let Some(dir) = path.parent().filter(|d| d.join("package.json").is_file()) else { continue };
-                let root = install_root(dir, project);
+                let root = workspaces.install_root(dir, project);
                 if !roots.contains(&root) {
                     roots.push(root);
                 }
@@ -265,6 +290,26 @@ mod tests {
         let changed = check(root, Some(&[root.join("ws/packages/ui/package.json")]));
         assert_eq!(changed.iter().map(|p| p.root.clone()).collect::<Vec<_>>(), [root.join("ws")]);
         assert!(check(root, Some(&[root.join("done/node_modules/x/package.json")])).is_empty(), "inside node_modules");
+    }
+
+    #[test]
+    fn one_check_lists_the_members_of_a_workspace_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "package.json", r#"{"workspaces":["packages/*"]}"#);
+        let members: Vec<PathBuf> = (0..20).map(|i| root.join(format!("packages/m{i}"))).collect();
+        for m in &members {
+            write(m, "package.json", "{}");
+        }
+        let listed = std::cell::Cell::new(0);
+        let mut workspaces = Workspaces::new(|d: &Path| {
+            listed.set(listed.get() + 1);
+            ide_core::project_roots::node_workspace_members(d)
+        });
+        for m in &members {
+            assert_eq!(workspaces.install_root(m, root), root);
+        }
+        assert_eq!(listed.get(), 2, "the workspace and its packages folder");
     }
 
     #[test]

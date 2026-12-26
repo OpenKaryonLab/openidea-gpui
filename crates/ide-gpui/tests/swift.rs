@@ -480,14 +480,13 @@ fn xcode_project_chooser_carries_the_platform_to_both_templates(cx: &mut TestApp
 fn xcode_coverage_shares_the_bundle_with_the_test_tree(cx: &mut TestAppContext) {
     use ide_gpui::coverage::{self, LineState};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     const CHILD: &str = "OPENIDEA_XCCOV_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let tools = tempfile::tempdir().unwrap();
         let script = |name: &str, body: &str| {
             let file = tools.path().join(name);
             fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&file);
         };
         script(
             "xcodebuild",

@@ -203,6 +203,7 @@ ship no `.icls` at all keep the built-in syntax colours.
 | `--bg-input`, `--bg-field` | `TextField.background` |
 | `--border` | `Borders.color` |
 | `--border-strong`, `--border-window` | `Component.borderColor`, `Borders.ContrastBorderColor` |
+| `--border-island` | `Island.borderColor` |
 | `--fg`, `--fg-emphasis` | `Label.foreground` |
 | `--fg-secondary`, `--fg-muted` | `Label.infoForeground`, `Component.infoForeground` |
 | `--fg-subtle`, `--fg-faint` | `Label.disabledForeground` |
@@ -372,6 +373,7 @@ when a token is added or renamed.
 | `--border-popup` | `#33353b` | `#d1d3d9` |
 | `--border-strong` | `#40434a` | `#d1d3d9` |
 | `--border-window` | `#40434a` | `#d1d3d9` |
+| `--border-island` | `transparent` | `transparent` |
 | `--control-off` | `#5f6269` | `#c3c5cb` |
 
 ### Text (UI theme)

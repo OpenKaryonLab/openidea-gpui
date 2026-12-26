@@ -112,7 +112,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "{}").unwrap();
         #[cfg(unix)]
-        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(path);
     }
 
     fn binary(dir: &Path, name: &str) -> PathBuf {

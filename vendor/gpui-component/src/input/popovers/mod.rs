@@ -47,7 +47,7 @@ pub(super) fn render_markdown(
         // A hover is already one contextual card. Keep fenced signatures
         // highlighted, but omit the repeated per-block language/action header.
         .code_block_actions(|_, _, _| gpui::Empty)
-        .on_link_click(|destination, event, _, cx| {
+        .on_link_click(|destination, event, window, cx| {
             // Empty/unresolved Markdown references are not URLs. In particular,
             // NSURL accepts an empty relative URL which Launch Services rejects.
             let activate = match event {
@@ -61,7 +61,8 @@ pub(super) fn render_markdown(
             if activate
                 && (destination.starts_with("https://") || destination.starts_with("http://"))
             {
-                cx.open_url(destination);
+                // OpenIDEA: the host may open it.
+                gpui_base::open_link(destination, window, cx);
             }
         })
         .selectable(true)

@@ -212,11 +212,18 @@ pub fn inheritors_label(kind: SymbolKind, owner: Option<SymbolKind>, n: usize) -
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// The last author of `from..=to` and how many others changed the lines: `Name +2 2026-11-03`.
+/// The last author of `from..=to` and how many others changed the lines: `Name +2 2026-11-03`, with ` *` when some of
+/// the lines are not committed; `new *` when none is.
 pub fn author_label(blame: &[BlameLine], from: usize, to: usize) -> Option<String> {
     let mut latest: Vec<(&str, f64)> = Vec::new();
+    let (mut lines, mut uncommitted) = (0, 0);
     for l in blame.iter().take(to + 1).skip(from) {
-        if l.commit.bytes().all(|b| b == b'0') || l.author.is_empty() {
+        lines += 1;
+        if l.commit.bytes().all(|b| b == b'0') {
+            uncommitted += 1;
+            continue;
+        }
+        if l.author.is_empty() {
             continue;
         }
         match latest.iter_mut().find(|(a, _)| *a == l.author) {
@@ -224,8 +231,13 @@ pub fn author_label(blame: &[BlameLine], from: usize, to: usize) -> Option<Strin
             None => latest.push((&l.author, l.time_ms)),
         }
     }
+    if lines > 0 && uncommitted == lines {
+        return Some(crate::locale::text("new *").to_string());
+    }
     latest.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (author, time) = *latest.first()?;
+    let Some((author, time)) = latest.first().copied() else {
+        return (uncommitted > 0).then(|| crate::locale::text("Modified").to_string());
+    };
     let mut label = author.to_string();
     if latest.len() > 1 {
         label.push_str(&format!(" +{}", latest.len() - 1));
@@ -233,6 +245,9 @@ pub fn author_label(blame: &[BlameLine], from: usize, to: usize) -> Option<Strin
     if time > 0. {
         label.push(' ');
         label.push_str(&day(time as i64));
+    }
+    if uncommitted > 0 {
+        label.push_str(" *");
     }
     Some(label)
 }
@@ -763,8 +778,10 @@ mod tests {
             origin_line: None,
         };
         let blame = [line("a1", "Ann", 1_000.), line("b2", "Bob", 1_794_000_000_000.), line("000", "x", 0.)];
-        assert_eq!(author_label(&blame, 0, 2).as_deref(), Some("Bob +1 2026-11-06"));
-        assert_eq!(author_label(&blame, 2, 2), None);
+        assert_eq!(author_label(&blame, 0, 1).as_deref(), Some("Bob +1 2026-11-06"));
+        assert_eq!(author_label(&blame, 0, 2).as_deref(), Some("Bob +1 2026-11-06 *"));
+        assert_eq!(author_label(&blame, 2, 2).as_deref(), Some("new *"));
+        assert_eq!(author_label(&blame, 3, 5), None);
         assert_eq!(day(0), "1970-01-01");
     }
 

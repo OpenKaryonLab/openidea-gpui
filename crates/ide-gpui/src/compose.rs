@@ -4,8 +4,10 @@
 //! validation come from `yaml-language-server`. Offsets are bytes into the text.
 
 use ide_run::RunConfig;
+use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// The part of a file read to tell whether it is a Compose file.
 const SCAN_LIMIT: usize = 64 * 1024;
@@ -247,6 +249,70 @@ fn word_at(code: &str, col: usize) -> Option<(usize, usize)> {
     (start < end).then_some((start, end))
 }
 
+/// The item of an inline list (`depends_on: [web, db]`, on one line or several) that byte `col` of line `row` is in: the
+/// path of the key holding the list, and the item's text up to `col`.
+fn inline_item(lines: &[&str], row: usize, col: usize) -> Option<(Vec<String>, String)> {
+    let mut list = String::new();
+    for i in (0..=row).rev() {
+        let whole = code_of(lines[i]);
+        let code = if i == row { &whole[..col.min(whole.len())] } else { whole };
+        let lead = indent(code);
+        if code[lead..].strip_prefix('-').is_some_and(|r| r.starts_with([' ', '\t'])) {
+            return None;
+        }
+        let Some((key, range)) = key_of(&code[lead..]) else {
+            list = format!("{code}\n{list}");
+            continue;
+        };
+        let colon = lead + range.end + code[lead + range.end..].find(':')?;
+        let value = code[colon + 1..].trim_start().strip_prefix('[')?;
+        list = format!("{value}\n{list}");
+        let mut path = ancestors(lines, i, lead).0;
+        path.push(key.to_owned());
+        // The newline added after the caret's line is not part of the item.
+        list.pop();
+        return list_item(&list).map(|text| (path, text.trim_start().to_owned()));
+    }
+    None
+}
+
+/// The text of the last item of `list`, a flow sequence without its opening bracket; `None` when the list is closed or
+/// holds a nested collection.
+fn list_item(list: &str) -> Option<&str> {
+    let (mut start, mut quote) = (0, None);
+    let mut chars = list.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == ',' => start = i + 1,
+            None if "[]{}".contains(c) => return None,
+            None => {}
+        }
+    }
+    Some(&list[start..])
+}
+
+/// Whether `text` is the start of an item: a name, with nothing but an opening quote before it.
+fn is_item_name(text: &str) -> bool {
+    text.strip_prefix(['"', '\'']).unwrap_or(text).bytes().all(is_name_byte)
+}
+
+/// What may stand before a whole name on its line: a list dash, a bracket, a comma or a key (group 1 or 2).
+static NAME_START: LazyLock<Regex> = LazyLock::new(|| {
+    let key = r#"([A-Za-z0-9._-]+)["']?\s*:"#;
+    let places = format!(r"^\s*(?:-\s+)?|(?:^|[^$])[\[{{]\s*|,\s*|{key}\s+");
+    Regex::new(&format!(r#"(?:(?:{places})(?:[&!]\S*\s+)*["']?|{key}["'])$"#)).expect("a valid pattern")
+});
+static NAME_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^["']?(?:$|[\s,\]}:])"#).expect("a valid pattern"));
+/// The end of a key: its colon.
+static KEY_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^(?:["']\s*:|\s*:(?:\s|$))"#).expect("a valid pattern"));
+
 /// The section a reference at this place of a service names: `services.<svc>.<key>` with the key of `path[2]`.
 fn referenced(path: &[String], value_key: Option<&str>) -> Option<Section> {
     let [top, _, key, ..] = path else { return None };
@@ -269,36 +335,125 @@ pub fn resolve(text: &str, offset: usize) -> Option<(Declaration, std::ops::Rang
     let all = lines(text);
     let (row, start) = line_at(text, offset);
     let code = code_of(all.get(row)?);
-    if offset - start > code.len() {
+    let col = offset - start;
+    if col > code.len() {
         return None;
     }
-    let (from, to) = word_at(code, offset - start)?;
-    let word = &code[from..to];
+    let (from, to) = word_at(code, col)?;
+    let (word, before, after) = (&code[from..to], &code[..from], &code[to..]);
     let lead = indent(code);
-    let rest = &code[lead..];
-    // `- db`, `- db:` (a long-form list item), `db:` (a mapping key), or `service: db` (a value).
-    let (target, value_key) = if let Some(item) = rest.strip_prefix("- ") {
-        let item = item.trim_start();
-        match key_of(item) {
-            Some((key, _)) if key != word => (lead + 2, Some(key)),
-            _ => (lead + 1, None),
-        }
-    } else {
-        match key_of(rest) {
-            Some((key, _)) if key == word => (lead, None),
-            Some((key, _)) => (lead + 1, Some(key)),
-            None => (lead, None),
-        }
+    let inline = inline_item(&all, row, col);
+    let item = code[lead..].strip_prefix('-').filter(|r| r.starts_with([' ', '\t'])).map(str::trim_start);
+    let target = match item {
+        Some(item) if key_of(item).is_some() => lead + 2,
+        Some(_) => lead + 1,
+        None => lead,
     };
-    // A value after a key belongs to the key's own mapping: its parent is the section.
-    let (path, _) = ancestors(&all, row, if value_key.is_some() { lead.max(1) } else { target });
-    let section = referenced(&path, value_key)?;
-    // `- ./data:/var/lib` is a bind mount, `- cache:/data` names a volume.
-    if section == Section::Volumes && value_key.is_none() && from > 0 && code.as_bytes()[from - 1] == b'/' {
-        return None;
+    let (path, parent) = match &inline {
+        Some((path, _)) => (path.clone(), None),
+        None => ancestors(&all, row, target),
+    };
+    // Only a whole name is a reference: not a link's alias, a folder of a path or a part of `data-${ENV}`.
+    let place = NAME_START.captures(before).filter(|_| NAME_END.is_match(after))?;
+    let key = place.get(1).or(place.get(2)).map(|m| m.as_str()).filter(|_| inline.is_none());
+    let section = referenced(&path, key)?;
+    match &inline {
+        Some((_, text)) if !is_item_name(text) => return None,
+        Some(_) => {}
+        None => {
+            // The comma of `- data:/data:ro,z` separates options, and `front: { aliases: [db] }` holds its own list.
+            let option = place[0].starts_with(',') && item.is_some_and(|i| !i.starts_with(['[', '{']));
+            let nested = before.rfind('[').is_some_and(|at| {
+                !before[at..].contains(']') && before[..at].trim_end_matches([' ', '\t']).ends_with(':')
+            });
+            if option || nested {
+                return None;
+            }
+            // `source` and `target` themselves.
+            if key.is_none() && !matches!(path[2].as_str(), "depends_on" | "networks") && KEY_END.is_match(after) {
+                return None;
+            }
+            // With `file`, the service is declared in that file.
+            if path[2] == "extends" && siblings(&all, row, parent, lead).any(|k| k == "file") {
+                return None;
+            }
+        }
     }
     let decl = parse(text).get(section, word)?.clone();
     Some((decl, start + from..start + to))
+}
+
+/// The other keys of the mapping line `row` is in, indented `lead` under line `parent`.
+fn siblings<'a>(
+    all: &'a [&'a str],
+    row: usize,
+    parent: Option<usize>,
+    lead: usize,
+) -> impl Iterator<Item = &'a str> + 'a {
+    let parent_indent = parent.map(|p| indent(code_of(all[p])));
+    all.iter()
+        .enumerate()
+        .skip(parent.map_or(0, |p| p + 1))
+        .filter(move |(i, _)| *i != row)
+        .map(|(_, l)| code_of(l))
+        .filter(|l| !l.trim().is_empty())
+        .take_while(move |l| parent_indent.is_none_or(|p| indent(l) > p))
+        .filter(move |l| indent(l) == lead)
+        .filter_map(move |l| key_of(&l[lead..]).map(|(k, _)| k))
+}
+
+/// The scalar that starts at byte `from` of `code`: its range without quotes, anchors and tags. `None` for an alias, a
+/// collection and nothing.
+fn scalar(code: &str, mut from: usize) -> Option<std::ops::Range<usize>> {
+    loop {
+        from += indent(&code[from..]);
+        if !code[from..].starts_with(['&', '!']) {
+            break;
+        }
+        from += code[from..].find(char::is_whitespace)?;
+    }
+    let rest = code[from..].trim_end();
+    match rest.chars().next()? {
+        '*' | '[' | '{' => None,
+        q @ ('"' | '\'') => rest[1..].find(q).map(|end| from + 1..from + 1 + end),
+        _ => Some(from..from + rest.len()),
+    }
+}
+
+/// The `image` of a service as written, and the `platform` beside it.
+pub struct Image {
+    pub image: String,
+    pub platform: Option<String>,
+    /// The platform is an alias, or can come from a merged mapping.
+    pub platform_unknown: bool,
+}
+
+/// The image of a service whose name byte `offset` is in.
+pub fn image_at(text: &str, offset: usize) -> Option<Image> {
+    let all = lines(text);
+    let (row, start) = line_at(text, offset);
+    let code = code_of(all.get(row)?);
+    let (col, lead) = (offset - start, indent(code));
+    let value = |code: &str, key: &str| {
+        let (_, range) = key_of(&code[lead..]).filter(|(k, _)| *k == key)?;
+        let colon = lead + range.end + code[lead + range.end..].find(':')?;
+        Some(scalar(code, colon + 1))
+    };
+    let name = value(code, "image")?.filter(|name| (name.start..=name.end).contains(&col))?;
+    let (path, parent) = ancestors(&all, row, lead);
+    if path.len() != 2 || path[0] != "services" {
+        return None;
+    }
+    let image = code[name].to_owned();
+    let service = all.iter().skip(parent.map_or(0, |p| p + 1)).map(|l| code_of(l));
+    let service = service.filter(|l| !l.trim().is_empty()).take_while(|l| indent(l) >= lead);
+    let (mut platform, mut merged) = (None, false);
+    for line in service.filter(|l| indent(l) == lead) {
+        merged |= line[lead..].starts_with("<<:");
+        platform = platform.or_else(|| value(line, "platform").map(|v| v.map(|v| line[v].to_owned())));
+    }
+    let platform_unknown = matches!(platform, Some(None)) || (platform.is_none() && merged);
+    Some(Image { image, platform: platform.flatten(), platform_unknown })
 }
 
 /// A completion of a reference: the text shown and inserted, and what it is.
@@ -337,8 +492,9 @@ pub fn complete(text: &str, offset: usize) -> Option<(std::ops::Range<usize>, Ve
             .map(|n| Item { label: n.to_owned(), insert: format!("{n}{suffix}"), detail: section.noun() })
             .collect()
     };
+    let inline = inline_item(&all, row, col);
     // `key: <ref>`: `extends.service` and a long-form mount's `source`.
-    if let Some(key_part) = head.strip_suffix(':') {
+    if let Some(key_part) = head.strip_suffix(':').filter(|_| inline.is_none()) {
         let key_part = key_part.trim_start();
         let key_part = key_part.strip_prefix("- ").map_or(key_part, str::trim_start);
         let (key, _) = key_of(&format!("{key_part}:"))
@@ -349,9 +505,16 @@ pub fn complete(text: &str, offset: usize) -> Option<(std::ops::Range<usize>, Ve
         let current = (section == Section::Services).then(|| path[1].as_str());
         return Some((range, items(section, current, "")));
     }
-    // `- <ref>`
-    if head.trim_start() == "-" {
-        let (path, _) = ancestors(&all, row, lead + 1);
+    // `- <ref>` or `[<ref>]`, quoted or not
+    let item = match inline {
+        Some((_, text)) if !is_item_name(&text) => return None,
+        Some((path, _)) => Some(path),
+        None => before[lead..]
+            .strip_prefix('-')
+            .filter(|r| r.starts_with([' ', '\t']) && is_item_name(r.trim_start()))
+            .map(|_| ancestors(&all, row, lead + 1).0),
+    };
+    if let Some(path) = item {
         let section = referenced(&path, None)?;
         let suffix = if section == Section::Volumes && !after[end - col..].starts_with(':') { ":" } else { "" };
         let current = (section == Section::Services).then(|| path[1].as_str());
@@ -361,18 +524,7 @@ pub fn complete(text: &str, offset: usize) -> Option<(std::ops::Range<usize>, Ve
     if head.is_empty() {
         let (path, parent) = ancestors(&all, row, lead);
         let section = referenced(&path, None).filter(|_| matches!(path[2].as_str(), "depends_on" | "networks"))?;
-        let parent_indent = parent.map(|p| indent(code_of(all[p])));
-        let siblings: Vec<&str> = all
-            .iter()
-            .enumerate()
-            .skip(parent.map_or(0, |p| p + 1))
-            .filter(|(i, _)| *i != row)
-            .map(|(_, l)| code_of(l))
-            .filter(|l| !l.trim().is_empty())
-            .take_while(|l| parent_indent.is_none_or(|p| indent(l) > p))
-            .filter(|l| indent(l) == lead)
-            .filter_map(|l| key_of(&l[lead..]).map(|(k, _)| k))
-            .collect();
+        let siblings: Vec<&str> = siblings(&all, row, parent, lead).collect();
         let colon = after[end - col..].trim_start().starts_with(':');
         let current = path[1].clone();
         let list = items(section, Some(&current), "")
@@ -562,6 +714,122 @@ secrets:
             ]
         );
         assert!(complete(FILE, FILE.find("nginx").unwrap() + 2).is_none());
+    }
+
+    /// A Compose file whose `web` service has `body`, and where its `|` stood.
+    fn marked(body: &str) -> (String, usize) {
+        let text = format!(
+            "services:\n  db:\n    image: postgres\n  cache:\n    image: redis\n  web:\n    image: nginx\n{body}\nnetworks:\n  \
+             front:\nvolumes:\n  data:\nsecrets:\n  token:\nconfigs:\n  site:\n"
+        );
+        let at = text.find('|').unwrap();
+        (text.replacen('|', "", 1), at)
+    }
+
+    fn names(body: &str) -> Vec<String> {
+        let (text, at) = marked(body);
+        complete(&text, at).map(|(_, items)| items.into_iter().map(|i| i.label).collect()).unwrap_or_default()
+    }
+
+    #[test]
+    fn inline_and_quoted_lists_complete() {
+        for (body, want) in [
+            ("    depends_on: [d|]", &["db", "cache"][..]),
+            ("    depends_on: [d|", &["db", "cache"]),
+            ("    depends_on: [db, c|]", &["db", "cache"]),
+            ("    links: [\"db:a,b\", c|]", &["db", "cache"]),
+            ("    depends_on: [\"d|\"]", &["db", "cache"]),
+            ("    depends_on: [\n      db, # first\n      c|\n    ]", &["db", "cache"]),
+            ("    depends_on: [\r\n      c|\r\n    ]", &["db", "cache"]),
+            ("    depends_on:\n      - \"d|\"", &["db", "cache"]),
+            ("    depends_on:\n      - 'd|'", &["db", "cache"]),
+            ("    volumes_from: [d|]", &["db", "cache"]),
+            ("    networks: [f|]", &["front", "default"]),
+            ("    volumes: [d|]", &["data"]),
+            ("    secrets: [t|]", &["token"]),
+            ("    configs: [s|]", &["site"]),
+            ("    command: [\"d|\"]", &[]),
+            ("    depends_on: [db] d|", &[]),
+            ("    volumes: [data:/d|]", &[]),
+            ("    build:\n      networks: [f|]", &[]),
+            ("    depends_on: [db]\n    d|", &[]),
+            ("    volumes: [{d|}]", &[]),
+        ] {
+            assert_eq!(names(body), want, "{body}");
+        }
+        let (text, at) = marked("    depends_on: [\"d|b\"]");
+        assert_eq!(&text[complete(&text, at).unwrap().0], "db", "only the name inside the quotes");
+        for body in ["    volumes: [d|ata:/x]", "    volumes: [\"d|ata:/x\"]", "    volumes:\n      - d|ata:/x"] {
+            let (text, at) = marked(body);
+            assert_eq!(labels(&text, at), ["data"], "keeps the volume's own colon: {body}");
+        }
+    }
+
+    #[test]
+    fn only_whole_names_where_a_reference_stands_resolve() {
+        for (body, want) in [
+            ("    depends_on: [d|b, cache]", "db"),
+            ("    depends_on: [db, cache|]", "cache"),
+            ("    depends_on: [\"ca|che\"]", "cache"),
+            ("    depends_on: [\n      db,\n      ca|che,\n    ]", "cache"),
+            ("    networks: [fr|ont]", "front"),
+            ("    volumes: [da|ta:/var/lib]", "data"),
+            ("    depends_on:\n      - d|b", "db"),
+            ("    depends_on:\n      - \"d|b\"", "db"),
+            ("    depends_on:\n    - d|b", "db"),
+            ("    depends_on:\n      d|b:\n        condition: service_healthy", "db"),
+            ("    depends_on:\n      \"d|b\":\n        condition: service_healthy", "db"),
+            ("    networks:\n      fr|ont", "front"),
+            ("    links:\n      - d|b:cache", "db"),
+            ("    volumes_from:\n      - d|b:ro", "db"),
+            ("    volumes:\n      - da|ta:/data", "data"),
+            ("    volumes:\n      - 'da|ta:/data'", "data"),
+            ("    volumes:\n      - type: volume\n        source: da|ta\n        target: /data", "data"),
+            ("    volumes:\n      - source: \"da|ta\"\n        target: /data", "data"),
+            ("    volumes:\n      - { type: volume, source: da|ta, target: /data }", "data"),
+            ("    volumes:\n      - { type: volume,\n          source: da|ta }", "data"),
+            ("    secrets:\n      - source: tok|en\n        target: key", "token"),
+            ("    configs:\n      - si|te # front page", "site"),
+            ("    extends:\n      service: d|b", "db"),
+            ("    volumes:\n      [\n        da|ta:/data,\n      ]", "data"),
+            ("    depends_on:\n      [db, ca|che]", "cache"),
+            ("    networks:\n      { default: {}, fr|ont: {} }", "front"),
+            ("    volumes:\n      - {\"type\":\"volume\",\"source\":\"da|ta\",\"target\":\"/data\"}", "data"),
+            ("    volumes:\n      - type: volume\n        source: &vol da|ta", "data"),
+            ("    networks:\n      - &net fr|ont", "front"),
+            ("    extends:\n      service: 'd|b'", "db"),
+        ] {
+            let (text, at) = marked(body);
+            assert_eq!(resolve(&text, at).map(|(d, _)| d.name).as_deref(), Some(want), "{body}");
+        }
+        for body in [
+            "    depends|_on: [db]",
+            "    depends_on: [mis|sing]",
+            "    command: [\"d|b\"]",
+            "    volumes: [\"./da|ta:/x\"]",
+            "    volumes: [data:/da|ta]",
+            "    links: [\"db:ca|che\"]",
+            "    volumes:\n      - ./da|ta:/x",
+            "    volumes:\n      - da|ta/sub:/x",
+            "    volumes:\n      - \"./da|ta:/x\"",
+            "    volumes:\n      - data:/da|ta",
+            "    volumes:\n      - da|ta${SUFFIX}:/x",
+            "    links:\n      - db:ca|che",
+            "    volumes:\n      - type: volume\n        source: data\n        target: /da|ta",
+            "    volumes:\n      - ./x:/x:ro,da|ta",
+            "    volumes:\n      - ./my da|ta:/x",
+            "    volumes:\n      - ${da|ta}:/x",
+            "    volumes:\n      - type: bind\n        source: ./da|ta",
+            "    secrets:\n      - source: token\n        target: tok|en",
+            "    volumes:\n      - { source: data, target: /da|ta }",
+            "    networks:\n      front: da|ta",
+            "    networks:\n      default: { aliases: [fr|ont] }",
+            "    extends:\n      file: common.yaml\n      service: d|b",
+            "    extends:\n      service: d|b\n      file: common.yaml",
+        ] {
+            let (text, at) = marked(body);
+            assert_eq!(resolve(&text, at), None, "{body}");
+        }
     }
 
     #[test]

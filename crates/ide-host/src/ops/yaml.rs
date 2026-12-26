@@ -70,7 +70,7 @@ fn has_ref_key(line: &str) -> bool {
 fn job_keys(dialect: YamlDialect) -> &'static [&'static str] {
     match dialect {
         YamlDialect::GithubWorkflow => &["needs"],
-        YamlDialect::GitlabCi => &["extends", "needs", "dependencies"],
+        YamlDialect::GitlabCi => &["extends", "needs", "dependencies", "job", "on_stop", "stage"],
         YamlDialect::Compose | YamlDialect::OpenApi => &[],
     }
 }
@@ -359,7 +359,10 @@ fn job_completion(
         .collect::<Vec<_>>()
         .join("\n");
     let names = syntax.with_parsed(language, &without, &|| false, |t| t.yaml_names(dialect)).unwrap_or_default();
-    let jobs = &names.declarations;
+    if entry.key == "stage" {
+        return stage_items(&names, &entry);
+    }
+    let jobs: Vec<&YamlName> = names.declarations.iter().filter(|d| d.kind == YamlNameKind::Job).collect();
     let own = jobs.iter().rposition(|j| j.range.start.line <= pos.line);
     let mut seen = std::collections::HashSet::new();
     let local = jobs.iter().enumerate().filter(|(i, _)| Some(*i) != own).map(|(_, j)| j.name.as_str());
@@ -375,6 +378,22 @@ fn job_completion(
             item
         })
         .collect()
+}
+
+/// The stages a job can be in: the ones the file lists, else GitLab's own, and the two every pipeline has.
+fn stage_items(names: &YamlNames, entry: &Entry<'_>) -> Vec<CompletionItem> {
+    let mut stages: Vec<&str> =
+        names.declarations.iter().filter(|d| d.kind == YamlNameKind::Stage).map(|d| d.name.as_str()).collect();
+    if stages.is_empty() {
+        stages = vec!["build", "test", "deploy"];
+    }
+    let item = |stage: &str| {
+        let mut item = name_item(stage, YamlNameKind::Stage, entry.word.range);
+        item.insert_text = yaml_scalar(stage, entry.context);
+        item.filter_text = (item.insert_text != stage).then(|| stage.to_owned());
+        item
+    };
+    std::iter::once(".pre").chain(stages).chain([".post"]).map(item).collect()
 }
 
 /// Where a completed value goes, for how it must be written.
@@ -448,6 +467,8 @@ fn entry_word<'k>(text: &str, pos: Pos, keys: &[&'k str]) -> Option<Entry<'k>> {
     };
     let indent = |l: &str| l.len() - l.trim_start().len();
     let trimmed = before.trim_start();
+    // `- job: build` in a `needs` list.
+    let trimmed = trimmed.strip_prefix("- ").map(str::trim_start).filter(|t| t.starts_with("job:")).unwrap_or(trimmed);
     if keys.contains(&"extends") && trimmed.trim_end().ends_with("!reference [") {
         return Some(Entry { word, listed: Vec::new(), key: "!reference", context: context(true) });
     }
@@ -534,7 +555,8 @@ fn included_jobs(
         queue.extend(
             names.paths.iter().filter_map(|(w, _)| local_target(YamlDialect::GitlabCi, &project.root, &target, w)),
         );
-        jobs.extend(names.declarations.into_iter().map(|d| (target.clone(), d)));
+        let declared = names.declarations.into_iter().filter(|d| d.kind == YamlNameKind::Job);
+        jobs.extend(declared.map(|d| (target.clone(), d)));
     }
     jobs
 }
@@ -925,6 +947,22 @@ mod tests {
         let items = job_completion(&syntax, &yaml, flow, Pos::new(5, 10), YamlDialect::GitlabCi, &included);
         let names: Vec<_> = items.into_iter().map(|i| i.label).collect();
         assert_eq!(names, ["a", "lint"], "an included job, not the job itself");
+    }
+
+    #[test]
+    fn stages_and_the_jobs_other_gitlab_keys_name_complete() {
+        let syntax = ide_language::Syntax::new();
+        let yaml = ide_core::LanguageId::new("yaml");
+        let offered = |text: &str, line: u32, col: u32| {
+            let items = job_completion(&syntax, &yaml, text, Pos::new(line, col), YamlDialect::GitlabCi, &[]);
+            items.into_iter().map(|i| i.insert_text).collect::<Vec<_>>()
+        };
+        let text = "stages: [build, 'a: b']\nlint:\n  script: x\ntest:\n  stage: \n";
+        assert_eq!(offered(text, 4, 9), [".pre", "build", "'a: b'", ".post"]);
+        assert_eq!(offered("test:\n  stage: t\n", 1, 10), [".pre", "build", "test", "deploy", ".post"]);
+        let text = "stages: [build]\nlint:\n  script: x\ntest:\n  needs:\n    - job: \n  environment:\n    on_stop: \n";
+        assert_eq!(offered(text, 5, 11), ["lint"], "no stage among the jobs");
+        assert_eq!(offered(text, 7, 13), ["lint"]);
     }
 
     #[test]

@@ -9,14 +9,20 @@ use gpui_kit::{Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppCo
 use ide_core::{FileEdit, IpcPath, Pos, Range, TextEdit, WorkspaceEdit};
 use ide_gpui::editor::DocView;
 use ide_gpui::javadlg::{InterfaceCard, IntroduceCard, SignatureCard};
+use ide_gpui::pullup::Dialog;
 use ide_lsp::types::{
-    ExtractInterfaceInfo, InterfaceMember, KotlinIntroduceInfo, MethodSignature, ProblemSeverity, RefactoringProblem,
+    ExtractInterfaceInfo, HierarchyChoice, HierarchyClass, HierarchyMember, HierarchyMemberKind, HierarchyMembers,
+    HierarchyRefactoring, InterfaceMember, KotlinIntroduceInfo, MethodSignature, ProblemSeverity, RefactoringProblem,
     ServerRefactored, SignatureParameter,
 };
 
 fn view(cx: &mut TestAppContext) -> (Rig, Entity<DocView>) {
-    let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let value = 1;\n")]);
-    let file = rig.project().join("a.fk");
+    view_of(cx, "a.fk", b"let value = 1;\n")
+}
+
+fn view_of(cx: &mut TestAppContext, name: &'static str, text: &'static [u8]) -> (Rig, Entity<DocView>) {
+    let (mut rig, _) = rig_fake(cx, &[(name, text)]);
+    let file = rig.project().join(name);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
@@ -105,6 +111,104 @@ fn the_interface_card_needs_members_and_sends_them_to_the_host(cx: &mut TestAppC
     click(&mut rig, "iface-ok");
     let e = error(&mut rig, &view, |v| v.iface.as_ref().and_then(|c| c.error.clone()));
     assert!(e.is_some(), "the host was asked and has no Java server here");
+}
+
+/// Enter in a field refactors, Space ticks a member and Escape closes the card; the editor then has the keyboard.
+#[gpui_kit::test]
+fn the_cards_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let typed = |rig: &mut Rig, keys: &str| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.simulate_keystrokes(keys);
+        rig.cx.run_until_parked();
+    };
+    let editing = |rig: &mut Rig| {
+        let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+        rig.cx.update(|window, cx| gpui_kit::Focusable::focus_handle(state.read(cx), cx).is_focused(window))
+    };
+
+    let signature = MethodSignature {
+        method_identifier: "m".into(),
+        modifier: "public".into(),
+        return_type: "void".into(),
+        method_name: String::new(),
+        parameters: Vec::new(),
+        exceptions: Vec::new(),
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(signature, 0, window, cx));
+            cx.notify();
+        })
+    });
+    typed(&mut rig, "enter");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.as_ref().unwrap().error.is_some()), "a method needs a name");
+    typed(&mut rig, "escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()) && editing(&mut rig));
+
+    let info = ExtractInterfaceInfo {
+        class_name: "Shop".into(),
+        members: vec![InterfaceMember {
+            name: "open".into(),
+            type_name: "void".into(),
+            parameters: Some(Vec::new()),
+            handle_identifier: "h1".into(),
+        }],
+        packages: vec!["{\"name\":\"shop\"}".into()],
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.iface = Some(InterfaceCard::new(info, 0, false, window, cx));
+            cx.notify();
+        })
+    });
+    typed(&mut rig, "enter");
+    let e = view.read_with(&rig.cx, |v, _| v.iface.as_ref().unwrap().error.clone());
+    assert_eq!(e.as_deref(), Some("Choose an interface name and at least one member"));
+    typed(&mut rig, "tab space");
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.iface.as_ref().unwrap().checked.clone()), [true]);
+    typed(&mut rig, "enter");
+    let now = view.read_with(&rig.cx, |v, _| v.iface.as_ref().unwrap().error.clone());
+    assert_ne!(now, e, "Enter on a member asks the server");
+    typed(&mut rig, "escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.iface.is_none()) && editing(&mut rig));
+
+    let class = |id: &str| HierarchyClass {
+        id: id.into(),
+        name: id.into(),
+        qualified_name: format!("shop.{id}"),
+        interface: false,
+    };
+    let members = HierarchyMembers {
+        class_name: "Shop".into(),
+        targets: vec![class("Base"), class("Root")],
+        members: vec![HierarchyMember {
+            id: "open".into(),
+            label: "open()".into(),
+            kind: HierarchyMemberKind::Method,
+            selected: false,
+            abstractable: true,
+        }],
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.hier = Some(Dialog::new(HierarchyRefactoring::PullUp, members, 0, window, cx));
+            cx.notify();
+        })
+    });
+    typed(&mut rig, "enter down");
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.hier.as_ref().unwrap().target), Some(1));
+    typed(&mut rig, "tab space tab space");
+    let choices = view.read_with(&rig.cx, |v, _| v.hier.as_ref().unwrap().choices());
+    assert!(matches!(&choices[..], [HierarchyChoice { make_abstract: true, .. }]), "{choices:?}");
+    typed(&mut rig, "enter");
+    let asked = view.read_with(&rig.cx, |v, _| v.hier.as_ref().is_some_and(|d| d.busy || d.error.is_some()));
+    assert!(asked, "Enter on a member asks the server");
+    typed(&mut rig, "escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.hier.is_none()) && editing(&mut rig));
+    assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), "let value = 1;\n");
 }
 
 #[gpui_kit::test]
@@ -345,6 +449,42 @@ fn pasting_a_one_line_java_method_into_kotlin_offers_conversion(cx: &mut TestApp
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Convert", window, cx)));
     let kotlin = view.read_with(&rig.cx, |v, cx| v.text(cx));
     assert_eq!(kotlin, "class Box {\n    fun twice(x: Int): Int {\n        return x * 2\n    }\n}\n");
+}
+
+/// gopls only reorders and removes parameters: the card offers nothing else, and works from the keyboard.
+#[gpui_kit::test]
+fn go_parameters_move_and_go_but_are_not_typed(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    let row = |name: &str, ty: &str, index| SignatureParameter {
+        type_name: ty.into(),
+        name: name.into(),
+        default_value: String::new(),
+        original_index: index,
+    };
+    let info = MethodSignature {
+        method_identifier: "go".into(),
+        modifier: String::new(),
+        return_type: "(string, error)".into(),
+        method_name: "Load".into(),
+        parameters: vec![row("path", "string", 0), row("mode", "string", 1), row("limit", "int", 2)],
+        exceptions: Vec::new(),
+    };
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.sig = Some(SignatureCard::new(info, 0, window, cx));
+            cx.notify();
+        })
+    });
+    let preview = |rig: &Rig| view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().preview(cx));
+    assert_eq!(preview(&rig), "func Load(path string, mode string, limit int) (string, error)");
+    click(&mut rig, "sig-remove-1");
+    click(&mut rig, "sig-up-1");
+    assert_eq!(preview(&rig), "func Load(limit int, path string) (string, error)");
+    assert!(rig.cx.debug_bounds("sig-add").is_none(), "gopls adds no parameters");
+    let sent = view.read_with(&rig.cx, |v, cx| v.sig.as_ref().unwrap().signature(cx).unwrap());
+    assert_eq!(sent.parameters.iter().map(|p| p.original_index).collect::<Vec<_>>(), [2, 0]);
+    rig.cx.simulate_keystrokes("escape");
+    assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()));
 }
 
 fn python_info() -> MethodSignature {
@@ -692,4 +832,55 @@ fn a_failed_apply_gives_the_card_back_to_the_user(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "let value = 2;\n");
     rig.cx.simulate_keystrokes("escape");
     assert!(view.read_with(&rig.cx, |v, _| v.sig.is_none()), "escape closes the card");
+}
+
+/// Waits for the notification `text`; one about a missing language server may come before or after it.
+fn told(rig: &mut Rig, text: &str) {
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let executor = rig.cx.executor();
+    rig.until(text, |cx| {
+        executor.advance_clock(std::time::Duration::from_millis(50));
+        overlay.read_with(cx, |o, _| o.log().iter().any(|n| n.text == text))
+    });
+}
+
+/// What the host answers is told in its own words, without the kind of the error.
+#[gpui_kit::test]
+fn a_refused_refactoring_tells_only_the_reason(cx: &mut TestAppContext) {
+    let (mut rig, view) = view_of(cx, "a.kt", b"val size = 1\n");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(0..3, cx)));
+    rig.cx.dispatch_action(ide_gpui::lsp::RefactorParameter);
+    told(&mut rig, "Select an expression inside a function");
+}
+
+#[gpui_kit::test]
+fn a_refactoring_the_server_does_not_offer_says_so(cx: &mut TestAppContext) {
+    let (mut rig, view) = view(cx);
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    rig.cx.dispatch_action(ide_gpui::lsp::RefactorTypeAlias);
+    told(&mut rig, "Cannot perform refactoring. The language server does not offer it here");
+}
+
+/// With gopls the card opens; without it the message is about gopls, not that nothing is offered.
+#[gpui_kit::test]
+fn change_signature_asks_for_the_go_function(cx: &mut TestAppContext) {
+    let (mut rig, view) = view_of(cx, "a.go", b"package a\n\nfunc Load(path string, limit int) {}\n");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    rig.cx.update(|window, cx| state.update(cx, |s, cx| s.focus(window, cx)));
+    rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(17..17, cx)));
+    rig.cx.dispatch_action(ide_gpui::lsp::RefactorSignature);
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let executor = rig.cx.executor();
+    let says = |cx: &gpui_kit::VisualTestContext, what: &str| {
+        overlay.read_with(cx, |o, _| o.log().iter().any(|n| n.text.contains(what)))
+    };
+    let not_offered = "The language server does not offer it here";
+    rig.until("the card or its error", |cx| {
+        executor.advance_clock(std::time::Duration::from_millis(50));
+        view.read_with(cx, |v, _| v.sig.is_some()) || says(cx, "requires gopls 0.17") || says(cx, not_offered)
+    });
+    assert!(!says(&rig.cx, not_offered));
 }

@@ -366,7 +366,6 @@ fn an_untrusted_project_opens_no_dialog(cx: &mut TestAppContext) {
 #[cfg(unix)]
 mod fake_go {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const EDIT: &str = "printf '\\nrequire example.com/lib v1.1.0\\n' >> go.mod\n";
 
@@ -378,7 +377,7 @@ mod fake_go {
             std::fs::create_dir_all(root.join("bin")).unwrap();
             let go = root.join("bin/go");
             std::fs::write(&go, format!("#!/bin/sh\n{}", script(&root))).unwrap();
-            std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&go);
             std::fs::create_dir_all(project.join(".openidea")).unwrap();
             std::fs::write(
                 project.join(".openidea/settings.toml"),

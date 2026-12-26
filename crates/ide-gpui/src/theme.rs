@@ -258,6 +258,8 @@ palette! {
     border_popup: h(0x33353b), h(0xd1d3d9);
     /// Border of buttons and windows (`--border-strong`).
     border_strong: h(0x40434a), h(0xd1d3d9);
+    /// Outline of the editor and tool window islands (`--border-island`); the built-in themes draw none.
+    border_island: ha(0), ha(0);
     /// Headings (`--fg-strong`).
     fg_strong: h(0xdfe1e5), h(0x000000);
     /// Primary text (`--fg`).
@@ -502,6 +504,7 @@ fn solarized(dark: bool) -> Palette {
         border,
         border_popup: border,
         border_strong: muted,
+        border_island: ha(0),
         fg_strong: fg,
         fg,
         fg_secondary: muted,
@@ -609,6 +612,7 @@ fn high_contrast() -> Palette {
         border: h(0x45474d),
         border_popup: h(0x55585f),
         border_strong: h(0x6f737a),
+        border_island: ha(0),
         fg_strong: h(0xffffff),
         fg: h(0xe3e4e8),
         fg_secondary: h(0xccced3),
@@ -776,6 +780,7 @@ static TOKENS: &[(&str, Field)] = &[
     ("--border", |p| &mut p.border),
     ("--border-popup", |p| &mut p.border_popup),
     ("--border-strong", |p| &mut p.border_strong),
+    ("--border-island", |p| &mut p.border_island),
     ("--fg-strong", |p| &mut p.fg_strong),
     ("--fg", |p| &mut p.fg),
     ("--fg-secondary", |p| &mut p.fg_secondary),
@@ -840,6 +845,9 @@ static TOKENS: &[(&str, Field)] = &[
 
 /// A CSS colour of a theme file: `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
 pub fn css_color(value: &str) -> Option<Hsla> {
+    if value.trim() == "transparent" {
+        return Some(ha(0));
+    }
     let hex = value.trim().strip_prefix('#')?;
     if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -1548,6 +1556,9 @@ fn config_with(
         ("border", c(p.border)),
         ("accent.background", c(p.hover)),
         ("accent.foreground", c(p.fg)),
+        ("button.background", c(p.control)),
+        ("button.hover.background", c(p.control_hover)),
+        ("button.active.background", c(p.control_hover)),
         ("caret", c(p.caret)),
         ("danger.background", c(p.danger)),
         ("danger.hover.background", c(mix(p.danger, toward, 0.12))),
@@ -1580,7 +1591,8 @@ fn config_with(
         ("scrollbar.thumb.hover.background", c(p.scrollbar_hover)),
         ("secondary.background", c(p.control)),
         ("secondary.hover.background", c(p.control_hover)),
-        ("secondary.active.background", c(p.control_hover)),
+        // Also what a ghost button shows while it is toggled on.
+        ("secondary.active.background", c(p.selected)),
         ("secondary.foreground", c(p.fg)),
         ("selection.background", c(p.selection)),
         ("sidebar.background", c(p.island)),

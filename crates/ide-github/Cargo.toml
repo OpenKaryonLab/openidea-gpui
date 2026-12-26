@@ -12,3 +12,6 @@ serde.workspace = true
 serde_json.workspace = true
 specta.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+ide-core = { workspace = true, features = ["testing"] }

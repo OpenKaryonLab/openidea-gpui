@@ -344,14 +344,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let command = super::commands(cx).into_iter().find(|c| format!("plugin.{}.{}", c.plugin, c.decl.id) == id);
+        let command = super::ui::commands(&self.backend.window, cx)
+            .into_iter()
+            .find(|c| format!("plugin.{}.{}", c.plugin, c.decl.id) == id);
         if let Some(command) = command {
             let run = RunCommand { plugin: command.plugin, command: command.decl.id, arg, ..RunCommand::default() };
             let task = self.plugin_call(run, Some(chain), cx);
             return self.answer_plugin_with(request, task, |_, value, _, _| Ok(value), window, cx);
         }
+        if let Some(launch) = self.executor_launch(id, arg.as_deref(), cx) {
+            let started = launch.map(|(config, debug)| match debug {
+                true => self.debug_config(config, cx),
+                false => self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.start(config, cx)),
+            });
+            return self.answer_plugin(&request, started.map(|()| None));
+        }
         let action = crate::keymap::keymap_actions().into_iter().find(|a| a.id == id);
         match action {
+            // What a menu would show dimmed did not run.
+            Some(a) if !window.is_action_available(a.action.as_ref(), cx) => {
+                self.answer_plugin(&request, Err(format!("the action {id:?} is disabled")));
+            }
             Some(a) => {
                 window.dispatch_action(a.action, cx);
                 self.answer_plugin(&request, Ok(None));
@@ -362,6 +375,33 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// What the action `pluginExecutor.<plugin>.run` or `.debug` starts: the configuration `arg` names, or the selected
+    /// one, with the Java agent of that plugin, and whether to debug it. `None` for any other id.
+    pub fn executor_launch(&self, id: &str, arg: Option<&str>, cx: &App) -> Option<Result<(RunConfig, bool), String>> {
+        let (plugin, how) = id.strip_prefix("pluginExecutor.")?.rsplit_once('.')?;
+        let debug = match how {
+            "run" => false,
+            "debug" => true,
+            _ => return None,
+        };
+        let info = self.backend.plugins()?.info_of(plugin).ok().filter(|p| p.enabled)?;
+        let agent = info.java_agent.filter(|a| a.executor.is_some())?;
+        if !agent.approved {
+            return Some(Err(format!("the java.agent permission of {} is not allowed", info.name)));
+        }
+        let run = self.run_bar.read(cx).run().read(cx);
+        let config = match arg.filter(|a| !a.is_empty()) {
+            Some(id) => run.configs().iter().find(|c| c.id == id),
+            None => run.selected_config(),
+        };
+        let Some(mut config) = config.cloned() else { return Some(Err("no such run configuration".into())) };
+        if self.backend.is_remote() || config.extras.target.is_some() || !ide_run::java_agent::applies(&config.kind) {
+            return Some(Err(format!("{:?} does not start a JVM on this machine", config.name)));
+        }
+        config.extras.executor = Some(plugin.to_owned());
+        Some(Ok((config, debug)))
     }
 
     pub(super) fn plugin_clipboard(&self, request: &str, cx: &App) {

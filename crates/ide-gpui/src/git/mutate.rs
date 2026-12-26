@@ -485,6 +485,49 @@ impl Git {
         self.ask(prompt, window, cx);
     }
 
+    /// Deletes the local `branches` after asking once; one that cannot be deleted does not stop the others.
+    pub fn confirm_delete_branches(&mut self, branches: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let [one] = branches.as_slice() {
+            return self.confirm_delete_branch(one.clone(), window, cx);
+        }
+        let git = cx.entity();
+        let hint = crate::locale::text("Commits only on these branches stay reachable through the reflog for a while.");
+        let prompt = Prompt {
+            title: crate::locale::message("Delete {count} branches?", "count", &branches.len().to_string()),
+            body: format!("{}\n\n{hint}", branches.join("\n")),
+            input: None,
+            choices: vec![
+                Choice::new("Delete", move |_, _, cx| git.update(cx, |g, cx| g.delete_branches(branches, cx))).danger(),
+                Choice::cancel(),
+            ],
+        };
+        self.ask(prompt, window, cx);
+    }
+
+    fn delete_branches(&mut self, branches: Vec<String>, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let (mut deleted, mut failed) = (0usize, Vec::new());
+            for branch in branches {
+                match vcs::vcs_delete_branch(&host, &w, None, branch).await {
+                    Ok(_) => deleted += 1,
+                    Err(e) => failed.push(e.message),
+                }
+            }
+            Ok((deleted, failed))
+        });
+        self.exec("Deleting the branches\u{2026}", task, cx, |this, (deleted, failed), cx| {
+            if deleted > 0 {
+                this.done(crate::locale::message("Branches deleted: {count}", "count", &deleted.to_string()), cx);
+            }
+            if !failed.is_empty() {
+                this.fail(failed.join("\n"), cx);
+            }
+        });
+    }
+
     fn delete_branch(&mut self, branch: String, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -503,10 +546,23 @@ impl Git {
         if self.busy.is_some() {
             return;
         }
+        let resolved = paths.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             vcs::vcs_accept_conflict_side(&host, &w, paths, side).await
         });
-        self.exec("Resolving\u{2026}", task, cx, |_, (), _| {});
+        self.exec("Resolving\u{2026}", task, cx, move |this, (), _| this.mark_resolved(&resolved));
+    }
+
+    /// Takes `paths` out of the conflicted files at once; the refresh behind it reads the whole repository, which can
+    /// take a while, and corrects their kind.
+    fn mark_resolved(&mut self, paths: &[PathBuf]) {
+        let conflicted = Some(ide_vcs::ChangeKind::Conflicted);
+        for c in self.changes.iter_mut().filter(|c| paths.contains(&c.path.0)) {
+            if c.staged == conflicted || c.unstaged == conflicted {
+                (c.staged, c.unstaged) = (Some(ide_vcs::ChangeKind::Modified), None);
+            }
+        }
+        self.revision += 1;
     }
 
     /// Writes the merged text of `path` through the host's document, so its encoding, BOM and line endings stay and
@@ -515,7 +571,7 @@ impl Git {
         if self.busy.is_some() {
             return;
         }
-        let events = self.backend.clone();
+        let (events, resolved) = (self.backend.clone(), path.clone());
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let info = doc::doc_open(&host, &w, path.clone()).await?;
             let written = write_document(&host, &w, &info, text, &events).await;
@@ -523,7 +579,7 @@ impl Git {
             written?;
             vcs::vcs_mark_resolved(&host, &w, vec![path]).await
         });
-        self.exec("Applying the merge\u{2026}", task, cx, |_, (), _| {});
+        self.exec("Applying the merge\u{2026}", task, cx, move |this, (), _| this.mark_resolved(&[resolved]));
     }
 }
 

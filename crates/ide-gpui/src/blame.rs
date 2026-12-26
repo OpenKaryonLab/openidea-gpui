@@ -396,7 +396,9 @@ impl Blame {
         let revision = self.revision.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let at = revision.clone().unwrap_or_else(|| "HEAD".into());
-            if vcs::vcs_file_at(&host, &w, path.clone(), Some(at)).await?.is_none() {
+            // A file reached through a symlink has the history of the file it leads to.
+            let linked = vcs::vcs_linked_file_has_history(&host, &w, path.clone()).await.unwrap_or(false);
+            if !linked && vcs::vcs_file_at(&host, &w, path.clone(), Some(at)).await?.is_none() {
                 return Ok(Vec::new());
             }
             vcs::vcs_blame(&host, &w, path, Some(text), revision).await

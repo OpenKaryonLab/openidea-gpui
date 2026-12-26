@@ -355,114 +355,81 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
     if config.is_none() && native.is_none() {
         return None;
     }
-    let p = *theme::palette(cx);
-    #[derive(Clone, Copy)]
-    enum How {
-        Run,
-        Debug,
-        Coverage,
-        Profile,
-    }
-    let item = |id: SharedString, label: String, how: How, config: ide_run::RunConfig, cx: &mut Context<DocView>| {
-        div()
-            .id(id.clone())
-            .debug_selector(move || id.to_string())
-            .px_2()
-            .py_1()
-            .rounded(metrics::control_radius())
-            .cursor_pointer()
-            .hover(move |d| d.bg(p.hover))
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.decor.run_menu = None;
-                let config = Box::new(config.clone());
-                cx.emit(match how {
-                    How::Run => crate::editor::DocEvent::Run(config),
-                    How::Debug => crate::editor::DocEvent::Debug(config),
-                    How::Coverage => crate::editor::DocEvent::Coverage(config),
-                    How::Profile => crate::editor::DocEvent::Profile(config),
-                });
-                cx.notify();
-            }))
+    use crate::ctxpop::Row;
+    use crate::editor::DocEvent;
+    type Launch = fn(Box<ide_run::RunConfig>) -> DocEvent;
+    let mut launches: Vec<(Launch, ide_run::RunConfig)> = Vec::new();
+    let mut item = |key: String, label: String, how: Launch, config: ide_run::RunConfig| {
+        launches.push((how, config));
+        Row::item(launches.len() - 1, label).key(key)
     };
+    let note = |key: String, text: String| Row::item(usize::MAX, text).key(key).when(false);
     let name = match target.kind {
         crate::targets::Kind::Make => target.name.split(' ').next().unwrap_or_default().to_owned(),
         _ => crate::targets::label(&target),
     };
+    let mut goals = crate::makefile::other_goals(&target);
+    goals.extend(crate::terraform::commands(&target));
+    // Terraform's commands are listed in their usual order, the target's own among them.
+    let listed = target.kind == crate::targets::Kind::Terraform;
+    let mut rows = Vec::new();
+    for c in native.iter().flat_map(|n| n.native.iter()) {
+        rows.push(item(format!("run-native-{}", c.id), format!("Run '{}'", c.name), DocEvent::Run, c.clone()));
+    }
+    rows.extend(crate::terraform::not_initialized(&target, &view.path).map(|text| note("run-note".into(), text)));
+    for goal in goals {
+        if let Some(config) = crate::decor::target_config(view, row, &goal, cx) {
+            let title = crate::targets::title(&goal);
+            rows.push(item(format!("run-item-{}", goal.name), title, DocEvent::Run, config));
+        }
+    }
+    if let Some(config) = config.filter(|_| !listed) {
+        let title = match target.kind {
+            crate::targets::Kind::Compose => crate::targets::title(&target),
+            _ => format!("Run '{name}'"),
+        };
+        rows.push(item("run-item".into(), title, DocEvent::Run, config.clone()));
+        if crate::targets::can_debug(&target, &config) {
+            rows.push(item("debug-item".into(), format!("Debug '{name}'"), DocEvent::Debug, config.clone()));
+        }
+        if crate::coverage::supports(&config) {
+            let title = format!("Run '{name}' with Coverage");
+            rows.push(item("coverage-item".into(), title, DocEvent::Coverage, config.clone()));
+        }
+        if crate::profiler::supports(&config) {
+            rows.push(item("profile-item".into(), format!("Profile '{name}'"), DocEvent::Profile, config.clone()));
+        }
+        if let Some(fuzz) = crate::gotargets::with_fuzzing(&target, config) {
+            rows.push(item("fuzz-item".into(), format!("Run '{name}' with Fuzzing"), DocEvent::Run, fuzz));
+        }
+    }
+    for (i, why) in native.iter().flat_map(|n| n.blocked.iter().enumerate()) {
+        rows.push(note(format!("run-blocked-{i}"), why.clone()));
+    }
     let at = point(ib.left() + px(8.), rb.top() + crate::viewopts::code_line_height());
-    let menu =
-        div()
-            .id("run-menu")
-            .debug_selector(|| "run-menu".to_owned())
-            .occlude()
-            .flex()
-            .flex_col()
-            .p_1()
-            .rounded(metrics::POPUP_RADIUS)
-            .border_1()
-            .border_color(p.border_popup)
-            .bg(p.popup)
-            .text_color(p.fg)
-            .text_size(metrics::fs_ui())
-            .shadow_md()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+    let (me, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
+    let pick = move |id: usize| -> crate::ctxpop::Pick {
+        let (me, launch) = (me.clone(), launches.get(id).cloned());
+        Box::new(move |_, _, cx| {
+            me.update(cx, |this, cx| {
+                this.decor.run_menu = None;
+                if let Some((how, config)) = &launch {
+                    cx.emit(how(Box::new(config.clone())));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+    };
+    let close = move |_: &mut Window, cx: &mut App| {
+        closing
+            .update(cx, |this, cx| {
                 this.decor.run_menu = None;
                 cx.notify();
-            }))
-            .children(native.iter().flat_map(|n| n.native.iter()).map(|c| {
-                item(format!("run-native-{}", c.id).into(), format!("Run '{}'", c.name), How::Run, c.clone(), cx)
-            }))
-            .children(crate::makefile::other_goals(&target).into_iter().filter_map(|goal| {
-                let config = crate::decor::target_config(view, row, &goal, cx)?;
-                let id = format!("run-item-{}", goal.name).into();
-                Some(item(id, crate::targets::title(&goal), How::Run, config, cx))
-            }))
-            .when_some(config, |m, config| {
-                m.child(item(
-                    "run-item".into(),
-                    match target.kind {
-                        crate::targets::Kind::Compose => crate::targets::title(&target),
-                        _ => format!("Run '{name}'"),
-                    },
-                    How::Run,
-                    config.clone(),
-                    cx,
-                ))
-                .when(crate::targets::can_debug(&target, &config), |m| {
-                    m.child(item("debug-item".into(), format!("Debug '{name}'"), How::Debug, config.clone(), cx))
-                })
-                .when(crate::coverage::supports(&config), |d| {
-                    d.child(item(
-                        "coverage-item".into(),
-                        format!("Run '{name}' with Coverage"),
-                        How::Coverage,
-                        config.clone(),
-                        cx,
-                    ))
-                })
-                .when(crate::profiler::supports(&config), |d| {
-                    d.child(item("profile-item".into(), format!("Profile '{name}'"), How::Profile, config.clone(), cx))
-                })
-                .children(
-                    crate::gotargets::with_fuzzing(&target, config)
-                        .map(|fuzz| item("fuzz-item".into(), format!("Run '{name}' with Fuzzing"), How::Run, fuzz, cx)),
-                )
             })
-            .children(native.iter().flat_map(|n| n.blocked.iter().enumerate()).map(|(i, why)| {
-                div()
-                    .id(SharedString::from(format!("run-blocked-{i}")))
-                    .debug_selector(move || format!("run-blocked-{i}"))
-                    .px_2()
-                    .py_1()
-                    .max_w(px(360.))
-                    .text_color(p.fg_muted)
-                    .child(why.clone())
-            }));
-    Some(
-        deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu))
-            .with_priority(2)
-            .into_any_element(),
-    )
+            .ok();
+    };
+    Some(crate::ctxpop::menu("run-menu", at, &rows, pick, close, cx).into_any_element())
 }
 
 fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
@@ -542,6 +509,7 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap_1()
                     .child(
                         Button::new("hunk-rollback")
@@ -563,6 +531,25 @@ fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
                                     let (start, lines) = (hunk.start, hunk.lines);
                                     decor::show_popup(this, None, cx);
                                     cx.emit(crate::editor::DocEvent::StageHunk(this.path.clone(), start, lines));
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(
+                        div().debug_selector(|| "hunk-commit".into()).child(
+                            Button::new("hunk-commit")
+                                .small()
+                                .ghost()
+                                .label(crate::locale::text("Commit\u{2026}"))
+                                .tooltip(crate::locale::text("Commit This Change"))
+                                .disabled(view.read_only)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let hunk = this.decor.hunks[index].clone();
+                                    let text = this.state.read(cx).text().to_string();
+                                    let new_text = crate::git::lines_of(&text, hunk.start, hunk.lines);
+                                    let shown = crate::git::ShownHunk { path: this.path.clone(), hunk, new_text };
+                                    decor::show_popup(this, None, cx);
+                                    cx.emit(crate::editor::DocEvent::CommitHunk(Box::new(shown)));
                                     cx.notify();
                                 })),
                         ),
@@ -721,6 +708,8 @@ pub struct Crumb {
     pub label: String,
     pub icon: &'static str,
     pub at: Option<Pos>,
+    /// The node of the Database tree a table's path leads to.
+    pub node: Option<crate::db::Node>,
 }
 
 /// The navigation path of the status bar: project, folders, file, then the symbols around the caret.
@@ -732,6 +721,7 @@ pub fn crumbs(view: &DocView, root: Option<&Path>, cx: &App) -> Vec<Crumb> {
             label: root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             icon: "folder",
             at: None,
+            node: None,
         });
     }
     let parts: Vec<String> =
@@ -739,7 +729,7 @@ pub fn crumbs(view: &DocView, root: Option<&Path>, cx: &App) -> Vec<Crumb> {
     let last = parts.len().saturating_sub(1);
     for (i, label) in parts.into_iter().enumerate() {
         let icon = if i == last { icons::file_icon_name(&label) } else { "folder" };
-        out.push(Crumb { label, icon, at: None });
+        out.push(Crumb { label, icon, at: None, node: None });
     }
     let row = view.cursor(cx).line;
     for i in view.decor.outline.chain(row) {
@@ -748,6 +738,7 @@ pub fn crumbs(view: &DocView, root: Option<&Path>, cx: &App) -> Vec<Crumb> {
             label: node.name.clone(),
             icon: symbol_icon(node.kind),
             at: Some(Pos::new(node.at.0, node.at.1)),
+            node: None,
         });
     }
     out

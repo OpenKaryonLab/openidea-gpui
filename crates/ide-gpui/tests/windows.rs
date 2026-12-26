@@ -111,7 +111,7 @@ fn project(dir: &Path, name: &str, only: &str) -> PathBuf {
 
 fn setup(cx: &mut TestAppContext) -> (tempfile::TempDir, PathBuf, PathBuf) {
     #[cfg(unix)]
-    ide_gpui::signals::restore_defaults();
+    ide_core::process::restore_interrupts();
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (project(dir.path(), "pa", "only_a.txt"), project(dir.path(), "pb", "only_b.txt"));

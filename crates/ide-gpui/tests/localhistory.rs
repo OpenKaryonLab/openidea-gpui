@@ -55,8 +55,8 @@ fn the_editor_menu_opens_the_history_and_revert_writes_a_revision_back(cx: &mut 
     }
     assert!(n >= 1, "the history tab lists the revisions");
 
-    let last = rig.cx.debug_bounds(ROWS[n - 1]).unwrap();
-    rig.cx.simulate_click(last.center(), Modifiers::none());
+    // The menu gave the keyboard to the list.
+    rig.cx.simulate_keystrokes("end");
     redraw(&mut rig);
     rig.cx.update(|window, cx| state.update(cx, |s, cx| s.insert("y".to_owned(), window, cx)));
     let revert = rig.cx.debug_bounds("history-revert").expect("the Revert button");
@@ -70,6 +70,25 @@ fn the_editor_menu_opens_the_history_and_revert_writes_a_revision_back(cx: &mut 
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Revert", window, cx)));
     let on_disk = file.clone();
     rig.until("the revert", move |_| std::fs::read_to_string(&on_disk).is_ok_and(|t| t == "one\n"));
+
+    let tab = the_tab(&rig);
+    let chosen = |cx: &gpui_kit::VisualTestContext| {
+        tab.read_with(cx, |t, _| t.history.as_ref().map(|h| (h.entries.len(), h.entries[h.active].id.clone())).unwrap())
+    };
+    let executor = rig.cx.executor();
+    rig.until("the revert in the list", |cx| {
+        executor.advance_clock(std::time::Duration::from_millis(50));
+        chosen(cx).0 > n
+    });
+    let (len, reverted) = chosen(&rig.cx);
+    tab.read_with(&rig.cx, |t, _| {
+        let h = t.history.as_ref().unwrap();
+        assert_eq!(h.active, len - 1, "the revision reverted to stays selected");
+    });
+    rig.cx.simulate_keystrokes("up");
+    assert_ne!(chosen(&rig.cx).1, reverted, "the arrow keys move through the revisions");
+    rig.cx.simulate_keystrokes("end");
+    assert_eq!(chosen(&rig.cx).1, reverted);
 }
 
 fn save_as(rig: &mut Rig, name: &str, keys: &str, text: &str) {
@@ -145,7 +164,7 @@ fn recent_changes_open_a_file_history_whose_selected_revisions_diff_each_other(c
     assert!(root.ends_with("b.txt"), "the newest event is the save of b.txt: {root:?}");
 
     let dir = dunce::canonicalize(rig.project()).unwrap();
-    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_local_history(dir.clone(), cx)));
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_local_history(dir.clone(), window, cx)));
     let mut rows = Vec::new();
     for _ in 0..200 {
         redraw(&mut rig);

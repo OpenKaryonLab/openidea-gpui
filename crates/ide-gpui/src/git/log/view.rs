@@ -1,6 +1,7 @@
 //! The parts of the log beside its table: what the panes remember, the Select… popup of the Branch and User filters, the
 //! branches that contain the shown commit, and the selection of its files.
 
+use super::super::branchmenu;
 use super::*;
 use gpui_kit::component::checkbox::Checkbox;
 use std::collections::BTreeSet;
@@ -119,26 +120,63 @@ impl LogPanel {
         cx.notify();
     }
 
-    pub(super) fn picked_branch_rows(&self) -> Vec<Row> {
-        vec![
-            Row::item(super::super::branchmenu::COMPARE, "Compare Branches").when(self.branch_picks.len() == 2),
-            Row::item(super::super::branchmenu::COPY_NAME, "Copy Branch Name"),
-        ]
+    /// The picked branches as the repository knows them; HEAD is not one.
+    fn picked_branches(&self, cx: &App) -> Vec<Branch> {
+        let known = &self.git.read(cx).branches;
+        self.branch_picks.iter().filter_map(|name| known.iter().find(|b| b.name == *name)).cloned().collect()
+    }
+
+    /// Only what acts on the whole selection, never the entries of a single branch.
+    pub(super) fn picked_branch_rows(&self, cx: &App) -> Vec<Row> {
+        let (two, picked) = (self.branch_picks.len() == 2, self.picked_branches(cx));
+        let local = picked.iter().filter(|b| !b.remote);
+        let mut rows = vec![
+            Row::item(branchmenu::COMPARE, "Compare Branches").when(two),
+            Row::item(branchmenu::FILE_DIFF, "Show File Differences").when(two),
+            Row::Sep,
+        ];
+        if local.clone().count() > 1 {
+            let tracked = local.clone().any(|b| b.upstream.is_some());
+            rows.extend([Row::item(branchmenu::UPDATE, "Update Selected").when(tracked), Row::Sep]);
+        }
+        let deletable = picked.len() == self.branch_picks.len() && picked.iter().all(|b| !b.remote && !b.current);
+        rows.extend([
+            Row::item(branchmenu::COPY_NAME, "Copy Branch Name").when(!picked.is_empty()),
+            Row::Sep,
+            Row::item(branchmenu::DELETE, "Delete\u{2026}").when(deletable),
+        ]);
+        rows
     }
 
     /// An entry of the menu of several picked branches.
     pub fn run_picked_branches(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        let picked = self.picked_branches(cx);
+        let names = |keep: &dyn Fn(&Branch) -> bool| -> Vec<String> {
+            picked.iter().filter(|b| keep(b)).map(|b| b.name.clone()).collect()
+        };
         match (id, self.branch_picks.as_slice()) {
-            (super::super::branchmenu::COMPARE, [first, second]) => {
+            (branchmenu::COMPARE, [first, second]) => {
                 let (first, second) = (first.clone(), second.clone());
                 self.git.update(cx, |g, cx| {
                     g.filter.set_branches(Vec::new());
                     g.compare_branches(second, first, window, cx)
                 });
             }
-            (super::super::branchmenu::COPY_NAME, names) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+            (branchmenu::FILE_DIFF, [first, second]) => {
+                let (first, second) = (first.clone(), second.clone());
+                self.git.update(cx, |g, cx| g.show_file_differences(second, first, cx));
+            }
+            (branchmenu::UPDATE, _) => {
+                let tracked = names(&|b| !b.remote && b.upstream.is_some());
+                self.git.update(cx, |g, cx| g.update_branches(tracked, cx));
+            }
+            (branchmenu::DELETE, _) => {
+                let local = names(&|b| !b.remote && !b.current);
+                self.git.update(cx, |g, cx| g.confirm_delete_branches(local, window, cx));
+            }
+            (branchmenu::COPY_NAME, _) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(names(&|_| true).join("\n")));
             }
             _ => {}
         }

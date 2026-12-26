@@ -34,6 +34,19 @@ pub fn resolve_real(joined: &Path) -> PathBuf {
     real
 }
 
+/// `path` spelled from the canonical `root` when it goes there through another name of the root (`/var/…` on macOS,
+/// a symlink to the project folder). Links inside the root stay as they are; any other path is returned unchanged.
+pub fn from_root(root: &Path, path: PathBuf) -> PathBuf {
+    if path.starts_with(root) || !path.is_absolute() {
+        return path;
+    }
+    let up = path.ancestors().skip(1).find(|up| dunce::canonicalize(up).is_ok_and(|real| real == root));
+    match up.and_then(|up| path.strip_prefix(up).ok()) {
+        Some(rest) => root.join(rest),
+        None => path,
+    }
+}
+
 /// Strips an already-resolved root without treating Windows' ordinary and verbatim
 /// drive/share prefixes as different locations. Other components keep their exact spelling.
 pub fn strip_real_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
@@ -92,6 +105,26 @@ pub fn reaches_git_dir(root: &Path, real: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn another_name_of_the_root_is_replaced_and_links_inside_it_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir(base.join("other")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "").unwrap();
+        std::os::unix::fs::symlink(&root, base.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("src"), root.join("inner")).unwrap();
+
+        assert_eq!(from_root(&root, base.join("link/src/a.rs")), root.join("src/a.rs"));
+        assert_eq!(from_root(&root, base.join("link/inner/a.rs")), root.join("inner/a.rs"));
+        assert_eq!(from_root(&root, base.join("link/src/new.rs")), root.join("src/new.rs"), "a missing file");
+        for same in [root.join("inner/a.rs"), base.join("other/a.rs"), PathBuf::from("src/a.rs")] {
+            assert_eq!(from_root(&root, same.clone()), same);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

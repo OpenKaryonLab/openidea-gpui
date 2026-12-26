@@ -1782,7 +1782,6 @@ mod index_lock_tests {
     #[cfg(unix)]
     #[test]
     fn switch_does_not_repeat_a_failed_post_checkout_hook() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = repo();
         let hook = dir.path().join(".git/hooks/post-checkout");
         std::fs::write(
@@ -1790,7 +1789,7 @@ mod index_lock_tests {
             "#!/bin/sh\necho ran >> hook-runs\necho \"fatal: Unable to create '$PWD/.git/index.lock': File exists.\" >&2\nexit 128\n",
         )
         .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hook);
         // Hooks run only in a trusted repository.
         let _scope = crate::ExecutionScope::enter(true);
         let out = run_raw(dir.path(), &["switch", "-q", "other"], None).unwrap();
@@ -1891,14 +1890,13 @@ mod index_lock_tests {
     /// A `git` that takes `delay` seconds to start `apply`, as on a busy machine.
     #[cfg(unix)]
     fn slow_apply_git(dir: &Path, delay: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let git = dir.join("slow-git");
         std::fs::write(
             &git,
             format!("#!/bin/sh\ncase \" $* \" in *\" apply \"*) sleep {delay};; esac\nexec git \"$@\"\n"),
         )
         .unwrap();
-        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&git);
         git
     }
 
@@ -2054,7 +2052,6 @@ mod capture_tests {
 #[cfg(all(test, unix))]
 mod mutation_cancel_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn pid_alive(pid: i32) -> bool {
         unsafe { libc::kill(pid, 0) == 0 }
@@ -2096,7 +2093,7 @@ mod mutation_cancel_tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hook);
 
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel();

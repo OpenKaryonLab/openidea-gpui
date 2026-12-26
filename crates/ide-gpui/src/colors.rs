@@ -17,11 +17,11 @@ pub struct Color {
 }
 
 pub fn supported(language: &str) -> bool {
-    matches!(language, "css" | "scss" | "less" | "html" | "vue" | "svelte" | "astro")
+    matches!(language, "css" | "scss" | "less" | "html" | "gohtml" | "vue" | "svelte" | "astro")
 }
 
 /// The style sheets inside `text`: all of it, or its `<style>` blocks.
-fn sheets(text: &str, language: &str) -> Vec<Range<usize>> {
+pub(crate) fn sheets(text: &str, language: &str) -> Vec<Range<usize>> {
     if matches!(language, "css" | "scss" | "less") {
         return std::iter::once(0..text.len()).collect();
     }
@@ -37,7 +37,7 @@ fn sheets(text: &str, language: &str) -> Vec<Range<usize>> {
 }
 
 /// `text` with comments, strings and `url(…)` blanked, byte for byte.
-fn code_of(text: &str, line_comments: bool) -> Vec<u8> {
+pub(crate) fn code_of(text: &str, line_comments: bool) -> Vec<u8> {
     let b = text.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
@@ -120,6 +120,11 @@ pub fn find(text: &str, language: &str, variable: &dyn Fn(&str) -> Option<String
                 if call && is_function(word) {
                     let Some(close) = closing(&code[..value.end], end) else { break };
                     end = close + 1;
+                }
+                // `url(red.png)` names a file.
+                if call && word.eq_ignore_ascii_case(b"url") {
+                    i = closing(&code[..value.end], end).map_or(value.end, |close| close + 1);
+                    continue;
                 }
                 let span = sheet.start + i..sheet.start + end;
                 let source = &text[span.clone()];
@@ -294,7 +299,7 @@ fn function(name: &str, args: Vec<&str>) -> Option<Rgba> {
     Some(Rgba { r: r.clamp(0., 1.), g: g.clamp(0., 1.), b: b.clamp(0., 1.), a })
 }
 
-fn hsl(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+pub(crate) fn hsl(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
     let f = |n: f32| {
         let k = (n + h / 30.) % 12.;
         l - s * l.min(1. - l) * (k - 3.).min(9. - k).clamp(-1., 1.)

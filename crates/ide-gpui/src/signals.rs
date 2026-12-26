@@ -38,11 +38,3 @@ pub fn on_terminate(then: impl FnOnce() + Send + 'static) -> std::io::Result<()>
     }
     Ok(())
 }
-
-/// A parent that started the app in the background (`app &`) leaves SIGINT ignored, and every
-/// child inherits that: Stop (which interrupts first) could then never end a run or a shell.
-pub fn restore_defaults() {
-    for signal in [libc::SIGINT, libc::SIGQUIT] {
-        unsafe { libc::signal(signal, libc::SIG_DFL) };
-    }
-}

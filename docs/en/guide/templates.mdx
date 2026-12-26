@@ -1,6 +1,6 @@
 ---
 title: "Live templates and macros"
-description: "Expand abbreviations, surround code, use postfix completion and Emmet, write your own templates, and record editor macros."
+description: "Expand abbreviations, surround code, use postfix completion, write your own templates, and record editor macros."
 ---
 
 ## Live templates
@@ -15,7 +15,11 @@ A live template is an abbreviation that expands into a code snippet with fields 
 
 After expansion, the caret is in the first field. `⇥` / `Tab` moves to the next field and fields that share a name change together. `Esc` leaves the template.
 
-Built-in templates exist for Rust, JavaScript / TypeScript, Python, Go, Java, Kotlin, PHP and SQL, plus a few general ones (`todo`, `fixme`, `hack`, `date`). **Insert Live Template…** lists the templates that apply at the caret. By default templates expand only in code, not in comments or strings.
+Built-in templates exist for Rust, JavaScript / TypeScript, Python, Go, Java, Kotlin, PHP and SQL, plus a few general ones (`todo`, `fixme`, `hack`, `date`). **Insert Live Template…** lists the templates that apply at the caret; after a dot it lists the postfix templates that fit the expression before it. By default templates expand only in code, not in comments or strings.
+
+Django and Jinja HTML templates have a Django group of template tags (`autoescape`, `block`, `comment`, `csrf_token`, `cycle`, `extends`, `filter`, `firstof`, `for`, `if`, `ifchanged`, `include`, `load`, `now`, `spaceless`, `static`, `templatetag`, `url`, `verbatim`, `with`).
+
+`.http` files have an HTTP Request group: see [Create a request file](/en/guide/http-client#create-a-request-file).
 
 ### Import from JetBrains
 
@@ -38,13 +42,11 @@ user.name.nn      →  if (user.name != null) { … }
 items.for         →  for (var item : items) { … }
 ```
 
-Postfix templates are available for JavaScript / TypeScript, Rust, Python, Go, Java and Kotlin. Common keys are `if`, `else`, `not`, `var`, `return`, `for`, `fori`, `nn` (not null), `null`, `par` (wrap in parentheses) and `try`; each language adds its own, such as `match`, `ok` and `some` in Rust, `sout` in Java and Kotlin, `when` in Kotlin, `await` in JavaScript / TypeScript and Python.
+Postfix templates are available for JavaScript / TypeScript, Rust, Python, Go, Zig, Java, Kotlin, C#, C and C++. Common keys are `if`, `else`, `not`, `var`, `return`, `for`, `fori`, `nn` (not null), `null`, `par` (wrap in parentheses) and `try`; each language adds its own, such as `match`, `ok` and `some` in Rust, `sout` in Java and Kotlin, `when` in Kotlin, `await` in JavaScript / TypeScript and Python.
 
 Enable or disable postfix completion, individual templates, `Tab` expansion and whether postfix templates appear in the completion list in **Settings › Editor › General › Postfix Completion**.
 
-## Emmet
-
-In HTML, Vue, Svelte, JSX and TSX files, and in CSS, SCSS, Less and Sass, `⇥` / `Tab` expands Emmet abbreviations, for example `ul>li*3` or `m10`. In markup files, the editor context menu also has **Update Tag with Emmet**, which rewrites the tag at the caret from an abbreviation.
+Built-in templates can be edited in place; **Restore Default** undoes your changes, and **Add as New** makes a copy in the same language group. Use **Expression types** to limit a template to matching expressions, such as string or number literals, arrays, functions or calls; with none checked it applies to any expression.
 
 ## Write your own templates
 

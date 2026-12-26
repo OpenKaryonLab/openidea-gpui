@@ -82,7 +82,7 @@ const TEST_FLAGS_WITH_VALUE: &[&str] = &[
     "-timeout",
     "-trace",
 ];
-const TEST_SWITCHES: &[&str] = &["-benchmem", "-failfast", "-short", "-v"];
+const TEST_SWITCHES: &[&str] = &["-artifacts", "-benchmem", "-failfast", "-fullpath", "-short", "-v"];
 
 /// `-name` of `-name`, `--name` or `-name=value`.
 fn flag_name(arg: &str) -> &str {
@@ -343,6 +343,8 @@ mod tests {
         want.extend(SERVER);
         want.extend(["--build-flags=-tags=it", "--", "-test.v", "-test.run=^TestOrders$", "-test.count=1", "-x"]);
         assert_eq!(dlv(&line), want);
+        let line = delve("go", &["test", "-artifacts", "-outputdir=out", "-fullpath", "./orders"]).unwrap();
+        assert!(dlv(&line).ends_with(&["-test.artifacts", "-test.outputdir=out", "-test.fullpath"]));
         assert!(delve("go", &["test", "./..."]).unwrap_err().message.contains("one package"));
         assert!(delve("go", &["test", "./a", "./b"]).unwrap_err().message.contains("one package"));
     }

@@ -313,5 +313,8 @@ pub fn pending_permission(entries: &[AgentEntry]) -> bool {
 }
 
 pub fn replies(entries: &[AgentEntry]) -> Vec<String> {
-    entries.iter().filter_map(|e| if let AgentEntry::Agent { text } = e { Some(text.clone()) } else { None }).collect()
+    entries
+        .iter()
+        .filter_map(|e| if let AgentEntry::Agent { text, .. } = e { Some(text.clone()) } else { None })
+        .collect()
 }

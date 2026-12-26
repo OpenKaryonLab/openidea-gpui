@@ -5,6 +5,7 @@
 
 use crate::backend::Backend;
 use crate::icons;
+use crate::plugins::buildtools::{self, BuildNode};
 use crate::theme::{self, metrics};
 use crate::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
@@ -166,7 +167,7 @@ pub fn run_configs<'a>(
     configs: &'a [RunConfig],
     root: &Path,
 ) -> Vec<&'a RunConfig> {
-    let absolute = |dir: &str| if Path::new(dir).is_absolute() { PathBuf::from(dir) } else { root.join(dir) };
+    let absolute = |dir: &str| ide_core::host_path::join(root, dir);
     configs
         .iter()
         .filter(|c| c.kind == "gradle")
@@ -625,7 +626,7 @@ impl GradlePanel {
             .unwrap_or_default()
     }
 
-    fn rows(&self, cx: &App) -> Vec<Row> {
+    pub fn rows(&self, cx: &App) -> Vec<Row> {
         let root = self.root.clone().unwrap_or_default();
         rows(&self.models, &self.configs(cx), &root, &self.open, &self.dependencies)
     }
@@ -657,7 +658,7 @@ impl GradlePanel {
         let idle = !self.is_syncing();
         let stale = self.models.iter().filter(|m| idle && m.stale && m.synced_at.is_some());
         let files = stale.flat_map(|m| build_scripts(m).map(|f| (root.join(f), Some(m.dir.clone())))).collect();
-        self.load_changes.update(cx, |c, cx| c.set(BuildTool::Gradle, files, cx));
+        self.load_changes.update(cx, |c, cx| c.set(crate::loadchanges::LoadTool::Gradle, files, cx));
     }
 
     fn set_model(&mut self, model: BuildModel, cx: &mut Context<Self>) {
@@ -1015,6 +1016,9 @@ impl GradlePanel {
         self.menu = None;
         let node = self.rows(cx).into_iter().find(|r| r.key == key).map(|r| r.node);
         match (id, node) {
+            (id, _) if id >= buildtools::PLUGIN => {
+                buildtools::run(id, self.build_node(&key, cx).as_ref(), &self.backend.clone(), window, cx)
+            }
             (MENU_RUN, _) => self.run_row(&key, cx),
             (MENU_EDIT, _) => self.edit_row(&key, window, cx),
             (MENU_OPEN, Some(Node::Project { build, project })) => self.open_build_file(build, project, window, cx),
@@ -1030,6 +1034,35 @@ impl GradlePanel {
     }
 
     fn menu_rows(&self, key: &str, cx: &App) -> Vec<crate::ctxpop::Row> {
+        let mut rows = self.own_rows(key, cx);
+        buildtools::extend_menu(&mut rows, self.build_node(key, cx).as_ref(), &self.backend, cx);
+        rows
+    }
+
+    /// What plugins are told about the row `key`; `None` for run configurations, which have no project.
+    pub fn build_node(&self, key: &str, cx: &App) -> Option<BuildNode> {
+        let row = self.rows(cx).into_iter().find(|r| r.key == key)?;
+        let (build, project, kind, name) = match row.node {
+            Node::Project { build, project } => (build, project, "project", None),
+            Node::Tasks { build, project } => (build, project, "tasks", Some("tasks".to_owned())),
+            Node::Group { build, project, group } => (build, project, "taskGroup", Some(group)),
+            Node::Task { build, project, .. } => (build, project, "task", Some(row.label)),
+            Node::Dependencies { build, project } => (build, project, "dependencies", Some("dependencies".to_owned())),
+            Node::Dependency { build, project, label } => (build, project, "dependency", Some(label)),
+            Node::Runs { .. } | Node::Run { .. } => return None,
+        };
+        let (root, project) = (self.root.as_ref()?, self.models.get(build)?.projects.get(project)?);
+        Some(BuildNode {
+            tool: "gradle",
+            kind,
+            name: name.unwrap_or_else(|| project.name.clone()),
+            project_dir: if project.dir.is_empty() { root.clone() } else { root.join(&project.dir) },
+            project_file: project.build_file.as_ref().map(|f| root.join(f)),
+            project_path: Some(project.path.clone()),
+        })
+    }
+
+    fn own_rows(&self, key: &str, cx: &App) -> Vec<crate::ctxpop::Row> {
         use crate::ctxpop::Row as R;
         let Some(row) = self.rows(cx).into_iter().find(|r| r.key == key) else { return Vec::new() };
         match row.node {
@@ -1180,6 +1213,8 @@ impl Render for GradlePanel {
         let syncing = self.is_syncing();
         let options = self.options();
         let has_run = self.selected.as_ref().is_some_and(|k| self.config_of(k, cx).is_some());
+        let node = self.selected.as_ref().and_then(|key| self.build_node(key, cx));
+        let plugin_buttons = buildtools::toolbar("gradle", node.as_ref(), &self.backend, cx);
         let button = |id: &'static str, icon: &'static str, tip: &'static str, on: bool, enabled: bool| {
             div()
                 .id(id)
@@ -1196,7 +1231,8 @@ impl Render for GradlePanel {
                 .child(icons::icon(icon, metrics::ICON, cx))
                 .tooltip(theme::tooltip(tip.to_owned()))
         };
-        let sep = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(cx.theme().border);
+        let border = cx.theme().border;
+        let sep = || div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(border);
         let output_open = self.output.read(cx).is_open();
         let toolbar = div()
             .flex_none()
@@ -1248,12 +1284,13 @@ impl Render for GradlePanel {
                 button("gradle-collapse", "collapse-all", "Collapse All", false, true)
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
             )
-            .child(button("gradle-output", "toolwindow-build", "Sync Output", output_open, true).on_click(
-                cx.listener(|this, _, _, cx| {
+            .child(button("gradle-output", "toolwindow-build", "Sync Output", output_open, true).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.output.update(cx, |o, cx| o.toggle(cx));
                     cx.notify();
-                }),
-            ));
+                },
+            )))
+            .children(plugin_buttons);
         let banner = match &self.sync {
             Sync::Running { message, .. } => Some((message.clone(), false)),
             Sync::Idle => self.error.clone().map(|e| (e, true)),

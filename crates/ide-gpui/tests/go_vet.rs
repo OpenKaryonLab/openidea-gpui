@@ -140,7 +140,6 @@ fn the_action_groups_findings_by_module_and_a_rerun_replaces_only_its_results(cx
 #[cfg(unix)]
 #[gpui_kit::test]
 fn cancelling_keeps_the_modules_that_finished_and_a_second_cancel_changes_nothing(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let files: [(&str, &[u8]); 5] = [
         ("go.work", b"go 1.22\n\nuse (\n\t./a\n\t./b\n)\n"),
         ("a/go.mod", b"module ex.com/a\n\ngo 1.22\n"),
@@ -159,7 +158,7 @@ fn cancelling_keeps_the_modules_that_finished_and_a_second_cancel_changes_nothin
             log = log.display()
         );
         std::fs::write(&go, script).unwrap();
-        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&go);
         let config = base.join("config");
         std::fs::create_dir_all(&config).unwrap();
         let settings = format!(

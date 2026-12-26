@@ -105,6 +105,15 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     ("numpy", "NumPy"),
                 ],
             )])),
+        PageSpec::new("languages.python.externalDocs", groups::LANGUAGES, "Python › External Documentation")
+            .order(64)
+            .keywords(&["documentation urls", "external docs", "sphinx"])
+            .project_scope()
+            .section(Section::plain(vec![
+                Opt::pairs("languages.python.externalDocs", "Documentation URLs").hint(
+                    "acme.shop=https://docs.acme.dev/{module}.html#{qname}; {name} is what follows the prefix. They come before the known pages of the standard library and common packages.",
+                ),
+            ])),
         formatter("ruff", "Ruff", 65, true),
         formatter("black", "Black", 66, false),
     ]

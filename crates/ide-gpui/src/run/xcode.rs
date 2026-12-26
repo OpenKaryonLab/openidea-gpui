@@ -480,7 +480,7 @@ impl Run {
         let key = self.key.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let enabled = crate::backend::effective_settings(&host, &w).build.xcode_index_build;
-            let mut step = setup_step(ops::xcode_bsp::xcode_bsp_setup(&host, &w)?, enabled);
+            let mut step = setup_step(ops::xcode_bsp::xcode_bsp_setup(&host, &w).await?, enabled);
             if let Setup::Generate(tool, container) = step {
                 ops::xcode_bsp::xcode_bsp_generate(&host, &w, tool, container).await?;
                 step = setup_step(None, enabled);

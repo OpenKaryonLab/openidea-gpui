@@ -14,4 +14,5 @@ tracing.workspace = true
 which = "8"
 
 [dev-dependencies]
+ide-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

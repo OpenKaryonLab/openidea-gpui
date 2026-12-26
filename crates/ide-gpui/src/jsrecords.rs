@@ -329,6 +329,31 @@ mod tests {
         assert!(RecordsParser.feed("@@openidea:test@@{not json").is_empty());
     }
 
+    /// Needs `node` 20 or newer, as the tests in `tests/javascript.rs`.
+    #[test]
+    fn a_failing_todo_test_of_node_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let test = "const { test } = require('node:test');\n\
+                    test('later', { todo: true }, () => { throw new Error('not yet'); });\n\
+                    test('breaks', () => { throw new Error('no'); });\n";
+        std::fs::write(dir.path().join("a.test.js"), test).unwrap();
+        let mut env = BTreeMap::new();
+        with_reporting(Runner::NodeTest, &mut env);
+        let mut command = std::process::Command::new("node");
+        // A test run started inside another one reports to that one.
+        command.args(["--test", "a.test.js"]).current_dir(dir.path()).envs(&env).env_remove("NODE_TEST_CONTEXT");
+        let out = command.output().expect("node");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let events: Vec<Event> = text.lines().flat_map(|l| RecordsParser.feed(l)).collect();
+        let status = |name: &str| {
+            events.iter().find_map(|e| match e {
+                Event::Result { path, status, .. } if path.last().is_some_and(|n| n == name) => Some(*status),
+                _ => None,
+            })
+        };
+        assert_eq!((status("later"), status("breaks")), (Some(Status::Skipped), Some(Status::Failed)), "{text}");
+    }
+
     fn kinds(events: &[Event]) -> Vec<String> {
         events
             .iter()
@@ -339,6 +364,7 @@ mod tests {
                 }
                 Event::Output { path, line } => format!("out {}: {line}", path.join(" > ")),
                 Event::SnapshotFailure { path } => format!("snapshot {}", path.join(" > ")),
+                Event::Comparison { path, .. } => format!("comparison {}", path.join(" > ")),
                 Event::Summary { .. } => "summary".into(),
             })
             .collect()

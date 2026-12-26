@@ -256,7 +256,8 @@ impl CompletionProvider for CellProvider {
             .and_then(|t| t.chars().last().map(String::from))
             .filter(|t| !t.chars().all(|c| c.is_alphanumeric() || c == '_'));
         let ask = self.ask(&self.completion, Some(text.len()), cx, move |host, w, id, doc| async move {
-            ide_host::ops::lsp::lsp_completion(&host, &w, id, doc, pos, character).await
+            ide_host::ops::lsp::lsp_completion(&host, &w, id, doc, pos, character, ide_host::ops::Channel::new(|_| {}))
+                .await
         });
         let parens = self.parens();
         let docs_on = self.backend.effective().editor.completion.show_documentation;
@@ -280,6 +281,7 @@ impl CompletionProvider for CellProvider {
                         start: range.start,
                         snippet,
                         edits: i.additional_edits.clone(),
+                        behind: Vec::new(),
                         resolved: false,
                     }
                 })

@@ -447,7 +447,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_executable_set_in_settings_lints() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("p");
         std::fs::create_dir_all(root.join("tools")).unwrap();
@@ -460,7 +459,7 @@ mod tests {
 
         let script = root.join("tools/lint");
         std::fs::write(&script, format!("#!/bin/sh\necho '{}'\n", REPORT.replace('\n', " "))).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&script);
         std::fs::create_dir_all(root.join(".openidea")).unwrap();
         std::fs::write(root.join(".openidea/settings.toml"), "[tools.swiftlint]\npath = \"tools/lint\"\n").unwrap();
         let program = linter(&root).program();

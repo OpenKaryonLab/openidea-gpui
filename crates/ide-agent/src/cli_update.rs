@@ -311,6 +311,24 @@ fn stable(version: &str) -> Option<semver::Version> {
     semver::Version::parse(version).ok().filter(|v| v.pre.is_empty() && v.build.is_empty())
 }
 
+fn parse_npm_version(text: &str) -> Option<String> {
+    fn version(value: &Value) -> Option<&str> {
+        match value {
+            Value::String(version) => Some(version),
+            Value::Array(versions) if versions.len() == 1 => version(&versions[0]),
+            Value::Object(fields) => fields.get("version").and_then(version),
+            _ => None,
+        }
+    }
+
+    let text = text.trim().trim_start_matches('\u{feff}').trim();
+    let candidate = serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| version(&value).map(str::to_owned))
+        .unwrap_or_else(|| text.to_owned());
+    semver::Version::parse(&candidate).ok().map(|_| candidate)
+}
+
 fn parse_cli_version(text: &str) -> Option<String> {
     text.split_whitespace().find_map(|word| {
         let trimmed = word
@@ -403,8 +421,8 @@ fn maintain(
     if managed_version.is_none() && active_managed.is_some() {
         return Ok(Unmanaged { current: None, latest: None });
     }
-    let latest: String = serde_json::from_str(&run(&["view", &format!("{pkg}@latest"), "version", "--json"])?)
-        .map_err(|_| IdeError::invalid("Invalid npm version response"))?;
+    let latest = parse_npm_version(&run(&["view", &format!("{pkg}@latest"), "version", "--json"])?)
+        .ok_or_else(|| IdeError::invalid("Invalid npm version response"))?;
     let Some(current) = managed_version else {
         let Some(current) = detect_cli_version(program, program_env, cancel)? else {
             return Ok(Unmanaged { current: None, latest: Some(latest) });
@@ -536,10 +554,9 @@ mod tests {
 
         #[cfg(unix)]
         fn npm(&self, script: &str) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt;
             let path = self.root.path().join("npm");
             fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&path);
             path
         }
     }
@@ -572,6 +589,18 @@ mod tests {
         assert_eq!(parse_cli_version("codex-cli 0.164.0\n").as_deref(), Some("0.164.0"));
         assert_eq!(parse_cli_version("v1.2.3-beta.1\n").as_deref(), Some("1.2.3-beta.1"));
         assert_eq!(parse_cli_version("no version here"), None);
+    }
+
+    #[test]
+    fn parses_npm_version_responses_across_output_formats() {
+        for response in
+            ["\"2.1.12\"", "[\"2.1.12\"]", "{\"version\":\"2.1.12\"}", "2.1.12", "  2.1.12\n", "\u{feff}2.1.12\n"]
+        {
+            assert_eq!(parse_npm_version(response), Some("2.1.12".into()), "{response:?}");
+        }
+        for response in ["", "null", "[]", "[\"1.0.0\",\"2.0.0\"]", "not-a-version"] {
+            assert_eq!(parse_npm_version(response), None, "{response:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -628,6 +657,7 @@ esac"#;
     #[test]
     fn permission_failure_never_starts_an_install_and_supports_managed_fallback() {
         use std::os::unix::fs::PermissionsExt;
+
         let f = Fixture::new();
         let managed_root = tempfile::tempdir().unwrap();
         let managed_prefix = managed_root.path().join("claude");
@@ -681,7 +711,7 @@ esac"#,
             assert!(managed_prefix.join(INSTALLED_MARKER).is_file());
             assert!(managed_cli(&managed_prefix, PKG, "claude").is_some());
         }
-        fs::set_permissions(&f.install.folder, fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&f.install.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!f.root.path().join("installed").exists());
     }
 
@@ -689,7 +719,6 @@ esac"#,
     #[test]
     fn non_npm_binary_checks_version_and_installs_into_managed_prefix() {
         use AgentCliUpdateResult::*;
-        use std::os::unix::fs::PermissionsExt;
         let f = Fixture::new();
         let managed_root = tempfile::tempdir().unwrap();
         let managed_prefix = managed_root.path().join("copilot");
@@ -699,7 +728,7 @@ esac"#,
             "#!/bin/sh\necho 'GitHub Copilot CLI 1.0.110.'\necho \"Run 'copilot update' to check for updates.\"\n",
         )
         .unwrap();
-        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&standalone);
         let npm = f.npm(
             r#"case "$1" in
 prefix) pwd -P ;;
@@ -814,7 +843,6 @@ esac"#,
     #[cfg(unix)]
     #[test]
     fn managed_cli_overrides_path_until_removed_and_respects_custom_executable() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let cli_dir = tmp.path().join("cli");
         let agents_dir = tmp.path().join("agents");
@@ -836,7 +864,7 @@ esac"#,
         fs::create_dir_all(install.link.parent().unwrap()).unwrap();
         let entry = install.folder.join("entry.js");
         fs::write(&entry, "#!/bin/sh\necho 1.0.118\n").unwrap();
-        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&entry);
         std::os::unix::fs::symlink(&entry, &install.link).unwrap();
         fs::write(prefix.join(INSTALLED_MARKER), []).unwrap();
 

@@ -87,8 +87,7 @@ fn untrusted_projects_never_load_project_typescript() {
     std::fs::write(&biome_bin, "").unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&biome_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&biome_bin);
     }
     let mut biome = server("biome");
     configure_server_with_trust(&mut biome, tmp.path(), tmp.path(), &Settings::default(), WorkspaceTrust::Untrusted);

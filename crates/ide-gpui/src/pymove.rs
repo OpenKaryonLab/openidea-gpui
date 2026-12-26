@@ -8,12 +8,11 @@ use crate::prompt::{Choice, Level, Prompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 use ide_core::{IdeResult, WorkspaceEdit};
 use ide_host::ops::lsp;
-use ide_lsp::types::ServerRefactored;
 use serde::Deserialize;
 
 const KIND: &str = "python";
@@ -30,6 +29,10 @@ pub struct Movable {
 pub struct MoveCard {
     /// The source file, relative to the project.
     pub file: String,
+    /// The folder a typed destination is relative to.
+    root: String,
+    /// The elements are the requests of an `.http` file.
+    requests: bool,
     pub symbols: Vec<Movable>,
     pub target: Entity<InputState>,
     pub preview: Option<Preview>,
@@ -62,6 +65,9 @@ impl MoveCard {
     }
 
     fn problem(&self, cx: &App) -> Option<&'static str> {
+        if self.requests {
+            return crate::httpmove::problem(&self.root, &self.file, &self.target(cx), self.chosen().len());
+        }
         problem(&self.file, &self.target(cx), self.chosen().len())
     }
 }
@@ -81,14 +87,43 @@ impl DocView {
                 if symbols.is_empty() {
                     return this.say(Level::Info, "The file has no top-level elements to move".into(), cx);
                 }
-                this.show_move_card(symbols, window, cx)
+                this.show_move_card(symbols, false, window, cx)
             },
             window,
             cx,
         );
     }
 
-    fn show_move_card(&mut self, symbols: Vec<Movable>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_request_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return self.say(Level::Info, "Cannot perform refactoring. The file is read-only".into(), cx);
+        }
+        self.ask(
+            |host, w, _, doc, _| async move { crate::httpmove::list(&host, &w, doc).await },
+            |this, blocks, window, cx| {
+                if blocks.is_empty() {
+                    return this.say(Level::Info, crate::locale::text("The file has no requests").to_string(), cx);
+                }
+                let rows = {
+                    let s = this.state.read(cx);
+                    let range = s.selected_range();
+                    let (from, to) = (s.text().offset_to_point(range.start), s.text().offset_to_point(range.end));
+                    // Whole selected lines end at the start of the next one.
+                    from.row..=(to.row - usize::from(to.row > from.row && to.column == 0))
+                };
+                let requests = blocks.iter().map(|b| Movable {
+                    name: b.written.clone(),
+                    kind: "request".into(),
+                    selected: b.touches(&rows),
+                });
+                this.show_move_card(requests.collect(), true, window, cx)
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn show_move_card(&mut self, symbols: Vec<Movable>, requests: bool, window: &mut Window, cx: &mut Context<Self>) {
         let inside = self.root.as_deref().and_then(|root| self.path.strip_prefix(root).ok()).unwrap_or(&self.path);
         let file = inside.to_string_lossy().replace('\\', "/");
         let target = cx.new(|cx| InputState::new(window, cx).default_value(file.clone()));
@@ -98,8 +133,11 @@ impl DocView {
             _ => {}
         });
         target.update(cx, |s, cx| s.focus(window, cx));
+        let root = self.root.as_deref().map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         self.moving = Some(MoveCard {
             file,
+            root,
+            requests,
             symbols,
             target,
             preview: None,
@@ -133,13 +171,26 @@ impl DocView {
 
     fn move_submit(&mut self, preview: bool, token: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(card) = self.moving.as_ref().filter(|c| !c.busy && c.problem(cx).is_none()) else { return };
-        let args = serde_json::json!({ "names": card.chosen(), "file": card.target(cx) }).to_string();
+        let (names, file, target, requests) = (card.chosen(), card.file.clone(), card.target(cx), card.requests);
+        let places = card.symbols.iter().enumerate().filter(|(_, s)| s.selected).map(|(i, _)| i).collect();
         if let Some(card) = self.moving.as_mut() {
             (card.busy, card.error) = (true, None);
         }
+        if requests {
+            self.ask(
+                move |host, w, _, doc, _| async move {
+                    Ok(crate::httpmove::submit(&host, &w, doc, file, places, target, token).await)
+                },
+                move |this, answer, window, cx| this.move_answer(answer, preview, window, cx),
+                window,
+                cx,
+            );
+            return cx.notify();
+        }
+        let args = serde_json::json!({ "names": names, "file": target }).to_string();
         self.ask(
             move |host, w, id, doc, _| async move {
-                Ok(lsp::lsp_java_move(&host, &w, id, doc, KIND.into(), args, token).await)
+                Ok(lsp::lsp_java_move(&host, &w, id, doc, KIND.into(), args, token).await.map(next))
             },
             move |this, answer, window, cx| this.move_answer(answer, preview, window, cx),
             window,
@@ -148,13 +199,7 @@ impl DocView {
         cx.notify();
     }
 
-    fn move_answer(
-        &mut self,
-        answer: IdeResult<ServerRefactored>,
-        preview: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_answer(&mut self, answer: IdeResult<Next>, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.moving.is_none() {
             return;
         }
@@ -162,7 +207,7 @@ impl DocView {
             Ok(answer) => answer,
             Err(e) => return self.move_failed(Some(e.message), cx),
         };
-        match next(answer) {
+        match answer {
             Next::Fail(text) => self.move_failed(Some(text), cx),
             Next::Apply(edit) if preview => self.move_preview(edit, window, cx),
             Next::Apply(edit) => self.move_apply(edit, window, cx),
@@ -289,6 +334,7 @@ impl DocView {
             let icon = match s.kind.as_str() {
                 "class" => "symbol-class",
                 "function" => "symbol-function",
+                "request" => "file-http",
                 _ => "symbol-variable",
             };
             div().debug_selector(move || format!("move-element-{i}")).child(
@@ -343,7 +389,7 @@ impl DocView {
                 .child(
                     div().debug_selector(|| "move-all".into()).child(
                         Checkbox::new("move-all")
-                            .label("Elements to Move")
+                            .label(if c.requests { "Requests to Move" } else { "Elements to Move" })
                             .checked(all)
                             .indeterminate(chosen > 0 && !all)
                             .on_click(cx.listener(|this, on: &bool, _, cx| {

@@ -224,8 +224,7 @@ mod tests {
         std::fs::write(bin.join(name), "").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::script::make_executable(&bin.join(name));
         }
         let search = std::env::join_paths([&bin]).unwrap();
         assert_eq!(find_command("ngserver", &search, dir.path()), Some(bin.join(name)));

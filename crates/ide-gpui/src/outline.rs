@@ -134,6 +134,48 @@ impl Outline {
         self.nodes[i].at.0
     }
 
+    /// The declaration Safe Delete takes at `at`: the one whose name is there, else the first of the row.
+    pub fn deletable(&self, at: (u32, u32)) -> Option<usize> {
+        use SymbolKind::*;
+        let mut row = (0..self.nodes.len()).filter(|&i| {
+            let n = &self.nodes[i];
+            n.at.0 == at.0
+                && matches!(
+                    n.kind,
+                    Class
+                        | Interface
+                        | Struct
+                        | Enum
+                        | Trait
+                        | Function
+                        | Method
+                        | Constructor
+                        | Field
+                        | Property
+                        | Constant
+                )
+        });
+        let named = |&i: &usize| {
+            let n = &self.nodes[i];
+            (n.at.1..=n.at.1 + n.name.encode_utf16().count() as u32).contains(&at.1)
+        };
+        row.clone().find(named).or_else(|| row.next())
+    }
+
+    /// Whether the row that names `i` also names something `i` does not hold, which deleting whole rows would take along.
+    pub fn shares_row(&self, i: usize) -> bool {
+        let inside = |mut n: usize| {
+            while n != i {
+                match self.nodes[n].parent {
+                    Some(p) => n = p as usize,
+                    None => return false,
+                }
+            }
+            true
+        };
+        (0..self.nodes.len()).any(|n| self.nodes[n].at.0 == self.nodes[i].at.0 && !inside(n))
+    }
+
     /// Moves the rows with an edit until the next outline arrives; the order of the nodes stays.
     pub fn shift(&mut self, e: RowEdit) {
         if e.start.0 == e.old_end.0 && e.start.0 == e.new_end.0 {
@@ -241,6 +283,30 @@ mod tests {
             implements: None,
             self_type: None,
         }
+    }
+
+    /// `class Ok(val loan: Loan)` and `val size get() = 1`, and `int a, b;`.
+    #[test]
+    fn safe_delete_takes_the_declaration_whose_name_is_at_the_caret() {
+        let named = |name: &str, kind, row, col, children| {
+            let mut i = item(name, kind, row, row, children);
+            i.selection_range = Range { start: Pos::new(row, col), end: Pos::new(row, col + name.len() as u32) };
+            i
+        };
+        let o = Outline::new(&[
+            named("Ok", SymbolKind::Class, 0, 6, vec![named("loan", SymbolKind::Property, 0, 13, vec![])]),
+            named("size", SymbolKind::Property, 1, 4, vec![named("get", SymbolKind::Method, 1, 9, vec![])]),
+            named("a", SymbolKind::Field, 2, 4, vec![]),
+            named("b", SymbolKind::Field, 2, 7, vec![]),
+        ]);
+        let at = |row, col| o.deletable((row, col)).map(|i| (o.node(i).name.as_str(), o.shares_row(i)));
+        assert_eq!(at(0, 7), Some(("Ok", false)));
+        assert_eq!(at(0, 0), Some(("Ok", false)));
+        assert_eq!(at(0, 14), Some(("loan", true)));
+        assert_eq!(at(1, 5), Some(("size", false)));
+        assert_eq!(at(1, 10), Some(("get", true)));
+        assert_eq!(at(2, 7), Some(("b", true)));
+        assert_eq!(at(3, 0), None);
     }
 
     fn sample() -> Outline {

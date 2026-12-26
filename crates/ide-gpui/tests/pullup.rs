@@ -33,9 +33,12 @@ fn the_pull_up_card_collects_the_members_and_the_destination_from_clicks(cx: &mu
             member("size", HierarchyMemberKind::Method, false),
         ],
     };
-    view.update(&mut rig.cx, |v, cx| {
-        v.hier = Some(Dialog::new(HierarchyRefactoring::PullUp, info, 0));
-        cx.notify();
+    let second = info.clone();
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.hier = Some(Dialog::new(HierarchyRefactoring::PullUp, info, 0, window, cx));
+            cx.notify();
+        })
     });
     let click = |rig: &mut common::Rig, name: &'static str| {
         rig.cx.update(|window, _| window.refresh());
@@ -63,6 +66,24 @@ fn the_pull_up_card_collects_the_members_and_the_destination_from_clicks(cx: &mu
     rig.until_clocked("Refactor to report that the host has no Java server", |cx| {
         view.read_with(cx, |v, _| v.hier.as_ref().is_some_and(|d| d.error.is_some()))
     });
+    // The answer for a closed dialog says nothing to the next one.
+    let ok = rig.cx.debug_bounds("hier-ok").unwrap().center();
+    rig.cx.update(|window, cx| {
+        let down = gpui_kit::MouseDownEvent { position: ok, click_count: 1, ..Default::default() };
+        let up = gpui_kit::MouseUpEvent { position: ok, click_count: 1, ..Default::default() };
+        window.dispatch_event(gpui_kit::PlatformInput::MouseDown(down), cx);
+        window.dispatch_event(gpui_kit::PlatformInput::MouseUp(up), cx);
+        view.update(cx, |v, cx| {
+            assert!(v.hier.as_ref().unwrap().busy, "Refactor asks again");
+            v.hier = Some(Dialog::new(HierarchyRefactoring::PullUp, second, 0, window, cx));
+        });
+    });
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        rig.cx.executor().advance_clock(std::time::Duration::from_millis(10));
+        rig.cx.run_until_parked();
+    }
+    assert!(view.read_with(&rig.cx, |v, _| v.hier.as_ref().unwrap().error.is_none()));
     click(&mut rig, "hier-cancel");
     assert!(view.read_with(&rig.cx, |v, _| v.hier.is_none()));
 }

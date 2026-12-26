@@ -382,7 +382,6 @@ async fn read_frame(output: &mut (impl AsyncRead + Unpin)) -> IdeResult<Vec<u8>>
 #[cfg(all(test, unix))]
 mod runtime_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A Java home whose `bin/java` only exits successfully.
     fn home(root: &Path, name: &str, major: u32) -> Jdk {
@@ -390,7 +389,7 @@ mod runtime_tests {
         std::fs::create_dir_all(home.join("bin")).unwrap();
         let java = home.join("bin/java");
         std::fs::write(&java, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&java);
         std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{major}.0.1\"\n")).unwrap();
         ide_sdk::java::jdk_at(&home).unwrap()
     }

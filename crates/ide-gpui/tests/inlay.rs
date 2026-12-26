@@ -28,10 +28,7 @@ fn hints_sit_in_the_text_and_follow_edits(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let x = 1;\nlet y = \t2;\n")]);
     let state = open(&mut rig, "a.fk");
     let s = state.clone();
-    rig.until("the hints", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(500));
-        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
-    });
+    rig.until_clocked("the hints", move |cx| s.read_with(cx, |s, _| s.inlay_hints().len() == 2));
     assert_eq!(hints(&rig, &state), vec![5, 16]);
 
     // The caret after the hint is to the right of the caret before it; text moved by a hint is not in the buffer.
@@ -80,10 +77,7 @@ fn hints_are_asked_again_when_the_server_becomes_ready(cx: &mut TestAppContext) 
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let x = 1;\nlet y = 2;\n")]);
     let state = open(&mut rig, "a.fk");
     let s = state.clone();
-    rig.until("the hints", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(500));
-        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
-    });
+    rig.until_clocked("the hints", move |cx| s.read_with(cx, |s, _| s.inlay_hints().len() == 2));
     // The answer the server gave while it started was empty.
     state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(vec![], cx));
     rig.cx.executor().advance_clock(Duration::from_secs(5));
@@ -97,10 +91,7 @@ fn hints_are_asked_again_when_the_server_becomes_ready(cx: &mut TestAppContext) 
         rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(BackendEvent::Ide(event))));
     }
     let s = state.clone();
-    rig.until("the hints again", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(500));
-        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
-    });
+    rig.until_clocked("the hints again", move |cx| s.read_with(cx, |s, _| s.inlay_hints().len() == 2));
 }
 
 #[gpui_kit::test]
@@ -108,10 +99,7 @@ fn a_hint_refresh_of_the_documents_server_asks_again(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"let x = 1;\nlet y = 2;\n")]);
     let state = open(&mut rig, "a.fk");
     let s = state.clone();
-    rig.until("the hints", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(500));
-        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
-    });
+    rig.until_clocked("the hints", move |cx| s.read_with(cx, |s, _| s.inlay_hints().len() == 2));
     let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
     let (backend, doc) =
         rig.ws.read_with(&rig.cx, |w, cx| (w.backend().clone(), w.active_editor(cx).unwrap().read(cx).doc));
@@ -129,10 +117,7 @@ fn a_hint_refresh_of_the_documents_server_asks_again(cx: &mut TestAppContext) {
 
     refresh(&mut rig, ours);
     let s = state.clone();
-    rig.until("the hints again", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(500));
-        s.read_with(cx, |s, _| s.inlay_hints().len() == 2)
-    });
+    rig.until_clocked("the hints again", move |cx| s.read_with(cx, |s, _| s.inlay_hints().len() == 2));
 }
 
 #[gpui_kit::test]

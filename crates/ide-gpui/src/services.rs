@@ -1,6 +1,7 @@
 //! The Services tool window (`features/services`), Docker node: the containers of the default daemon, grouped by
 //! Compose project and service; the selected container's log streams beside the tree, with Start, Stop and Restart.
-//! `docker events` keep the list current.
+//! `docker events` keep the list current. Images are pulled, pushed and started, commands run in a container, and
+//! Compose services scaled.
 
 use crate::backend::Backend;
 use crate::ctxpop::Row as MenuRow;
@@ -16,7 +17,10 @@ use ide_host::ops::{self, Channel};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
+pub mod create;
+pub mod image;
 pub mod limits;
+mod tasks;
 mod usage;
 
 actions!(services, [ViewServices]);
@@ -48,13 +52,16 @@ pub enum ServicesEvent {
     },
     /// Push Image\u{2026}: asks for the name to push the image under.
     Push(String),
+    /// Pull Image\u{2026}: asks for the image, starting from this one.
+    Pull(String, Option<String>),
+    /// Exec\u{2026}: asks for the command to run in this container.
+    Exec(String),
+    /// Scale\u{2026}: asks for the number of containers of the service, which has this many now.
+    Scale(ide_docker::ComposeService, usize),
+    /// Create Container\u{2026} of this image, whose names in use are the containers'.
+    Create(String, Vec<String>),
     Notify(Level, String),
     ChangeLimits(limits::DevContainer),
-}
-
-/// The log pane shows the output of a push under this id.
-fn push_log(image: &str) -> String {
-    format!("image:{image}")
 }
 
 /// The tree under Docker: Compose projects (by name) with their services and containers, then the other containers.
@@ -98,6 +105,8 @@ pub struct ServicesPanel {
     log_task: Option<Task<()>>,
     events_request: Option<RequestId>,
     _events: Option<Task<()>>,
+    /// The panel was drawn since the last look: a hidden one does not ask Docker again and again.
+    seen: bool,
     refresh_task: Option<Task<()>>,
     pub busy: bool,
     started: bool,
@@ -107,7 +116,8 @@ pub struct ServicesPanel {
     pub follow_end: bool,
     /// Where the context menu stands, and its row.
     menu: Option<(Point<Pixels>, Node)>,
-    pushing: Option<RequestId>,
+    /// The pull, push or scaling that runs.
+    task: Option<RequestId>,
 }
 
 impl EventEmitter<ServicesEvent> for ServicesPanel {}
@@ -132,6 +142,7 @@ impl ServicesPanel {
             log_task: None,
             events_request: None,
             _events: None,
+            seen: false,
             refresh_task: None,
             busy: false,
             started: false,
@@ -139,7 +150,7 @@ impl ServicesPanel {
             log_scroll: ScrollHandle::new(),
             follow_end: true,
             menu: None,
-            pushing: None,
+            task: None,
         }
     }
 
@@ -159,23 +170,7 @@ impl ServicesPanel {
     fn start(&mut self, cx: &mut Context<Self>) {
         self.started = true;
         self.refresh(cx);
-        let request = RequestId::next();
-        self.events_request = Some(request);
-        let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let call = self.backend.call_trusted(cx, move |host, _| async move {
-            let sink = Channel::new(move |e| {
-                tx.unbounded_send(e).ok();
-            });
-            ops::docker::docker_events(&host, request, DockerEndpoint::Default, sink).await
-        });
-        self._events = Some(cx.spawn(async move |this, cx| {
-            let _call = call;
-            while rx.next().await.is_some() {
-                if this.update(cx, |this, cx| this.refresh_soon(cx)).is_err() {
-                    break;
-                }
-            }
-        }));
+        self.watch_events(cx);
     }
 
     fn refresh_soon(&mut self, cx: &mut Context<Self>) {
@@ -371,61 +366,6 @@ impl ServicesPanel {
         cx.emit(ServicesEvent::Terminal { title, program, args });
     }
 
-    /// Pushes image `source` as `target`, tagging it first when the names differ; the output is the image's log.
-    pub fn push(&mut self, source: String, target: String, cx: &mut Context<Self>) {
-        if self.pushing.is_some() {
-            return;
-        }
-        if let Some(old) = self.log_request.take() {
-            self.backend.host.cancel_request(old);
-        }
-        let (request, id) = (RequestId::next(), push_log(&source));
-        self.pushing = Some(request);
-        self.log = Some((id.clone(), Vec::new()));
-        self.follow_end = true;
-        self.selected = Some(Node::Image(source.clone()));
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
-        let name = target.clone();
-        let call = self.backend.call_trusted(cx, move |host, _| async move {
-            let sink = Channel::new(move |line| {
-                tx.unbounded_send(line).ok();
-            });
-            ops::docker::docker_push(&host, request, DockerEndpoint::Default, source, target, sink).await
-        });
-        self.log_task = None;
-        cx.spawn(async move |this, cx| {
-            while let Some(text) = rx.next().await {
-                let alive = this.update(cx, |this, cx| {
-                    let Some((_, lines)) = this.log.as_mut().filter(|(shown, _)| *shown == id) else { return };
-                    lines.push(DockerLogLine { stderr: false, text });
-                    if this.follow_end {
-                        this.log_scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-            let result = call.await;
-            this.update(cx, |this, cx| {
-                this.pushing = None;
-                let (level, text) = match result {
-                    Ok(()) => (Level::Info, crate::locale::message("Pushed {image}", "image", &name)),
-                    Err(e) => {
-                        let values = [("image", name.as_str()), ("error", e.message.as_str())];
-                        (Level::Error, crate::locale::messages("Could not push {image}: {error}", &values))
-                    }
-                };
-                cx.emit(ServicesEvent::Notify(level, text));
-                this.refresh(cx);
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, node) = self.menu.clone()?;
         let rows = match &node {
@@ -434,6 +374,7 @@ impl ServicesPanel {
                 let mut rows = vec![
                     MenuRow::item(0, "Create Terminal").when(running),
                     MenuRow::item(1, "Create Terminal as Root").when(running),
+                    MenuRow::item(4, "Exec\u{2026}").when(running),
                 ];
                 if self.container(id).and_then(limits::DevContainer::of).is_some() {
                     rows.push(MenuRow::item(3, "Change Limits\u{2026}"));
@@ -442,7 +383,17 @@ impl ServicesPanel {
             }
             Node::Image(name) => {
                 let named = self.images().iter().any(|i| i.reference() == *name && i.repository != "<none>");
-                vec![MenuRow::item(2, "Push Image\u{2026}").when(named && self.pushing.is_none())]
+                vec![
+                    MenuRow::item(6, "Create Container\u{2026}"),
+                    MenuRow::item(2, "Push Image\u{2026}").when(named && self.task.is_none()),
+                ]
+            }
+            Node::Docker | Node::Images => {
+                vec![MenuRow::item(5, "Pull Image\u{2026}").when(self.task.is_none())]
+            }
+            Node::Service(..) => {
+                let known = self.compose_service(&node).is_some_and(|(s, _)| !s.files.is_empty());
+                vec![MenuRow::item(7, "Scale\u{2026}").when(known && self.task.is_none())]
             }
             _ => return None,
         };
@@ -459,8 +410,19 @@ impl ServicesPanel {
                                 cx.emit(ServicesEvent::ChangeLimits(container));
                             }
                         }
+                        Node::Container(id) if which == 4 => cx.emit(ServicesEvent::Exec(id.clone())),
                         Node::Container(id) => this.terminal(id, which == 1, cx),
+                        Node::Image(name) if which == 6 => {
+                            let taken = this.containers().iter().map(|c| c.name.clone()).collect();
+                            cx.emit(ServicesEvent::Create(name.clone(), taken));
+                        }
                         Node::Image(name) => cx.emit(ServicesEvent::Push(name.clone())),
+                        Node::Docker | Node::Images => cx.emit(ServicesEvent::Pull(String::new(), None)),
+                        Node::Service(..) => {
+                            if let Some((service, count)) = this.compose_service(&node) {
+                                cx.emit(ServicesEvent::Scale(service, count));
+                            }
+                        }
                         _ => {}
                     }
                 })
@@ -587,7 +549,7 @@ impl Focusable for ServicesPanel {
 
 impl Drop for ServicesPanel {
     fn drop(&mut self) {
-        for id in [self.log_request.take(), self.events_request.take(), self.pushing.take()].into_iter().flatten() {
+        for id in [self.log_request.take(), self.events_request.take(), self.task.take()].into_iter().flatten() {
             self.backend.host.cancel_request(id);
         }
     }
@@ -595,6 +557,7 @@ impl Drop for ServicesPanel {
 
 impl Render for ServicesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.seen = true;
         if !self.started {
             self.start(cx);
         }
@@ -654,6 +617,12 @@ impl Render for ServicesPanel {
                         .when(self.follow_end, |d| d.bg(p.selected))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_end(cx))),
                 )
+                .when_some(self.task, |d, request| {
+                    d.child(
+                        tool("svc-cancel", "close", "Cancel", true, cx)
+                            .on_click(cx.listener(move |this, _, _, _| this.backend.host.cancel_request(request))),
+                    )
+                })
                 .when_some(self.dev_container(), |d, container| {
                     d.child(tool("svc-limits", "settings", "Change Limits\u{2026}", true, cx).on_click(
                         cx.listener(move |_, _, _, cx| cx.emit(ServicesEvent::ChangeLimits(container.clone()))),
@@ -711,7 +680,7 @@ impl Render for ServicesPanel {
         });
         let shown_log = match (&self.selected, &self.log) {
             (Some(Node::Container(id)), Some((log_id, lines))) if id == log_id => Some(lines),
-            (Some(Node::Image(name)), Some((log_id, lines))) if push_log(name) == *log_id => Some(lines),
+            (Some(node), Some((log_id, lines))) if tasks::log_id(node).as_ref() == Some(log_id) => Some(lines),
             _ => None,
         };
         let details: AnyElement = match shown_log {

@@ -36,6 +36,9 @@ pub(crate) struct Carried {
     pub stamp: u64,
     pub edits: Vec<(usize, usize, String)>,
     pub select: (usize, usize),
+    /// A second selection, typed over together with the first.
+    #[serde(default)]
+    pub also: Option<(usize, usize)>,
 }
 
 fn action(intention: PythonIntention, stamp: u64) -> lsp_types::CodeAction {
@@ -48,6 +51,7 @@ fn action(intention: PythonIntention, stamp: u64) -> lsp_types::CodeAction {
         stamp,
         edits: intention.edits.into_iter().map(|(r, t)| (r.start, r.end, t)).collect(),
         select: (intention.select.start, intention.select.end),
+        also: intention.also.map(|r| (r.start, r.end)),
     };
     lsp_types::CodeAction {
         title: intention.title,
@@ -67,7 +71,9 @@ pub(crate) fn perform(state: Entity<EditorState>, action: lsp_types::CodeAction,
                 return;
             }
             let edits: Vec<_> = carried.edits.into_iter().map(|(from, to, text)| (from..to, text)).collect();
-            s.edit_atomic(&edits, &[(carried.select.0..carried.select.1, false)], window, cx);
+            let after: Vec<_> =
+                carried.also.into_iter().chain([carried.select]).map(|(from, to)| (from..to, false)).collect();
+            s.edit_atomic(&edits, &after, window, cx);
         });
     });
 }
@@ -116,7 +122,9 @@ impl CodeActionProvider for Intentions {
                     Ok(found.into_iter().map(|i| action(i, stamp)).collect())
                 })
             });
-            Ok(task.await.unwrap_or_default())
+            let mut found: Vec<lsp_types::CodeAction> = task.await.unwrap_or_default();
+            cx.update(|_| found.iter_mut().for_each(|a| a.title = crate::langactions::title(&a.title)));
+            Ok(found)
         })
     }
 

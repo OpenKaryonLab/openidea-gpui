@@ -315,6 +315,7 @@ impl AgentPanel {
             _ => p.vcs_modified,
         };
         let selector = format!("agent-change-{}", file.rel_path);
+        let path = file.path.0.clone();
         let name = file
             .old_path
             .as_ref()
@@ -353,6 +354,13 @@ impl AgentPanel {
                     }
                 }))
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_file_menu(path.clone(), e.position, cx)
+                }),
+            )
     }
 
     /// The Changes view, in place of the conversation.
@@ -472,6 +480,7 @@ impl AgentPanel {
                 .flex()
                 .flex_col()
                 .child(toolbar)
+                .children(self.file_menu(cx))
                 .child(
                     div()
                         .id("agent-changes-list")

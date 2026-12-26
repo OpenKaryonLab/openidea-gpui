@@ -895,6 +895,8 @@ pub struct RemoteHostPanel {
     pub folder: Option<String>,
     /// The path field of an SSH host, and the text the panel last put there.
     path: Option<(Entity<InputState>, String)>,
+    /// The field that filters the servers, drawn once there are [`FILTERED`] of them.
+    filter: Option<Entity<InputState>>,
     backend: Backend,
     focus: FocusHandle,
     started: bool,
@@ -902,6 +904,9 @@ pub struct RemoteHostPanel {
 }
 
 impl EventEmitter<RemoteHostEvent> for RemoteHostPanel {}
+
+/// From this many servers on the Remote Host window offers a filter.
+const FILTERED: usize = 6;
 
 struct HostRow {
     depth: usize,
@@ -924,6 +929,7 @@ impl RemoteHostPanel {
             selected: None,
             folder: None,
             path: None,
+            filter: None,
             backend,
             focus: cx.focus_handle(),
             started: false,
@@ -1137,6 +1143,36 @@ impl RemoteHostPanel {
 }
 
 impl RemoteHostPanel {
+    /// The field that filters the servers: Escape clears it.
+    fn filter_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let input = self.filter.get_or_insert_with(|| {
+            let hint = crate::locale::text("Filter servers");
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+            cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            input
+        });
+        let input = input.clone();
+        div()
+            .debug_selector(|| "rh-filter".into())
+            .on_key_down(cx.listener({
+                let input = input.clone();
+                move |this, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        input.update(cx, |i, cx| i.set_value("", window, cx));
+                        window.focus(&this.focus, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .child(Input::new(&input).small().cleanable(true).aria_label(crate::locale::text("Filter servers")))
+            .into_any_element()
+    }
+
     /// The path field of an SSH host with the buttons to its parent and home folders.
     fn path_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.root.clone().or(self.folder.clone()).unwrap_or_else(|| "~".to_owned());
@@ -1267,6 +1303,19 @@ impl Render for RemoteHostPanel {
         if !ungrouped.is_empty() {
             sections.push((None, ungrouped));
         }
+        let filter = (self.targets.len() >= FILTERED).then(|| self.filter_field(window, cx));
+        let query = self.filter.as_ref().filter(|_| filter.is_some()).map(|f| f.read(cx).value().trim().to_lowercase());
+        let query = query.unwrap_or_default();
+        for (heading, servers) in &mut sections {
+            // A group's name finds all of its servers.
+            if !heading.as_ref().is_some_and(|h| h.to_lowercase().contains(&query)) {
+                servers.retain(|(_, label)| label.to_lowercase().contains(&query));
+            }
+        }
+        sections.retain(|(_, servers)| query.is_empty() || !servers.is_empty());
+        let none = sections.is_empty().then(|| {
+            div().px_2().text_color(p.fg_muted).child(crate::locale::text("No matching servers")).into_any_element()
+        });
         let sections: Vec<AnyElement> = sections
             .into_iter()
             .enumerate()
@@ -1317,7 +1366,18 @@ impl Render for RemoteHostPanel {
             .py_1()
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_1().min_w_0().flex().flex_col().gap_1().overflow_hidden().children(sections))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_hidden()
+                    .children(filter)
+                    .children(sections)
+                    .children(none),
+            )
             .child(
                 div()
                     .id("rh-refresh")

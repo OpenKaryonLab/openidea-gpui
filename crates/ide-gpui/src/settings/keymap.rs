@@ -5,6 +5,7 @@
 
 use super::{Draft, Opt, PageScope, PageSpec, Section};
 use crate::keymap::keymap_actions;
+use crate::plugins::ui::{self, RunCommand};
 use crate::quicklists;
 use crate::theme::{self, metrics};
 use gpui_kit::component::ActiveTheme as _;
@@ -34,7 +35,7 @@ struct KeymapAction {
 }
 
 fn translated_label(entry: &KeymapAction) -> SharedString {
-    if entry.id.starts_with(quicklists::PREFIX) {
+    if entry.id.starts_with(quicklists::PREFIX) || entry.id.starts_with(ui::ACTION_PREFIX) {
         return entry.label.clone().into();
     }
     if entry.id.starts_with(MACRO_PREFIX)
@@ -63,6 +64,43 @@ fn quick_list_entry(id: &str, name: &str) -> KeymapAction {
     }
 }
 
+/// A command of a plugin: `plugin.<plugin>.<command>`.
+fn plugin_entry(plugin: &str, command: &str, title: String) -> KeymapAction {
+    let run = RunCommand { plugin: plugin.to_owned(), command: command.to_owned(), ..Default::default() };
+    KeymapAction { id: ui::action_id(plugin, command), label: title, group: "Plugins", action: Box::new(run) }
+}
+
+fn plugin_entries(cx: &App) -> Vec<KeymapAction> {
+    let commands = ui::all_commands(cx).into_iter().filter(|c| !c.decl.hidden);
+    commands.map(|c| plugin_entry(&c.plugin, &c.decl.id, c.title())).collect()
+}
+
+/// The shortcuts plugins declare for `entries`, below everyone else's: one that an action of the app, the user or an
+/// earlier plugin has is left out.
+fn plugin_defaults(entries: &[KeymapAction], overrides: &Overrides, own: &[KeymapAction], cx: &App) -> Overrides {
+    let state = cx.try_global::<State>();
+    let known: std::collections::BTreeSet<_> = own.iter().map(|e| e.action.name()).collect();
+    let mut taken: Vec<String> = own.iter().flat_map(|e| keys_of(e, overrides, &Overrides::new(), cx)).collect();
+    taken.extend(overrides.iter().filter(|(id, _)| id.starts_with(ui::ACTION_PREFIX)).flat_map(|(_, k)| k.clone()));
+    let others = state.map(|s| s.defaults.as_slice()).unwrap_or_default();
+    taken.extend(others.iter().filter(|b| !known.contains(b.action().name())).map(binding_to_web));
+    let mut out = Overrides::new();
+    for (id, key) in ui::shortcuts(cx) {
+        if entries.iter().any(|e| e.id == id) {
+            let keys = out.entry(id).or_default();
+            if !taken.iter().any(|t| same_keys(t, &key)) {
+                taken.push(key.clone());
+                keys.push(key);
+            }
+        }
+    }
+    out
+}
+
+fn binding_to_web(b: &KeyBinding) -> String {
+    b.keystrokes().iter().map(|k| keystroke_to_web(k.inner())).collect::<Vec<_>>().join(" ")
+}
+
 fn entries(macros: &[(u64, String)], lists: &[QuickList]) -> Vec<KeymapAction> {
     keymap_actions()
         .into_iter()
@@ -77,6 +115,10 @@ fn entries(macros: &[(u64, String)], lists: &[QuickList]) -> Vec<KeymapAction> {
 struct State {
     defaults: Vec<KeyBinding>,
     applied: Overrides,
+    /// What the live plugins' commands have by default.
+    plugins: Overrides,
+    /// Every plugin command bound so far, by its id, to unbind one whose plugin is gone.
+    bound: BTreeMap<String, RunCommand>,
 }
 
 impl Global for State {}
@@ -249,6 +291,19 @@ fn apply_over(base: &Overrides, overrides: &Overrides, cx: &mut App) {
         name.strip_prefix(MACRO_PREFIX).is_none_or(|key| macros.iter().any(|(id, _)| id.to_string() == key))
             && name.strip_prefix(quicklists::PREFIX).is_none_or(|key| lists.iter().any(|l| l.id == key))
     });
+    let plugins = plugin_entries(cx);
+    let defaults = plugin_defaults(&plugins, &active_overrides, &entries(&macros, &lists), cx);
+    active_overrides.retain(|id, _| !id.starts_with(ui::ACTION_PREFIX) || plugins.iter().any(|e| e.id == *id));
+    for (id, keys) in &defaults {
+        active_overrides.entry(id.clone()).or_insert_with(|| keys.clone());
+    }
+    let state = cx.default_global::<State>();
+    state.plugins = defaults;
+    for e in &plugins {
+        if let Some(run) = e.action.as_any().downcast_ref::<RunCommand>() {
+            state.bound.insert(e.id.clone(), run.clone());
+        }
+    }
     let overrides = &active_overrides;
     let state = cx.default_global::<State>();
     if &state.applied == overrides {
@@ -267,7 +322,12 @@ fn apply_over(base: &Overrides, overrides: &Overrides, cx: &mut App) {
         let id = key.strip_prefix(quicklists::PREFIX)?;
         lists.iter().all(|l| l.id != id).then(|| quick_list_entry(id, ""))
     });
-    for entry in entries(&macros, &lists).into_iter().chain(removed).chain(dropped) {
+    let gone = previous.keys().filter(|id| !plugins.iter().any(|e| e.id == **id)).filter_map(|id| {
+        let run = cx.global::<State>().bound.get(id)?;
+        Some(plugin_entry(&run.plugin, &run.command, String::new()))
+    });
+    let gone: Vec<_> = gone.collect();
+    for entry in entries(&macros, &lists).into_iter().chain(plugins).chain(gone).chain(removed).chain(dropped) {
         if previous.get(&entry.id) == overrides.get(&entry.id) {
             continue;
         }
@@ -354,11 +414,14 @@ fn strokes(binding: &KeyBinding, os: OperatingSystem) -> String {
 
 /// The default shortcuts of an action, in the web's spelling.
 fn default_keys(entry: &KeymapAction, cx: &App) -> Vec<String> {
+    if entry.id.starts_with(ui::ACTION_PREFIX) {
+        return cx.try_global::<State>().and_then(|s| s.plugins.get(&entry.id).cloned()).unwrap_or_default();
+    }
     let name = entry.action.name();
     let mut keys: Vec<String> = Vec::new();
     for b in cx.try_global::<State>().map(|s| s.defaults.as_slice()).unwrap_or_default() {
         if b.action().name() == name {
-            let key = b.keystrokes().iter().map(|k| keystroke_to_web(k.inner())).collect::<Vec<_>>().join(" ");
+            let key = binding_to_web(b);
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -545,7 +608,10 @@ impl KeymapView {
         Self {
             draft,
             filter,
-            actions: entries(&crate::recorder::names(cx), &quicklists::lists(cx)),
+            actions: entries(&crate::recorder::names(cx), &quicklists::lists(cx))
+                .into_iter()
+                .chain(plugin_entries(cx))
+                .collect(),
             recording: None,
             conflict: None,
             recorder: cx.focus_handle(),

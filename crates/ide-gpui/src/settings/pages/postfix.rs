@@ -39,7 +39,10 @@ pub struct PostfixView {
     description: Entity<InputState>,
     body: Entity<TextareaState>,
     statement: bool,
-    /// The id of the user's template the fields show; `None` while they describe a new one.
+    expression_types: Vec<String>,
+    /// What the shown template carries besides the fields: a copy keeps it.
+    base: CustomPostfix,
+    /// The id of the template the fields show; `None` while they describe a new one.
     selected: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -66,7 +69,18 @@ impl PostfixView {
                 cx.notify();
             }
         }));
-        Self { draft, group: 0, key, description, body, statement: false, selected: None, _subs: subs }
+        Self {
+            draft,
+            group: 0,
+            key,
+            description,
+            body,
+            statement: false,
+            expression_types: Vec::new(),
+            base: CustomPostfix::default(),
+            selected: None,
+            _subs: subs,
+        }
     }
 
     /// The options with the unapplied edits.
@@ -86,10 +100,12 @@ impl PostfixView {
         self.clear(window, cx);
     }
 
-    /// Fills the fields: with a template of the user to edit it, with a built-in (no id) to start a new one from it.
+    /// Fills the fields with a template to edit it, or with one without an id to start a new one from it.
     pub fn fill(&mut self, template: &CustomPostfix, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = (!template.id.is_empty()).then(|| template.id.clone());
         self.statement = template.statement;
+        self.expression_types = template.expression_types.clone();
+        self.base = template.clone();
         self.key.update(cx, |s, cx| s.set_value(template.key.clone(), window, cx));
         self.description.update(cx, |s, cx| s.set_value(template.description.clone(), window, cx));
         self.body.update(cx, |s, cx| s.set_value(template.body.clone(), window, cx));
@@ -113,29 +129,55 @@ impl PostfixView {
         if !self.filled(cx) {
             return;
         }
-        let base = self.options(cx).custom.into_iter().find(|c| !add && Some(&c.id) == self.selected.as_ref());
-        if !add && base.is_none() {
-            return;
-        }
+        let Some(builtin) = self.selected.as_deref().map(is_builtin).or(add.then_some(false)) else { return };
         let template = CustomPostfix {
+            id: if add { String::new() } else { self.base.id.clone() },
             group: t::POSTFIX_GROUPS[self.group].0.to_owned(),
             key: self.key_text(cx),
             description: self.description.read(cx).value().trim().to_owned(),
             body: self.body.read(cx).value().to_string(),
             statement: self.statement,
-            ..base.unwrap_or_default()
+            expression_types: self.expression_types.clone(),
+            ..self.base.clone()
         };
-        let mut id = None;
-        self.change(cx, |o| id = Some(o.store(template)));
-        self.selected = id;
+        let mut shown = template.clone();
+        self.change(cx, |o| {
+            if builtin && !add {
+                o.overrides.insert(template.id.clone(), template);
+            } else {
+                shown.id = o.store(template);
+            }
+        });
+        self.selected = Some(shown.id.clone());
+        self.base = shown;
         cx.notify();
     }
 
+    /// Deletes the selected template of the user, or takes back the edits of the selected built-in.
     pub fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else { return };
+        if is_builtin(&id) {
+            self.change(cx, |o| {
+                o.overrides.remove(&id);
+            });
+            if let Some(original) = builtin(&id) {
+                self.fill(&original, window, cx);
+            }
+            return;
+        }
         self.change(cx, |o| o.remove(&id));
         self.clear(window, cx);
     }
+}
+
+/// The built-in template `id`, as the fields show it.
+pub fn builtin(id: &str) -> Option<CustomPostfix> {
+    let found = t::builtin_postfix(id.split('.').next()?).find(|t| t.id == id)?;
+    Some(CustomPostfix { id: id.to_owned(), ..CustomPostfix::copy_of(found) })
+}
+
+fn is_builtin(id: &str) -> bool {
+    !id.starts_with("custom.")
 }
 
 impl Render for PostfixView {
@@ -178,17 +220,12 @@ impl Render for PostfixView {
                     .on_click(cx.listener(move |this, _, window, cx| this.show_group(id, window, cx)))
             },
         ));
-        // A built-in fills the fields without its id, so it can be the start of a template of the user.
         let builtins = t::builtin_postfix(group).map(|b| {
-            let copy = CustomPostfix {
-                key: b.key.clone(),
-                description: b.description.clone(),
-                body: b.body.clone(),
-                variables: b.variables.clone(),
-                statement: b.statement,
-                ..CustomPostfix::default()
+            let shown = match options.overrides.get(&b.id) {
+                Some(edited) => CustomPostfix { id: b.id.clone(), ..edited.clone() },
+                None => CustomPostfix { id: b.id.clone(), ..CustomPostfix::copy_of(b) },
             };
-            (b.id.clone(), copy)
+            (b.id.clone(), shown)
         });
         let own = options.custom.iter().filter(|c| c.group == group).map(|c| (c.id.clone(), c.clone()));
         let mut list = div()
@@ -204,6 +241,7 @@ impl Render for PostfixView {
         for (i, (id, template)) in own.chain(builtins).enumerate() {
             let chosen = self.selected.as_ref() == Some(&id);
             let on = !options.disabled.contains(&id);
+            let modified = options.overrides.contains_key(&id);
             let picked = template.clone();
             list = list.child(
                 div()
@@ -222,12 +260,34 @@ impl Render for PostfixView {
                             this.change(cx, |o| o.set_enabled(&id, *on))
                         },
                     )))
-                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(template.key))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(modified, |d| d.text_color(p.accent))
+                            .child(template.key),
+                    )
                     .child(div().flex_1().min_w_0().truncate().text_color(p.fg_muted).child(template.description))
                     .on_click(cx.listener(move |this, _, window, cx| this.fill(&picked, window, cx))),
             );
         }
         let (filled, has_selection) = (self.filled(cx), self.selected.is_some());
+        let builtin = self.selected.as_deref().is_some_and(is_builtin);
+        let deletable = self.selected.as_ref().is_some_and(|id| !builtin || options.overrides.contains_key(id));
+        let kinds = div().flex().flex_wrap().items_center().gap_x_3().gap_y_1().child(tr("Expression types")).children(
+            crate::postfixtypes::KINDS.iter().map(|(id, name)| {
+                Checkbox::new(SharedString::from(format!("postfix-type-{id}")))
+                    .label(tr(name))
+                    .checked(self.expression_types.iter().any(|t| t == id))
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        this.expression_types.retain(|t| t != id);
+                        if *on {
+                            this.expression_types.push((*id).to_owned());
+                        }
+                        cx.notify();
+                    }))
+            }),
+        );
         let fields = div()
             .flex()
             .flex_col()
@@ -249,6 +309,7 @@ impl Render for PostfixView {
                         cx.notify();
                     })),
             )
+            .child(kinds)
             .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(tr(
                 "$EXPR$ is the expression before the dot; $END$ is where the caret ends; any other $NAME$ is a variable the expansion asks for.",
             )));
@@ -259,7 +320,7 @@ impl Render for PostfixView {
             .gap_2()
             .child(
                 Button::new("postfix-add")
-                    .label(tr("Add"))
+                    .label(tr(if has_selection { "Add as New" } else { "Add" }))
                     .small()
                     .disabled(!filled)
                     .on_click(cx.listener(|this, _, _, cx| this.store(true, cx))),
@@ -274,9 +335,9 @@ impl Render for PostfixView {
             )
             .child(
                 Button::new("postfix-delete")
-                    .label(tr("Delete"))
+                    .label(tr(if builtin { "Restore Default" } else { "Delete" }))
                     .small()
-                    .disabled(!has_selection)
+                    .disabled(!deletable)
                     .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
             )
             .child(

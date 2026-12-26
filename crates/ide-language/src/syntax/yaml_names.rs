@@ -53,6 +53,8 @@ const GITLAB_KEYWORDS: [&str; 11] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum YamlNameKind {
     Job,
+    /// A stage of a GitLab CI pipeline.
+    Stage,
     Service,
     Network,
     Volume,
@@ -78,6 +80,7 @@ impl YamlNameKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Job => "job",
+            Self::Stage => "stage",
             Self::Service => "service",
             Self::Network => "network",
             Self::Volume => "volume",
@@ -474,6 +477,11 @@ impl<'a> Index<'a> {
                 }
                 continue;
             }
+            if key == "stages" {
+                let stages = value.map(|v| self.scalars(v)).unwrap_or_default();
+                let stage = |(name, range)| YamlName { kind: YamlNameKind::Stage, name, range };
+                names.declarations.extend(stages.into_iter().map(stage));
+            }
             if GITLAB_KEYWORDS.contains(&key.as_str()) {
                 continue;
             }
@@ -485,19 +493,21 @@ impl<'a> Index<'a> {
                     "extends" | "dependencies" => {
                         self.items(value).into_iter().for_each(|item| self.job_reference(item, names))
                     }
-                    "needs" => {
-                        for item in self.items(value) {
-                            match self.mapping(item) {
-                                // `- job: build`; one from another project or pipeline is not ours.
-                                Some(entry) => {
-                                    let foreign =
-                                        ["project", "pipeline"].iter().any(|k| self.value_of(entry, k).is_some());
-                                    if let (false, Some(job)) = (foreign, self.value_of(entry, "job")) {
-                                        self.job_reference(job, names);
-                                    }
-                                }
-                                None => self.job_reference(item, names),
-                            }
+                    "needs" => self.gitlab_needs(value, names),
+                    "rules" => {
+                        let rules = self.items(value).into_iter().filter_map(|rule| self.mapping(rule));
+                        rules
+                            .filter_map(|rule| self.value_of(rule, "needs"))
+                            .for_each(|needs| self.gitlab_needs(needs, names));
+                    }
+                    "stage" => {
+                        if let Some((name, range)) = self.scalar(value) {
+                            names.references.push(YamlName { kind: YamlNameKind::Stage, name, range });
+                        }
+                    }
+                    "environment" => {
+                        if let Some(job) = self.mapping(value).and_then(|e| self.value_of(e, "on_stop")) {
+                            self.job_reference(job, names);
                         }
                     }
                     _ => {}
@@ -505,6 +515,21 @@ impl<'a> Index<'a> {
             }
         }
         self.gitlab_tags(document, names);
+    }
+
+    fn gitlab_needs(&self, value: Node<'_>, names: &mut YamlNames) {
+        for item in self.items(value) {
+            match self.mapping(item) {
+                // `- job: build`; one from another project or pipeline is not ours.
+                Some(entry) => {
+                    let foreign = ["project", "pipeline"].iter().any(|k| self.value_of(entry, k).is_some());
+                    if let (false, Some(job)) = (foreign, self.value_of(entry, "job")) {
+                        self.job_reference(job, names);
+                    }
+                }
+                None => self.job_reference(item, names),
+            }
+        }
     }
 
     /// `!reference [job, key, …]` anywhere in `document` refers to `job`.
@@ -628,7 +653,11 @@ mod tests {
     fn gitlab_jobs_and_every_reference_form() {
         let found = names(GITLAB, YamlDialect::GitlabCi);
         let declared: Vec<_> = found.declarations.iter().map(|d| (d.name.as_str(), d.range.start.line)).collect();
-        assert_eq!(declared, [(".rust", 6), ("build", 8), ("test", 12)], "keywords are not jobs");
+        assert_eq!(
+            declared,
+            [("build", 5), (".rust", 6), ("build", 8), ("test", 12)],
+            "a stage and the jobs; keywords are not jobs"
+        );
         let referenced: Vec<_> = found.references.iter().map(|d| (d.name.as_str(), d.range)).collect();
         assert_eq!(
             referenced,
@@ -644,6 +673,21 @@ mod tests {
         );
         let paths: Vec<_> = found.paths.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths, ["/ci/lint.yml", "/ci/deploy.yml"]);
+    }
+
+    #[test]
+    fn gitlab_stages_and_the_jobs_other_keys_name() {
+        let text = "stages:\n  - build\n  - 'end to end'\nbuild:\n  stage: build\ne2e:\n  stage: 'end to end'\n  rules:\n    - needs: [build]\n  environment:\n    on_stop: stop\nstop:\n  stage: gone\n";
+        let found = names(text, YamlDialect::GitlabCi);
+        let target = |line, col| {
+            let name = found.at(Pos::new(line, col)).unwrap();
+            found.declarations_of(name).map(|d| d.range.start.line).collect::<Vec<_>>()
+        };
+        assert_eq!(target(4, 10), [1], "the stage and not the job of the name");
+        assert_eq!(target(6, 14), [2]);
+        assert_eq!(target(8, 16), [3], "the job and not the stage of the name");
+        assert_eq!(target(10, 14), [11]);
+        assert!(target(12, 11).is_empty());
     }
 
     const COMPOSE: &str = "services:\n  web:\n    depends_on:\n      - db\n    links: [\"cache:redis\"]\n    networks: [front]\n    volumes:\n      - data:/srv\n      - ./src:/src\n      - type: volume\n        source: logs\n        target: /logs\n      - type: bind\n        source: ./tmp\n        target: /tmp\n    secrets: [token]\n    configs:\n      - source: nginx\n        target: /etc/nginx.conf\n  db:\n    extends:\n      service: base\n    networks:\n      back:\n        aliases: [database]\n    volumes_from: [\"web:ro\", \"container:x\"]\n    network_mode: \"service:web\"\n  other:\n    extends: {file: base.yml, service: web}\n    depends_on:\n      db: {condition: service_healthy}\nnetworks:\n  front:\n  back:\nvolumes:\n  data:\n  logs:\nsecrets:\n  token:\n    file: ./token\nconfigs:\n  nginx:\n    file: ./nginx.conf\n";

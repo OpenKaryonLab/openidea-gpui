@@ -318,6 +318,12 @@ fn the_run_menu_is_drawn_inside_the_window_above_the_panels_and_escape_closes_it
     assert!(view.read_with(&rig.cx, |v, _| v.decor.run_menu.is_some()));
     let menu = rig.cx.debug_bounds("run-menu").expect("the menu");
     assert!(menu.bottom() <= window.height && menu.top() >= px(0.), "{menu:?} inside {window:?}");
+    rig.cx.simulate_mouse_up(point(icons - px(6.), rb.center().y), MouseButton::Left, Modifiers::none());
+    rig.cx.run_until_parked();
+    let text = state.read_with(&rig.cx, |s, _| s.text().to_string());
+    rig.cx.simulate_keystrokes("enter down x backspace");
+    assert_eq!(state.read_with(&rig.cx, |s, _| s.text().to_string()), text, "the keys go to the menu");
+    assert!(view.read_with(&rig.cx, |v, _| v.decor.run_menu.is_some()), "releasing the button keeps the menu");
     rig.cx.simulate_keystrokes("escape");
     assert!(view.read_with(&rig.cx, |v, _| v.decor.run_menu.is_none()), "Escape closes the menu");
 
@@ -453,6 +459,52 @@ fn the_hunk_popup_stages_its_change(cx: &mut TestAppContext) {
         let out = std::process::Command::new("git").args(["diff", "--cached"]).current_dir(&dir).output().unwrap();
         String::from_utf8_lossy(&out.stdout).contains("+xtwo")
     });
+}
+
+#[gpui_kit::test]
+fn the_hunk_popup_commits_only_its_change_and_keeps_what_is_staged(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"one\n\n\n\ntwo\n\n\n\nthree\n"), ("b.txt", b"b\n")]);
+    rig.trust();
+    let dir = rig.project();
+    git_cli(&dir, &["init", "-q"]);
+    for args in
+        [["config", "user.name", "T"], ["config", "user.email", "t@example.com"], ["config", "commit.gpgsign", "false"]]
+    {
+        git_cli(&dir, &args);
+    }
+    git_cli(&dir, &["add", "-A"]);
+    git_cli(&dir, &["commit", "-q", "-m", "first"]);
+    // One change of the file and another file are staged; the change that is committed is not.
+    std::fs::write(dir.join("a.txt"), "ONE\n\n\n\ntwo\n\n\n\nthree\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "b staged\n").unwrap();
+    git_cli(&dir, &["add", "-A"]);
+    std::fs::write(dir.join("a.txt"), "ONE\n\n\n\nTWO\n\n\n\nTHREE\n").unwrap();
+    let view = open(&mut rig, "a.txt");
+    wait(&mut rig, "three hunks", |cx| view.read_with(cx, |v, _| v.decor.hunks.len() == 3));
+    let git = rig.ws.read_with(&rig.cx, |w, cx| w.git(cx));
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
+    wait(&mut rig, "the status", |cx| git.read_with(cx, |g, _| g.busy.is_none() && g.changes.len() == 2));
+
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| decor::goto_hunk(v, 1, window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds("hunk-commit").expect("the Commit button").center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+    rig.cx.simulate_input("only two");
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Commit", window, cx)));
+    let out = |args: &[&str]| git_cli(&dir, args);
+    wait(&mut rig, "the commit", |cx| {
+        git.read_with(cx, |g, _| g.busy.is_none()) && out(&["log", "-1", "--format=%s"]).trim() == "only two"
+    });
+    assert_eq!(git.read_with(&rig.cx, |g, _| g.output.clone()), "");
+    assert_eq!(out(&["show", "--name-only", "--format=", "HEAD"]).trim(), "a.txt");
+    assert_eq!(out(&["show", "HEAD:a.txt"]), "one\n\n\n\nTWO\n\n\n\nthree\n");
+    assert_eq!(out(&["show", ":a.txt"]), "ONE\n\n\n\nTWO\n\n\n\nthree\n", "the other staged change stays staged");
+    assert_eq!(out(&["show", ":b.txt"]), "b staged\n");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "ONE\n\n\n\nTWO\n\n\n\nTHREE\n");
 }
 
 #[gpui_kit::test]

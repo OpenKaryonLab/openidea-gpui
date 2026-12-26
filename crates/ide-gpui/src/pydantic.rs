@@ -26,8 +26,8 @@ pub struct Check {
 }
 
 thread_local! {
-    /// The tabs open on each file: split views share the warnings.
-    static OPEN: RefCell<HashMap<(EntityId, PathBuf), usize>> = RefCell::default();
+    /// The tabs open on each file, by producer: split views share the warnings.
+    static OPEN: RefCell<HashMap<(EntityId, &'static str, PathBuf), usize>> = RefCell::default();
 }
 
 pub fn applies(path: &Path) -> bool {
@@ -70,7 +70,7 @@ pub fn schedule(view: &mut DocView, now: bool, cx: &mut Context<DocView>) {
 
 /// Counts the tab; what `producer` published goes when the last tab of the file closes.
 pub fn track(path: PathBuf, producer: &'static str, intel: Entity<Intel>, cx: &mut Context<DocView>) {
-    let key = (intel.entity_id(), path.clone());
+    let key = (intel.entity_id(), producer, path.clone());
     OPEN.with(|open| *open.borrow_mut().entry(key.clone()).or_default() += 1);
     cx.on_release(move |_, cx| {
         let last = OPEN.with(|open| {

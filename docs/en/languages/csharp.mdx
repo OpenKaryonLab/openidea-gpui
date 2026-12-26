@@ -47,7 +47,7 @@ A `roslyn-language-server`, `csharp-ls`, `fsautocomplete` or `netcoredbg` alread
 
 ## Razor
 
-MVC views, Razor Pages (`.cshtml`) and Razor components (`.razor`) open in the Razor editor. It highlights the markup, the C# in `@…` expressions, `@{ … }` blocks, `@if`, `@foreach` and the other statements, directives (`@model`, `@inject`, `@page`, `@addTagHelper`) and `@section` / `@code` blocks without a server. Markup split by C# is still one HTML document: tags pair up across `@if (…) { … }`, renaming an opening tag renames its closing tag, and typing `>` closes the tag, also inside code blocks. Razor blocks and comments fold, a line in a code block is indented by the code around it, **Comment with Block Comment** uses `@* *@`, and typing `*` after `@` closes the comment. Emmet expands in the markup, not in the C#.
+MVC views, Razor Pages (`.cshtml`) and Razor components (`.razor`) open in the Razor editor. It highlights the markup, the C# in `@…` expressions, `@{ … }` blocks, `@if`, `@foreach` and the other statements, directives (`@model`, `@inject`, `@page`, `@addTagHelper`) and `@section` / `@code` blocks without a server. Markup split by C# is still one HTML document: tags pair up across `@if (…) { … }`, renaming an opening tag renames its closing tag, and typing `>` closes the tag, also inside code blocks. Razor blocks and comments fold, a line in a code block is indented by the code around it, **Comment with Block Comment** uses `@* *@`, and typing `*` after `@` closes the comment.
 
 The code insight comes from the Roslyn language server, which hosts Razor next to the project's C#: completion of C#, directives, tag helpers and their attributes (`asp-for`, `asp-action`) and components, hover, go to definition, find usages, rename, code actions, formatting and diagnostics, with tag helpers and components coloured as the classes they are. It needs **roslyn-language-server**: csharp-ls has no Razor support. Roslyn asks the IDE for the HTML half of the view (HTML completion, hover, formatting, colors in `style`), which vscode-html-language-server answers on a virtual copy of the view's HTML; install it as for HTML files (`npm i -g vscode-langservers-extracted`). The views must belong to an SDK-style web project (`Microsoft.NET.Sdk.Web` or `Microsoft.NET.Sdk.Razor`), whose Razor files are part of the compilation.
 
@@ -84,6 +84,14 @@ The **Project** tool window lists the .NET solutions and projects it finds, with
 Right-click a solution (`.sln`, `.slnx`) or a project (`.csproj`, `.fsproj`, `.vbproj`) to **Build .NET Project**, **Restore .NET Project** or **Clean .NET Project**. The same actions are in **Find Action…** (`⌘⇧A` / `Ctrl+Shift+A`) and act on the file selected in the Project view, else the project of the active editor's file, else the first solution. **Reload .NET Workspace** scans the folder again, and **Cancel .NET Operation** stops a running build, restore or clean.
 
 Project evaluation uses MSBuild, so the target frameworks, output paths and packages come from what MSBuild computes, including imported properties. Builds use the `Debug` configuration.
+
+The **Solution** pane of the Project tool window (its view selector, shown when the project has a `.sln`, `.slnx` or a project file) shows each solution with its solution folders and solution items, the files of each project, and its **Dependencies**: frameworks, project references and packages. It reads the files without the SDK: transitive packages and analyzers are not listed, and MSBuild conditions are not evaluated.
+
+**Add New Project…** in the pane's context menu of a solution or a solution folder creates a project from an installed `dotnet new` template and adds it there. The form is the one of **File › New Project › .NET** without the solution options; **Location** starts at the solution's folder. In a solution with central package management (`Directory.Packages.props`), move the package versions a template writes into the new project to that file, or its restore fails with NU1008.
+
+## Unused types
+
+A class, record, struct, interface or enum that nothing uses is greyed out with "Class '…' is never used". The IDE asks the language server for its references and searches the project's markup and configuration (`.razor`, `.xaml`, `.json` and others) and the strings of its C# code for its name; when one of these did not finish, nothing is reported. The public types of a library count as used. Turn the check off or change its level under **Settings › Editor › Inspections › C# › Type is never used**.
 
 ## Assemblies
 

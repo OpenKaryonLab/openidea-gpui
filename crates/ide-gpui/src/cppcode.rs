@@ -7,12 +7,7 @@ use crate::cppgen::{self, Field, Generator, Prototype};
 use crate::editor::DocView;
 use crate::lsp::{Slot, pos_at};
 use crate::prompt::Level;
-use crate::theme::{self, metrics};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Rope;
-use gpui_kit::component::{Disableable as _, Sizable as _};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -84,27 +79,9 @@ impl Shared {
     }
 }
 
-/// Generate's field chooser, over the editor.
-pub struct Chooser {
-    generator: Generator,
-    /// The caret it was opened at: it names the class.
-    at: usize,
-    fields: Vec<Field>,
-    checked: Vec<bool>,
-    row: usize,
-    focus: FocusHandle,
-}
-
-impl Chooser {
-    fn ready(&self) -> bool {
-        self.generator.none().is_none() || self.checked.iter().any(|c| *c)
-    }
-}
-
-/// The tab's part: the chooser, the inspection's task and its server request.
+/// The tab's part: the inspection's task and its server request.
 #[derive(Default)]
 pub struct State {
-    pub chooser: Option<Chooser>,
     task: Option<Task<()>>,
     slot: Slot,
     /// Checks still to make after Create Definition while the prototype is still reported.
@@ -123,7 +100,6 @@ pub fn open(view: &mut DocView, cx: &mut Context<DocView>) {
 }
 
 pub fn edited(view: &mut DocView, cx: &mut Context<DocView>) {
-    view.cpp.chooser = None;
     later(view, AFTER_EDIT, cx);
 }
 
@@ -252,47 +228,16 @@ fn generate(view: &mut DocView, g: Generator, window: &mut Window, cx: &mut Cont
         let (edits, caret) = g.edits(&text, &site, &[], &view.indent.unit());
         return apply(view, edits, caret, window, cx);
     }
-    let focus = cx.focus_handle();
-    window.focus(&focus, cx);
-    let checked = vec![true; fields.len()];
-    view.cpp.chooser = Some(Chooser { generator: g, at, fields, checked, row: 0, focus });
-    cx.notify();
-}
-
-fn close_chooser(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) {
-    view.cpp.chooser = None;
-    view.state.update(cx, |s, cx| s.focus(window, cx));
-    cx.notify();
-}
-
-fn accept(view: &mut DocView, window: &mut Window, cx: &mut Context<DocView>) {
-    let Some(c) = view.cpp.chooser.take().filter(Chooser::ready) else { return };
-    let text = view.state.read(cx).text().to_string();
-    let site = cppgen::site(&text, c.at, view.language == "c");
-    let Some(site) = site else { return close_chooser(view, window, cx) };
-    let chosen: Vec<Field> = c.fields.iter().zip(&c.checked).filter(|(_, on)| **on).map(|(f, _)| f.clone()).collect();
-    let (edits, caret) = c.generator.edits(&text, &site, &chosen, &view.indent.unit());
-    apply(view, edits, caret, window, cx);
-    cx.notify();
-}
-
-fn chooser_key(view: &mut DocView, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<DocView>) {
-    let Some(c) = view.cpp.chooser.as_mut() else { return };
-    let n = c.fields.len();
-    match event.keystroke.key.as_str() {
-        "escape" => close_chooser(view, window, cx),
-        "enter" => accept(view, window, cx),
-        "up" => c.row = c.row.checked_sub(1).unwrap_or(n - 1),
-        "down" => c.row = (c.row + 1) % n,
-        "space" => c.checked[c.row] = !c.checked[c.row],
-        "a" if event.keystroke.modifiers.secondary(cx) => {
-            let all = c.checked.iter().all(|on| *on);
-            c.checked.iter_mut().for_each(|on| *on = !all);
-        }
-        _ => return,
-    }
-    cx.stop_propagation();
-    cx.notify();
+    let rows = fields.iter().map(|f| (f.name.clone(), f.detail())).collect();
+    let needs_one = g.none().is_some();
+    let write = move |view: &mut DocView, chosen: Vec<usize>, window: &mut Window, cx: &mut Context<DocView>| {
+        let text = view.state.read(cx).text().to_string();
+        let Some(site) = cppgen::site(&text, at, view.language == "c") else { return };
+        let chosen: Vec<Field> = chosen.iter().map(|i| fields[*i].clone()).collect();
+        let (edits, caret) = g.edits(&text, &site, &chosen, &view.indent.unit());
+        apply(view, edits, caret, window, cx);
+    };
+    crate::fieldchooser::open(view, g.title().into(), rows, (true, needs_one), write, window, cx);
 }
 
 /// Create Definition: an empty definition at the end of the header's source file (found as Switch Header/Source
@@ -341,100 +286,4 @@ fn create_definition(view: &mut DocView, p: Prototype, window: &mut Window, cx: 
         window,
         cx,
     );
-}
-
-/// The field chooser over the editor.
-pub fn chooser_view(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
-    let c = view.cpp.chooser.as_ref()?;
-    let p = *theme::palette(cx);
-    let rows = c.fields.iter().enumerate().map(|(i, f)| {
-        div()
-            .id(("cpp-field", i))
-            .debug_selector(move || format!("cpp-field-{i}"))
-            .h(metrics::row())
-            .px_2()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .rounded(metrics::control_radius())
-            .when(i == c.row, |r| r.bg(p.selected))
-            .child(Checkbox::new(("cpp-field-box", i)).checked(c.checked[i]))
-            .child(div().child(f.name.clone()))
-            .child(div().min_w_0().truncate().text_color(p.fg_secondary).child(f.ty.clone()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(c) = this.cpp.chooser.as_mut() {
-                        c.row = i;
-                        c.checked[i] = !c.checked[i];
-                    }
-                    cx.notify();
-                }),
-            )
-    });
-    let ready = c.ready();
-    Some(
-        div()
-            .id("cpp-chooser")
-            .debug_selector(|| "cpp-chooser".to_owned())
-            .key_context("CppFieldChooser")
-            .track_focus(&c.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| chooser_key(this, e, window, cx)))
-            .occlude()
-            .absolute()
-            .top(metrics::titlebar())
-            .left_0()
-            .right_0()
-            .mx_auto()
-            .w(px(480.))
-            .max_w(relative(0.9))
-            .max_h(px(420.))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .rounded(metrics::control_radius())
-            .border_1()
-            .border_color(p.border)
-            .bg(p.island)
-            .text_size(metrics::fs_ui())
-            .shadow_md()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(c.generator.title()))
-            .child(div().id("cpp-fields").flex().flex_col().overflow_y_scroll().children(rows))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div().debug_selector(|| "cpp-chooser-ok".to_owned()).child(
-                            Button::new("cpp-chooser-ok")
-                                .small()
-                                .primary()
-                                .label("OK")
-                                .disabled(!ready)
-                                .on_click(cx.listener(|this, _, window, cx| accept(this, window, cx))),
-                        ),
-                    )
-                    .child(
-                        div().debug_selector(|| "cpp-chooser-cancel".to_owned()).child(
-                            Button::new("cpp-chooser-cancel")
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, window, cx| close_chooser(this, window, cx))),
-                        ),
-                    ),
-            )
-            .into_any_element(),
-    )
-}
-
-impl DocView {
-    /// The fields Generate's chooser offers and whether each is checked; `None` when it is closed.
-    pub fn cpp_fields(&self) -> Option<Vec<(String, bool)>> {
-        let c = self.cpp.chooser.as_ref()?;
-        Some(c.fields.iter().zip(&c.checked).map(|(f, on)| (f.name.clone(), *on)).collect())
-    }
 }

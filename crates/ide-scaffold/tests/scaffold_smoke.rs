@@ -210,6 +210,28 @@ fn gleam_javascript() {
     run(&dir, &["gleam", "test"]);
 }
 
+/// Add New Project of a solution: the project alone, without a solution or `.gitignore` of its own.
+#[test]
+#[ignore = "requires a .NET SDK"]
+fn dotnet_for_an_existing_solution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let values = [("template", "classlib"), ("solution", "existing")];
+    let req = CreateRequest {
+        generator: "dotnet".into(),
+        location: tmp.path().to_path_buf().into(),
+        name: "smoke-app".into(),
+        git: false,
+        values: values.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+        tool_dirs: Vec::new(),
+    };
+    let dir = create(&req, &CancellationToken::new(), &|_| {}).unwrap();
+    let mut names: Vec<String> =
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.retain(|n| n != "obj");
+    names.sort();
+    assert_eq!(names, ["Class1.cs", "smoke-app.csproj"]);
+}
+
 /// Every generator has a smoke test.
 #[test]
 fn every_generator_has_a_smoke_test() {

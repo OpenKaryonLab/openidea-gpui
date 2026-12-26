@@ -963,7 +963,6 @@ async fn run_target_validation_gates_launches_and_preserves_selection() {
 async fn plugin_run_config_types_enforce_process_grants_for_run_debug_and_stop() {
     use ide_host::plugins::{Consent, PluginEvent, PluginHost};
     use ide_plugin::Limits;
-    use std::os::unix::fs::PermissionsExt;
 
     let f = Harness::new();
     f.host.set_project_trust(&f.root, true, false).await.unwrap();
@@ -1007,11 +1006,11 @@ debugAdapter = "debugpy"
         "#!/bin/sh\nif [ \"$1\" = \"--sleep\" ]; then\n  echo \"sleeping\"\n  sleep 30\n  exit 0\nfi\necho \"pinned-custom-tool:$1\"\n",
     )
     .unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&tool);
 
     let stop_tool = f._tmp.path().join("custom-stop-bin");
     std::fs::write(&stop_tool, "#!/bin/sh\nprintf 'stopped' > \"$1\"\n").unwrap();
-    std::fs::set_permissions(&stop_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&stop_tool);
 
     let make_config = |command: &str, stop_command: Option<&str>| ide_run::RunConfig {
         id: "user:custom-1".into(),
@@ -1244,7 +1243,7 @@ async fn start_run_resolves_dynamic_configuration_without_prior_listing() {
     let tool = f.root.with_file_name("execution-tool");
     std::fs::write(&tool, "").unwrap();
     #[cfg(unix)]
-    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&tool);
     plugins.choose_program("test.execution-output", "process:execution-tool", Some(&f.root), Some(&tool)).unwrap();
 
     let invoke = |cmd: &str, arg: &str| {

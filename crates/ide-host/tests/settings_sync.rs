@@ -462,7 +462,6 @@ async fn native_git_sync_never_applies_a_stale_conflict_choice() {
 async fn native_git_local_change_during_push_does_not_advance_the_merge_base() {
     use ide_host::ops::settings_sync::sync_native;
     use ide_vcs::settings_repo::SettingsRepo;
-    use std::os::unix::fs::PermissionsExt;
     use_memory_store();
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("settings.git");
@@ -477,7 +476,7 @@ async fn native_git_local_change_during_push_does_not_advance_the_merge_base() {
         "#!/bin/sh\nprintf '\\n[general]\\nconfirmExit = false\\n' >> ../profile/config/settings.toml\n",
     )
     .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    ide_core::script::make_executable(&hook);
     let err = sync_native(&h, target, None, false).unwrap_err();
     assert_eq!(err.kind, ide_core::error::ErrorKind::OutOfSync);
     assert!(repo.fetch().unwrap().commit.is_some());

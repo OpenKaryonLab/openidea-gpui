@@ -1154,8 +1154,7 @@ fn a_failing_creation_shows_the_tools_error_and_keeps_the_interpreter(cx: &mut T
         let python = project.join("broken/bin/python");
         std::fs::create_dir_all(python.parent().unwrap()).unwrap();
         std::fs::write(&python, "#!/bin/sh\necho 'Error: No module named venv' >&2\nexit 3\n").unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&python);
         bad = Some(python);
     });
     rig.trust();
@@ -2463,6 +2462,10 @@ fn a_python_file_without_a_valid_interpreter_offers_to_choose_one(cx: &mut TestA
     let ws = rig.ws.clone();
     rig.until("the file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
     rig.cx.update(|_, cx| python.update(cx, |p, cx| p.sync(Some(&root), true, cx)));
+    // A settings change while the interpreters are being detected starts over after a pause.
+    let events = rig.ws.read_with(&rig.cx, |w, _| w.backend().events.clone());
+    let changed = ide_core::IdeEvent::SettingsChanged { key: "languages".into() };
+    rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(changed))));
     settle(&mut rig, &python);
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("python-interpreter-banner").is_some());

@@ -11,6 +11,7 @@ use gpui_kit::*;
 use ide_core::{Diagnostic, IdeEvent, Pos, Range, RequestId, Severity, TaskId};
 use ide_host::ops::{self, Channel};
 use ide_workspace::dependencies::PythonRequirements;
+use ide_workspace::dependencies::python::is_requirements_path;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -18,10 +19,10 @@ use std::rc::Rc;
 /// The producer the warnings are published under.
 pub const PRODUCER: &str = "python-requirements";
 
-/// `requirements*.txt`, `pyproject.toml` and `Pipfile`: the files whose requirements are checked.
+/// Requirements files, `pyproject.toml` and `Pipfile`: the files whose requirements are checked.
 pub fn is_manifest(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    matches!(name, "pyproject.toml" | "Pipfile") || (name.starts_with("requirements") && name.ends_with(".txt"))
+    matches!(name, "pyproject.toml" | "Pipfile") || is_requirements_path(path, None)
 }
 
 /// The position of the UTF-16 `offset` in `text`.
@@ -404,6 +405,9 @@ mod tests {
     fn manifests_and_utf16_positions() {
         assert!(
             is_manifest(Path::new("/p/requirements-dev.txt"))
+                && is_manifest(Path::new("/p/dev-requirements.txt"))
+                && is_manifest(Path::new("/p/requirements/base.txt"))
+                && !is_manifest(Path::new("/p/requirements/constraints.txt"))
                 && is_manifest(Path::new("pyproject.toml"))
                 && is_manifest(Path::new("/p/Pipfile"))
         );

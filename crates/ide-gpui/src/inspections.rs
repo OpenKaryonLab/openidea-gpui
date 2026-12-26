@@ -64,11 +64,67 @@ pub const BUILTINS: &[Builtin] = &[
         Some(InspectionLevel::Warning),
     ),
     builtin(
+        "builtin:csharp-unused-types",
+        crate::csharpunused::PRODUCER,
+        "Type is never used",
+        "C#",
+        Some(InspectionLevel::WeakWarning),
+    ),
+    builtin(
         "builtin:http-json-body",
         crate::httpjson::PRODUCER,
         "Invalid JSON request body",
         "HTTP Client",
         Some(InspectionLevel::Error),
+    ),
+    builtin(
+        "builtin:github-workflow-undefined-needs",
+        crate::workflowneeds::UNDEFINED,
+        "Undefined job dependency",
+        "GitHub Actions",
+        Some(InspectionLevel::Error),
+    ),
+    builtin(
+        "builtin:github-workflow-cyclic-needs",
+        crate::workflowneeds::CYCLIC,
+        "Cyclic job dependency",
+        "GitHub Actions",
+        Some(InspectionLevel::Error),
+    ),
+    builtin(
+        "builtin:editorconfig-invalid-value",
+        crate::editorconfig::INVALID_VALUE,
+        "Invalid property value",
+        "EditorConfig",
+        Some(InspectionLevel::Warning),
+    ),
+    builtin(
+        "builtin:editorconfig-duplicate-property",
+        crate::editorconfig::DUPLICATE_PROPERTY,
+        "Duplicate property",
+        "EditorConfig",
+        Some(InspectionLevel::Warning),
+    ),
+    builtin(
+        "builtin:editorconfig-misplaced-root",
+        crate::editorconfig::MISPLACED_ROOT,
+        "'root' inside a section",
+        "EditorConfig",
+        Some(InspectionLevel::Warning),
+    ),
+    builtin(
+        "builtin:maven-duplicate-dependencies",
+        crate::pomdup::PRODUCER,
+        "Duplicate dependencies",
+        "Maven",
+        Some(InspectionLevel::Warning),
+    ),
+    builtin(
+        "builtin:cucumber-undefined-step",
+        crate::cucumber::PRODUCER,
+        "Undefined step",
+        "Gherkin",
+        Some(InspectionLevel::Warning),
     ),
 ];
 
@@ -103,10 +159,16 @@ pub fn profile_of(settings: &Settings) -> Profile {
 
 /// `items` of `producer` under `profile`: disabled inspections dropped, severity overrides applied
 /// (a code's own override wins over its producer's, which wins over a built-in check's level).
+/// Whether `profile` shows what `producer` reports: a check whose problems nobody sees need not run.
+pub fn is_on(profile: &Profile, producer: &str) -> bool {
+    let base = producer_id(producer);
+    profile.get(&base).and_then(|o| o.enabled).unwrap_or_else(|| enabled_by_default(&base))
+}
+
 pub fn apply(profile: &Profile, producer: &str, items: &[Diagnostic]) -> Vec<Diagnostic> {
     let base = producer_id(producer);
     let own = profile.get(&base);
-    if !own.and_then(|o| o.enabled).unwrap_or_else(|| enabled_by_default(&base)) {
+    if !is_on(profile, producer) {
         return Vec::new();
     }
     let fallback = by_producer(producer).and_then(|b| b.level);

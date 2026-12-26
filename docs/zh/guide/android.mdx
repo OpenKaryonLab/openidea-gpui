@@ -3,7 +3,15 @@ title: "Android 与 Logcat"
 description: "在 Logcat 工具窗口中查看已连接 Android 设备或模拟器的日志。"
 ---
 
-OpenIDEA 目前的 Android 支持就是 **Logcat 日志** 工具窗口：通过 `adb` 实时显示已连接设备或模拟器的日志，并提供级别和文本过滤。它不负责构建、安装或运行 Android 应用，也不管理模拟器、不编辑 Android 资源。
+**Logcat 日志** 工具窗口通过 `adb` 实时显示已连接设备或模拟器的日志，并提供级别和文本过滤。**Android App** 运行配置使用 Gradle 构建应用模块，安装并启动它。
+
+## 构建变体
+
+重新加载 Gradle 项目时会读取每个 Android 模块的构建类型、产品变种和源码集。主菜单中 **Rebuild Project** 旁的 **Select Build Variant…**（也可通过“查找操作”打开）列出这些变体，多个模块共有的变体可以一次为所有模块选择。所选变体的源码、测试和资源文件夹成为项目的根，模块的 **Android App** 配置会构建该变体并启动它的应用 ID。选择保存在项目设置中（`languages.android.buildVariants`）；未选择时使用模块的第一个 `debug` 变体。
+
+## Android SDK
+
+**设置 › 语言和框架 › Android › Android SDK location** 指定 SDK。留空时依次使用 `local.properties` 的 `sdk.dir`、`ANDROID_HOME` 或 `ANDROID_SDK_ROOT`、默认文件夹。受信任的 Android 项目的 Gradle、运行和新终端会得到 `ANDROID_HOME`，`PATH` 中包含其 `platform-tools`。
 
 ## 准备 adb
 
@@ -15,8 +23,8 @@ Logcat 调用的是 Android SDK platform-tools 里的 `adb`，OpenIDEA 不自带
 4. `PATH` 中的 `adb`，再找几个常见安装路径，例如 `/opt/homebrew/bin/adb`、`C:\platform-tools\adb.exe`。
 
 <Note>
-  在 macOS 上，从程序坞启动的应用读不到 shell 配置文件里导出的环境变量。如果依赖 `ANDROID_HOME`，请把 SDK
-  装在默认位置，或者从终端启动 OpenIDEA。
+  在 macOS 上，从程序坞启动的应用读不到 shell 配置文件里导出的环境变量。如果依赖
+  `ANDROID_HOME`，请把 SDK 装在默认位置，或者从终端启动 OpenIDEA。
 </Note>
 
 ## 打开 Logcat
@@ -46,21 +54,28 @@ Logcat 调用的是 Android SDK platform-tools 里的 `adb`，OpenIDEA 不自带
 
 过滤框的写法和 Android Studio 的 Logcat 一致：
 
-| 表达式                                       | 匹配                                  |
-| -------------------------------------------- | ------------------------------------- |
-| `tag:glide`                                  | 标签包含 `glide`                      |
-| `message:boom`（或 `msg:`）                  | 消息包含 `boom`                       |
-| `pid:4242`                                   | 进程 ID 或线程 ID 为 4242             |
-| `level:error`、`level:warn,error`、`level:e` | 级别为其中之一（可写名称或首字母）    |
-| `-tag:chatty`                                | 排除匹配的行（也可以用 `!`）          |
-| `a b`                                        | 同时满足（也可以用 `&`）              |
-| `a\|b`                                       | 满足其一                              |
-| `(a\|b) -c`                                  | 分组                                  |
-| `message~:^Tile.*`                           | 不区分大小写的正则表达式              |
-| `message:"two words"`                        | 带引号的值                            |
-| `glide`                                      | 不带字段的词会匹配标签、消息或 `#pid` |
+| 表达式                             | 匹配                                          |
+| ---------------------------------- | --------------------------------------------- |
+| `tag:glide`                        | 标签包含 `glide`                              |
+| `message:boom`（或 `msg:`）        | 消息包含 `boom`                               |
+| `pid:4242`                         | 进程 ID 或线程 ID 为 4242                     |
+| `level:error`、`level:e`           | 该级别或更严重的级别（名称或首字母）          |
+| `level:warn,error`、`level:error,` | 只匹配列出的级别                              |
+| `age:5m`                           | 最近 5 分钟内记录的行（`s`、`m`、`h` 或 `d`） |
+| `is:crash`                         | 应用崩溃的行（Java 或原生）                   |
+| `is:stacktrace`                    | Java 堆栈跟踪的行，不限级别                   |
+| `-tag:chatty`                      | 排除匹配的行（也可以用 `!`）                  |
+| `a b`                              | 同时满足（也可以用 `&`）                      |
+| `tag:a tag:b`                      | 满足其一：同一字段重复且不带运算符            |
+| `a\|b`                             | 满足其一                                      |
+| `(a\|b) -c`                        | 分组                                          |
+| `message~:^Tile.*`                 | 不区分大小写的正则表达式                      |
+| `message:"two words"`              | 带引号的值                                    |
+| `glide`                            | 不带字段的词会匹配标签、消息或 `#pid`         |
 
 文本匹配不区分大小写。按 `Enter` 把当前过滤条件存入历史，在过滤框里按 `↑` / `↓` 可以翻看之前的条件。历史最多保留 20 条。
+
+`age:` 从应用过滤器的那一刻往回计算，已显示的行不会因为变旧而消失；按 `Enter` 可从现在重新计算。时间与本机时钟比较，因此时间或时区不同的设备会得到错误的结果。
 
 ## 限制
 

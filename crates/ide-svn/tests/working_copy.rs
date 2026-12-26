@@ -853,7 +853,6 @@ fn a_commit_of_more_paths_than_fit_a_command_line_uses_a_targets_file() {
     // svn as a wrapper that notes its arguments, to see the paths went through a file (Unix).
     #[cfg(unix)]
     let (wc, argv_log) = {
-        use std::os::unix::fs::PermissionsExt;
         let log = repo.base.join("argv.log");
         let wrapper = repo.base.join("svn-wrapper");
         let real = which("svn").unwrap();
@@ -862,7 +861,7 @@ fn a_commit_of_more_paths_than_fit_a_command_line_uses_a_targets_file() {
             format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n", log.display(), real.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&wrapper);
         let ctx = Arc::new(ide_svn::SvnContext::new(ide_svn::Settings {
             executable: Some(wrapper),
             config_dir: Some(config_dir().to_path_buf()),
@@ -916,7 +915,6 @@ fn changelists_after_the_status_take_its_svn_status() {
 /// `wc` again, through an svn that notes each command it runs in the returned file (Unix).
 #[cfg(unix)]
 fn logged(repo: &Repo, wc: &WorkingCopy) -> (WorkingCopy, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let log = repo.base.join("argv.log");
     let wrapper = repo.base.join("svn-wrapper");
     std::fs::write(
@@ -924,7 +922,7 @@ fn logged(repo: &Repo, wc: &WorkingCopy) -> (WorkingCopy, PathBuf) {
         format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n", log.display(), which("svn").unwrap().display()),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     let ctx = Arc::new(ide_svn::SvnContext::new(ide_svn::Settings {
         executable: Some(wrapper),
         config_dir: Some(config_dir().to_path_buf()),
@@ -963,7 +961,6 @@ fn the_line_is_read_again_only_when_the_working_copy_changed() {
 #[cfg(unix)]
 #[test]
 fn a_second_writer_to_one_working_copy_is_refused_at_once() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(repo) = repo() else { return };
     let wc = repo.checkout("wc");
     let a = write(&wc, "a.txt", "a\n");
@@ -981,7 +978,7 @@ fn a_second_writer_to_one_working_copy_is_refused_at_once() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     let ctx = Arc::new(ide_svn::SvnContext::new(ide_svn::Settings {
         executable: Some(wrapper),
         config_dir: Some(config_dir().to_path_buf()),
@@ -1066,7 +1063,6 @@ fn lines_of_a_project_in_a_folder_that_needs_escaping() {
 #[cfg(unix)]
 #[test]
 fn a_rollback_holds_the_working_copy_between_its_commands() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(repo) = repo() else { return };
     let wc = repo.checkout("wc");
     let a = write(&wc, "a.txt", "a\n");
@@ -1085,7 +1081,7 @@ fn a_rollback_holds_the_working_copy_between_its_commands() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     let ctx = Arc::new(ide_svn::SvnContext::new(ide_svn::Settings {
         executable: Some(wrapper),
         config_dir: Some(config_dir().to_path_buf()),

@@ -192,7 +192,7 @@ pub async fn prepare(
     let config = if config.kind == "dotnet" && mode == ProfileMode::Cpu {
         dotnet_config(host, root.clone(), config).await?
     } else {
-        config
+        crate::python::with_project_interpreter(host, window, config).await
     };
     host.blocking(move || {
         let out = ide_run::wrap::new_output_dir(&cache, KEEP_RUNS)?;

@@ -1,12 +1,12 @@
 id = "test.window-ui"
 name = "Window UI"
 version = "0.1.0"
-engines.openidea = "^1.22"
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-command:*"]
 
 [capabilities]
-required = ["storage", "project.read", "events", "events.input", "clipboard.read", "editor.read", "process:sh", "ide.commands", "vcs.read"]
+required = ["storage", "project.read", "events", "events.input", "clipboard.read", "editor.read", "process:sh", "ide.commands", "vcs.read", "secrets"]
 
 [[contributes.runDetectors]]
 id = "marked"
@@ -23,6 +23,12 @@ id = "deploy"
 label = "Deploy"
 web = "web/index.html"
 command = "sh"
+
+[[contributes.statusBar]]
+id = "rust-only"
+text = "Rust only"
+command = "drain"
+when = "editorLangId == 'rust'"
 
 [[contributes.statusBar]]
 id = "answer"
@@ -176,6 +182,73 @@ title = "Reveal View"
 [[contributes.commands]]
 id = "badge"
 title = "Badge View"
+
+[[contributes.commands]]
+id = "pick-search"
+title = "Pick by Searching"
+
+[[contributes.commands]]
+id = "commits"
+title = "Tell Commits"
+
+[[contributes.menus]]
+menu = "git.log.context"
+command = "commits"
+
+[[contributes.commands]]
+id = "paths"
+title = "Tell Files"
+
+[[contributes.menus]]
+menu = "changes.context"
+command = "paths"
+
+[[contributes.menus]]
+menu = "git.log.changes.context"
+command = "paths"
+submenu = "Files"
+
+[[contributes.commands]]
+id = "node"
+title = "Tell Node"
+
+[[contributes.menus]]
+menu = "maven.context"
+command = "node"
+when = "buildNodeKind == 'project' || buildNodeKind == 'lifecycle'"
+
+[[contributes.menus]]
+menu = "maven.toolbar"
+command = "node"
+
+[[contributes.menus]]
+menu = "gradle.context"
+command = "node"
+when = "buildNodeKind == 'project' && buildProjectPath == ':app'"
+
+[[contributes.commands]]
+id = "save-passwords"
+title = "Save Passwords"
+
+[[contributes.secretGroups]]
+name = "connection"
+label = "Connection passwords"
+
+[[contributes.commands]]
+id = "open-link"
+title = "Open a Link"
+
+[[contributes.urlHandlers]]
+hosts = ["*.chat.example"]
+command = "open-link"
+
+[[contributes.commands]]
+id = "look"
+title = "Look"
+
+[[contributes.commands]]
+id = "http-env"
+title = "HTTP Environment"
 
 [[contributes.views]]
 id = "outline"

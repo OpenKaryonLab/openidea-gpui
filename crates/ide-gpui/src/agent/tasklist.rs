@@ -24,6 +24,7 @@ const IN_EDITOR: usize = 7;
 const AUTOMATION: usize = 8;
 const TOGGLE_SCHEDULE: usize = 9;
 const COPY_SESSION: usize = 10;
+const EXPORT: usize = 11;
 
 impl AgentPanel {
     /// Whether `task` has a reply the user hasn't seen, or was marked so.
@@ -327,6 +328,7 @@ impl AgentPanel {
             UNARCHIVE => self.unarchive(task, cx),
             DELETE => self.delete(task, window, cx),
             COPY_SESSION => self.copy_session_id(task, cx),
+            EXPORT => self.export_markdown(task, cx),
             IN_EDITOR => cx.emit(AgentPanelEvent::OpenInEditor { task: task.to_owned() }),
             AUTOMATION | TOGGLE_SCHEDULE => {
                 let Some(id) = self.task(task).and_then(|t| t.automation.as_ref()).map(|a| a.automation_id.clone())
@@ -352,6 +354,7 @@ impl AgentPanel {
             ctxpop::Row::item(IN_EDITOR, "Open in Editor").when(!archived),
             ctxpop::Row::item(RENAME, "Rename\u{2026}").hint("F2"),
             ctxpop::Row::item(COPY_SESSION, "Copy Session ID"),
+            ctxpop::Row::item(EXPORT, "Export as Markdown\u{2026}"),
             ctxpop::Row::item(FORK, "Fork").when(!archived),
             ctxpop::Row::item(READ, if self.is_unread(task) { "Mark as Read" } else { "Mark as Unread" }),
             ctxpop::Row::Sep,

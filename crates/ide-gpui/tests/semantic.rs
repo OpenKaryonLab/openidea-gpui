@@ -112,8 +112,7 @@ fn open_panel(rig: &mut common::Rig, view: &Entity<DocView>) {
 fn token_here(rig: &mut common::Rig, view: &Entity<DocView>) -> ide_gpui::tokeninfo::Found {
     let v = view.clone();
     let mut last = String::new();
-    rig.until("the token", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(700));
+    rig.until_clocked("the token", |cx| {
         let now = v.read_with(cx, |v, cx| format!("{:?}", v.token_outcome(cx)));
         if now != last {
             eprintln!("the inspector: {now}");
@@ -218,10 +217,7 @@ fn a_file_no_server_serves_says_so(cx: &mut TestAppContext) {
     let view = open_file(&mut rig, "notes.txt", 1);
     open_panel(&mut rig, &view);
     let v = view.clone();
-    rig.until("an answer", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(700));
-        v.read_with(cx, |v, cx| v.token_outcome(cx) != Outcome::Waiting)
-    });
+    rig.until_clocked("an answer", move |cx| v.read_with(cx, |v, cx| v.token_outcome(cx) != Outcome::Waiting));
     assert_eq!(outcome(&rig, &view), Outcome::NoServer);
 }
 
@@ -254,10 +250,7 @@ fn type_rounds(rig: &mut common::Rig, view: &Entity<DocView>, log: &Path) {
         caret(rig, view, 0, 10);
         rig.cx.simulate_keystrokes("space");
         let log = log.to_owned();
-        rig.until("the highlighting's request", move |cx| {
-            cx.executor().advance_clock(Duration::from_millis(700));
-            asked(&log) > before
-        });
+        rig.until_clocked("the highlighting's request", move |_| asked(&log) > before);
     }
 }
 
@@ -296,8 +289,7 @@ fn the_inspector_asks_the_server_for_nothing(cx: &mut TestAppContext) {
 
 fn token_here_without_panel(rig: &mut common::Rig, view: &Entity<DocView>) {
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
-    rig.until("the first tokens", move |cx| {
-        cx.executor().advance_clock(Duration::from_millis(700));
+    rig.until_clocked("the first tokens", move |cx| {
         state.read_with(cx, |s, _| !s.lsp().semantic_tokens_cache().is_empty())
     });
 }
@@ -320,8 +312,7 @@ fn a_real_rust_analyzer_gives_its_own_type_names(cx: &mut TestAppContext) {
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     let mut asked = std::time::Instant::now() - Duration::from_secs(60);
     let v = view.clone();
-    rig.until("the token of rust-analyzer", |cx| {
-        cx.executor().advance_clock(Duration::from_millis(700));
+    rig.until_clocked("the token of rust-analyzer", |cx| {
         if asked.elapsed() > Duration::from_secs(5) {
             state.update_in(cx, |s, window, cx| s.refresh_semantic_tokens(window, cx));
             asked = std::time::Instant::now();

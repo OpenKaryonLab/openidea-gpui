@@ -133,7 +133,6 @@ fn interactive_and_non_interactive_logins() {
 #[cfg(unix)]
 #[test]
 fn an_unknown_prompt_fails_the_command() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let base = dunce::canonicalize(dir.path()).unwrap();
@@ -144,7 +143,7 @@ fn an_unknown_prompt_fails_the_command() {
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.14.0; exit 0; fi\nprintf \"Password for 'login' GNOME keyring: \" >&2\nsleep 60\n",
     )
     .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&fake);
     std::fs::create_dir(base.join(".svn")).unwrap();
     let ctx = Arc::new(SvnContext::new(Settings { executable: Some(fake), ..Settings::default() }));
     ctx.set_prompt_handler(Some(Arc::new(Nobody)));

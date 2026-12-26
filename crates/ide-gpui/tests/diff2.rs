@@ -4,7 +4,7 @@ mod common;
 
 use common::{Rig, git_cli, git_conflict, rig};
 use gpui_kit::{Entity, Modifiers, TestAppContext};
-use ide_gpui::difftab::DiffTab;
+use ide_gpui::difftab::{DiffTab, Highlight, Ignore, Options};
 use ide_gpui::git::{Git, RepoState};
 use std::path::{Path, PathBuf};
 
@@ -90,6 +90,16 @@ fn loaded(rig: &mut Rig, tab: &Entity<DiffTab>, what: &str) {
     rig.until(what, |cx| tab.read_with(cx, |t, cx| !t.is_loading() && !t.state().read(cx).files().is_empty()));
 }
 
+fn set_options(rig: &mut Rig, tab: &Entity<DiffTab>, change: impl FnOnce(&mut Options)) {
+    rig.cx.update(|window, cx| {
+        tab.update(cx, |t, cx| {
+            let mut o = t.options();
+            change(&mut o);
+            t.set_options(o, window, cx);
+        })
+    });
+}
+
 fn click(rig: &mut Rig, selector: &'static str) {
     rig.cx.run_until_parked();
     let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}")).center();
@@ -138,6 +148,41 @@ fn a_commit_opens_as_one_diff_with_its_file_list_and_next_and_previous_file(cx: 
     });
     click(&mut rig, "diff-previous-file");
     rig.until("back to the second", |cx| tab.read_with(cx, |t, _| t.file_index() == 1));
+}
+
+#[gpui_kit::test]
+fn next_difference_goes_on_to_the_next_file_on_a_second_press(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir) = repo(&mut rig);
+    std::fs::write(dir.join("a.txt"), lines(40).replacen("line 1\n", "ONE\n", 1)).unwrap();
+    std::fs::write(dir.join("b.txt"), "other\n").unwrap();
+    git_cli(&dir, &["add", "-A"]);
+    git_cli(&dir, &["commit", "-qm", "two files"]);
+    show_log(&mut rig, &git, true);
+    let at = rig.cx.debug_bounds("git-details-file-0").expect("the first file").center();
+    double_click(&mut rig, at);
+    let tab = diff_tab(&rig);
+    loaded(&mut rig, &tab, "the first file");
+    rig.cx.run_until_parked();
+    let index = |rig: &Rig| tab.read_with(&rig.cx, |t, _| t.file_index());
+    // Past the only change of the file.
+    for _ in 0..3 {
+        if !tab.read_with(&rig.cx, |t, cx| t.state().read(cx).has_change(true)) {
+            break;
+        }
+        click(&mut rig, "diff-next");
+        rig.cx.run_until_parked();
+    }
+    assert_eq!(index(&rig), 0);
+    click(&mut rig, "diff-next");
+    rig.cx.run_until_parked();
+    assert_eq!(index(&rig), 0, "the first press only says so");
+    click(&mut rig, "diff-next");
+    rig.until("the second file", |cx| tab.read_with(cx, |t, _| t.file_index() == 1 && !t.is_loading()));
+    rig.cx.run_until_parked();
+    click(&mut rig, "diff-previous");
+    click(&mut rig, "diff-previous");
+    rig.until("the first file again", |cx| tab.read_with(cx, |t, _| t.file_index() == 0));
 }
 
 #[gpui_kit::test]
@@ -658,7 +703,10 @@ fn the_ignore_whitespace_switch_takes_the_stage_buttons_away(cx: &mut TestAppCon
     let mut rig = rig(cx);
     let (_git, _dir, _a, tab) = editing(&mut rig);
     assert!(rig.cx.debug_bounds("diff-stage-0").is_some());
-    click(&mut rig, "diff-ignore-whitespace");
+    click(&mut rig, "diff-options");
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("diff-options-menu-100").is_some(), "the menu");
+    set_options(&mut rig, &tab, |o| o.ignore = Ignore::Whitespace);
     rig.until("the switch", |cx| tab.read_with(cx, |t, _| t.ignores_whitespace() && !t.is_loading()));
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("diff-stage-0").is_none());
@@ -672,7 +720,7 @@ fn the_sides_and_the_hunks_always_belong_together(cx: &mut TestAppContext) {
     let coherent = |cx: &mut gpui_kit::VisualTestContext| {
         tab.read_with(cx, |t, _| {
             let (old, new) = t.sides().expect("sides");
-            assert_eq!(ide_gpui::difftab::hunk_ranges(old, new, false), t.hunks(), "the hunks are of the sides");
+            assert_eq!(ide_gpui::difftab::hunk_ranges(old, new, Ignore::None), t.hunks(), "the hunks are of the sides");
         })
     };
     rig.cx.dispatch_action(ide_gpui::workspace::Save);
@@ -759,7 +807,7 @@ fn typing_right_after_staging_diffs_against_the_new_index(cx: &mut TestAppContex
                 && t.sides().is_some_and(|s| {
                     s.0.contains("TWO")
                         && s.1.ends_with("X\n")
-                        && ide_gpui::difftab::hunk_ranges(&s.0, &s.1, false) == t.hunks()
+                        && ide_gpui::difftab::hunk_ranges(&s.0, &s.1, Ignore::None) == t.hunks()
                 })
         })
     });
@@ -852,8 +900,12 @@ fn the_side_by_side_editors_mark_changed_words_and_braces_and_follow_the_font_si
     rig.until("the editors", |cx| tab.read_with(cx, |t, _| t.doc().is_some() && !t.is_loading()));
     let fills = |rig: &Rig| tab.read_with(&rig.cx, |t, cx| t.fills(cx).unwrap());
     assert_eq!(fills(&rig), [vec![10..25, 14..19], vec![10..23, 14..17]], "the line, then the word in it");
-    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.set_words(false, cx)));
-    assert_eq!(fills(&rig), [vec![10..25], vec![10..23]], "Highlight words off");
+    set_options(&mut rig, &tab, |o| o.highlight = Highlight::Characters);
+    rig.until("the characters", |cx| tab.read_with(cx, |t, _| !t.is_loading()));
+    assert_eq!(fills(&rig), [vec![10..25, 14..19], vec![10..23, 14..17]], "nothing in common in the word");
+    set_options(&mut rig, &tab, |o| o.highlight = Highlight::Lines);
+    rig.until("no words", |cx| tab.read_with(cx, |t, _| !t.is_loading()));
+    assert_eq!(fills(&rig), [vec![10..25], vec![10..23]], "only the lines");
 
     let left = tab.read_with(&rig.cx, |t, _| t.left().unwrap().clone());
     left.update_in(&mut rig.cx, |s, _, cx| s.set_selected_range(8..8, cx));
@@ -873,4 +925,86 @@ fn the_side_by_side_editors_mark_changed_words_and_braces_and_follow_the_font_si
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.zoom_editors(0, cx)));
     assert!(before[0] == before[1] && after[0] == after[1], "both sides keep level: {before:?} {after:?}");
     assert!(after[0] > before[0], "{before:?} {after:?}");
+}
+
+#[gpui_kit::test]
+fn the_revert_arrow_takes_a_change_back_from_the_left_side_and_undo_returns_it(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_, _, a, tab) = editing(&mut rig);
+    type_at_end(&mut rig, &tab, "last");
+    hunks_follow(&mut rig, &tab, 2);
+    let doc = tab.read_with(&rig.cx, |t, _| t.doc().cloned().unwrap());
+    let edited = doc.read_with(&rig.cx, |d, cx| d.text(cx));
+    click(&mut rig, "diff-revert-0");
+    hunks_follow(&mut rig, &tab, 1);
+    assert_eq!(doc.read_with(&rig.cx, |d, cx| d.text(cx)), edited.replacen("TWO", "line 2", 1), "only that change");
+    assert_ne!(std::fs::read_to_string(&a).unwrap(), lines(40), "the file waits for a save");
+
+    let bottom = tab.read_with(&rig.cx, |t, _| t.marks()[0]);
+    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.show_mark(bottom, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    click(&mut rig, "diff-revert-0");
+    hunks_follow(&mut rig, &tab, 0);
+    assert_eq!(doc.read_with(&rig.cx, |d, cx| d.text(cx)), lines(40), "the added last line goes too");
+    doc.update(&mut rig.cx, |d, cx| d.request_focus(cx));
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+    rig.cx.simulate_keystrokes(undo);
+    hunks_follow(&mut rig, &tab, 1);
+}
+
+#[gpui_kit::test]
+fn the_left_side_of_a_diff_has_a_find_panel(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_, _, _, tab) = editing(&mut rig);
+    let left = tab.read_with(&rig.cx, |t, _| t.left().cloned().unwrap());
+    let at = rig.cx.debug_bounds("diff-left").unwrap().center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::none());
+    rig.cx.run_until_parked();
+    let height = |rig: &mut Rig| left.read_with(&rig.cx, |s, _| s.input_bounds().size.height);
+    let before = height(&mut rig);
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+    rig.cx.run_until_parked();
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    assert!(height(&mut rig) < before, "the panel takes a row above the text");
+}
+
+#[gpui_kit::test]
+fn the_options_menu_wraps_both_sides_and_the_next_diff_keeps_the_choice(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_git, _dir, a, tab) = editing(&mut rig);
+    let wraps = |rig: &mut Rig, tab: &Entity<DiffTab>| {
+        let right = tab.read_with(&rig.cx, |t, cx| t.doc().unwrap().read(cx).state.clone());
+        rig.cx.update(|_, cx| ide_gpui::viewopts::shown(&right, cx)[0])
+    };
+    assert!(!wraps(&mut rig, &tab), "long lines are not wrapped at first");
+    click(&mut rig, "diff-options");
+    click(&mut rig, "diff-options-menu-100");
+    rig.cx.run_until_parked();
+    assert!(wraps(&mut rig, &tab) && tab.read_with(&rig.cx, |t, _| t.options().soft_wrap));
+    assert!(rig.cx.debug_bounds("diff-options-menu-100").is_none(), "a choice closes the menu");
+    rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.open_diff(a, cx)));
+    assert!(diff_tab(&rig).read_with(&rig.cx, |t, _| t.options().soft_wrap), "the next diff");
+}
+
+#[gpui_kit::test]
+fn the_sides_scroll_together_until_the_option_is_off(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (_git, _dir, _a, tab) = editing(&mut rig);
+    let left = tab.read_with(&rig.cx, |t, _| t.left().unwrap().clone());
+    let right = tab.read_with(&rig.cx, |t, cx| t.doc().unwrap().read(cx).state.clone());
+    let scroll = |rig: &mut Rig, y: f64| {
+        rig.cx.update(|_, cx| left.update(cx, |s, cx| s.set_scroll_y_f64(y, cx)));
+        rig.cx.run_until_parked();
+        right.read_with(&rig.cx, |s, _| s.target_scroll_y_f64())
+    };
+    let followed = scroll(&mut rig, -60.);
+    assert!(followed < -1., "{followed}");
+    set_options(&mut rig, &tab, |o| o.sync_scroll = false);
+    assert_eq!(scroll(&mut rig, 0.), followed, "the right side stays");
+    set_options(&mut rig, &tab, |o| o.sync_scroll = true);
+    assert_ne!(scroll(&mut rig, -20.), followed);
 }

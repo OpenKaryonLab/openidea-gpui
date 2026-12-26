@@ -21,7 +21,7 @@ fn context(entries: &[AgentEntry], provider: Option<&AgentProvider>) -> String {
         .iter()
         .filter_map(|entry| match entry {
             AgentEntry::User { text, .. } => Some(format!("User\n{text}")),
-            AgentEntry::Agent { text } => Some(format!("Assistant\n{text}")),
+            AgentEntry::Agent { text, .. } => Some(format!("Assistant\n{text}")),
             _ => None,
         })
         .collect::<Vec<_>>()

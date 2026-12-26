@@ -536,18 +536,110 @@ pub fn pascal(key: &str) -> String {
     out
 }
 
+/// Words that end in `s` but are no plurals, besides `-ss`, `-us` and `-sis`.
+const NOT_PLURAL: [&str; 32] = [
+    "alias",
+    "ans",
+    "atlas",
+    "axios",
+    "axis",
+    "bias",
+    "canvas",
+    "chaos",
+    "cls",
+    "cosmos",
+    "debris",
+    "dns",
+    "gas",
+    "has",
+    "his",
+    "https",
+    "iris",
+    "kubernetes",
+    "lens",
+    "news",
+    "pos",
+    "postgres",
+    "redis",
+    "series",
+    "species",
+    "sys",
+    "this",
+    "tls",
+    "yes",
+    "census",
+    "corpus",
+    "campus",
+];
+
+/// Plurals of words that end in `e` where the ending alone says otherwise.
+const KEEP_E: [&str; 15] = [
+    "brownies",
+    "caches",
+    "calories",
+    "cookies",
+    "dies",
+    "genies",
+    "headaches",
+    "lies",
+    "movies",
+    "niches",
+    "pies",
+    "rookies",
+    "selfies",
+    "ties",
+    "zombies",
+];
+
+const CUT_ES: [&str; 22] = [
+    "aliases", "atlases", "biases", "bonuses", "buses", "campuses", "canvases", "censuses", "corpuses", "focuses",
+    "gases", "lenses", "nexuses", "radiuses", "statuses", "viruses", "echoes", "heroes", "potatoes", "tomatoes",
+    "vetoes", "zeroes",
+];
+
 /// The name of a list's item type from the list's own: `Addresses` gives `Address`, `Items` `Item`.
 pub fn singular(name: &str) -> String {
-    let cut = |n: usize| name[..name.len() - n].to_owned();
-    if name.len() > 3 && name.ends_with("ies") {
-        format!("{}y", cut(3))
-    } else if name.len() > 3 && ["ses", "xes", "ches", "shes"].iter().any(|s| name.ends_with(s)) {
-        cut(2)
-    } else if name.len() > 1 && name.ends_with('s') && !name.ends_with("ss") && !name.ends_with("us") {
-        cut(1)
-    } else {
-        name.to_owned()
+    // The last word of the name decides: `userAddresses`, `cache_entries`.
+    let word = name.rfind('_').map_or(0, |i| i + 1).max(name.rfind(|c: char| c.is_uppercase()).unwrap_or(0));
+    let (head, word) = name.split_at(word);
+    let lower = word.to_lowercase();
+    if lower.len() < 3 && name.len() > 2 && word.ends_with('s') && !name.ends_with("ss") && !name.ends_with("us") {
+        // `IDs`
+        return name[..name.len() - 1].to_owned();
     }
+    if lower.len() < 3
+        || ["ss", "us", "sis"].iter().any(|s| lower.ends_with(s))
+        || NOT_PLURAL.contains(&lower.as_str())
+        || lower.len() != word.len()
+    {
+        return name.to_owned();
+    }
+    let is = |words: &[&str]| words.contains(&lower.as_str());
+    let ends = |ends: &[&str]| ends.iter().any(|s| lower.ends_with(s));
+    let (cut, add) = if is(&KEEP_E) {
+        (1, "")
+    } else if ends(&["ies"]) {
+        (3, "y")
+    } else if is(&["analyses", "crises", "diagnoses", "hypotheses", "parentheses", "synopses", "syntheses", "theses"]) {
+        (2, "is")
+    } else if is(&["indices", "vertices"]) {
+        (4, "ex")
+    } else if is(&["matrices"]) {
+        (3, "x")
+    } else if is(&["quizzes"]) {
+        (3, "")
+    } else if ends(&["sses", "shes", "ches", "xes"]) || is(&CUT_ES) {
+        (2, "")
+    } else if is(&["calves", "halves", "leaves", "loaves", "shelves", "thieves", "wolves"]) {
+        (3, "f")
+    } else if is(&["knives", "lives", "wives"]) {
+        (3, "fe")
+    } else if ends(&["s"]) {
+        (1, "")
+    } else {
+        (0, "")
+    };
+    format!("{head}{}{add}", &word[..word.len() - cut])
 }
 
 /// More types than this is a sample that is data (an object keyed by id), not a shape.
@@ -1117,6 +1209,24 @@ mod tests {
         assert_eq!(singular("Items"), "Item");
         assert_eq!(singular("Status"), "Status");
         assert_eq!(singular("Data"), "Data");
+        for (many, one) in [
+            ("caches", "cache"),
+            ("userCases", "userCase"),
+            ("Movies", "Movie"),
+            ("cache_entries", "cache_entry"),
+            ("Analyses", "Analysis"),
+            ("Matrices", "Matrix"),
+            ("Vertices", "Vertex"),
+            ("Statuses", "Status"),
+            ("Boxes", "Box"),
+            ("Leaves", "Leaf"),
+            ("Kubernetes", "Kubernetes"),
+            ("userSeries", "userSeries"),
+            ("ids", "id"),
+            ("IDs", "ID"),
+        ] {
+            assert_eq!(singular(many), one);
+        }
     }
 
     fn placed(text: &str, caret: &str, block: &str) -> String {

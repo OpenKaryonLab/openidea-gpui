@@ -1,12 +1,12 @@
 //! A project opened over SSH in the IDE window: files, ports, a lost connection and a restarted server.
-//! Windows hosts are not supported.
+//! Unix only: the server a real host runs is started here.
 #![cfg(unix)]
 
 mod common;
 
 use common::Rig;
 use gpui_kit::{
-    AnyWindowHandle, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+    AnyWindowHandle, App, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
 use ide_gpui::backend::{Backend, Dirs};
 use ide_gpui::editor::DocView;
@@ -172,16 +172,7 @@ fn fill(window: &mut VisualTestContext, field: &'static str, text: &str) {
 
 /// Connects with the dialog, as a user does, and returns the window of the project.
 fn connect(cx: &mut TestAppContext, dir: tempfile::TempDir, host: &str, password: Option<&str>, folder: &Path) -> Rig {
-    ide_gpui::signals::restore_defaults();
-    cx.executor().allow_parking();
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        Backend::init(cx, Dirs::under(&dir.path().join("local"))).unwrap();
-        ide_gpui::vim::set_rc_home(dir.path().join("home"), cx);
-        ide_gpui::theme::init(cx);
-        ide_gpui::remote::open(cx);
-    });
-    let mut dialog = window_with(cx, "remote-connect").expect("the connect dialog");
+    let mut dialog = connect_dialog(cx, &dir, ide_gpui::remote::open);
     fill(&mut dialog, "remote-host", host);
     if let Some(password) = password {
         click(&mut dialog, "ssh-password");
@@ -191,6 +182,25 @@ fn connect(cx: &mut TestAppContext, dir: tempfile::TempDir, host: &str, password
     click(&mut dialog, "remote-connect");
     let mut dialog = wait(cx, "the host key question", |cx| window_with(cx, "accept-key"));
     click(&mut dialog, "accept-key");
+    trusted(cx, dir)
+}
+
+/// The connect dialog of an app started afresh.
+fn connect_dialog(cx: &mut TestAppContext, dir: &tempfile::TempDir, open: impl FnOnce(&mut App)) -> VisualTestContext {
+    ide_core::process::restore_interrupts();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        Backend::init(cx, Dirs::under(&dir.path().join("local"))).unwrap();
+        ide_gpui::vim::set_rc_home(dir.path().join("home"), cx);
+        ide_gpui::theme::init(cx);
+        open(cx);
+    });
+    window_with(cx, "remote-connect").expect("the connect dialog")
+}
+
+/// Trusts the project the dialog asks about and returns its window.
+fn trusted(cx: &mut TestAppContext, dir: tempfile::TempDir) -> Rig {
     let mut dialog = wait(cx, "the trust question", |cx| window_with(cx, "accept-remote"));
     click(&mut dialog, "accept-remote");
     let rig = opened(cx, dir);
@@ -349,14 +359,18 @@ fn temp() -> tempfile::TempDir {
     let dir = tempfile::Builder::new().prefix("remote-").tempdir().unwrap();
     let home = dir.path().join("local/home");
     std::fs::create_dir_all(&home).unwrap();
-    // SAFETY: the first thing the only test of a run does, before any thread reads the environment.
+    // SAFETY: the tests take turns, and this comes before any thread of a test reads the environment.
     unsafe { std::env::set_var("HOME", home) };
     dir
 }
 
+/// The tests of this file change the environment, and the event route of the stand-in server is one per process.
+static ALONE: Mutex<()> = Mutex::new(());
+
 /// One test for both: the event route of the stand-in server is one per process.
 #[gpui_kit::test]
 fn a_project_over_ssh_is_edited_and_survives_lost_connections(cx: &mut TestAppContext) {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp();
     let folder = project(dir.path());
     let machine = Machine::start(dir.path());
@@ -421,11 +435,97 @@ fn a_project_over_ssh_is_edited_and_survives_lost_connections(cx: &mut TestAppCo
     machine.runtime.shutdown_background();
 }
 
+/// Puts a `wsl.exe` on the `PATH` that runs the commands for the distribution `Test-1.0` on this machine, after a
+/// notice in UTF-16 as the real one prints it. `special` is a shell script that sees the command first.
+fn stand_in_for_wsl(dir: &Path, special: &str) {
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+[ "$1 $2 $3" = "-d Test-1.0 --exec" ] || {{ echo "unexpected arguments: $*" >&2; exit 2; }}
+shift 3
+printf 'w\000s\000l\000\r\000\n\000'
+{special}
+exec "$@"
+"#
+    );
+    ide_core::script::write_executable_script(&bin.join("wsl.exe"), script);
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    );
+    // SAFETY: see `temp`.
+    unsafe { std::env::set_var("PATH", path.unwrap()) };
+}
+
+fn open_in_wsl(cx: &mut TestAppContext, dir: tempfile::TempDir, folder: &Path) -> Rig {
+    let mut dialog = connect_dialog(cx, &dir, |cx| ide_gpui::remote::open_with_distros(vec!["Test-1.0".into()], cx));
+    let through = dialog.debug_bounds("remote-through").unwrap();
+    assert!(dialog.debug_bounds("remote-host").is_some(), "SSH comes first");
+    dialog.simulate_click(point(through.left() + px(65.), through.center().y), Modifiers::default());
+    dialog.run_until_parked();
+    assert!(dialog.debug_bounds("remote-host").is_none() && dialog.debug_bounds("remote-distro").is_some());
+    fill(&mut dialog, "remote-path", folder.parent().unwrap().to_str().unwrap());
+    click(&mut dialog, "remote-browse");
+    let mut dialog = wait(cx, "the folders", |cx| window_with(cx, "remote-folders"));
+    fill(&mut dialog, "remote-path", folder.to_str().unwrap());
+    click(&mut dialog, "remote-connect");
+    trusted(cx, dir)
+}
+
+#[gpui_kit::test]
+fn a_folder_in_a_wsl_distribution_is_edited_and_survives_lost_connections(cx: &mut TestAppContext) {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp();
+    let folder = project(dir.path());
+    let machine = Machine::start(dir.path());
+    let special = format!(
+        r#"case "$*" in
+  *--attach*) export {RELAY}='{}'; exec 3>&1 >/dev/null; exec '{}' --exact relay --nocapture ;;
+  *"uname -sm"*) echo openidea-answer:; echo Test box; echo /opt/openidea-server; exit ;;
+esac"#,
+        dir.path().join("server.sock").display(),
+        std::env::current_exe().unwrap().display(),
+    );
+    stand_in_for_wsl(dir.path(), &special);
+    let mut rig = open_in_wsl(cx, dir, &folder);
+    let label = rig.ws.read_with(&rig.cx, |w, cx| w.remote().unwrap().read(cx).label());
+    assert_eq!(label, "WSL: Test-1.0");
+    walk(&mut rig, &folder, &folder, || machine.drop_connections(), true);
+    machine.runtime.shutdown_background();
+}
+
+/// The same with a built `openidea-server`, which it installs in the "distribution".
+#[gpui_kit::test]
+#[ignore = "needs OPENIDEA_SERVER_BINARY"]
+fn a_real_server_in_a_wsl_distribution(cx: &mut TestAppContext) {
+    assert!(std::env::var_os("OPENIDEA_SERVER_BINARY").is_some(), "OPENIDEA_SERVER_BINARY is not set");
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp();
+    let folder = project(dir.path());
+    let home = dir.path().join("server-home");
+    std::fs::create_dir(&home).unwrap();
+    let special = format!("export HOME='{}' OPENIDEA_SERVER_IDLE_TIMEOUT_SECONDS=5", home.display());
+    stand_in_for_wsl(dir.path(), &special);
+    let mut rig = open_in_wsl(cx, dir, &folder);
+    let _server = Daemon(home);
+    let cut = || {
+        let list = std::process::Command::new("ps").args(["-eo", "pid=,args="]).output().unwrap().stdout;
+        let list = String::from_utf8_lossy(&list).into_owned();
+        let relays = list.lines().filter(|l| l.contains("--attach") && l.contains(folder.to_str().unwrap()));
+        for pid in relays.map(|l| l.split_whitespace().next().unwrap().parse().unwrap()) {
+            // SAFETY: a process of this test: its folder is in the arguments.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    };
+    walk(&mut rig, &folder, &folder, cut, true);
+}
+
 /// The same against the system's sshd and a built `openidea-server`, which it installs on the host.
 #[gpui_kit::test]
 #[ignore = "needs /usr/sbin/sshd and OPENIDEA_SERVER_BINARY"]
 fn a_project_on_a_real_ssh_host(cx: &mut TestAppContext) {
     assert!(std::env::var_os("OPENIDEA_SERVER_BINARY").is_some(), "OPENIDEA_SERVER_BINARY is not set");
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp();
     let folder = project(dir.path());
     let ssh = dir.path().join("local/home/.ssh");
@@ -553,6 +653,7 @@ impl Drop for Daemon {
 #[ignore = "needs Docker, the Dev Containers CLI, OPENIDEA_TEST_IMAGE and OPENIDEA_SERVER_BINARY"]
 fn a_project_reopened_in_its_container(cx: &mut TestAppContext) {
     let image = std::env::var("OPENIDEA_TEST_IMAGE").unwrap();
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     let home = temp();
     let config = format!(r#"{{"image": "{image}", "runArgs": ["--network=host", "--init"], "remoteUser": "root"}}"#);
     let files: &[(&str, &[u8])] = &[("note.txt", b"text\n"), (".devcontainer/devcontainer.json", config.as_bytes())];

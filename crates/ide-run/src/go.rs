@@ -263,25 +263,27 @@ pub fn exclude_tests(args: &mut Vec<String>, exclusions: &str, binary: bool) {
     let mut i = 0;
     while i < original.len() {
         let arg = &original[i];
+        // Go takes a flag with one dash or two.
+        let flag = arg.strip_prefix('-').filter(|a| a.len() > 1 && a.starts_with('-')).unwrap_or(arg);
         if arg == "--" {
             insert_at.get_or_insert(args.len());
             args.extend_from_slice(&original[i..]);
             break;
         }
-        if arg == "-test.skip" || (!program && arg == "-skip") {
+        if flag == "-test.skip" || (!program && flag == "-skip") {
             existing = original.get(i + 1).cloned();
             i += 2;
             continue;
         }
         if let Some(value) =
-            arg.strip_prefix("-test.skip=").or_else(|| if program { None } else { arg.strip_prefix("-skip=") })
+            flag.strip_prefix("-test.skip=").or_else(|| if program { None } else { flag.strip_prefix("-skip=") })
         {
             existing = Some(value.to_owned());
             i += 1;
             continue;
         }
         args.push(arg.clone());
-        if arg == "-args" {
+        if flag == "-args" {
             program = true;
             insert_at = Some(args.len());
         }
@@ -360,6 +362,11 @@ mod test_scope_tests {
                 vec!["test", ".", "-skip", "Old", "-args", "-test.skip=Newest", "--", "data"],
                 vec!["test", ".", "-args", "-test.skip", "Newest|^TestOther$", "--", "data"],
             ),
+            (vec!["test", ".", "--skip=Old"], vec!["test", ".", "-skip", "Old|^TestOther$"]),
+            (
+                vec!["test", ".", "--args", "--test.skip", "Old"],
+                vec!["test", ".", "--args", "-test.skip", "Old|^TestOther$"],
+            ),
         ] {
             let mut args: Vec<String> = input.into_iter().map(str::to_owned).collect();
             exclude_tests(&mut args, "^TestOther$", false);
@@ -424,7 +431,6 @@ mod test_scope_tests {
     #[cfg(unix)]
     #[test]
     fn file_tests_are_selected_for_the_form_platform() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("fakego");
         std::fs::write(
@@ -433,7 +439,7 @@ mod test_scope_tests {
 if [ \"$GOARCH\" = 386 ]; then echo '{\"TestGoFiles\":[\"calc_386_test.go\"]}'; else echo '{\"TestGoFiles\":[]}'; fi\n",
         )
         .unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&tool);
         std::fs::write(dir.path().join("calc_386_test.go"), "package p\nfunc TestA() {}\n").unwrap();
         let mut config = go_config(
             &["test", "calc_386_test.go"],

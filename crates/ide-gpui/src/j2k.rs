@@ -27,6 +27,8 @@ impl DocView {
         }
         self.converting_to_kotlin = true;
         let path = self.path.clone();
+        // The tab may be gone by then: it follows the file that the edit renames.
+        let overlay = self.overlay.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let out = ide_host::ops::syntax::syntax_java_file_to_kotlin(&host, &w, path).await?;
             ide_host::ops::lsp::apply_workspace_edit(&host, &w, out.edit).await?;
@@ -34,16 +36,18 @@ impl DocView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let done = task.await;
+            let said = match &done {
+                Ok((_, problems)) if problems.is_empty() => None,
+                Ok((_, problems)) => Some((Level::Warning, not_converted(problems))),
+                Err(e) => Some((Level::Error, format!("Cannot convert to Kotlin: {}", e.message))),
+            };
+            if let Some((level, text)) = said {
+                overlay.update(cx, |o, cx| o.notify(level, text, cx));
+            }
             this.update_in(cx, |this, _, cx| {
                 this.converting_to_kotlin = false;
-                match done {
-                    Ok((target, problems)) => {
-                        if !problems.is_empty() {
-                            this.say(Level::Warning, not_converted(&problems), cx);
-                        }
-                        cx.emit(DocEvent::Converted(target));
-                    }
-                    Err(e) => this.say(Level::Error, format!("Cannot convert to Kotlin: {}", e.message), cx),
+                if let Ok((target, _)) = done {
+                    cx.emit(DocEvent::Converted(target));
                 }
             })
             .ok();

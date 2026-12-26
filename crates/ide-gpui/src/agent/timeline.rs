@@ -2,6 +2,8 @@
 //! elapsed times, and which entries a find matches (`conversation.ts`).
 
 use ide_agent::AgentEntry;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// The scheme of the links `linkify` makes; the rest is the path as the reply wrote it, then `:line[:column]`.
 pub const FILE_LINK: &str = "openidea-file:";
@@ -108,19 +110,32 @@ fn link_segment(text: &str, exists: &mut impl FnMut(&str) -> bool, out: &mut Str
         }
         let end = rest.find(|c: char| !(path_char(c) || c == ':')).unwrap_or(rest.len());
         let token = &rest[..end];
+        // `#L10-L20` and `#L10C3`, as a repository link names lines, are written `:10-20` and `:10:3`.
+        let hash = HASH_LINES.find(&rest[end..]).filter(|_| !token.contains(':'));
+        let end = hash.map_or(end, |m| end + m.end());
+        let written = &rest[..end];
+        let token = match hash {
+            Some(m) => format!("{token}:{}", m.as_str().replace(['#', 'L'], "").replace('C', ":")),
+            None => token.to_owned(),
+        };
+        let token = token.as_str();
         // Inside a Markdown link's text or destination: leave it.
         let in_link = out.ends_with('[') || out.ends_with("](") || rest[end..].starts_with("](");
         match (!in_link).then(|| file_reference(token)).flatten() {
             Some(len) if exists(&token[..token.find(':').unwrap_or(token.len()).min(len)]) => {
                 let linked = &token[..len];
-                out.push_str(&format!("[{linked}]({FILE_LINK}{linked})"));
+                let shown = if hash.is_some() { written } else { linked };
+                out.push_str(&format!("[{shown}]({FILE_LINK}{linked})"));
                 out.push_str(&token[len..]);
             }
-            _ => out.push_str(token),
+            _ => out.push_str(written),
         }
         rest = &rest[end..];
     }
 }
+
+static HASH_LINES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#L[0-9]+(?:C[0-9]+)?(?:-L?[0-9]+(?:C[0-9]+)?)?\b").expect("line fragment"));
 
 fn path_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\')
@@ -134,12 +149,7 @@ fn file_reference(token: &str) -> Option<usize> {
         Some((path, position)) => (path, Some(position)),
         None => (token, None),
     };
-    let position_ok = position.is_none_or(|p| {
-        let mut parts = p.split(':');
-        parts.next().is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
-            && parts.all(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
-            && p.split(':').count() <= 2
-    });
+    let position_ok = position.is_none_or(|p| position_start(p).is_some());
     let name = path.rsplit(['/', '\\']).next()?;
     let (stem, ext) = name.rsplit_once('.')?;
     let ext_ok =
@@ -151,11 +161,21 @@ fn file_reference(token: &str) -> Option<usize> {
 /// The path and 1-based line (and column) of a link `linkify` made.
 pub fn parse_file_link(url: &str) -> Option<(String, Option<u32>, Option<u32>)> {
     let target = url.strip_prefix(FILE_LINK)?;
-    let mut parts = target.split(':');
-    let path = parts.next()?.to_owned();
-    let line = parts.next().and_then(|l| l.parse().ok());
-    let column = parts.next().and_then(|c| c.parse().ok());
-    Some((path, line, column))
+    let (path, position) = target.split_once(':').unwrap_or((target, ""));
+    let (line, column) = position_start(position).map_or((None, None), |(line, column)| (Some(line), column));
+    Some((path.to_owned(), line, column))
+}
+
+/// The line and column `10`, `10:3`, `10-20` or `10:3-20:5` starts at.
+fn position_start(position: &str) -> Option<(u32, Option<u32>)> {
+    let number = |n: &str| n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse::<u32>().ok()).flatten();
+    let point = |p: &str| match p.split_once(':') {
+        Some((line, column)) => Some((number(line)?, Some(number(column)?))),
+        None => Some((number(p)?, None)),
+    };
+    let Some((start, end)) = position.split_once('-') else { return point(position) };
+    point(end)?;
+    point(start)
 }
 
 /// The icon of a tool call of ACP `kind`.
@@ -188,7 +208,9 @@ pub fn searchable(entry: &AgentEntry) -> Vec<&str> {
         AgentEntry::User { text, attachments, .. } => {
             std::iter::once(text.as_str()).chain(attachments.iter().map(String::as_str)).collect()
         }
-        AgentEntry::Agent { text } | AgentEntry::Message { text, .. } | AgentEntry::Thought { text, .. } => vec![text],
+        AgentEntry::Agent { text, .. } | AgentEntry::Message { text, .. } | AgentEntry::Thought { text, .. } => {
+            vec![text]
+        }
         AgentEntry::Tool { title, output, command, .. } => {
             [Some(title.as_str()), command.as_deref(), output.as_deref()].into_iter().flatten().collect()
         }
@@ -236,6 +258,13 @@ mod tests {
     fn links_existing_files_outside_code() {
         assert_eq!(link("See README.md:1 for details."), "See [README.md:1](openidea-file:README.md:1) for details.");
         assert_eq!(link("Edit src/main.rs:3:5, then"), "Edit [src/main.rs:3:5](openidea-file:src/main.rs:3:5), then");
+        assert_eq!(link("(src/lib.rs:10-20)"), "([src/lib.rs:10-20](openidea-file:src/lib.rs:10-20))");
+        assert_eq!(
+            link("src/lib.rs#L10C3-L20C5."),
+            "[src/lib.rs#L10C3-L20C5](openidea-file:src/lib.rs:10:3-20:5).",
+            "as a repository link names lines"
+        );
+        assert_eq!(link("src/lib.rs:10-"), "src/lib.rs:10-", "no range");
         assert_eq!(link("in src/lib.rs."), "in [src/lib.rs](openidea-file:src/lib.rs).");
         assert_eq!(link("the README.md file"), "the README.md file", "a bare name without a line stays text");
         assert_eq!(link("src/gone.rs:4"), "src/gone.rs:4", "missing files stay text");
@@ -301,6 +330,8 @@ mod tests {
         assert_eq!(parse_file_link("openidea-file:src/main.rs:3:5"), Some(("src/main.rs".into(), Some(3), Some(5))));
         assert_eq!(parse_file_link("openidea-file:README.md"), Some(("README.md".into(), None, None)));
         assert_eq!(parse_file_link("https://example.com"), None);
+        assert_eq!(parse_file_link("openidea-file:a/b.rs:10-20"), Some(("a/b.rs".into(), Some(10), None)));
+        assert_eq!(parse_file_link("openidea-file:a/b.rs:10:3-20:5"), Some(("a/b.rs".into(), Some(10), Some(3))));
     }
 
     #[test]
@@ -314,9 +345,9 @@ mod tests {
     #[test]
     fn finds_entries_ignoring_case() {
         let entries = vec![
-            AgentEntry::Agent { text: "Hello World".into() },
+            AgentEntry::Agent { text: "Hello World".into(), sent_ms: None },
             AgentEntry::Error { message: "nothing".into(), warning: false },
-            AgentEntry::Agent { text: "world peace".into() },
+            AgentEntry::Agent { text: "world peace".into(), sent_ms: None },
         ];
         assert_eq!(find_matches(&entries, "WORLD"), [0, 2]);
         assert!(find_matches(&entries, "  ").is_empty());

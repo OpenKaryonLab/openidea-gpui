@@ -1,12 +1,13 @@
 //! What plugins add to Run and Debug output: highlight rules and links that run one of their commands. The host
 //! validated the patterns; the plugin never sees the output, only the text of a link that was clicked.
 
-use super::ui::RunCommand;
+use super::ui::{self, RunCommand};
 use crate::links::{self, Link};
 use alacritty_terminal::vte::ansi::NamedColor;
 use gpui_kit::*;
 use ide_host::plugins::PluginHost;
 use regex::{Regex, RegexBuilder};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -97,25 +98,26 @@ pub struct Span {
 }
 
 #[derive(Default)]
-struct Current(Arc<Rules>);
+struct Current(BTreeMap<Arc<str>, Arc<Rules>>);
 
 impl Global for Current {}
 
-pub fn rules(cx: &App) -> Arc<Rules> {
-    cx.try_global::<Current>().map(|c| c.0.clone()).unwrap_or_default()
+pub fn rules(window: &Arc<str>, cx: &App) -> Arc<Rules> {
+    cx.try_global::<Current>().and_then(|c| c.0.get(window).cloned()).unwrap_or_default()
 }
 
-/// Reads the rules of every plugin again.
-pub(super) fn refresh(plugins: &PluginHost, cx: &mut App) {
+/// Reads the rules of the plugins `window` has again.
+pub(super) fn refresh(window: &Arc<str>, plugins: &PluginHost, cx: &mut App) {
     let compile = |pattern: &str, ignore| RegexBuilder::new(pattern).case_insensitive(ignore).build().ok();
-    let looks = plugins.console_rules().into_values().flatten().filter(|r| r.enabled);
+    let looks = plugins.console_rules().into_iter().filter(|(plugin, _)| ui::runs(plugin, window, cx));
+    let looks = looks.flat_map(|(_, rules)| rules).filter(|r| r.enabled);
     let looks = looks.filter_map(|r| {
         let look = Look::new(r.foreground.as_deref(), r.background.as_deref(), &r.styles);
         Some((compile(&r.pattern, r.ignore_case)?, r.whole_line, look))
     });
-    let links = plugins.console_links().into_iter().flat_map(|(plugin, rules)| {
-        rules.into_iter().filter(|r| r.enabled).map(move |r| (plugin.clone(), r)).collect::<Vec<_>>()
-    });
+    let links = plugins.console_links().into_iter().filter(|(plugin, _)| ui::runs(plugin, window, cx)).flat_map(
+        |(plugin, rules)| rules.into_iter().filter(|r| r.enabled).map(move |r| (plugin.clone(), r)).collect::<Vec<_>>(),
+    );
     let links = links.filter_map(|(plugin, r)| {
         Some(LinkRule {
             pattern: compile(&r.pattern, r.ignore_case)?,
@@ -127,7 +129,7 @@ pub(super) fn refresh(plugins: &PluginHost, cx: &mut App) {
         })
     });
     let rules = Rules { looks: looks.collect(), links: links.collect() };
-    cx.set_global(Current(Arc::new(rules)));
+    cx.default_global::<Current>().0.insert(window.clone(), Arc::new(rules));
     cx.refresh_windows();
 }
 
@@ -220,10 +222,15 @@ impl Rules {
         looks.filter(|(_, look)| *look != Look::default()).collect()
     }
 
-    /// A line cut where its look or its link changes; the whole line is covered.
-    pub fn spans(&self, text: &str) -> Vec<Span> {
+    /// A line cut where its look or its link changes; the whole line is covered. `classes` are the links of its logger
+    /// classes.
+    pub fn spans(&self, text: &str, classes: &[Link]) -> Vec<Span> {
         let bytes: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
-        let links: Vec<_> = self.links(text).into_iter().map(|l| (bytes[l.range().0]..bytes[l.range().1], l)).collect();
+        let mut links = self.links(text);
+        let free = |c: &&Link| links.iter().all(|l| c.range().1 <= l.range().0 || l.range().1 <= c.range().0);
+        let classes: Vec<_> = classes.iter().filter(free).cloned().collect();
+        links.extend(classes);
+        let links: Vec<_> = links.into_iter().map(|l| (bytes[l.range().0]..bytes[l.range().1], l)).collect();
         let looks = self.looks(text);
         let mut edges: Vec<usize> = links.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
         edges.extend(looks.iter().flat_map(|(r, _)| [r.start, r.end]));

@@ -98,6 +98,10 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::int("build.javacHeapMb", "Java build process heap size (MB)", 0, 1_048_576).hint(
                         "Of the IDE's own javac process. 0: the limit in .mvn/jvm.config, else the JVM's default.",
                     ),
+                    Opt::text("build.javacVmOptions", "Java build process VM options").hint(
+                        "Added to the ones in .mvn/jvm.config when the IDE's javac process starts. \
+                         -XX:ActiveProcessorCount=4 limits how many CPU cores it uses.",
+                    ),
                     Opt::text("build.javacOptions", "Additional command line parameters").hint(
                         "Passed to javac for a project without Maven or Gradle, e.g. -Xlint:unchecked -parameters.",
                     ),

@@ -1,6 +1,7 @@
 //! Unity project identity. Generated C# solutions are optional, not root markers.
 
 pub(crate) mod assets;
+pub mod console;
 pub mod editor;
 pub mod model;
 pub mod package;

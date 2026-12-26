@@ -31,7 +31,18 @@ pub(super) fn pages() -> Vec<PageSpec> {
     vec![
         PageSpec::new("build.toolchains", groups::BUILD, "Toolchains")
             .order(10)
-            .keywords(&["compiler", "c compiler", "c++ compiler", "make", "ninja", "gdb", "lldb", "debugger", "mingw"])
+            .keywords(&[
+                "compiler",
+                "c compiler",
+                "c++ compiler",
+                "make",
+                "ninja",
+                "gdb",
+                "lldb",
+                "debugger",
+                "mingw",
+                "docker",
+            ])
             .section(Section::plain(vec![part("Toolchains", ToolchainsView::list)]))
             .section(Section::plain(vec![part("Toolchain settings", ToolchainsView::fields)])),
         PageSpec::new("build.cmake", groups::BUILD, "CMake")
@@ -840,13 +851,18 @@ const TOOLS: [(&str, &str); 5] = [
     ("debugger", "Debugger"),
 ];
 
+/// The text fields above the tools.
+const PLACE: [&str; 4] = ["name", "path", "image", "runOptions"];
+
 /// Settings › Toolchains (IDE-wide, as in CLion): the first is the default; a CMake profile picks
 /// another by name. Each tool shows the executable it resolves to and its version.
 pub struct ToolchainsView {
     draft: Entity<Draft>,
     selected: usize,
-    /// Name, the MinGW toolset, then the tools.
+    /// Name, the MinGW toolset, the Docker image and run options, then the tools.
     inputs: Vec<Entity<InputState>>,
+    /// Id and name of the Services window's Docker connections, once read.
+    docker: Option<Vec<(String, String)>>,
     shown: Option<(usize, Json)>,
     /// The toolchain checked last and what each of its tools resolves to (`None` while checking).
     check: Option<(Json, Option<ToolchainCheck>)>,
@@ -860,10 +876,12 @@ impl PageView for ToolchainsView {
     const KEY: &'static str = "settings-toolchains";
 
     fn new(draft: Entity<Draft>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let inputs: Vec<_> = (0..2 + TOOLS.len()).map(|_| new_input(window, cx)).collect();
-        inputs[1].update(cx, |i, cx| i.set_placeholder(r"C:\msys64\ucrt64", window, cx));
+        let inputs: Vec<_> = (0..PLACE.len() + TOOLS.len()).map(|_| new_input(window, cx)).collect();
+        for (input, example) in inputs[1..].iter().zip([r"C:\msys64\ucrt64", "ubuntu:24.04", "--network host"]) {
+            input.update(cx, |i, cx| i.set_placeholder(example, window, cx));
+        }
         let mut subs = vec![cx.observe(&draft, |_, _, cx| cx.notify())];
-        let keys: Vec<&'static str> = ["name", "path"].into_iter().chain(TOOLS.iter().map(|(k, _)| *k)).collect();
+        let keys: Vec<&'static str> = PLACE.into_iter().chain(TOOLS.iter().map(|(k, _)| *k)).collect();
         for (input, key) in inputs.iter().zip(keys) {
             subs.push(cx.subscribe_in(input, window, move |this, input, e: &InputEvent, _, cx| {
                 if matches!(e, InputEvent::Change) {
@@ -873,10 +891,22 @@ impl PageView for ToolchainsView {
             }));
         }
         remember(cx);
+        let backend = draft.read(cx).backend().clone();
+        let task = backend.call(cx, |host, _| async move { ide_host::ops::docker::docker_settings(&host).await });
+        cx.spawn(async move |this, cx| {
+            let Ok(docker) = task.await else { return };
+            this.update(cx, |this, cx| {
+                this.docker = Some(docker.connections.into_iter().map(|c| (c.id, c.name)).collect());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         Self {
             draft,
             selected: 0,
             inputs,
+            docker: None,
             shown: None,
             check: None,
             detecting: false,
@@ -904,7 +934,7 @@ impl ToolchainsView {
         self.draft.update(cx, |d, cx| d.set(TOOLCHAINS, Json::Array(list), PageScope::Global, cx));
     }
 
-    fn update_toolchain(&mut self, f: impl FnOnce(&mut Json), cx: &mut Context<Self>) {
+    pub fn update_toolchain(&mut self, f: impl FnOnce(&mut Json), cx: &mut Context<Self>) {
         let (mut list, _) = self.saved(cx);
         let i = self.index(cx);
         let Some(t) = list.get_mut(i) else { return };
@@ -1014,7 +1044,7 @@ impl ToolchainsView {
         let index = self.index(cx);
         let t = list.get(index)?.clone();
         if self.shown.as_ref() != Some(&(index, t.clone())) {
-            let keys = ["name", "path"].into_iter().chain(TOOLS.iter().map(|(k, _)| *k));
+            let keys = PLACE.into_iter().chain(TOOLS.iter().map(|(k, _)| *k));
             for (input, key) in self.inputs.iter().zip(keys) {
                 let value = text(&t, key);
                 if input.read(cx).value() != value.as_str() {
@@ -1029,7 +1059,8 @@ impl ToolchainsView {
             let backend = self.draft.read(cx).backend().clone();
             let asked = t.clone();
             let toolchain = serde_json::from_value::<ide_core::settings::Toolchain>(t.clone()).unwrap_or_default();
-            let task = backend.call(cx, move |_, _| ide_host::ops::build::toolchain_check(toolchain));
+            let task = backend
+                .call(cx, move |host, _| async move { ide_host::ops::build::toolchain_check(&host, toolchain).await });
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(400)).await;
                 let still = this.update(cx, |this, _| this.check.as_ref().is_some_and(|(c, _)| *c == asked));
@@ -1059,12 +1090,16 @@ impl ToolchainsView {
         let kind = text(&t, "kind");
         let view = cx.entity();
         let kind_picker = Button::new("toolchain-kind")
-            .label(tr(if kind == "mingw" { "MinGW" } else { "System" }))
+            .label(tr(match kind.as_str() {
+                "mingw" => "MinGW",
+                "docker" => "Docker",
+                _ => "System",
+            }))
             .small()
             .outline()
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu: PopupMenu, _, _| {
-                for (label, value) in [("System", "system"), ("MinGW", "mingw")] {
+                for (label, value) in [("System", "system"), ("MinGW", "mingw"), ("Docker", "docker")] {
                     let view = view.clone();
                     let checked = value == kind;
                     menu = menu.item(PopupMenuItem::new(tr(label)).checked(checked).on_click(move |_, _, cx| {
@@ -1081,8 +1116,16 @@ impl ToolchainsView {
             .child(row("Name", Input::new(&self.inputs[0]).small()))
             .child(row("Kind", kind_picker))
             .when(text(&t, "kind") == "mingw", |c| c.child(row("Toolset", Input::new(&self.inputs[1]).small())));
+        let docker = text(&t, "kind") == "docker";
+        if docker {
+            col = self.docker_fields(&t, col, cx);
+        }
         for (i, (key, label)) in TOOLS.iter().enumerate() {
-            let input = &self.inputs[2 + i];
+            // Nothing debugs in a container yet.
+            if docker && *key == "debugger" {
+                continue;
+            }
+            let input = &self.inputs[PLACE.len() + i];
             let checked: Option<ToolCheck> = check.as_ref().map(|c| c.get(*key).cloned().unwrap_or_default());
             let detected = checked
                 .as_ref()
@@ -1121,13 +1164,64 @@ impl ToolchainsView {
                     .child(line),
             ));
         }
-        col.child(note(
-            tr("Empty fields are detected: from the MinGW toolset, else from PATH. The compilers and the build tool are \
+        let about = if docker {
+            "Configure, build and run happen in a container of the image, with the project folder mounted at the path it \
+             has here. The tools are the image's own: leave a field empty to use the name it resolves."
+        } else {
+            "Empty fields are detected: from the MinGW toolset, else from PATH. The compilers and the build tool are \
              passed to CMake as CMAKE_C_COMPILER, CMAKE_CXX_COMPILER and CMAKE_MAKE_PROGRAM. The debugger is gdb, \
-             lldb-dap or a path to either."),
-            cx,
+             lldb-dap or a path to either."
+        };
+        col.child(note(tr(about), cx)).into_any_element()
+    }
+
+    /// The image, connection and `docker run` options of a Docker toolchain.
+    fn docker_fields(&self, t: &Json, col: Div, cx: &mut Context<Self>) -> Div {
+        let chosen = text(t, "dockerConnection");
+        let mut connections = vec![(String::new(), tr("Docker CLI default").to_string())];
+        connections.extend(self.docker.iter().flatten().cloned());
+        // A connection deleted in the Services window stays visible, so the field can be fixed.
+        if self.docker.is_some() && !connections.iter().any(|(id, _)| *id == chosen) {
+            connections.push((chosen.clone(), message("{name} (missing)", "name", &chosen)));
+        }
+        let shown = connections.iter().find(|(id, _)| *id == chosen).map_or(chosen.clone(), |(_, name)| name.clone());
+        let view = cx.entity();
+        let picker = Button::new("toolchain-docker-connection")
+            .label(shown)
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu: PopupMenu, _, _| {
+                for (id, name) in connections.clone() {
+                    let view = view.clone();
+                    let checked = id == chosen;
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| {
+                        view.update(cx, |v, cx| v.update_toolchain(|t| t["dockerConnection"] = id.clone().into(), cx));
+                    }));
+                }
+                menu
+            });
+        let hinted = |field: AnyElement, hint: &str| {
+            div().flex().flex_col().items_start().gap_1().child(field).child(note(tr(hint), cx))
+        };
+        let user = Checkbox::new("toolchain-image-user")
+            .checked(t["imageUser"].as_bool().unwrap_or(false))
+            .label(tr("Run as the image's user, not the project folder's owner (Linux)"))
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let on = *on;
+                this.update_toolchain(|t| t["imageUser"] = on.into(), cx)
+            }));
+        let options = div().w_full().child(Input::new(&self.inputs[3]).small()).into_any_element();
+        col.child(row(
+            "Image",
+            div().debug_selector(|| "toolchain-image".into()).child(Input::new(&self.inputs[2]).small()),
         ))
-        .into_any_element()
+        .child(row(
+            "Docker connection",
+            hinted(picker.into_any_element(), "Only daemons on this machine can mount the project."),
+        ))
+        .child(row("Run options", hinted(options, "Extra `docker run` options, such as --network host or a mount.")))
+        .child(row("User", user))
     }
 
     /// For tests: what each tool of the selected toolchain resolves to, once checked.

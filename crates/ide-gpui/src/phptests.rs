@@ -20,11 +20,16 @@ static VENDOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[/\\])vendor
 static PROSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^/\\\s]+\s|\s[/\\]").unwrap());
 static RUNNER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[/\\])(?:phpunit|pest)(?:\.phar|\.bat)?$").unwrap());
+static PHP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|[/\\])php[\d.]*(?:\.exe)?$").unwrap());
+/// Options that choose what PHPUnit prints; the ones writing a report to a file go along with `--teamcity`.
+const OUTPUT_OPTIONS: [&str; 3] = ["--teamcity", "--testdox", "--no-output"];
+/// `--log-teamcity` to a stream (`php://stdout`, `/dev/stderr`) already prints the service messages.
+static TEAMCITY_TO_STREAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^--log-teamcity[= ](?:php://|/dev/)").unwrap());
 const DATA_SET: &str = " with data set ";
 
 pub fn is_test_run(config: &RunConfig) -> bool {
-    config.kind == "phpunit"
-        && (RUNNER.is_match(&config.command) || config.args.first().is_some_and(|a| RUNNER.is_match(a)))
+    config.kind == "phpunit" && (RUNNER.is_match(&config.command) || runner_len(&config.command, &config.args) > 0)
 }
 
 /// The first stack frame inside the project (not `vendor/`): `/app/tests/FooTest.php:12`.
@@ -85,6 +90,8 @@ impl LineParser for PhpParser {
                 let mut text = get("message").unwrap_or_default().to_owned();
                 if let (Some(expected), Some(actual)) = (get("expected"), get("actual")) {
                     text.push_str(&format!("\nExpected: {expected}\nActual: {actual}"));
+                    let comparison = crate::testcompare::Comparison::new(expected, actual);
+                    events.push(Event::Comparison { path: test.path.clone(), comparison });
                 }
                 text.push('\n');
                 text.push_str(details);
@@ -120,17 +127,31 @@ impl LineParser for PhpParser {
     }
 }
 
-/// Number of leading runner arguments (`vendor/bin/phpunit` under `php`); PHPUnit's own options follow.
-fn runner_len(args: &[String]) -> usize {
-    usize::from(args.first().is_some_and(|a| RUNNER.is_match(a)))
+/// Number of arguments up to and including the runner (`-d memory_limit=1G vendor/bin/phpunit` under `php`); PHPUnit's
+/// own options follow.
+fn runner_len(command: &str, args: &[String]) -> usize {
+    if RUNNER.is_match(command) {
+        return 0;
+    }
+    let mut i = 0;
+    // PHP's `-d` and `-c` take a value, which may be attached (`-dmemory_limit=1G`).
+    if PHP.is_match(command) {
+        while let Some(arg) = args.get(i).filter(|a| a.starts_with('-')) {
+            i += if arg == "-d" || arg == "-c" { 2 } else { 1 };
+        }
+    }
+    if args.get(i).is_some_and(|a| RUNNER.is_match(a)) { i + 1 } else { 0 }
 }
 
-/// `--teamcity` ahead of any path, unless the run already picked a result format.
+/// `--teamcity` ahead of any path, unless the run already chose what it prints.
 pub fn with_teamcity(mut config: RunConfig) -> RunConfig {
-    let chosen =
-        |a: &String| a == "--teamcity" || ["--testdox", "--log-", "--no-output"].iter().any(|flag| a.starts_with(flag));
-    if !config.args.iter().any(chosen) {
-        config.args.insert(runner_len(&config.args), "--teamcity".into());
+    let args = &config.args;
+    let to_stream = |i: usize, a: &str| {
+        let next = args.get(i + 1).map_or("", String::as_str);
+        TEAMCITY_TO_STREAM.is_match(a) || TEAMCITY_TO_STREAM.is_match(&format!("{a} {next}"))
+    };
+    if !args.iter().enumerate().any(|(i, a)| OUTPUT_OPTIONS.contains(&a.as_str()) || to_stream(i, a)) {
+        config.args.insert(runner_len(&config.command, args), "--teamcity".into());
     }
     config
 }
@@ -156,7 +177,7 @@ fn reported_pattern(name: &str) -> String {
 
 /// The arguments that run only `failed` again. PHPUnit stops reading options at the first path, so the filter goes
 /// right after the runner.
-pub fn rerun_args(args: &[String], failed: &[&Vec<String>]) -> Option<Vec<String>> {
+pub fn rerun_args(command: &str, args: &[String], failed: &[&Vec<String>]) -> Option<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     for path in failed {
         let last = path.last()?;
@@ -178,7 +199,7 @@ pub fn rerun_args(args: &[String], failed: &[&Vec<String>]) -> Option<Vec<String
         return None;
     }
     let mut out = crate::testtree::drop_flag(args, &["--filter"]);
-    let at = runner_len(&out);
+    let at = runner_len(command, &out);
     out.splice(at..at, ["--filter".to_owned(), format!("/({})$/", parts.join("|"))]);
     Some(out)
 }
@@ -256,7 +277,7 @@ mod tests {
             strings(&["Unit", r"App\DutyTest", "testFails"]),
             strings(&["Unit", r"App\DutyTest", "testRate", "testRate with data set \"low\""]),
         ];
-        let rerun = rerun_args(&config.args, &failed.iter().collect::<Vec<_>>()).unwrap();
+        let rerun = rerun_args(&config.command, &config.args, &failed.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(
             rerun,
             [
@@ -268,12 +289,68 @@ mod tests {
         );
     }
 
+    fn reported(command: &str, args: &[&str]) -> Vec<String> {
+        let config: RunConfig = serde_json::from_value(serde_json::json!({
+            "id": "t", "name": "t", "kind": "phpunit", "command": command, "args": args, "cwd": null, "env": {},
+            "detected": false, "isTest": true, "debugAdapter": null, "allowParallel": false
+        }))
+        .unwrap();
+        with_teamcity(config).args
+    }
+
+    #[test]
+    fn a_report_written_to_a_file_keeps_the_results() {
+        let reports: [&[&str]; 5] = [
+            &["--log-junit", "report.xml"],
+            &["--log-junit=report.xml"],
+            &["--testdox-text", "testdox.txt"],
+            &["--testdox-html=testdox.html"],
+            &["--log-teamcity", "teamcity.txt"],
+        ];
+        for report in reports {
+            let args = [report, &["tests"]].concat();
+            assert_eq!(reported("vendor/bin/phpunit", &args), strings(&[&["--teamcity"], &args[..]].concat()));
+        }
+        let chosen: [&[&str]; 7] = [
+            &["--testdox", "--log-junit", "report.xml"],
+            &["--no-output"],
+            &["--teamcity"],
+            &["--log-teamcity", "php://stdout"],
+            &["--log-teamcity=php://stdout"],
+            &["--log-teamcity", "php://stderr"],
+            &["--log-teamcity", "/dev/stdout"],
+        ];
+        for args in chosen {
+            assert_eq!(reported("vendor/bin/phpunit", args), strings(args));
+        }
+    }
+
+    #[test]
+    fn the_runner_is_found_after_phps_own_options() {
+        let options: [&[&str]; 3] =
+            [&["-d", "memory_limit=1G"], &["-dmemory_limit=1G"], &["-n", "-c", "php.ini", "-d", "a=1"]];
+        for php in options {
+            let runner = [php, &["vendor/bin/phpunit"]].concat();
+            let with = |rest: &[&str]| strings(&[&runner[..], rest].concat());
+            assert_eq!(reported("php", &[&runner[..], &["tests"]].concat()), with(&["--teamcity", "tests"]));
+            let failed = strings(&["Unit", "DutyTest", "testFails"]);
+            let rerun = rerun_args("php", &with(&["--filter", "old", "tests"]), &[&failed]).unwrap();
+            assert_eq!(rerun, with(&["--filter", "/(DutyTest::testFails( with data set .*)?)$/", "tests"]));
+        }
+        // A test directory named `phpunit` is not the runner, and a wrapper takes PHPUnit's options, not PHP's.
+        assert_eq!(reported("vendor/bin/phpunit", &["tests/phpunit"]), ["--teamcity", "tests/phpunit"]);
+        for command in ["vendor/bin/phpunit", "vendor/bin/simple-phpunit"] {
+            let args = ["-c", "ci.xml", "tests/phpunit"];
+            assert_eq!(reported(command, &args), strings(&[&["--teamcity"], &args[..]].concat()));
+        }
+    }
+
     #[test]
     fn pest_reports_methods_in_words_and_its_own_tests_as_written() {
         let args = strings(&["vendor/bin/pest"]);
         let class = strings(&["Unit", r"App\DutyTest", "Adds two numbers"]);
         let own = strings(&["Unit", r"Tests\PestTest", "`cart` \u{2192} it fails"]);
-        let filter = |failed| rerun_args(&args, &[failed]).unwrap()[2].clone();
+        let filter = |failed| rerun_args("php", &args, &[failed]).unwrap()[2].clone();
         let matches = |filter: &str, id: &str| Regex::new(filter.trim_matches('/')).unwrap().is_match(id);
         assert!(matches(&filter(&class), r"App\DutyTest::testAddsTwoNumbers"));
         assert!(matches(&filter(&class), r"App\DutyTest::test_adds_two_numbers with data set #0"));

@@ -7,7 +7,6 @@ mod common;
 use common::{Rig, rig_with};
 use gpui_kit::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 use ide_gpui::workspace::ToolId;
-use std::os::unix::fs::PermissionsExt as _;
 
 const DOCKER: &str = r#"#!/bin/sh
 echo "$@" >> "$OPENIDEA_TEST_DOCKER_LOG"
@@ -46,7 +45,7 @@ fn containers_open_terminals_and_images_are_pushed(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let (docker, calls) = (tmp.path().join("docker"), tmp.path().join("calls"));
     std::fs::write(&docker, DOCKER).unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&docker);
     // SAFETY: the only test of this binary; nothing else reads the environment yet.
     unsafe {
         std::env::set_var("OPENIDEA_DOCKER", &docker);

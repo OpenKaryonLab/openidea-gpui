@@ -9,7 +9,9 @@ mod chooser;
 pub(crate) mod devices;
 mod flutter;
 mod imports;
+mod importtests;
 mod target;
+pub mod unity;
 pub(crate) mod xcode;
 mod xcode_debug;
 pub(crate) mod xcresult;
@@ -49,8 +51,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-actions!(run, [ClearConsole]);
+actions!(run, [ClearConsole, ImportTests]);
 
 /// The files the detected configurations come from (`CONFIG_FILES` of the web's `features/run/index.ts`).
 static CONFIG_FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -174,6 +177,8 @@ struct RunTab {
     /// The Sanitizers view is shown instead of the console.
     show_sanitizers: bool,
     console: Console,
+    /// The Unity Editor does the work of this tab: there is no process.
+    unity: Option<unity::Tab>,
 }
 
 impl RunTab {
@@ -208,6 +213,8 @@ enum OutputWatch {
 
 type AfterSteps = Box<dyn FnOnce(&mut Run, RunConfig, &mut Context<Run>)>;
 
+type CoverageReport = Rc<std::cell::RefCell<Option<ide_coverage::CoverageReportSpec>>>;
+
 /// What a start carries along: the configurations already launching (a cycle is refused) and who waits for the exit.
 #[derive(Default)]
 struct Job {
@@ -236,6 +243,8 @@ struct Job {
     rundir: Option<runtypes::RunDir>,
     /// The plugin's device this launch runs on, once it is ready.
     device: Option<devices::Chosen>,
+    /// Run with Coverage of a JVM application: gets the report its agent writes, planned on the resolved launch.
+    coverage: Option<CoverageReport>,
 }
 
 impl Job {
@@ -383,6 +392,8 @@ impl Run {
                 }
             }
             BackendEvent::Ide(IdeEvent::RunExited { run, code }) => this.exited(*run, *code, cx),
+            // A Gradle sync reads the Android modules and their variants.
+            BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => this.schedule_reload(cx),
             // Changed CMake profiles or toolchains configure again; the listed configurations carry the selected
             // toolchains (interpreter, JDK, Maven home).
             BackendEvent::Ide(IdeEvent::SettingsChanged { key }) => {
@@ -578,7 +589,8 @@ impl Run {
 
     /// Starts the active tab's configuration again under the debugger.
     pub fn debug_active(&mut self, cx: &mut Context<Self>) {
-        let Some(config) = self.tabs.get(self.active).map(|t| t.config.clone()) else { return };
+        let ran = self.tabs.get(self.active).filter(|_| self.active_ran());
+        let Some(config) = ran.map(|t| t.config.clone()) else { return };
         if let Ok(debugger) = self.workspace.read_with(cx, |w, _| w.debugger().clone()) {
             // A Rust Single File launch compiles into a folder of its own: the debug session compiles afresh.
             if config.kind == "rustc" {
@@ -746,6 +758,16 @@ impl Run {
         })
     }
 
+    /// The last result of the Minitest tests of `file` that `names` matches.
+    pub fn minitest_state(&self, names: &regex::Regex, file: &Path, cx: &App) -> Option<testtree::Status> {
+        self.result_state(cx, |_, panel| panel.minitest_state(names, file))
+    }
+
+    /// The last result of the tests `covers` accepts, over every test run.
+    pub fn test_state_of(&self, covers: impl Fn(&[String]) -> bool, cx: &App) -> Option<testtree::Status> {
+        self.result_state(cx, |_, panel| panel.state_where(&covers))
+    }
+
     pub fn swift_test_state(
         &self,
         module: &str,
@@ -767,7 +789,10 @@ impl Run {
     ) -> Option<testtree::Status> {
         let mut state = None;
         for tab in &self.tabs {
-            let Some((_, panel, _)) = &tab.tests else { continue };
+            // Results of another run, maybe of another version of the code, are no state of the tests here.
+            let Some((_, panel, _)) = tab.tests.as_ref().filter(|_| !testtree::imported(&tab.config)) else {
+                continue;
+            };
             match lookup(&tab.config, panel.read(cx)) {
                 Some(testtree::Status::Failed) => return Some(testtree::Status::Failed),
                 Some(s) => state = Some(s),
@@ -1066,29 +1091,31 @@ impl Run {
         self.cmake_settings = self.cmake_settings();
         let task = self.backend.call_trusted(cx, |host, w| async move { ops::run::run_configs(&host, &w).await });
         let root = self.key.as_ref().map(|k| k.0.clone());
-        // The host leaves out the detected configurations the user deleted; Android ones are detected here, so here.
+        // The host leaves out the detected configurations the user deleted; Android and Unity ones are detected here.
         let restore = self.selected.is_none().then(|| self.backend.dirs.data.clone());
-        let android = cx.background_spawn(async move {
+        let synced = self.backend.call(cx, |host, w| async move { ops::build::android_modules(&host, &w).await });
+        let more = cx.background_spawn(async move {
+            let synced = synced.await.unwrap_or_default();
             root.map(|r| {
                 let hidden = ide_run::load_suppressed_config_ids(&r).unwrap_or_default();
                 let saved = restore.and_then(|data| crate::session::load(&data, &r)?.tools?.run_config);
-                (crate::android::run_configs(&r), hidden, saved)
+                ([crate::android::run_configs(&r, &synced), unity::run_configs(&r)].concat(), hidden, saved)
             })
             .unwrap_or_default()
         });
         let asked = self.key.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let android = android.await;
+            let more = more.await;
             this.update(cx, |this, cx| {
                 if this.key != asked || this.reload_request != request {
                     return;
                 }
                 match result {
                     Ok(mut configs) => {
-                        let (android, hidden, saved) = android;
+                        let (more, hidden, saved) = more;
                         configs.retain(xcode::visible);
-                        add_detected(&mut configs, android, &hidden);
+                        add_detected(&mut configs, more, &hidden);
                         let keep = this.selected.clone().or(saved).filter(|id| configs.iter().any(|c| &c.id == id));
                         this.selected = keep.or_else(|| configs.first().map(|c| c.id.clone()));
                         let database = cmake::Database::of(&configs);
@@ -1539,6 +1566,23 @@ impl Run {
         self.start_job(config, Job { done: Some(done), ..Job::default() }, cx);
     }
 
+    /// Starts the JVM application `config` with the coverage agent and calls `then` once it ends, also by Stop, with
+    /// where its report will be (none: it never started).
+    pub fn start_covered(
+        &mut self,
+        config: RunConfig,
+        then: impl FnOnce(Option<ide_coverage::CoverageReportSpec>, &mut Context<Run>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let report = CoverageReport::default();
+        let planned = report.clone();
+        let done: Done = Box::new(move |run, _, cx| {
+            let ran = run.last_exit.take().is_some();
+            then(planned.borrow_mut().take().filter(|_| ran), cx)
+        });
+        self.start_job(config, Job { done: Some(done), coverage: Some(report), ..Job::default() }, cx);
+    }
+
     /// Starts `configs` one after the other, until one is stopped.
     pub fn start_each(&mut self, mut configs: std::collections::VecDeque<RunConfig>, cx: &mut Context<Self>) {
         let Some(config) = configs.pop_front() else { return };
@@ -1849,11 +1893,12 @@ impl Run {
             kind @ ("maven" | "gradle") => {
                 let dir = task.project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| root.join(d));
                 let dir = dir.unwrap_or(root.clone());
-                if target.trim().is_empty() {
+                let args = build_tool_args(kind, &target);
+                if args.is_empty() {
                     Err("The build tool project is unavailable or the command line is empty".to_owned())
                 } else {
                     let program = before_launch_program(&dir, kind, cfg!(windows));
-                    Ok(step_config(&config, &label, &program, split_args(&target), Some(dir.into())))
+                    Ok(step_config(&config, &label, &program, args, Some(dir.into())))
                 }
             }
             kind => Err(format!("Unknown before launch task '{kind}'")),
@@ -1959,13 +2004,32 @@ impl Run {
             return self.ready(config, job, cx);
         }
         let root = self.key.as_ref().map(|k| PathBuf::from(&k.0)).unwrap_or_default();
+        let covered = job.coverage.is_some();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            crate::javarun::resolve(&host, &w, &root, config, false).await.map(|r| r.map(|r| r.config))
+            let config = match crate::javarun::resolve(&host, &w, &root, config).await? {
+                Ok(resolved) => resolved.config,
+                Err(why) => return Ok(Err(why)),
+            };
+            if !covered {
+                return Ok(Ok((config, None)));
+            }
+            use ide_coverage::CoveragePrepared;
+            Ok(match ops::coverage::coverage_prepare(&host, &w, config).await {
+                Ok(CoveragePrepared::Ready { launch, report, .. }) => Ok((*launch, Some(report))),
+                Ok(CoveragePrepared::Unsupported { reason }) => Err(reason),
+                Ok(CoveragePrepared::MissingTool { message, .. }) => Err(message),
+                Err(e) => Err(e.message),
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| match result {
-                Ok(Ok(config)) => this.ready(config, job, cx),
+                Ok(Ok((config, report))) => {
+                    if let Some(slot) = &job.coverage {
+                        *slot.borrow_mut() = report;
+                    }
+                    this.ready(config, job, cx)
+                }
                 Ok(Err(why)) => {
                     this.tell(why.clone(), cx);
                     job.fail(this, why, cx);
@@ -2141,6 +2205,9 @@ impl Run {
                     let runs = testtree::rerun_failed_runs(&rerun_of, tests, &panel.read(cx).kotest());
                     this.launch_tests(*how, runs, cx);
                 }
+                TestEvt::ShowDiff { name, comparison } => {
+                    show_values(&this.workspace, this.window.get(), name, comparison.clone(), cx)
+                }
                 TestEvt::UpdateSnapshots => match panel.read(cx).snapshot_runs(&rerun_of) {
                     Ok(runs) => this.start_in_turn(runs, 1, true, cx),
                     Err(why) => this.tell(why, cx),
@@ -2163,9 +2230,9 @@ impl Run {
             });
             (feed, panel, sub)
         });
-        let run_dir = config.cwd.clone().map(|p| match (&root, p.0.is_absolute()) {
-            (Some(root), false) => root.join(&p.0),
-            _ => p.0,
+        let run_dir = config.cwd.clone().map(|p| match &root {
+            Some(root) => ide_core::host_path::join(root, &p.0),
+            None => p.0,
         });
         let (san_feed, wake, woken) = sanitizers::feed(root, run_dir.clone());
         let san_panel = cx.new(|cx| SanitizerPanel::new(san_feed.clone(), woken, cx));
@@ -2201,6 +2268,7 @@ impl Run {
             sanitizers: (san_feed, san_panel, san_sub),
             show_sanitizers: false,
             console: Console::default(),
+            unity: None,
         };
         // A finished run of the same configuration is replaced; a running one is left alone.
         let mut config = launch;
@@ -2231,6 +2299,9 @@ impl Run {
             (console.queue, console.paste) = (std::mem::take(&mut pending.queue), pending.paste);
             drop(pending);
             self.wait_for_console(index, cx);
+        }
+        if unity::is_unity(&config) {
+            return self.start_unity(index, &config, sink, cx);
         }
         crate::flutter::prepare(&mut config, self.flutter_device());
         self.ios.apply(&mut config);
@@ -2553,7 +2624,9 @@ impl Run {
                 cx,
             );
             view.attach(feed, cx);
-            view.plugin_rules = true;
+            view.plugin_rules = Some(link_backend.window.clone());
+            let classes = link_backend.clone();
+            view.look_up_classes(Rc::new(move |found, cx| crate::loggerlinks::known(found, &classes, cx)));
             view.on_link(Rc::new(move |link, cx| {
                 open_link(link, &workspace, handle.get(), &link_backend, cwd.clone(), cx)
             }));
@@ -2686,6 +2759,10 @@ impl Run {
         // evcxr answers the interrupt by ending only its evaluation process, which loses the values: its first Stop kills.
         let kills = first && t.config.id == crate::evcxr::CONFIG_ID;
         t.stopping = true;
+        if self.stop_unity(tab, cx) {
+            return cx.notify();
+        }
+        let t = &mut self.tabs[tab];
         match t.id.get() {
             Some(id) => match t.flutter.as_ref().filter(|_| first).and_then(|m| m.lock().unwrap().stop()) {
                 Some(request) => self.stop_flutter(id, request, cx),
@@ -2861,6 +2938,25 @@ fn before_launch_program(dir: &Path, kind: &str, windows: bool) -> String {
     }
 }
 
+/// The arguments of a typed Maven or Gradle line: a leading `mvn`, `mvnw`, `mvnd` (the Maven Daemon) or `gradlew` is the
+/// command, not a goal.
+fn build_tool_args(kind: &str, line: &str) -> Vec<String> {
+    let mut args = split_args(line);
+    // As typed: the split reads the backslash of `.\mvnw.cmd` as an escape.
+    let command = line.split_whitespace().next().unwrap_or_default().trim_matches('"').to_lowercase();
+    let local = command.strip_prefix("./").or_else(|| command.strip_prefix(".\\")).unwrap_or(&command);
+    let is_command = if kind == "maven" {
+        matches!(local, "mvn" | "mvn.cmd" | "mvnw" | "mvnw.cmd")
+            || matches!(command.as_str(), "mvnd" | "mvnd.cmd" | "mvnd.exe" | "mvnd.sh")
+    } else {
+        matches!(local, "gradle" | "gradle.bat" | "gradlew" | "gradlew.bat")
+    };
+    if is_command {
+        args.remove(0);
+    }
+    args
+}
+
 /// The process of a before launch step, named as the step.
 fn step_config(
     of: &RunConfig,
@@ -2922,7 +3018,7 @@ fn render_chunk(chunk: OutputChunk, pty: bool) -> String {
     }
 }
 
-fn show(
+pub(crate) fn show(
     workspace: WeakEntity<Workspace>,
     window: Option<AnyWindowHandle>,
     path: PathBuf,
@@ -2943,6 +3039,24 @@ fn show(
     });
 }
 
+/// Opens the values of a failed assertion in the diff viewer.
+fn show_values(
+    workspace: &WeakEntity<Workspace>,
+    window: Option<AnyWindowHandle>,
+    test: &str,
+    values: crate::testcompare::Comparison,
+    cx: &mut App,
+) {
+    let (workspace, path) = (workspace.clone(), PathBuf::from(format!("{test}.txt")));
+    cx.defer(move |cx| {
+        let (Some(window), Some(workspace)) = (window, workspace.upgrade()) else { return };
+        let shown = window.update(cx, |_, window, cx| {
+            workspace.update(cx, |w, cx| w.compare_test_values(path, values, window, cx));
+        });
+        shown.ok();
+    });
+}
+
 /// Opens what the user clicked in the output: a URL in the browser, a file at its line. A frame of a JVM stack or a
 /// path that is not under the run directory is looked up in the project index.
 pub(crate) fn open_link(
@@ -2957,6 +3071,9 @@ pub(crate) fn open_link(
 }
 
 /// [`open_link`]; without `focus` the keyboard focus stays where it is.
+/// How long a clicked link waits for a scan of the project to find its file; later than that it would surprise.
+const LINK_WAIT: Duration = Duration::from_secs(10);
+
 fn open_link_with(
     link: Link,
     focus: bool,
@@ -2967,26 +3084,41 @@ fn open_link_with(
     cx: &mut App,
 ) {
     let target = match link {
-        Link::Url { url, .. } => return cx.open_url(&url),
+        Link::Url { url, .. } => return crate::plugins::links::open(&url, Some(workspace), cx),
         Link::File { target, .. } => target,
+        Link::Class { name, .. } => return crate::loggerlinks::open(name, focus, workspace, window, backend, cx),
         Link::Plugin { run, .. } => {
             workspace.update(cx, |w, cx| w.run_plugin(run, cx)).ok();
             return;
         }
     };
     let root = workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
-    let base = cwd.map(|c| if c.is_absolute() { c } else { root.clone().unwrap_or_default().join(c) }).or(root);
+    let base = match (cwd, root) {
+        (Some(cwd), Some(root)) => Some(ide_core::host_path::join(&root, cwd)),
+        (cwd, root) => cwd.or(root),
+    };
     let pos = target.line.map(|l| Pos::new(l.saturating_sub(1), target.col.unwrap_or(1).saturating_sub(1)));
     let direct = links::join_path(&base.unwrap_or_default(), &target.path);
     if !target.by_name && backend.exists(&direct) {
         return show(workspace.clone(), window, direct, pos, focus, cx);
     }
     let Some(name) = Path::new(&target.path).file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
-    let found = backend.call(cx, move |host, w| async move { ops::nav::find_files_named(&host, &w, name).await });
+    let found = backend.call(cx, move |host, w| async move {
+        let asked = Instant::now();
+        loop {
+            // A scan of the project may not have reached the file yet.
+            let scanning = ops::nav::index_status(&host, &w)?.indexing && asked.elapsed() < LINK_WAIT;
+            let paths = ops::nav::find_files_named(&host, &w, name.clone()).await?;
+            let path = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path);
+            if path.is_some() || !scanning {
+                return Ok(path);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
     let workspace = workspace.clone();
     cx.spawn(async move |cx| {
-        let Ok(paths) = found.await else { return };
-        if let Some(path) = links::best_match(paths.into_iter().map(|p| p.0).collect(), &target.path) {
+        if let Ok(Some(path)) = found.await {
             cx.update(|cx| show(workspace, window, path, pos, focus, cx));
         }
     })
@@ -3036,7 +3168,7 @@ impl Run {
                     .flex_none()
                     .px_2()
                     .cursor_pointer()
-                    .text_color(p.accent)
+                    .text_color(p.link)
                     .child("Show all output")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if let Some(panel) = &panel {
@@ -3242,6 +3374,7 @@ impl Render for Run {
         });
         let running = active.is_some_and(|t| t.exit.is_none());
         let has = active.is_some();
+        let ran = self.active_ran();
         let at_end = active.is_some_and(|t| t.view.read(cx).following());
         let rerun = active.map(|t| (t.config.clone(), t.cargo_rerun.clone()));
         let empty = self.message.clone().unwrap_or_else(|| "Pick a configuration and press Run.".into());
@@ -3258,8 +3391,8 @@ impl Render for Run {
             .overflow_hidden()
             .border_r_1()
             .border_color(theme.border)
-            .child(self.tool("run-rerun", "rerun", "Rerun", false, has && !running, None, cx).when(
-                has && !running,
+            .child(self.tool("run-rerun", "rerun", "Rerun", false, ran && !running, None, cx).when(
+                ran && !running,
                 |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
                         if let Some((config, cargo_rerun)) = rerun.clone() {
@@ -3277,8 +3410,8 @@ impl Render for Run {
                 )
             })
             .child(
-                self.tool("run-debug", "debug", "Debug", false, has, None, cx)
-                    .when(has, |d| d.on_click(cx.listener(|this, _, _, cx| this.debug_active(cx)))),
+                self.tool("run-debug", "debug", "Debug", false, ran, None, cx)
+                    .when(ran, |d| d.on_click(cx.listener(|this, _, _, cx| this.debug_active(cx)))),
             )
             .when(running && active.is_some_and(|t| t.flutter.is_some()), |d| {
                 d.child(
@@ -3460,6 +3593,7 @@ pub fn config_icon(kind: &str, is_test: bool) -> &'static str {
     }
     match kind {
         "compound" => "gutter-run-all",
+        unity::CONSOLE => "unity-connected",
         "program" | "jar-application" => "file-binary",
         "spring-boot" => "spring-boot",
         "tomcat" => "tomcat",
@@ -4090,12 +4224,16 @@ impl Render for RunBar {
         let stopping = selected.as_ref().is_some_and(|c| run.is_stopping(&c.id));
         let paused = self.debugger.read(cx).is_stopped();
         let quoted = name.clone().unwrap_or_default();
-        let run_tip = name.as_ref().map_or(crate::locale::text("Run (\u{2303}R)").to_string(), |n| {
-            crate::locale::message("Run '{name}' (\u{2303}R)", "name", n)
-        });
-        let debug_tip = name.as_ref().map_or(crate::locale::text("Debug (\u{2303}D)").to_string(), |n| {
-            crate::locale::message("Debug '{name}' (\u{2303}D)", "name", n)
-        });
+        let with_keys = |label: String, action: &dyn Action| crate::ctxmenu::tip(&label, action, cx);
+        let named = |plain: &str, message: &str| match &name {
+            Some(n) => crate::locale::message(message, "name", n),
+            None => crate::locale::text(plain).to_string(),
+        };
+        let run_tip = with_keys(named("Run", "Run '{name}'"), &crate::menus::RunSelected);
+        let debug_tip = with_keys(named("Debug", "Debug '{name}'"), &crate::debug::StartDebug);
+        let rerun_tip = with_keys(format!("Rerun '{quoted}'"), &crate::menus::RunSelected);
+        let resume_tip = with_keys("Resume Program".into(), &crate::debug::Resume);
+        let stop_tip = with_keys(format!("Stop '{quoted}'"), &crate::menus::StopSelected);
         let go = selected.is_some();
         let spinner = |id: &'static str| {
             div()
@@ -4110,8 +4248,7 @@ impl Render for RunBar {
         let run_button = if starting {
             spinner("run-starting").debug_selector(|| "run-starting".into()).into_any_element()
         } else if running {
-            let tip = format!("Rerun '{quoted}' (\u{2303}R)");
-            enabled(!stopping, self.icon_button("run-rerun", "rerun", tip, Some(p.success), cx))
+            enabled(!stopping, self.icon_button("run-rerun", "rerun", rerun_tip, Some(p.success), cx))
                 .debug_selector(|| "run-rerun".into())
                 .when(!stopping, |d| {
                     d.on_click(cx.listener(|this, _, _, cx| {
@@ -4128,7 +4265,7 @@ impl Render for RunBar {
         };
         let resume_button = paused.then(|| {
             let debugger = self.debugger.clone();
-            self.icon_button("run-resume", "resume", "Resume Program (\u{2325}\u{2318}R)".into(), None, cx)
+            self.icon_button("run-resume", "resume", resume_tip, None, cx)
                 .debug_selector(|| "run-resume".into())
                 .on_click(move |_, _, cx| debugger.update(cx, |d, cx| d.resume(cx)))
         });
@@ -4143,7 +4280,7 @@ impl Render for RunBar {
             ),
         );
         let stop_button = running.then(|| {
-            let tip = if stopping { "Kill process".to_string() } else { format!("Stop '{quoted}' (\u{2318}F2)") };
+            let tip = if stopping { "Kill process".to_string() } else { stop_tip };
             div()
                 .id("run-stop-bar")
                 .debug_selector(|| "run-stop-bar".into())
@@ -5537,6 +5674,20 @@ mod tests {
         assert_eq!(before_launch_program(dir.path(), "maven", false), "mvn");
         assert_eq!(before_launch_program(dir.path(), "gradle", false), "./gradlew");
         assert_eq!(before_launch_program(dir.path(), "gradle", true), "gradle");
+    }
+
+    #[test]
+    fn a_before_launch_line_may_start_with_the_build_tools_command() {
+        for command in ["mvn", "./mvnw", ".\\mvnw.cmd", "mvnd", "mvnd.cmd", "mvnd.exe", "MVND.CMD"] {
+            assert_eq!(build_tool_args("maven", &format!("{command} -q verify")), ["-q", "verify"], "{command}");
+        }
+        assert_eq!(build_tool_args("maven", "mvnd"), Vec::<String>::new());
+        // Only as the command, and only by that name.
+        assert_eq!(build_tool_args("maven", "verify mvnd"), ["verify", "mvnd"]);
+        assert_eq!(build_tool_args("maven", "mvnd:goal verify"), ["mvnd:goal", "verify"]);
+        assert_eq!(build_tool_args("maven", "./mvnd verify"), ["./mvnd", "verify"]);
+        assert_eq!(build_tool_args("gradle", "./gradlew :app:build"), [":app:build"]);
+        assert_eq!(build_tool_args("gradle", "mvn build"), ["mvn", "build"]);
     }
 
     #[test]

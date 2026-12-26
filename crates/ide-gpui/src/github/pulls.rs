@@ -16,7 +16,7 @@ use gpui_kit::component::diff::DiffSide;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_core::{IdeResult, RequestId};
+use ide_core::{IdeError, IdeResult, RequestId};
 use ide_github::{
     CheckStatus, CreatePullRequest, GhApiRequest, GhAvailability, GhRepo, PrListQuery, PrReviewComment, PrState,
     PrStateFilter, PullRequestDetails, PullRequestSummary, ReviewEvent,
@@ -624,10 +624,12 @@ impl PullRequestsPanel {
         let repo = self.shown_repo.clone().unwrap_or_default();
         Rc::new(move |post: ReviewPost, cx: &mut App| {
             let (endpoint, body) = match post {
+                // No thread here is given as one that can be resolved.
+                ReviewPost::Resolve { .. } => return Task::ready(Err(IdeError::invalid("resolving a thread"))),
                 ReviewPost::Reply { to, body } => {
                     (format!("repos/{repo}/pulls/{number}/comments/{to}/replies"), serde_json::json!({ "body": body }))
                 }
-                ReviewPost::New { path, line, side, body } => (
+                ReviewPost::New { path, line, side, body, .. } => (
                     format!("repos/{repo}/pulls/{number}/comments"),
                     serde_json::json!({
                         "body": body, "commit_id": head, "path": path, "line": line,
@@ -1056,7 +1058,11 @@ impl PullRequestsPanel {
                     .gap_1()
                     .text_color(p.fg_muted)
                     .child(badge(state.to_owned(), p))
-                    .child(format!("{} wants to merge {} into {}", s.author, s.head_ref, s.base_ref))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(format!("{} wants to merge {} into {}", s.author, s.head_ref, s.base_ref)),
+                    )
                     .children(s.labels.iter().map(|l| badge(l.name.clone(), p))),
             )
             .child(actions)

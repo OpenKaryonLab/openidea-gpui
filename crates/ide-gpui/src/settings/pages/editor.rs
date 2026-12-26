@@ -3,6 +3,7 @@
 
 use crate::settings::rows::{Codec, Column, rows_with};
 use crate::settings::{Opt, PageSpec, Section, groups};
+use crate::viewopts::MAX_SCROLL_OFFSET;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{App, IntoElement as _, ParentElement as _, Styled as _, div};
@@ -115,6 +116,29 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 ],
             ))
             .section(Section::new(
+                "Caret",
+                vec![
+                    Opt::select(
+                        "editor.general.wordMoveStops",
+                        "When moving by words",
+                        &[
+                            ("current", "Jump to the current word boundaries"),
+                            ("neighbor", "Jump to the next/previous word boundaries"),
+                            ("start", "Always jump to the word start"),
+                            ("end", "Always jump to the word end"),
+                            ("both", "Stop at both word boundaries"),
+                        ],
+                    ),
+                    Opt::int(
+                        "editor.general.verticalScrollOffset",
+                        "Vertical scroll offset",
+                        0,
+                        MAX_SCROLL_OFFSET.into(),
+                    )
+                    .hint("Lines to keep visible above and below the caret."),
+                ],
+            ))
+            .section(Section::new(
                 "Appearance",
                 vec![
                     Opt::toggle("editor.showWhitespace", "Show whitespaces"),
@@ -133,11 +157,41 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 "Smart Keys",
                 vec![
                     Opt::toggle("editor.smartKeys.smartHome", "Home moves caret to first non-whitespace character"),
+                    Opt::toggle("editor.smartKeys.endOnBlankLine", "End on blank line moves caret to indent position"),
                     Opt::toggle(
                         "editor.smartKeys.copyLineWhenNoSelection",
                         "Copy or cut the whole line when nothing is selected",
                     ),
                     Opt::toggle("editor.smartKeys.selectCopiedLine", "Select the line copied without a selection"),
+                    Opt::toggle(
+                        "editor.smartKeys.rubyInterpolationOnHash",
+                        "Start Ruby interpolation in strings on '#'",
+                    ),
+                ],
+            ))
+            .section(Section::new(
+                "Smart Keys by language",
+                vec![
+                    Opt::toggle("editor.smartKeys.closeJavadocTags", "JavaDoc: Automatically insert closing tag"),
+                    Opt::toggle(
+                        "editor.smartKeys.templateStringOnBrace",
+                        "JavaScript: Automatically replace string literal with template string on typing '${'",
+                    ),
+                    Opt::toggle("editor.smartKeys.jsonCommaOnEnter", "JSON: Insert missing comma on Enter"),
+                    Opt::toggle(
+                        "editor.smartKeys.jsonQuoteNames",
+                        "JSON: Automatically add quotes to property names when typing ':'",
+                    ),
+                    Opt::toggle(
+                        "editor.smartKeys.markdownTableNavigation",
+                        "Markdown: Use Tab/Shift+Tab to navigate table cells",
+                    ),
+                    Opt::toggle("editor.smartKeys.insertPythonSelf", "Python: Insert 'self' when defining a method"),
+                    Opt::toggle(
+                        "editor.smartKeys.parenthesizePythonOnEnter",
+                        "Python: Use parentheses instead of backslashes for breaking lines",
+                    ),
+                    Opt::toggle("editor.smartKeys.yamlExpandKeysOnPaste", "YAML: Auto expand key sequences upon paste"),
                 ],
             )),
         PageSpec::new("editor.completion", groups::EDITOR, "Code Completion")

@@ -153,7 +153,7 @@ pub fn reply_of(entries: &[AgentEntry]) -> String {
     for entry in entries.iter().rev() {
         match entry {
             AgentEntry::User { .. } => break,
-            AgentEntry::Agent { text } if !text.trim().is_empty() => return text.clone(),
+            AgentEntry::Agent { text, .. } if !text.trim().is_empty() => return text.clone(),
             _ => {}
         }
     }

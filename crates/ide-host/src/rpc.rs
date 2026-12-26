@@ -16,6 +16,7 @@
 
 use crate::Host;
 use crate::catalogue::TrustClass;
+use crate::coalesce::{Room, WindowSinks};
 use crate::ops::{self, Emit};
 use ide_core::{IdeError, IdeEvent, IdeResult};
 use ide_jsonrpc::{Handler, Peer, codes};
@@ -141,7 +142,6 @@ pub struct PeerSlot {
 }
 
 impl PeerSlot {
-    #[cfg(unix)]
     pub(crate) fn remove(&self) -> Option<Peer> {
         self.inner.write().take().map(|(_, p)| p)
     }
@@ -329,7 +329,6 @@ where
 }
 
 /// The daemon owns the peer and handles replacement and disconnect serially.
-#[cfg(unix)]
 pub(crate) fn connect_persistent<R, W>(
     host: Arc<Host>,
     dispatcher: Dispatcher,
@@ -376,10 +375,13 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::AutomationsChanged
         | IdeEvent::PlotAdded { .. }
         | IdeEvent::ProjectTrustChanged { .. }
+        | IdeEvent::AndroidSdkChanged { .. }
         | IdeEvent::Direnv { .. }
         | IdeEvent::FlutterDevices { .. }
         | IdeEvent::UnityEditor { .. }
         | IdeEvent::UnityPipeline { .. }
+        | IdeEvent::UnityTests { .. }
+        | IdeEvent::UnityConsole { .. }
         | IdeEvent::FsChanged { .. }
         | IdeEvent::ExcludedDirsChanged { .. }
         | IdeEvent::DocPatched { .. }
@@ -412,6 +414,17 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::AskpassDone { .. }
         | IdeEvent::NotebookKernel { .. } => true,
     }
+}
+
+/// [`event_sink`] for every window of a server's client, with diagnostics that wait while the
+/// client's queue is busy (see [`crate::coalesce`]).
+pub fn window_sinks<P: PeerHandle>(peer: Arc<P>, runtime: tokio::runtime::Handle) -> WindowSinks {
+    WindowSinks::new(runtime, move |window| {
+        let sink = event_sink(peer.clone(), Some(window.to_owned()));
+        let peer = peer.clone();
+        let room: Room = Box::new(move || peer.current().is_none_or(|p| p.has_write_room()));
+        (sink, room)
+    })
 }
 
 struct PeerSink {
@@ -576,5 +589,46 @@ mod tests {
             assert!(client_accepts(&event, false), "{event:?}");
             assert!(client_accepts(&event, true), "{event:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_diagnostics_does_not_disconnect_a_slow_client() {
+        use std::time::Duration;
+
+        const FILES: usize = 5_000;
+        let slot = Arc::new(PeerSlot::default());
+        let (client_io, server) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(server);
+        let peer = Peer::connect_bounded(reader, writer, Arc::new(ide_jsonrpc::NoopHandler), Duration::from_secs(60));
+        slot.install(peer.clone());
+
+        // The sink the daemon gives a window.
+        let sink = window_sinks(slot, tokio::runtime::Handle::current()).sink("main");
+        for file in 0..FILES {
+            sink.emit(IdeEvent::Diagnostics {
+                path: format!("/p/{file}.rs").as_str().into(),
+                source: "rust-analyzer".into(),
+                items: Vec::new(),
+            });
+        }
+        // An overflow only cancels the connection; a background task closes it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!peer.is_closed(), "a client that is only slow was disconnected");
+
+        let mut client = tokio::io::BufReader::new(client_io);
+        let mut received = std::collections::HashSet::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while received.len() < FILES {
+                let body = ide_jsonrpc::framing::read_message(&mut client).await.unwrap().expect("connection closed");
+                let message: Value = serde_json::from_slice(&body).unwrap();
+                let message: EventMessage = serde_json::from_value(message["params"].clone()).unwrap();
+                assert_eq!(message.window.as_deref(), Some("main"));
+                if let IdeEvent::Diagnostics { path, .. } = message.event {
+                    received.insert(path);
+                }
+            }
+        })
+        .await
+        .expect("diagnostics of every file");
     }
 }

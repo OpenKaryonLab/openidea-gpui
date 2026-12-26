@@ -1,6 +1,7 @@
 //! The tool windows plugins add (`contributes.views`): the plugin says what a view holds, this draws it and tells the
 //! plugin what the user does in it. A view that is a web page (`web`) has no window here.
 
+use super::change_review::ChangeReview;
 use super::ui::{self, MenuEntry, RunCommand};
 use crate::backend::Backend;
 use crate::ctxpop::{self, Row as MenuRow};
@@ -12,7 +13,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ide_plugin::{FieldValue, View, ViewBody, ViewEvent, ViewField, ViewTable, Viewport};
+use ide_plugin::{FieldValue, View, ViewBody, ViewButton, ViewEvent, ViewField, ViewTable, Viewport};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
@@ -53,12 +54,14 @@ pub struct DeclaredView {
     location: String,
     secondary: bool,
     pub when: Option<String>,
+    /// It compares files (`review`), and whether selecting one opens it in the editor (`reviewInEditor`).
+    review: Option<bool>,
     /// The tool window it is in.
     pub key: String,
 }
 
-fn declared(cx: &App) -> Vec<DeclaredView> {
-    ui::declarations("views", cx)
+fn declared(backend: &Backend, cx: &App) -> Vec<DeclaredView> {
+    ui::declarations("views", &backend.window, cx)
         .into_iter()
         .filter(|c| c.decl["web"].is_null() && c.decl["location"] != "services")
         .filter_map(|c| {
@@ -76,6 +79,7 @@ fn declared(cx: &App) -> Vec<DeclaredView> {
                 location: text("location")?,
                 secondary: d["secondary"].as_bool().unwrap_or(false),
                 when: text("when"),
+                review: (d["review"] == true).then(|| d["reviewInEditor"] == true),
                 id,
                 key,
             })
@@ -85,7 +89,7 @@ fn declared(cx: &App) -> Vec<DeclaredView> {
 
 /// The plugins' tool windows this window has now: those with a view whose `when` holds.
 pub fn tools(backend: &Backend, cx: &App) -> Vec<ToolId> {
-    let views = declared(cx);
+    let views = declared(backend, cx);
     if views.is_empty() {
         return Vec::new();
     }
@@ -111,7 +115,7 @@ pub fn tools(backend: &Backend, cx: &App) -> Vec<ToolId> {
 /// The views the tool window `key` has now.
 pub fn views_of(key: &str, backend: &Backend, cx: &App) -> Vec<DeclaredView> {
     let facts = ui::facts(backend, cx);
-    let mut views = declared(cx);
+    let mut views = declared(backend, cx);
     views.retain(|v| v.key == key && super::when::holds(v.when.as_deref(), &facts));
     views
 }
@@ -141,20 +145,20 @@ pub fn sum_badges<'a>(badges: impl Iterator<Item = &'a str>) -> Option<String> {
 
 /// A row of a tree or a list.
 #[derive(Clone)]
-struct Line {
-    key: String,
-    parent: Option<String>,
-    label: String,
-    icon: Option<String>,
-    detail: Option<String>,
-    depth: usize,
+pub(super) struct Line {
+    pub key: String,
+    pub parent: Option<String>,
+    pub label: String,
+    pub icon: Option<String>,
+    pub detail: Option<String>,
+    pub depth: usize,
     /// `None` for a row that does not open.
-    open: Option<bool>,
+    pub open: Option<bool>,
 }
 
 fn lines(body: &ViewBody) -> Vec<Line> {
-    let items = match body {
-        ViewBody::Tree(items) => items,
+    match body {
+        ViewBody::Tree(items) => lines_of(items),
         ViewBody::List(items) => {
             let line = |i: &ide_plugin::ViewListItem| Line {
                 key: i.key.clone(),
@@ -165,10 +169,14 @@ fn lines(body: &ViewBody) -> Vec<Line> {
                 depth: 0,
                 open: None,
             };
-            return items.iter().map(line).collect();
+            items.iter().map(line).collect()
         }
-        _ => return Vec::new(),
-    };
+        _ => Vec::new(),
+    }
+}
+
+/// The rows of a tree that are not in a folded one.
+pub(super) fn lines_of(items: &[ide_plugin::ViewTreeItem]) -> Vec<Line> {
     // An item names a parent that stands before it; any other is a root.
     let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     let mut at: HashMap<&str, usize> = HashMap::new();
@@ -245,6 +253,8 @@ pub struct PluginViewPanel {
     /// The view whose content this is.
     shown: Option<(String, String)>,
     content: Option<View>,
+    /// The review a view of changed files shows instead of a content.
+    review: Option<Entity<ChangeReview>>,
     error: Option<String>,
     stale: bool,
     request: usize,
@@ -269,6 +279,7 @@ impl PluginViewPanel {
             chosen: None,
             shown: None,
             content: None,
+            review: None,
             error: None,
             stale: true,
             request: 0,
@@ -294,8 +305,15 @@ impl PluginViewPanel {
     pub fn changed(&mut self, plugin: &str, view: &str, cx: &mut Context<Self>) {
         if self.shown.as_ref().is_some_and(|(p, v)| p == plugin && v == view) {
             self.stale = true;
+            if let Some(review) = &self.review {
+                review.update(cx, |r, cx| r.reload(None, cx));
+            }
             cx.notify();
         }
+    }
+
+    pub fn review(&self) -> Option<&Entity<ChangeReview>> {
+        self.review.as_ref()
     }
 
     /// The labels on screen, a tree's indented.
@@ -441,7 +459,7 @@ impl PluginViewPanel {
 
     fn open_menu(&mut self, key: String, at: Point<Pixels>, cx: &mut Context<Self>) {
         let Some((plugin, view)) = self.shown.clone() else { return };
-        let list = ui::view_item_menu(&plugin, &view, &key, &ui::facts(&self.backend, cx), cx);
+        let list = ui::view_item_menu(&plugin, &view, &key, &self.backend, cx);
         let editable = matches!(&self.content, Some(View { body: ViewBody::Table(t), .. }) if t.editable);
         if !list.is_empty() || editable {
             self.popup = Some((at, Popup::Item(key, list)));
@@ -979,7 +997,16 @@ impl Render for PluginViewPanel {
         let active = views.iter().find(|v| self.chosen.as_ref() == Some(&v.id)).or(views.first()).cloned();
         if let Some(v) = &active {
             self.turn_to((v.plugin.clone(), v.id.clone()));
-            if self.stale {
+            self.review.take_if(|r| v.review.is_none() || !r.read(cx).is_of(&v.plugin, &v.id));
+            if let Some(in_editor) = v.review.filter(|_| self.review.is_none()) {
+                let (backend, ws, focus) = (self.backend.clone(), self.workspace.clone(), self.focus.clone());
+                let of = (v.plugin.clone(), v.id.clone());
+                let review = cx.new(|cx| ChangeReview::new(backend, ws, of, in_editor, focus, cx));
+                // It may turn out to be an ordinary view.
+                cx.observe(&review, |_, _, cx| cx.notify()).detach();
+                self.review = Some(review);
+            }
+            if self.stale && self.review.as_ref().is_none_or(|r| r.read(cx).is_fallback()) {
                 self.load(cx);
             }
         }
@@ -987,32 +1014,25 @@ impl Render for PluginViewPanel {
             .key
             .starts_with(&format!("plugin.{}.group:", active.as_ref().map(|v| v.plugin.as_str()).unwrap_or_default()));
         let tabs = active.filter(|_| grouped).map(|v| self.tabs(&views, &v.id, cx));
+        if let Some(review) = self.review.clone().filter(|r| !r.read(cx).is_fallback()) {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .text_size(metrics::fs_ui())
+                .text_color(p.fg)
+                .children(tabs)
+                .child(div().flex_1().min_h_0().child(review))
+                .into_any_element();
+        }
         let content = self.content.clone();
         let toolbar = content.as_ref().filter(|c| !c.toolbar.is_empty()).map(|c| {
             let row = div().h(px(28.)).flex_none().flex().flex_row().items_center().gap(px(2.)).px(px(8.));
             row.children(c.toolbar.iter().enumerate().map(|(i, b)| {
-                let (id, selector, label) = (b.id.clone(), format!("plugin-view-button-{}", b.id), b.label.clone());
-                let icon = b.icon.as_deref().filter(|i| icons::known(i));
-                div()
-                    .id(("plugin-view-button", i))
-                    .debug_selector(move || selector.clone())
-                    .h(px(22.))
-                    .min_w(px(22.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(metrics::control_radius())
-                    .map(|d| match icon {
-                        Some(name) => d.child(icons::icon(name, metrics::ICON, cx)).tooltip(theme::tooltip(label)),
-                        None => d.px(px(8.)).child(label),
-                    })
-                    .when(!b.enabled, |d| d.opacity(0.4))
-                    .when(b.enabled, |d| {
-                        d.cursor_pointer().hover(|d| d.bg(p.hover)).on_click(
-                            cx.listener(move |this, _, _, cx| this.send(ViewEvent::Button { id: id.clone() }, cx)),
-                        )
-                    })
+                let id = b.id.clone();
+                let press =
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.send(ViewEvent::Button { id: id.clone() }, cx));
+                button(i, b, press, cx)
             }))
         });
         let body = content.as_ref().map(|c| self.body(c, window, cx));
@@ -1068,7 +1088,37 @@ impl Render for PluginViewPanel {
             .child(div().flex_1().min_h_0().children(body))
             .children(status)
             .children(menu)
+            .into_any_element()
     }
+}
+
+/// A button of a view's toolbar: its icon with the label as tooltip, else the label.
+pub(super) fn button(
+    i: usize,
+    b: &ViewButton,
+    press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = theme::palette(cx);
+    let hover = p.hover;
+    let (selector, label) = (format!("plugin-view-button-{}", b.id), b.label.clone());
+    let icon = b.icon.as_deref().filter(|i| icons::known(i));
+    div()
+        .id(("plugin-view-button", i))
+        .debug_selector(move || selector.clone())
+        .h(px(22.))
+        .min_w(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(metrics::control_radius())
+        .map(|d| match icon {
+            Some(name) => d.child(icons::icon(name, metrics::ICON, cx)).tooltip(theme::tooltip(label)),
+            None => d.px(px(8.)).child(label),
+        })
+        .when(!b.enabled, |d| d.opacity(0.4))
+        .when(b.enabled, |d| d.cursor_pointer().hover(move |d| d.bg(hover)).on_click(press))
 }
 
 #[cfg(test)]

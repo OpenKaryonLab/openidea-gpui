@@ -3,6 +3,7 @@
 //! file's own `#[cfg(test)]` module) and the project's source and test roots. One match opens; several, or none, show a
 //! chooser whose last row creates a test from a template.
 
+use crate::headersource::{HEADERS, SOURCES};
 use crate::prompt::Level;
 use crate::quick::{Item, ItemRun};
 use crate::testcreate;
@@ -11,13 +12,18 @@ use gpui_kit::*;
 use ide_core::Pos;
 use ide_host::ops;
 use ide_workspace::roots::{RootKind, SourceFolder};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 actions!(navigate, [GotoTest, CreateTest]);
 
-const JVM: &[&str] = &["java", "kt", "kts", "scala", "groovy", "cs", "fs", "vb", "swift", "dart", "php"];
-const C: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hpp", "m", "mm"];
+const JVM: &[&str] = &["java", "kt", "kts", "scala", "groovy", "cs", "fs", "vb", "swift", "php"];
 const JS: &[&str] = &["js", "jsx", "ts", "tsx", "cjs", "cts", "mjs", "mts"];
+const JS_OTHER: [&str; 6] = ["ts", "tsx", "js", "jsx", "mts", "mjs"];
+
+fn is_c(ext: &str) -> bool {
+    HEADERS.contains(&ext) || SOURCES.contains(&ext)
+}
 
 /// `stem` and the extension with its dot (`.kt`), split at the last dot.
 pub fn split_name(name: &str) -> (&str, &str) {
@@ -46,7 +52,7 @@ pub fn is_test_name(name: &str) -> bool {
         return true;
     }
     match e {
-        "go" => stem.ends_with("_test"),
+        "go" | "dart" | "exs" => stem.ends_with("_test"),
         "py" => stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest",
         "rb" => {
             stem.ends_with("_spec") || stem.ends_with("_test") || (stem.starts_with("test_") && stem != "test_helper")
@@ -55,8 +61,41 @@ pub fn is_test_name(name: &str) -> bool {
             upper_after_test(stem)
                 || ((stem.ends_with("Test") || stem.ends_with("Tests")) && stem != "Test" && stem != "Tests")
         }
-        _ if C.contains(&e) => stem.starts_with("test_") || stem.ends_with("_test") || stem.ends_with("_unittest"),
+        _ if is_c(e) => stem.starts_with("test_") || stem.ends_with("_test") || stem.ends_with("_unittest"),
         _ => false,
+    }
+}
+
+fn c_test_names(stem: &str, ext: &str) -> Vec<String> {
+    vec![format!("{stem}_test{ext}"), format!("test_{stem}{ext}"), format!("{stem}_unittest{ext}")]
+}
+
+/// `names` with each of `exts` other than their own extension.
+fn with_exts(names: &[String], exts: &[&str]) -> Vec<String> {
+    let all = exts.iter().flat_map(|ext| names.iter().map(move |n| format!("{}.{ext}", split_name(n).0)));
+    all.filter(|n| !names.contains(n)).collect()
+}
+
+/// Names to try, group by group, when no file has one of [`test_names_for`]: tests with another extension.
+pub fn fallback_test_names(name: &str) -> Vec<Vec<String>> {
+    let (stem, ext) = split_name(name);
+    match ext.trim_start_matches('.') {
+        e if JS.contains(&e) => vec![with_exts(&test_names_for(name), &JS_OTHER)],
+        e if HEADERS.contains(&e) => vec![c_test_names(stem, ext)],
+        e if SOURCES.contains(&e) => vec![with_exts(&test_names_for(name), SOURCES)],
+        _ => Vec::new(),
+    }
+}
+
+/// Names to try, group by group, when no file has one of [`subject_names_for`]: subjects with another extension.
+pub fn fallback_subject_names(name: &str) -> Vec<Vec<String>> {
+    let names = subject_names_for(name);
+    match ext_of(name) {
+        _ if names.is_empty() => Vec::new(),
+        e if JS.contains(&e) => vec![with_exts(&names[..1], &["cts", "cjs"])],
+        // The source file rather than its header, which is the subject of header-only code.
+        e if is_c(e) => vec![with_exts(&names, SOURCES), with_exts(&names, HEADERS)],
+        _ => Vec::new(),
     }
 }
 
@@ -66,7 +105,9 @@ pub fn test_names_for(name: &str) -> Vec<String> {
     let e = ext.trim_start_matches('.');
     match e {
         _ if JS.contains(&e) => vec![format!("{stem}.test{ext}"), format!("{stem}.spec{ext}")],
-        "go" => vec![format!("{stem}_test.go")],
+        "go" | "dart" => vec![format!("{stem}_test{ext}")],
+        // ExUnit runs `.exs` scripts, whatever the module's own extension.
+        "ex" | "exs" => vec![format!("{stem}_test.exs")],
         "py" => vec![format!("test_{stem}.py"), format!("{stem}_test.py")],
         "rb" => vec![format!("{stem}_spec.rb"), format!("{stem}_test.rb"), format!("test_{stem}.rb")],
         "rs" => vec![format!("{stem}.rs"), format!("{stem}_test.rs"), format!("{stem}_tests.rs")],
@@ -77,9 +118,13 @@ pub fn test_names_for(name: &str) -> Vec<String> {
             format!("{stem}IT{ext}"),
             format!("{stem}Spec{ext}"),
         ],
-        _ if C.contains(&e) => {
-            vec![format!("{stem}_test{ext}"), format!("test_{stem}{ext}"), format!("{stem}_unittest{ext}")]
+        // A header's tests are source files; `.cpp` first, for a new one.
+        _ if HEADERS.contains(&e) => {
+            let mut names = with_exts(&c_test_names(stem, ext), &["cpp"]);
+            names.extend(with_exts(&c_test_names(stem, ".cpp"), SOURCES));
+            names
         }
+        _ if is_c(e) => c_test_names(stem, ext),
         _ => vec![format!("{stem}_test{ext}"), format!("test_{stem}{ext}")],
     }
 }
@@ -97,12 +142,20 @@ pub fn subject_names_for(name: &str) -> Vec<String> {
     };
     if JS.contains(&e) && matches!(inner, ".test" | ".spec") {
         push(format!("{base}{ext}"));
-        for x in [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"] {
-            push(format!("{base}{x}"));
+        for x in JS_OTHER {
+            push(format!("{base}.{x}"));
         }
         return out;
     }
-    if matches!(e, "go" | "py" | "rb" | "rs") || C.contains(&e) {
+    if matches!(e, "dart" | "ex" | "exs") {
+        let base = stem.strip_suffix("_test").filter(|s| !s.is_empty());
+        return match (base, e) {
+            (None, _) => Vec::new(),
+            (Some(base), "dart") => vec![format!("{base}.dart")],
+            (Some(base), _) => vec![format!("{base}.ex"), format!("{base}.exs")],
+        };
+    }
+    if matches!(e, "go" | "py" | "rb" | "rs") || is_c(e) {
         for suffix in ["_test", "_tests", "_spec", "_unittest"] {
             if let Some(s) = stem.strip_suffix(suffix).filter(|s| !s.is_empty()) {
                 push(format!("{s}{ext}"));
@@ -114,7 +167,9 @@ pub fn subject_names_for(name: &str) -> Vec<String> {
         if e == "rs" {
             push(format!("{stem}{ext}"));
         }
-        return out;
+        if !is_c(e) {
+            return out;
+        }
     }
     for suffix in ["Tests", "Test", "IT", "Spec"] {
         if let Some(s) = stem.strip_suffix(suffix).filter(|s| !s.is_empty()) {
@@ -306,7 +361,7 @@ pub fn rust_test_module() -> &'static str {
 /// What Go to Test offers for `path`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
-    Open(PathBuf, Option<u32>),
+    Open(PathBuf, Option<Pos>),
     /// Create New Test: the file to write and its text.
     Create(PathBuf, String),
     /// Add a `#[cfg(test)]` module to the Rust file itself.
@@ -338,7 +393,7 @@ pub fn choices(
     if name.ends_with(".rs")
         && let Some(line) = rust_test_module_line(text)
     {
-        out.push(Choice::Open(path.to_path_buf(), Some(line)));
+        out.push(Choice::Open(path.to_path_buf(), Some(Pos::new(line, 0))));
     }
     out.extend(rank(root, roots, path, tests).into_iter().map(|p| Choice::Open(p, None)));
     let create = if name.ends_with(".rs") {
@@ -376,50 +431,87 @@ pub fn choices(
     (false, out)
 }
 
-/// The names to look for in the project for `path`: its tests' names, or its subjects' names when it is a test.
-pub fn names_to_find(root: &Path, roots: &[SourceFolder], path: &Path) -> Vec<String> {
+/// The names to look for in the project for `path`: its tests' names, or its subjects' names when it is a test; the
+/// further groups are for when no file has a name of the first ([`nearest_group`]).
+pub fn names_to_find(root: &Path, roots: &[SourceFolder], path: &Path) -> Vec<Vec<String>> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if is_test_side(root, path, roots) {
         let mut names = subject_names_for(&name);
         if names.is_empty() {
-            names.push(name);
+            names.push(name.clone());
         }
-        names
+        std::iter::once(names).chain(fallback_subject_names(&name)).collect()
     } else {
-        test_names_for(&name)
+        std::iter::once(test_names_for(&name)).chain(fallback_test_names(&name)).collect()
     }
+}
+
+/// The files on the other side of the first group with one in the folder of `path` or its mirrored package, else of
+/// the first group that has any.
+pub fn nearest_group(
+    root: &Path,
+    roots: &[SourceFolder],
+    path: &Path,
+    mut groups: Vec<Vec<PathBuf>>,
+) -> Option<Vec<PathBuf>> {
+    let test = is_test_side(root, path, roots);
+    for group in &mut groups {
+        group.retain(|p| p != path && is_test_side(root, p, roots) != test);
+    }
+    let package = |p: &Path| below_root(root, roots, p).map(|r| Path::new(&r).parent().map(Path::to_path_buf));
+    let own = package(path);
+    let near = |p: &PathBuf| p.parent() == path.parent() || own.is_some() && package(p) == own;
+    let at = groups.iter().position(|g| g.iter().any(near)).or_else(|| groups.iter().position(|g| !g.is_empty()))?;
+    Some(groups.swap_remove(at))
 }
 
 /// Navigate › Test (Go to Test / Go to Test Subject), or Create Test with `create`, for the active editor's file.
 pub fn run(ws: &mut Workspace, create: bool, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(view) = ws.active_editor(cx) else { return };
     let Some(root) = ws.project().map(|p| p.root.clone()) else { return };
-    let (path, text) = {
+    let (path, text, line) = {
         let v = view.read(cx);
-        (v.path.clone(), v.text(cx))
+        (v.path.clone(), v.text(cx), crate::lsp::pos_at(v.state.read(cx).text(), v.state.read(cx).cursor()).line)
     };
     let task = ws.backend().call(cx, {
-        let (root, path) = (root.clone(), path.clone());
+        let (root, path, text) = (root.clone(), path.clone(), text.clone());
         move |host, w| async move {
             let roots = ops::project::project_roots(&host, &w).map(|r| r.roots).unwrap_or_default();
-            let mut found: Vec<PathBuf> = Vec::new();
+            let mut groups: Vec<Vec<PathBuf>> = Vec::new();
             // The conventional places first: the index can lag behind a file made a moment ago.
             let dirs = [path.parent().map(Path::to_path_buf), Some(test_directory_for(&root, &path, &roots))];
-            for name in names_to_find(&root, &roots, &path) {
-                let near = dirs.iter().flatten().map(|d| d.join(&name)).filter(|p| p.is_file());
-                let indexed = ops::nav::find_files_named(&host, &w, name.clone()).await.unwrap_or_default();
-                for p in near.chain(indexed.into_iter().map(|p| p.0)) {
-                    if !found.contains(&p) {
-                        found.push(p);
+            for names in names_to_find(&root, &roots, &path) {
+                let mut found: Vec<PathBuf> = Vec::new();
+                for name in names {
+                    let near = dirs.iter().flatten().map(|d| d.join(&name)).filter(|p| p.is_file());
+                    let indexed = ops::nav::find_files_named(&host, &w, name.clone()).await.unwrap_or_default();
+                    for p in near.chain(indexed.into_iter().map(|p| p.0)) {
+                        if !found.contains(&p) {
+                            found.push(p);
+                        }
                     }
                 }
+                groups.push(found);
             }
-            Ok((roots, found))
+            let found = nearest_group(&root, &roots, &path, groups).unwrap_or_default();
+            // Python: the function or method around the caret has its own test.
+            let wanted = (ext_of(&path.to_string_lossy()) == "py")
+                .then(|| crate::pytestnav::wanted(&text, line, is_test_side(&root, &path, &roots)))
+                .flatten();
+            let places: HashMap<PathBuf, Pos> = wanted.map_or_else(HashMap::new, |wanted| {
+                let place = |p: &PathBuf| {
+                    let text = std::fs::read_to_string(p).ok()?;
+                    Some((p.clone(), crate::pytestnav::find(&text, &wanted)?))
+                };
+                found.iter().filter_map(place).collect()
+            });
+            Ok((roots, found, places))
         }
     });
     cx.spawn_in(window, async move |this, cx| {
-        let Ok((roots, found)) = task.await else { return };
-        this.update_in(cx, |ws, window, cx| show(ws, &root, &roots, path, &text, found, create, window, cx)).ok();
+        let Ok((roots, found, places)) = task.await else { return };
+        this.update_in(cx, |ws, window, cx| show(ws, &root, &roots, path, &text, found, places, create, window, cx))
+            .ok();
     })
     .detach();
 }
@@ -432,13 +524,19 @@ fn show(
     path: PathBuf,
     text: &str,
     found: Vec<PathBuf>,
+    places: HashMap<PathBuf, Pos>,
     create: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stem = split_name(&name).0.to_owned();
-    let (test_side, list) = choices(root, roots, &path, text, found);
+    let (test_side, mut list) = choices(root, roots, &path, text, found);
+    for choice in &mut list {
+        if let Choice::Open(path, pos @ None) = choice {
+            *pos = places.get(path).copied();
+        }
+    }
     if create {
         if test_side {
             return ws.notify(Level::Info, "This file is a test", cx);
@@ -482,13 +580,13 @@ fn pick(
         .into_iter()
         .map(|choice| {
             let (label, detail, path, pos) = match &choice {
-                Choice::Open(p, Some(line)) => {
-                    ("mod tests".to_owned(), format!("{name} (#[cfg(test)])"), p.clone(), Some(Pos::new(*line, 0)))
+                Choice::Open(p, Some(pos)) if p.extension().is_some_and(|e| e == "rs") => {
+                    ("mod tests".to_owned(), format!("{name} (#[cfg(test)])"), p.clone(), Some(*pos))
                 }
-                Choice::Open(p, None) => {
+                Choice::Open(p, pos) => {
                     let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let dir = p.parent().and_then(|d| rel(root, d)).unwrap_or_default();
-                    (file, dir, p.clone(), None)
+                    (file, dir, p.clone(), *pos)
                 }
                 Choice::Create(p, _) => {
                     ("Create New Test\u{2026}".to_owned(), rel(root, p).unwrap_or_default(), p.clone(), None)
@@ -516,7 +614,7 @@ fn pick(
 /// Opens a test or subject, writes a new test from its template, or adds the Rust test module to the file.
 pub fn apply(ws: &mut Workspace, choice: Choice, window: &mut Window, cx: &mut Context<Workspace>) {
     match choice {
-        Choice::Open(path, line) => ws.open_file(path, line.map(|l| Pos::new(l, 0)), window, cx),
+        Choice::Open(path, pos) => ws.open_file(path, pos, window, cx),
         Choice::Create(path, text) => {
             let task = ws.backend().call(cx, {
                 let path = path.clone();
@@ -567,14 +665,14 @@ fn create_python(
     };
     let project = testcreate::project_of(&root, &subject, testcreate::PYTHON_MARKERS);
     let runner = testcreate::PyRunner::of(&crate::python::test_runner(ws.backend()), &project);
-    let target = rel(&root, &test).unwrap_or_else(|| test.display().to_string());
     let members = testcreate::python_members(&text);
-    let dialog = cx.new(|cx| testcreate::CreateTestDialog::new(target, runner, members, cx));
     let module = testcreate::python_module(&subject);
+    let class = testcreate::module_class(&module);
+    let dialog = cx.new(|cx| testcreate::CreateTestDialog::new(&test, class, runner, members, window, cx));
     cx.subscribe_in(&dialog, window, move |ws, _, event: &testcreate::CreateTestEvent, window, cx| {
         ws.close_dialog(window, cx);
-        if let testcreate::CreateTestEvent::Create(chosen) = event {
-            write_python_test(ws, runner, &module, chosen, test.clone(), window, cx);
+        if let testcreate::CreateTestEvent::Create(new) = event {
+            write_python_test(ws, &module, new.clone(), window, cx);
         }
     })
     .detach();
@@ -597,18 +695,17 @@ pub fn change(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
 
 fn write_python_test(
     ws: &mut Workspace,
-    runner: testcreate::PyRunner,
     module: &str,
-    chosen: &[testcreate::Member],
-    test: PathBuf,
+    new: testcreate::NewTest,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let testcreate::NewTest { file: test, runner, class, members: chosen } = new;
     if !test.is_file() {
-        let text = testcreate::python_test_text(runner, module, chosen, None);
+        let text = testcreate::python_test_text((runner, &class), module, &chosen, None);
         return apply(ws, Choice::Create(test, text), window, cx);
     }
-    let (module, chosen) = (module.to_owned(), chosen.to_vec());
+    let module = module.to_owned();
     ws.open_file(test.clone(), None, window, cx);
     cx.spawn_in(window, async move |ws, cx| {
         // The tab may still be reading the file.
@@ -620,7 +717,12 @@ fn write_python_test(
                     if old.is_empty() && std::fs::metadata(&test).is_ok_and(|m| m.len() > 0) {
                         return None;
                     }
-                    let new = testcreate::python_test_text(runner, &module, &chosen, Some(&old));
+                    if runner == testcreate::PyRunner::Unittest && testcreate::python_class_conflict(&old, &class) {
+                        let source = "A class named {name} already exists and is not a unittest.TestCase";
+                        ws.notify(Level::Warning, crate::locale::message(source, "name", &class), cx);
+                        return Some(());
+                    }
+                    let new = testcreate::python_test_text((runner, &class), &module, &chosen, Some(&old));
                     let (range, text) = change(&old, &new);
                     if !range.is_empty() || !text.is_empty() {
                         view.update(cx, |v, cx| v.replace_text(range, text, window, cx));
@@ -660,6 +762,13 @@ mod tests {
         assert!(is_test_name("test_book.rb"));
         assert!(!is_test_name("test_helper.rb"));
         assert!(!is_test_name("Contest.kt"));
+        assert!(is_test_name("counter_test.dart") && is_test_name("math_test.exs"));
+        assert!(!is_test_name("CounterTest.dart") && !is_test_name("math_test.ex"));
+        assert_eq!(test_names_for("counter.dart"), ["counter_test.dart"]);
+        assert_eq!(test_names_for("math.ex"), ["math_test.exs"]);
+        assert_eq!(subject_names_for("counter_test.dart"), ["counter.dart"]);
+        assert_eq!(subject_names_for("math_test.exs"), ["math.ex", "math.exs"]);
+        assert!(subject_names_for("math.exs").is_empty());
     }
 
     #[test]
@@ -677,7 +786,56 @@ mod tests {
         assert_eq!(list.len(), 3, "both tests and Create New Test: {list:?}");
         // And back.
         let back = names_to_find(root, &roots, &root.join("app/src/test/kotlin/shop/OrderServiceTest.kt"));
-        assert_eq!(back, ["OrderService.kt"]);
+        assert_eq!(back, [["OrderService.kt"]]);
+    }
+
+    /// Where Go to Test leads from `from` among `files` below `/p`.
+    fn goes(files: &[&str], roots: &[SourceFolder], from: &str) -> Vec<String> {
+        let root = Path::new("/p");
+        let path = root.join(from);
+        let named =
+            |name: &String| files.iter().map(|f| root.join(f)).filter(|p| p.ends_with(name)).collect::<Vec<_>>();
+        let groups = names_to_find(root, roots, &path).iter().map(|g| g.iter().flat_map(named).collect()).collect();
+        let found = nearest_group(root, roots, &path, groups).unwrap_or_default();
+        let (_, list) = choices(root, roots, &path, "", found);
+        let open = |c| if let Choice::Open(p, _) = c { rel(root, &p) } else { None };
+        list.into_iter().filter_map(open).collect()
+    }
+
+    #[test]
+    fn a_test_may_have_another_extension() {
+        for (subject, test) in [
+            ("include/foo.h", "test/foo_test.cc"),
+            ("include/foo.hpp", "test/test_foo.cpp"),
+            ("include/foo.hxx", "test/foo_test.hxx"),
+            ("base/foo.h", "base/foo_unittest.cc"),
+            ("src/foo.c", "test/foo_test.cc"),
+            ("src/Button.tsx", "src/Button.test.ts"),
+            ("src/load.cjs", "src/load.test.mjs"),
+        ] {
+            assert_eq!(goes(&[subject, test], &[], subject), [test]);
+            assert_eq!(goes(&[subject, test], &[], test), [subject]);
+        }
+        let both = ["src/foo.h", "src/foo.cc", "src/foo_test.cc"];
+        assert_eq!(goes(&both, &[], "src/foo.h"), ["src/foo_test.cc"]);
+        assert_eq!(goes(&both, &[], "src/foo_test.cc"), ["src/foo.cc"]);
+        assert_eq!(new_test_name("foo.h"), "foo_test.cpp");
+        assert_eq!(new_test_name("foo.cc"), "foo_test.cc");
+    }
+
+    #[test]
+    fn the_usual_extension_and_the_same_folder_come_first() {
+        assert_eq!(
+            goes(&["src/foo.ts", "src/foo.test.ts", "dist/foo.test.js"], &[], "src/foo.ts"),
+            ["src/foo.test.ts"]
+        );
+        let namesakes =
+            ["liba/utils.h", "liba/utils_test.cc", "libb/utils.cc", "a/B.tsx", "a/B.test.ts", "b/B.test.tsx"];
+        assert_eq!(goes(&namesakes, &[], "liba/utils_test.cc"), ["liba/utils.h"]);
+        assert_eq!(goes(&namesakes, &[], "a/B.tsx"), ["a/B.test.ts"]);
+        let roots = [source("src", RootKind::Source), source("tests", RootKind::Test)];
+        let mirrored = ["src/x/foo.c", "tests/x/foo_test.cc", "other/foo_test.c"];
+        assert_eq!(goes(&mirrored, &roots, "src/x/foo.c"), ["tests/x/foo_test.cc"]);
     }
 
     #[test]
@@ -756,7 +914,10 @@ mod tests {
         let text = "fn a() {}\n\n#[cfg(test)]\nmod tests {\n}\n";
         let from = root.join("src/parser.rs");
         let (_, list) = choices(root, &[], &from, text, vec![root.join("tests/parser.rs")]);
-        assert_eq!(list, [Choice::Open(from.clone(), Some(2)), Choice::Open(root.join("tests/parser.rs"), None)]);
+        assert_eq!(
+            list,
+            [Choice::Open(from.clone(), Some(Pos::new(2, 0))), Choice::Open(root.join("tests/parser.rs"), None)]
+        );
         let (_, none) = choices(root, &[], &from, "fn a() {}\n", Vec::new());
         assert_eq!(none, [Choice::CreateRustModule(from.clone())]);
         assert!(is_test_side(root, &root.join("tests/parser.rs"), &[]));

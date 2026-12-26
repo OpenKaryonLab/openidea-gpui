@@ -1,4 +1,4 @@
-//! Vim mode, after IntelliJ's IdeaVim (web: `features/vim`): Tools › Vim turns it on for every editor, the mode
+//! Vim mode, after IntelliJ's IdeaVim (web: `features/vim`): Tools › Vim turns it on for every editor and the commit message, the mode
 //! shows in the status bar and `~/.openideavimrc` / `~/.ideavimrc` mappings apply. It is an IDE-level option kept
 //! in `vim.json` of the data folder, as the web keeps it in local storage.
 
@@ -6,12 +6,14 @@ pub mod actions;
 pub mod engine;
 pub mod objects;
 pub mod rc;
+mod rcscript;
 pub mod text;
 
 use crate::backend::Backend;
 use crate::workspace::Workspace;
 use engine::{Mode, Vim};
-use gpui_kit::component::input::EditorState;
+use gpui_kit::base::input::{InputBaseState, InputModeKind};
+use gpui_kit::component::input::{EditorState, TextDecoration, TextareaState};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 
@@ -23,11 +25,18 @@ struct State {
     engine: Vim,
     rc: Option<PathBuf>,
     loaded: bool,
-    focused: Option<WeakEntity<EditorState>>,
+    focused: Option<Field>,
     _intercept: Option<Subscription>,
 }
 
 impl Global for State {}
+
+/// A text Vim types in.
+#[derive(Clone, PartialEq)]
+enum Field {
+    Editor(WeakEntity<EditorState>),
+    Message(WeakEntity<TextareaState>),
+}
 
 struct RcHome(PathBuf);
 
@@ -180,7 +189,12 @@ fn chord(k: &Keystroke, vim: &Vim) -> Option<String> {
     (window || vim.mapped_key(&name)).then_some(name)
 }
 
-fn apply(out: &engine::Outcome, state: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+fn apply<M: InputModeKind>(
+    out: &engine::Outcome,
+    state: &Entity<InputBaseState<M>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     state.update(cx, |s, cx| {
         let after = out.selection.clone().map_or_else(Vec::new, |(r, rev)| vec![(r, rev)]);
         match &out.edit {
@@ -195,7 +209,7 @@ fn apply(out: &engine::Outcome, state: &Entity<EditorState>, window: &mut Window
 }
 
 /// Writes the keys held for an Insert mode mapping into `state`.
-fn flush(state: &Entity<EditorState>, window: &mut Window, cx: &mut App) {
+fn flush<M: InputModeKind>(state: &Entity<InputBaseState<M>>, window: &mut Window, cx: &mut App) {
     let (text, selection) = {
         let s = state.read(cx);
         (s.text().to_string(), s.selected_range())
@@ -210,6 +224,18 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         return;
     }
     let Some(ws) = Workspace::of_window(window, cx) else { return };
+    let panel = ws.read(cx).commit_panel();
+    let message = panel.read(cx).message().clone();
+    if message.read(cx).focus_handle(cx).is_focused(window) {
+        // The list of completions takes the keys it is steered with; Escape with nothing to end leaves the field.
+        let k = event.keystroke.key.as_str();
+        let steered = panel.read(cx).completing() && matches!(k, "up" | "down" | "enter" | "tab" | "escape");
+        if !steered && (k != "escape" || !cx.global::<State>().engine.idle()) {
+            on_field(&message, Field::Message(message.downgrade()), event, &ws, window, cx);
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        return;
+    }
     let Some(view) = ws.read(cx).active_editor(cx) else { return };
     if view.read(cx).rename_active() {
         return;
@@ -218,15 +244,28 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     if !state.read(cx).focus_handle(cx).is_focused(window) {
         return;
     }
-    let weak = state.downgrade();
-    if let Some(was) = cx.global_mut::<State>().focused.replace(weak.clone()).filter(|was| *was != weak) {
-        if let Some(was) = was.upgrade() {
-            flush(&was, window, cx);
+    on_field(&state, Field::Editor(state.downgrade()), event, &ws, window, cx);
+    view.update(cx, |_, cx| cx.notify());
+}
+
+/// One key typed in the focused `state`.
+fn on_field<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    field: Field,
+    event: &KeystrokeEvent,
+    ws: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(was) = cx.global_mut::<State>().focused.replace(field.clone()).filter(|was| *was != field) {
+        match was {
+            Field::Editor(was) => was.upgrade().iter().for_each(|was| flush(was, window, cx)),
+            Field::Message(was) => was.upgrade().iter().for_each(|was| flush(was, window, cx)),
         }
         cx.global_mut::<State>().engine.leave_editor();
     }
     let Some(key) = key_name(&event.keystroke).or_else(|| chord(&event.keystroke, &cx.global::<State>().engine)) else {
-        flush(&state, window, cx);
+        flush(state, window, cx);
         return;
     };
     let vim = &cx.global::<State>().engine;
@@ -245,7 +284,7 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     if out.handled {
         cx.stop_propagation();
     }
-    apply(&out, &state, window, cx);
+    apply(&out, state, window, cx);
     if let Some((undo, times)) = out.history {
         for _ in 0..times.min(1000) {
             let action: Box<dyn Action> =
@@ -262,11 +301,10 @@ fn on_key(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         });
     }
     if let Some(id) = out.action {
-        run_action(&id, &ws, window, cx);
+        run_action(&id, ws, window, cx);
     }
     let bar = ws.read(cx).status_bar().clone();
     bar.update(cx, |_, cx| cx.notify());
-    view.update(cx, |_, cx| cx.notify());
 }
 
 /// Runs an IdeaVim action id (`SaveAll`, `GotoDeclaration`…), an action of the Keymap page by its id or an action of
@@ -303,17 +341,45 @@ fn run_window_command(key: char, count: usize, ws: &Entity<Workspace>, window: &
     window.dispatch_action(action, cx);
 }
 
-/// Draws the block caret of Normal mode over the character at the caret; nothing in other modes or while off.
-pub fn tick(view: &mut crate::editor::DocView, cx: &mut Context<crate::editor::DocView>) {
-    let block = (mode(cx) == Some(Mode::Normal))
-        .then(|| {
-            let s = view.state.read(cx);
-            let at = s.selected_range().start;
-            use gpui_kit::component::input::RopeExt as _;
-            let next = s.text().char_at(at).filter(|c| *c != '\n').map(|c| at + c.len_utf8());
-            next.filter(|_| s.selected_range().is_empty()).map(|end| at..end)
-        })
-        .flatten();
+/// Whether Vim handles the keys.
+pub fn is_on(cx: &App) -> bool {
+    cx.try_global::<State>().is_some_and(|s| s.on)
+}
+
+/// Where the block caret of Normal mode goes in `state`: over the character at the caret; nowhere in other modes,
+/// without the focus or while off. Outside Insert mode the keys are commands, so the input method gets none of them.
+fn block_at<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    window: &Window,
+    cx: &mut App,
+) -> Option<std::ops::Range<usize>> {
+    let mode = mode(cx);
+    let commands = !matches!(mode, None | Some(Mode::Insert));
+    state.update(cx, |s, _| s.set_keys_only(commands));
+    let s = state.read(cx);
+    if mode != Some(Mode::Normal) || !s.focus_handle(cx).is_focused(window) || !window.is_window_active() {
+        return None;
+    }
+    let at = s.selected_range().start;
+    use gpui_kit::component::input::RopeExt as _;
+    let next = s.text().char_at(at).filter(|c| *c != '\n').map(|c| at + c.len_utf8());
+    next.filter(|_| s.selected_range().is_empty()).map(|end| at..end)
+}
+
+/// The block caret of the commit message.
+pub fn tick_message(message: &Entity<TextareaState>, window: &Window, cx: &mut App) {
+    let block = block_at(message, window, cx);
+    let color = crate::theme::palette(cx).caret.opacity(0.35);
+    let style = HighlightStyle { background_color: Some(color), ..Default::default() };
+    let shown: Vec<_> = block.into_iter().map(|r| TextDecoration::new(r, style)).collect();
+    if message.read(cx).decorations() != shown {
+        message.update(cx, |m, cx| m.set_decorations(shown, cx));
+    }
+}
+
+/// Draws the block caret of Normal mode in an editor.
+pub fn tick(view: &mut crate::editor::DocView, window: &Window, cx: &mut Context<crate::editor::DocView>) {
+    let block = block_at(&view.state, window, cx);
     if view.decor.vim_seen.as_ref() == Some(&block) {
         return;
     }

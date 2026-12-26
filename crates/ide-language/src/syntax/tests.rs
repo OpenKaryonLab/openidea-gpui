@@ -2111,6 +2111,9 @@ fn script_regions_pick_the_lang_attribute() {
 
 #[test]
 fn script_regions_empty_for_other_languages() {
+    let page = "<cfset a = 1>\n<cfscript>\nb = 2;\n</cfscript>\n";
+    let script = &syntax().script_regions(&lang("cfml"), page)[0];
+    assert_eq!((script.base, script.text.trim()), (page.find("b =").unwrap(), "b = 2;"));
     assert!(syntax().script_regions(&lang("rust"), "fn main() {}").is_empty());
     assert!(syntax().script_regions(&lang("vue"), "<template><div/></template>").is_empty());
 }

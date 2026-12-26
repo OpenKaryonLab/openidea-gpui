@@ -8,7 +8,6 @@ mod common;
 
 use common::{Rig, rig_with};
 use gpui_kit::TestAppContext;
-use std::os::unix::fs::PermissionsExt as _;
 
 const KOTLINC: &str = r#"#!/bin/sh
 echo "kotlinc JAVA_HOME=$JAVA_HOME"
@@ -31,7 +30,7 @@ echo "hello from java $3"
 fn tool(dir: &std::path::Path, name: &str, body: &str) {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&path);
 }
 
 fn run_of(rig: &Rig) -> gpui_kit::Entity<ide_gpui::run::Run> {

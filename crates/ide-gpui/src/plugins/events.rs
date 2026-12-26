@@ -6,7 +6,8 @@ use gpui_kit::*;
 use ide_core::Pos;
 use ide_host::plugins::EventKind;
 use ide_plugin::{
-    ActionPerformed, ActionSource, CaretMoved, DocumentChanged, DocumentTextChange, InputMode, WorkbenchEvent,
+    ActionPerformed, ActionSource, CaretMoved, DocumentChanged, DocumentTextChange, InputMode,
+    ProblemsChangedPathsEvent, WorkbenchEvent,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ const BATCH: Duration = Duration::from_millis(500);
 const CARET: Duration = Duration::from_millis(120);
 /// The caret rests after this long.
 const SETTLE: Duration = Duration::from_millis(600);
+/// Changed problems of more files than this are told as "read all of them".
+const MAX_PROBLEM_PATHS: usize = 256;
 
 #[derive(Default)]
 pub struct Events {
@@ -49,6 +52,23 @@ impl Events {
         }
         if matches!(event, WorkbenchEvent::ProblemsChanged) {
             self.queue.retain(|e| !matches!(e, WorkbenchEvent::ProblemsChanged));
+        }
+        if let WorkbenchEvent::ProblemsChangedPaths(new) = &event {
+            let queued = self.queue.iter_mut().find_map(|e| match e {
+                WorkbenchEvent::ProblemsChangedPaths(p) => Some(p),
+                _ => None,
+            });
+            if let Some(old) = queued {
+                for path in &new.paths {
+                    if !old.full && !old.paths.contains(path) {
+                        old.paths.push(path.clone());
+                    }
+                }
+                if new.full || old.paths.len() > MAX_PROBLEM_PATHS {
+                    (old.paths, old.full) = (Vec::new(), true);
+                }
+                return;
+            }
         }
         self.queue.push(event);
     }
@@ -96,12 +116,18 @@ impl Workspace {
         }));
     }
 
+    pub(crate) fn plugin_problems_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let change = ProblemsChangedPathsEvent { paths: vec![text(path)], full: false };
+        self.post_plugin_event(WorkbenchEvent::ProblemsChangedPaths(change), cx);
+    }
+
     pub(crate) fn post_plugin_event(&mut self, event: WorkbenchEvent, cx: &mut Context<Self>) {
         if !self.plugin_events.wants(event.kind()) || !self.project().is_some_and(|p| p.trusted) {
             return;
         }
         let early = matches!(event, WorkbenchEvent::CaretMoved(_));
-        let now = matches!(event, WorkbenchEvent::ProjectTreeExpanded(_));
+        // A plugin that switches the input method has to hear of a Vim mode before the next key.
+        let now = matches!(event, WorkbenchEvent::ProjectTreeExpanded(_) | WorkbenchEvent::InputModeChanged(_));
         self.plugin_events.push(event);
         if now {
             return self.flush_plugin_events(cx);

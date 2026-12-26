@@ -4,7 +4,7 @@ mod common;
 
 use common::{Rig, rig_with};
 use gpui_kit::{Entity, TestAppContext};
-use ide_gpui::search::{DEBOUNCE, Scope, SearchPanel};
+use ide_gpui::search::{DEBOUNCE, FUNCTIONS_AFTER, Scope, SearchPanel};
 
 fn popup_panel(rig: &mut Rig, replacing: bool) -> Entity<SearchPanel> {
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.find_in_files(replacing, window, cx)));
@@ -84,10 +84,10 @@ fn open_in_find_window_and_usages_make_tabs_and_excluded_rows_stay(cx: &mut Test
     let file = rig.project().join("a.txt");
     rig.until("the replacement", move |_| std::fs::read_to_string(&file).unwrap() == "one pin\ntwo needle\n");
     assert_eq!(std::fs::read_to_string(rig.project().join("sub/b.txt")).unwrap(), "needle\n");
-    // The list is searched again after the replace; usages asked for before it has a result take its place.
+    // The list is searched again after the replace and what was left out stays so; usages asked for before it has a result take its place.
     let p = main.clone();
     rig.until("the list after the replace", move |cx| {
-        p.read_with(cx, |p, _| p.excluded_count() == 0 && p.groups().len() == 2 && !p.is_running())
+        p.read_with(cx, |p, _| p.excluded_count() == 2 && p.groups().len() == 2 && !p.is_running())
     });
 
     let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
@@ -449,4 +449,86 @@ fn the_preview_wraps_a_long_line_of_a_file_the_editor_wraps(cx: &mut TestAppCont
     };
     let plain = height(&mut rig, "a.rs");
     assert!(height(&mut rig, "a.md") > plain * 2., "Markdown is soft-wrapped by default");
+}
+
+/// The search window with the results of `query` and `with` in its replace field.
+fn replacing(rig: &mut Rig, query: &str, with: &str, files: usize) -> Entity<SearchPanel> {
+    rig.trust();
+    let main = rig.ws.read_with(&rig.cx, |w, _| w.search_panel().clone());
+    let (find, replace) = main.read_with(&rig.cx, |p, _| (p.query_input().clone(), p.replace_input().clone()));
+    rig.cx.update(|window, cx| {
+        find.update(cx, |i, cx| i.set_value(query, window, cx));
+        replace.update(cx, |i, cx| i.set_value(with, window, cx));
+        main.update(cx, |p, cx| {
+            p.set_options(true, true, false);
+            p.start(window, cx)
+        });
+    });
+    let p = main.clone();
+    rig.until("the search", move |cx| p.read_with(cx, |p, _| p.groups().len() == files && !p.is_running()));
+    main
+}
+
+fn confirm_replace(rig: &mut Rig, panel: &Entity<SearchPanel>, notice: &'static str) {
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.replace_all(window, cx)));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Replace", window, cx)));
+    rig.until(notice, move |cx| {
+        overlay.read_with(cx, |o, _| o.notice().is_some_and(|(_, text)| text.starts_with(notice)))
+    });
+    let p = panel.clone();
+    rig.until("the search after it", move |cx| p.read_with(cx, |p, _| !p.is_running()));
+}
+
+#[gpui_kit::test]
+fn an_excluded_match_moved_by_a_replacement_stays_excluded(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"needle one\nneedle two\nneedle three\n")]);
+    let panel = replacing(&mut rig, "needle", r"x\nneedle", 1);
+    rig.cx.update(|_, cx| panel.update(cx, |p, cx| p.toggle_exclude(2, cx)));
+    let file = rig.project().join("a.txt");
+    confirm_replace(&mut rig, &panel, "Replaced 2 matches in 1 files");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x\nneedle one\nneedle two\nx\nneedle three\n");
+    // The new lines moved the excluded match from line 1 to line 2.
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.excluded_count()), 1);
+    let replace = panel.read_with(&rig.cx, |p, _| p.replace_input().clone());
+    rig.cx.update(|window, cx| replace.update(cx, |i, cx| i.set_value("pin", window, cx)));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.replace_all(window, cx)));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Replace", window, cx)));
+    rig.until("the second replacement", move |_| {
+        std::fs::read_to_string(&file).unwrap() == "x\npin one\nneedle two\nx\npin three\n"
+    });
+}
+
+#[gpui_kit::test]
+fn a_match_that_is_no_longer_where_it_was_found_is_not_replaced(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"needle one\nneedle two\nend\n"), ("b.txt", b"needle\n")]);
+    let panel = replacing(&mut rig, "needle", "pin", 2);
+    let file = rig.project().join("a.txt");
+    // Line 1 holds another match now.
+    std::fs::write(&file, "new\nneedle one\nneedle two\nend\n").unwrap();
+    confirm_replace(&mut rig, &panel, "Replaced 1 matches in 1 files, 2 skipped because the file changed");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\nneedle one\nneedle two\nend\n");
+    assert_eq!(std::fs::read_to_string(rig.project().join("b.txt")).unwrap(), "pin\n");
+}
+
+#[gpui_kit::test]
+fn a_popup_row_names_the_function_its_match_is_in(cx: &mut TestAppContext) {
+    let mut rig =
+        rig_with(cx, &[("a.py", b"needle = 1\ndef outer():\n    def inner():\n        needle()\n    needle()\n")]);
+    let panel = popup_panel(&mut rig, false);
+    rig.cx.simulate_input("needle");
+    rig.cx.executor().advance_clock(DEBOUNCE);
+    let p = panel.clone();
+    rig.until("the matches", move |cx| p.read_with(cx, |p, _| p.groups().len() == 1 && !p.is_running()));
+    rig.cx.run_until_parked();
+    rig.cx.executor().advance_clock(FUNCTIONS_AFTER);
+    let p = panel.clone();
+    rig.until("the functions", move |cx| p.read_with(cx, |p, _| p.function_of(0, 1).is_some()));
+    let names =
+        panel.read_with(&rig.cx, |p, _| (0..3).map(|h| p.function_of(0, h).map(str::to_owned)).collect::<Vec<_>>());
+    assert_eq!(names, [None, Some("inner".to_owned()), Some("outer".to_owned())]);
+    rig.cx.run_until_parked();
+    assert!(rig.cx.debug_bounds("search-function-2").is_some(), "the row shows it");
+    assert!(rig.cx.debug_bounds("search-function-1").is_none(), "a match outside any function has none");
 }

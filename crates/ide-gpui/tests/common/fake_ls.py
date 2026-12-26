@@ -243,6 +243,14 @@ def handle(req):
             reply(req, [{"title": "Refused fix", "kind": "quickfix", "command": {"title": "Refused", "command": "fake.none"}}])
             return
         at = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+        if uri.endswith("/moved.fk"):
+            # jdtls leaves a move to its client and resolves a refused refactoring to no edit at all.
+            reply(req, [{"title": "Move...", "kind": "refactor.move",
+                         "command": {"title": "Move...", "command": "java.action.applyRefactoringCommand",
+                                     "arguments": ["moveType", params, {
+                                         "displayName": "Line", "supportedDestinationKinds": ["newFile", "class"]}]}},
+                        {"title": "Inline Method", "kind": "refactor.inline"}])
+            return
         if "source.organizeImports" in params.get("context", {}).get("only", []):
             reply(req, [{"title": "Organize imports", "kind": "source.organizeImports",
                          "edit": {"changes": {uri: [{"range": at, "newText": "// organized\n"}]}}}])
@@ -267,7 +275,11 @@ def handle(req):
     elif method == "textDocument/completion":
         pos = params["position"]
         before = lines_of(params["textDocument"]["uri"])[pos["line"]][: pos["character"]]
-        if before.endswith("s"):
+        while log and os.path.exists(log.name + ".hold_completion"):
+            time.sleep(0.02)
+        if before.endswith("findByTitleAnd"):
+            reply(req, {"isIncomplete": False, "items": [{"label": "findByTitleAndServer", "kind": 2}]})
+        elif before.endswith("s"):
             reply(req, {"isIncomplete": False, "items": [
                 {"label": "snip", "kind": 15, "insertTextFormat": 2, "sortText": "1",
                  "insertText": "${1:a}+${1:a}=${2:b} $0"}]})
@@ -315,7 +327,9 @@ def handle(req):
     elif method == "textDocument/hover":
         line = lines_of(params["textDocument"]["uri"])[params["position"]["line"]]
         m = re.match(r"fn (\w+)", line)
-        if line.startswith("data class "):
+        if line.startswith("total("):
+            value = "```python\ndef total(x)\n```\n\nAdds up.\n\n:param x: the :class:`int`"
+        elif line.startswith("data class "):
             value = "```kotlin\n" + line.rstrip() + "\n```\n\n```kotlin\n" + line.rstrip() + "\n```"
         else:
             value = "```rust\nfn " + m.group(1) + "()\n```\n\ndocs of " + m.group(1) if m else "hover text"
@@ -334,6 +348,9 @@ def handle(req):
             reply(req, [{"uri": "jar:file://" + root + "/lib.jar!/Lib.java", "range": loc["range"]}])
         elif method.endswith("definition"):
             reply(req, [loc])
+        elif used := re.search(r"//refs (\S+):(\d+):(\d+)", lines_of(uri)[params["position"]["line"]]):
+            at = {"line": int(used.group(2)), "character": int(used.group(3))}
+            reply(req, [{"uri": uri[:uri.rindex("/") + 1] + used.group(1), "range": {"start": at, "end": at}}])
         elif log and os.path.exists(log.name + ".refs_fail"):
             os.remove(log.name + ".refs_fail")
             send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32803, "message": "still indexing"}})

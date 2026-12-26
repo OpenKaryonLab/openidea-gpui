@@ -47,6 +47,7 @@ fn frame(line: u32) -> StackFrame {
         presentation_hint: None,
         instruction_pointer_reference: None,
         adapter_source: false,
+        missing_source: None,
     }
 }
 

@@ -5,6 +5,7 @@ use super::client;
 use super::ssh;
 use super::transport::{Connected, Port, Transport, Tunnel};
 use ide_core::{IdeError, IdeResult};
+use ide_host::devcontainer_built::{DevContainerConfigChange, config_change, remember_built, remove_container};
 use ide_host::{Host, ops::devcontainer as checks};
 use ide_jsonrpc::Peer;
 use ide_remote::container_tunnel::{self, Exec};
@@ -50,6 +51,23 @@ impl Container {
     }
 }
 
+/// The files of `folder`'s dev container that changed since it was built: opening the folder starts the old one as it is.
+/// `None` also when Docker can't tell: connecting reports what is wrong with it.
+pub fn changed(host: &Host, folder: &Path) -> Option<DevContainerConfigChange> {
+    config_change(&host.local_data_dir, &ide_docker::DockerEndpoint::Default, folder, "").ok().flatten()
+}
+
+/// Removes `container` of `folder`, so that connecting builds a new one. Refused while a window is open in it.
+pub fn remove(host: &Host, folder: &Path, container: &str) -> IdeResult<()> {
+    if !host.trust.trusted(folder)? {
+        return Err(IdeError::unavailable(format!("Trust {} before rebuilding its container.", folder.display())));
+    }
+    if host.dev_containers_attached.contains(container) {
+        return Err(IdeError::unavailable("The dev container is open in a window. Close that window to rebuild it."));
+    }
+    remove_container(&host.local_data_dir, &ide_docker::DockerEndpoint::Default, folder, "", container)
+}
+
 fn server_args(up: &Up, bin: &str) -> Vec<String> {
     let mut args = ["exec", "-i", "-u", &up.user, "-w", &up.folder].map(String::from).to_vec();
     for setting in [
@@ -93,16 +111,8 @@ async fn ensure_server(docker: &Path, up: &Up, data: &Path) -> IdeResult<String>
         .await?;
     let bytes = tokio::fs::read(path).await?;
     let build = blake3::hash(&bytes).to_hex();
-    let install = r#"set -eu
-d="$HOME/.openidea/server/$1"
-mkdir -p "$d"
-p="$d/openidea-server.part.$$"
-cat > "$p"
-chmod 700 "$p"
-mv -f "$p" "$d/openidea-server"
-printf '%s' "$d/openidea-server""#;
     let mut child = command(docker, up)
-        .args([install, "sh", build.as_str()])
+        .args([ssh::INSTALL, "sh", build.as_str()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -177,7 +187,9 @@ pub async fn connect(
         server_before_build(&docker, &server_data, &Default::default(), &cancel)?;
         let cli = ide_host::devcontainer::cli(&tools)?;
         let target = devcontainer::Target::new(local, None);
-        let up = devcontainer::up(&cli, &docker, &target, &[], Duration::from_secs(1200), &mut |_| {}, &cancel)?;
+        let up = remember_built(&tools, &endpoint, target.folder(), "", || {
+            devcontainer::up(&cli, &docker, &target, &[], Duration::from_secs(1200), &mut |_| {}, &cancel)
+        })?;
         if let Err(e) = checks::apply_saved_override(&tools, &endpoint, target.folder(), "", &up.container) {
             tracing::warn!("Cannot apply the saved limits of the dev container: {}", e.message);
         }

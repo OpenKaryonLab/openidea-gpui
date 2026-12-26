@@ -43,6 +43,9 @@ const fn k(label: &'static str, body: &'static str) -> Kind {
     Kind { label, body, extension: None }
 }
 
+/// The Rust module that is a folder with a `mod.rs`.
+pub const RUST_MOD_FOLDER: &str = "Module (mod.rs)";
+
 pub const TEMPLATES: &[Template] = &[
     Template {
         name: "Kotlin Class/File",
@@ -87,6 +90,7 @@ pub const TEMPLATES: &[Template] = &[
         needs: Needs::Cargo,
         kinds: &[
             k("Module", "$END$\n"),
+            k(RUST_MOD_FOLDER, "$END$\n"),
             k("Struct", "pub struct $NAME$ {\n    $END$\n}\n"),
             k(
                 "Test module",
@@ -461,6 +465,10 @@ pub fn plan(t: &Template, kind: &Kind, input: &str) -> Option<(Vec<String>, Stri
     if name.is_empty() || name.contains(['<', '>', ':', '"', '|', '?', '*']) {
         return None;
     }
+    if kind.label == RUST_MOD_FOLDER {
+        parts.push(name.clone());
+        return Some((parts, name, "mod.rs".into()));
+    }
     let file = format!("{name}.{extension}");
     Some((parts, name, file))
 }
@@ -493,20 +501,6 @@ pub fn jvm_package(rel: &str, roots: &[SourceFolder]) -> String {
             && c.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
     };
     if parts.iter().all(ident) { parts.join(".") } else { String::new() }
-}
-
-/// The Go package of a folder: `main` under `cmd/`, else its name as a lowercase identifier.
-pub fn go_package(dir: &Path, project: &Path) -> String {
-    let below = dir.strip_prefix(project).unwrap_or(dir);
-    let names: Vec<_> = below.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-    if names.len() >= 2 && names[..names.len() - 1].iter().any(|n| n == "cmd") {
-        return "main".into();
-    }
-    let base: String = names
-        .last()
-        .map(|n| n.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect())
-        .unwrap_or_default();
-    if base.is_empty() || base.starts_with(|c: char| c.is_ascii_digit()) { "main".into() } else { base }
 }
 
 /// The body with its variables filled in and the caret mark removed; a line naming an empty package goes away, with
@@ -930,12 +924,5 @@ mod tests {
         let body = TEMPLATES[0].kinds[0].body;
         assert_eq!(render(body, "A", "A.kt", "com.x"), "package com.x\n\nclass A {\n    \n}\n");
         assert_eq!(render(body, "A", "A.kt", ""), "class A {\n    \n}\n");
-    }
-
-    #[test]
-    fn go_package_is_main_under_cmd_and_else_the_folder_name() {
-        let p = Path::new("/p");
-        assert_eq!(go_package(Path::new("/p/cmd/tool"), p), "main");
-        assert_eq!(go_package(Path::new("/p/Pkg-Util"), p), "pkgutil");
     }
 }

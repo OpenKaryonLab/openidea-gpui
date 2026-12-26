@@ -133,7 +133,7 @@ mod tests {
         let go = bin.join(if cfg!(windows) { "go.exe" } else { "go" });
         std::fs::write(&go, "#!/bin/sh\necho 1.99.0\n").unwrap();
         #[cfg(unix)]
-        std::fs::set_permissions(&go, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&go);
         assert_eq!(go_bin(Some(root.clone()), "go", &Values::new()), Some(bin.clone()));
         assert_eq!(go_bin(Some(root.clone()), "node", &Values::new()), None);
         // A GOROOT that lost its `go` is not used.

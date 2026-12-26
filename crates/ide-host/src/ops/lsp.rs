@@ -1,4 +1,4 @@
-use super::blocking;
+use super::{Channel, blocking};
 mod nearest;
 
 use crate::Host;
@@ -85,6 +85,11 @@ async fn prepare_actions(
     .await
 }
 
+/// How long the language server may take before the plugins' items are shown without its own.
+const EARLY_COMPLETION: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `on_early` receives the plugins' items when the language server is slower than they are; the
+/// answer that follows holds them again, merged with the server's.
 #[command(trust = trusted)]
 pub async fn lsp_completion(
     host: &Host,
@@ -93,8 +98,13 @@ pub async fn lsp_completion(
     doc: DocId,
     pos: Pos,
     trigger: Option<String>,
+    on_early: Channel<CompletionList>,
 ) -> IdeResult<CompletionList> {
-    let mut list = completion_answer(host, window, request, doc, pos, trigger).await?;
+    let early = |mut items: Vec<CompletionItem>| {
+        nearest::annotate(host, window, doc, pos.line, &mut items);
+        let _ = on_early.send(CompletionList { is_incomplete: true, items });
+    };
+    let mut list = completion_answer(host, window, request, doc, pos, trigger, early).await?;
     // The relevance order ranks the list client-side; it needs where each candidate is declared,
     // which only the index knows. One lookup for the whole list, not one per candidate.
     nearest::annotate(host, window, doc, pos.line, &mut list.items);
@@ -108,6 +118,7 @@ async fn completion_answer(
     doc: DocId,
     pos: Pos,
     trigger: Option<String>,
+    early: impl Fn(Vec<CompletionItem>) + Send + Sync,
 ) -> IdeResult<CompletionList> {
     let project = host.project(window)?;
     // Typing on in a word whose list only some plugins marked incomplete: ask those plugins
@@ -148,16 +159,37 @@ async fn completion_answer(
 
     let lsp = project.lsp.clone();
     let (target, cancel) = begin_position_request(host, window, request, doc, pos).await?;
-    let result = lsp.completion(target, pos, trigger.clone(), cancel.clone()).await;
     // CI files name their jobs (`needs`, `extends`), which the schema cannot know.
     let jobs = super::yaml::completion(host, window, doc, pos).await;
+    // Ask the language server and plugin providers (`[[contributes.providers]]`) concurrently. A cold language
+    // server takes seconds; what the plugins already know doesn't wait for it.
+    let (result, answer) = if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Completion) {
+        let mut server = std::pin::pin!(lsp.completion(target, pos, trigger.clone(), cancel.clone()));
+        let mut plugin = std::pin::pin!(async {
+            let ask = move || plugins.provide_completion_for_editor(&d, pos, trigger.as_deref(), None);
+            plugin_call(ask).await.unwrap_or_default()
+        });
+        let (result, answer) = tokio::select! {
+            result = &mut server => (result, plugin.await),
+            answer = &mut plugin => match tokio::time::timeout(EARLY_COMPLETION, &mut server).await {
+                Ok(result) => (result, answer),
+                Err(_) => {
+                    if !answer.items.is_empty() && !cancel.is_cancelled() {
+                        let items = answer.items.iter().cloned();
+                        let items = items.map(|(plugin, item, data)| plugin_completion(plugin, item, data));
+                        early(jobs.iter().cloned().chain(items).collect());
+                    }
+                    (server.await, answer)
+                }
+            },
+        };
+        (result, Some(answer))
+    } else {
+        (lsp.completion(target, pos, trigger, cancel.clone()).await, None)
+    };
     host.end_request(request);
     let result = with_local_items(result, jobs, &cancel);
-    // Plugin providers (`[[contributes.providers]]`) add theirs.
-    let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Completion) else { return result };
-    let answer = plugin_call(move || plugins.provide_completion_for_editor(&d, pos, trigger.as_deref(), None))
-        .await
-        .unwrap_or_default();
+    let Some(answer) = answer else { return result };
     if answer.items.is_empty() && answer.incomplete.is_empty() {
         return if answer.covered {
             Ok(result.unwrap_or(CompletionList { is_incomplete: true, items: Vec::new() }))
@@ -415,42 +447,62 @@ pub async fn lsp_inline_completion(
 ) -> IdeResult<Vec<InlineCompletionItem>> {
     let lsp = host.project(window)?.lsp.clone();
     let cancel = host.begin_request(request);
+    // Plugins are asked alongside the servers; cancelled (cooperatively) when the
+    // editor cancels the request, or when they are late and the servers have some.
+    let plugins = plugin_providers(host, window, doc, ProviderKind::InlineCompletion).map(|(plugins, d)| {
+        let token = cancel.child_token();
+        let asked = token.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            let offered = plugins.offers_inline_completion(&d.language);
+            (offered, plugins.provide_inline_completion(&d, pos, &asked))
+        });
+        (answer, token)
+    });
     let result = lsp.inline_completion(doc, pos, automatic, cancel.clone()).await;
-    // Plugins: cancelled (cooperatively) when the editor cancels the request.
-    let plugin = match plugin_providers(host, window, doc, ProviderKind::InlineCompletion) {
-        Some((plugins, d)) if !matches!(&result, Ok(items) if !items.is_empty()) => {
-            let cancel = cancel.clone();
-            plugin_call(move || {
-                let offered = plugins.offers_inline_completion(&d.language);
-                (offered, plugins.provide_inline_completion(&d, pos, &cancel).map(|(_, s)| s))
-            })
-            .await
+    let plugin = match plugins {
+        Some((answer, token)) if matches!(&result, Ok(items) if !items.is_empty()) => {
+            let late = tokio::time::timeout(INLINE_PLUGIN_GRACE, answer).await;
+            if late.is_err() {
+                token.cancel();
+            }
+            late.ok().and_then(Result::ok)
         }
-        _ => None,
+        Some((answer, _)) => answer.await.ok(),
+        None => None,
     };
     host.end_request(request);
     inline_items(result, plugin)
 }
 
-/// The plugin's suggestion, else the servers'. When a plugin offers ghost text
-/// for the document, "no server supports inline completion" is not returned:
-/// the editor would stop asking while typing for 30 s, and a plugin that had
-/// nothing this time (cancelled by the next keystroke) may have some next time.
+/// How long plugins' ghost text may take after the servers answered with some.
+const INLINE_PLUGIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The servers' variants, then the plugins' (in provider order) without the
+/// ones already listed. When a plugin offers ghost text for the document, "no
+/// server supports inline completion" is not returned: the editor would stop
+/// asking while typing for 30 s, and a plugin that had nothing this time
+/// (cancelled by the next keystroke) may have some next time.
 fn inline_items(
     servers: IdeResult<Vec<InlineCompletionItem>>,
-    plugin: Option<(bool, Option<ide_plugin::InlineSuggestion>)>,
+    plugin: Option<(bool, Vec<(String, ide_plugin::InlineSuggestion)>)>,
 ) -> IdeResult<Vec<InlineCompletionItem>> {
-    match plugin {
-        Some((_, Some(s))) => Ok(vec![InlineCompletionItem {
-            insert_text: s.insert_text,
-            range: s.replace,
-            filter_text: None,
-            command: None,
-            server: PLUGIN_SERVER,
-        }]),
-        Some((true, None)) => provider_server(servers),
-        _ => servers,
+    let Some((offered, suggestions)) = plugin else { return servers };
+    if suggestions.is_empty() {
+        return if offered { provider_server(servers) } else { servers };
     }
+    let mut items = servers.unwrap_or_default();
+    for (_, s) in suggestions {
+        if !items.iter().any(|i| i.insert_text == s.insert_text && i.range == s.replace) {
+            items.push(InlineCompletionItem {
+                insert_text: s.insert_text,
+                range: s.replace,
+                filter_text: None,
+                command: None,
+                server: PLUGIN_SERVER,
+            });
+        }
+    }
+    Ok(items)
 }
 
 #[command(trust = trusted)]
@@ -516,26 +568,106 @@ pub async fn lsp_hover(
     doc: DocId,
     pos: Pos,
 ) -> IdeResult<Option<Hover>> {
-    let lsp = host.project(window)?.lsp.clone();
-    let (target, cancel) = begin_position_request(host, window, request, doc, pos).await?;
-    let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Hover) else {
-        let result = lsp.hover(target, pos, cancel).await;
-        host.end_request(request);
-        return result;
+    Ok(hover_at(host, window, request, doc, pos, false).await?.0)
+}
+
+const MAX_HOVER_APPEND_INPUT: usize = 16 << 10;
+
+/// Mouse quick documentation and, when relevant, the original unmerged
+/// markup and its document revision for a later hover append request.
+#[command(trust = trusted)]
+pub async fn lsp_mouse_hover(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+) -> IdeResult<(Option<Hover>, Option<(u32, Markup)>)> {
+    hover_at(host, window, request, doc, pos, true).await
+}
+
+async fn hover_at(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+    allow_append: bool,
+) -> IdeResult<(Option<Hover>, Option<(u32, Markup)>)> {
+    let project = host.project(window)?;
+    let lsp = project.lsp.clone();
+    let revision = if allow_append
+        && let Some(plugins) = editor_providers(ProviderKind::HoverAppend)
+        && let Ok((path, revision)) = project.documents.identity(doc)
+        && let Ok(language) = project.documents.language(doc)
+        && plugins.has_hover_append(&path, &language.0)
+    {
+        Some(revision)
+    } else {
+        None
     };
-    let (result, hovers) =
-        tokio::join!(lsp.hover(target, pos, cancel), plugin_call(move || plugins.provide_hover(&d, pos)));
+    let (target, cancel) = begin_position_request(host, window, request, doc, pos).await?;
+    // The append provider is selected for the outer document's language.
+    // Don't hand it documentation from an injected language's virtual file.
+    let revision = revision.filter(|_| target == doc);
+    let (result, hovers) = if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Hover) {
+        tokio::join!(lsp.hover(target, pos, cancel), plugin_call(move || plugins.provide_hover(&d, pos)))
+    } else {
+        (lsp.hover(target, pos, cancel).await, None)
+    };
     host.end_request(request);
     let hovers = hovers.unwrap_or_default();
-    if hovers.is_empty() {
-        return result;
-    }
     let server = match result {
         Ok(server) => server,
-        Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Unavailable) => None,
+        Err(e) if !hovers.is_empty() && matches!(e.kind, ErrorKind::NotFound | ErrorKind::Unavailable) => None,
         Err(e) => return Err(e),
     };
-    Ok(crate::plugins::merge_hover(server, hovers))
+    let original = revision.and_then(|revision| {
+        server.as_ref().and_then(|hover| {
+            let markup = &hover.contents;
+            (markup.value.len() <= MAX_HOVER_APPEND_INPUT && !markup.value.trim().is_empty())
+                .then(|| (revision, markup.clone()))
+        })
+    });
+    Ok((crate::plugins::merge_hover(server, hovers), original))
+}
+
+/// Requests bounded background contributions for a mounted mouse tooltip.
+#[command(trust = trusted)]
+pub async fn lsp_hover_append(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    revision: u32,
+    markup: Markup,
+) -> IdeResult<Vec<String>> {
+    if markup.value.len() > MAX_HOVER_APPEND_INPUT
+        || markup.value.trim().is_empty()
+        || !matches!(markup.kind.as_str(), "markdown" | "plaintext")
+    {
+        return Ok(Vec::new());
+    }
+    let Some(plugins) = editor_providers(ProviderKind::HoverAppend) else {
+        return Ok(Vec::new());
+    };
+    let project = host.project(window)?;
+    let (path, current_revision) = project.documents.identity(doc)?;
+    if current_revision != revision {
+        return Ok(Vec::new());
+    }
+    let language = project.documents.language(doc)?;
+    let invocation = ide_plugin::Invocation {
+        workspace_root: Some(project.root.clone()),
+        client: Some(window.to_owned()),
+        ..Default::default()
+    };
+    let cancel = host.begin_project_request(window, request);
+    let answers = plugin_call(move || plugins.provide_hover_append(&path, &language.0, markup, invocation, &cancel))
+        .await
+        .unwrap_or_default();
+    host.end_request(request);
+    if project.documents.version(doc).is_ok_and(|current| current == revision) { Ok(answers) } else { Ok(Vec::new()) }
 }
 
 #[command(trust = trusted)]
@@ -781,6 +913,25 @@ pub async fn plugin_line_markers(host: &Host, window: &str, doc: DocId) -> IdeRe
     Ok(crate::plugins::LineMarkers { markers, late })
 }
 
+/// Optional plugin label and tooltip. The editor shows the normal title while this runs.
+#[command(trust = trusted)]
+pub async fn plugin_editor_tab_title(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+) -> IdeResult<Option<ide_plugin::EditorTabPresentation>> {
+    let project = host.project(window)?;
+    let Some(plugins) = crate::plugins::editor_plugin_host() else { return Ok(None) };
+    let root = project.root.clone();
+    let invocation = ide_plugin::Invocation {
+        workspace_root: Some(root.clone()),
+        client: Some(window.to_owned()),
+        ..Default::default()
+    };
+    let cancel = ide_core::CancellationToken::new();
+    Ok(plugin_call(move || plugins.provide_editor_tab_title(&root, &path, invocation, &cancel)).await.flatten())
+}
+
 /// The languages whose plugin line markers a save of `path` can change: those a plugin declares for
 /// `line-markers` along with the file's language (`"*"` for every language). Does not load plugin
 /// code. By path, not document: closing a tab saves it and then closes its document.
@@ -975,7 +1126,7 @@ pub async fn lsp_implementations(
     if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Implementation) {
         let count = positions.len();
         let found = plugin_call(move || {
-            positions.into_iter().map(|pos| plugins.language_implementation(&d, pos)).collect::<Vec<_>>()
+            positions.into_iter().map(|pos| plugins.language_implementation_markers(&d, pos)).collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
@@ -1832,12 +1983,15 @@ pub async fn lsp_signature_info(
 ) -> IdeResult<MethodSignature> {
     // The signature of the method at `pos`, for Change Signature.
     let project = host.project(window)?;
-    let python = project.documents.language(doc)?.as_str() == "python";
+    let language = project.documents.language(doc)?;
     let cancel = host.begin_request(request);
-    let result = if python {
-        crate::python_signature::signature_info(host, window, doc, pos, cancel).await
-    } else {
-        project.lsp.change_signature_info(doc, pos, cancel).await
+    let result = match language.as_str() {
+        "python" => crate::python_signature::signature_info(host, window, doc, pos, cancel).await,
+        crate::go_signature::LANGUAGE => tokio::select! {
+            _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+            info = crate::go_signature::signature_info(host, window, doc, pos) => info,
+        },
+        _ => project.lsp.change_signature_info(doc, pos, cancel).await,
     };
     host.end_request(request);
     result
@@ -1859,12 +2013,14 @@ pub async fn lsp_change_signature(
     let project = host.project(window)?;
     let documents = project.documents.clone();
     let version = blocking(move || documents.version(doc)).await?;
-    let python = project.documents.language(doc)?.as_str() == "python";
+    let language = project.documents.language(doc)?;
     let cancel = host.begin_request(request);
-    let result = if python {
-        crate::python_signature::change_signature(host, window, doc, pos, signature, cancel).await
-    } else {
-        project.lsp.change_signature(doc, pos, signature, delegate, confirmation, cancel).await
+    let result = match language.as_str() {
+        "python" => crate::python_signature::change_signature(host, window, doc, pos, signature, cancel).await,
+        crate::go_signature::LANGUAGE => {
+            crate::go_signature::change_signature(host, window, doc, pos, signature, cancel).await
+        }
+        _ => project.lsp.change_signature(doc, pos, signature, delegate, confirmation, cancel).await,
     };
     host.end_request(request);
     let mut changed = result?;
@@ -3201,12 +3357,37 @@ mod tests {
         use super::*;
         let none = || Err(ide_core::IdeError::unavailable("No server supports inline completion"));
         // Nothing this time (cancelled by the next keystroke): an empty answer, not "unavailable".
-        assert!(inline_items(none(), Some((true, None))).unwrap().is_empty());
+        assert!(inline_items(none(), Some((true, Vec::new()))).unwrap().is_empty());
         // No plugin for this language: the servers' answer as it is.
-        assert!(inline_items(none(), Some((false, None))).is_err());
+        assert!(inline_items(none(), Some((false, Vec::new()))).is_err());
         assert!(inline_items(none(), None).is_err());
-        let s = ide_plugin::InlineSuggestion { insert_text: "a + b".into(), replace: None };
-        assert_eq!(inline_items(none(), Some((true, Some(s)))).unwrap()[0].insert_text, "a + b");
+        let s = |plugin: &str, text: &str| {
+            (plugin.to_owned(), ide_plugin::InlineSuggestion { insert_text: text.into(), replace: None })
+        };
+        let texts = |items: IdeResult<Vec<InlineCompletionItem>>| {
+            items.unwrap().into_iter().map(|i| (i.insert_text, i.server == PLUGIN_SERVER)).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(inline_items(none(), Some((true, vec![s("p", "a + b")])))), [("a + b".into(), true)]);
+
+        let server = |text: &str| InlineCompletionItem {
+            insert_text: text.into(),
+            range: None,
+            filter_text: None,
+            command: None,
+            server: ServerId(1),
+        };
+        let servers = || Ok(vec![server("x"), server("y")]);
+        // The servers' variants first, then each plugin's, without repeats.
+        assert_eq!(
+            texts(inline_items(servers(), Some((true, vec![s("p", "y"), s("p", "z"), s("q", "z"), s("q", "w")])))),
+            [("x".into(), false), ("y".into(), false), ("z".into(), true), ("w".into(), true)]
+        );
+        // Plugins with nothing (or late): the servers' variants unchanged.
+        assert_eq!(
+            texts(inline_items(servers(), Some((true, Vec::new())))),
+            [("x".into(), false), ("y".into(), false)]
+        );
+        assert_eq!(texts(inline_items(servers(), None)), [("x".into(), false), ("y".into(), false)]);
     }
 
     #[test]
@@ -4124,6 +4305,8 @@ ide_command::domain!(
     lsp_hierarchy_members,
     lsp_hierarchy_refactor,
     lsp_hover,
+    lsp_hover_append,
+    lsp_mouse_hover,
     lsp_implementation_locations,
     lsp_kotlin_fill_arguments,
     lsp_kotlin_introduce,
@@ -4175,6 +4358,7 @@ ide_command::domain!(
     plugin_gutter_actions,
     plugin_line_marker_languages,
     plugin_line_markers,
+    plugin_editor_tab_title,
     prepare_workspace_edit,
     redo_workspace_edit,
     undo_workspace_edit,

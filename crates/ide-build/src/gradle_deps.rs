@@ -322,14 +322,13 @@ runtimeClasspath - Runtime classpath of source set 'main'.
     #[cfg(unix)]
     #[test]
     fn runs_the_report_of_the_project_and_configuration() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("settings.gradle"), "include 'app'").unwrap();
         std::fs::write(root.join("build.gradle"), "").unwrap();
         let launcher = root.join("fake-gradle");
         std::fs::write(&launcher, "#!/bin/sh\necho \"$@\" > args\necho '\\--- org.a:b:1.0'\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let options = SyncOptions {
             gradle_command: Some(launcher.to_string_lossy().into_owned()),
             offline: true,

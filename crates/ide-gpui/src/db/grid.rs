@@ -3,6 +3,7 @@
 
 use super::details::{self, Details};
 use super::heatmap::Heatmap;
+use super::rows::{CopyAs, Target};
 use super::*;
 use crate::ctxpop::{self, Row as MenuRow};
 use ide_core::settings::{TableColorMapping, TableColorMappingScope};
@@ -14,22 +15,40 @@ const NUMBER: f32 = 40.;
 pub enum GridEvent {
     /// A cell was edited: row, column and the new value (`None` is NULL).
     Commit(usize, usize, Option<String>),
-    /// The Delete Rows key was pressed.
+    AddRow,
+    DuplicateRows,
     DeleteRows,
+    /// The selection holds cells shown cut short: the owner reads them whole and copies.
+    CopyWhole(CopyAs),
+    /// Why the grid did nothing.
+    Refused(&'static str),
 }
 
 pub struct Grid {
     backend: Backend,
-    driver: DbDriver,
+    pub(super) driver: DbDriver,
     pub columns: Vec<String>,
-    types: Vec<String>,
+    pub(super) types: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     /// Cells shown cut short.
-    truncated: HashSet<(usize, usize)>,
+    pub(super) truncated: HashSet<(usize, usize)>,
+    /// How many of `rows`, the last ones, were added here and are not in the database.
+    pub(super) added: usize,
+    /// Their cells that are left to the database.
+    pub(super) unset: HashSet<(usize, usize)>,
+    /// The table shown, if it is one.
+    pub(super) target: Option<Target>,
+    /// How many rows are before the first one shown.
+    first: usize,
+    widths: Vec<Pixels>,
+    /// The font size `widths` were worked out for.
+    measured: Option<Pixels>,
+    /// The menu of the cells, where it opened.
+    pub(super) menu: Option<Point<Pixels>>,
     pub selected: Option<(usize, usize)>,
     /// The other end of the selected rows, when more than the current one is selected.
-    anchor: Option<usize>,
-    editing: Option<(usize, usize, Entity<InputState>)>,
+    pub(super) anchor: Option<usize>,
+    pub(super) editing: Option<(usize, usize, Entity<InputState>)>,
     pub editable: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -37,10 +56,16 @@ pub struct Grid {
     coloring: Option<Point<Pixels>>,
     pub(super) details: Details,
     /// The ranges of Table Color Mapping for the rows shown and the settings they were worked out for.
-    heat: Option<(ide_core::settings::DatabaseSettings, Option<Heatmap>)>,
+    pub(super) heat: Option<(ide_core::settings::DatabaseSettings, Option<Heatmap>)>,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
+
+impl Focusable for Grid {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl Grid {
     pub fn new(backend: Backend, driver: DbDriver, editable: bool, cx: &mut Context<Self>) -> Self {
@@ -52,6 +77,13 @@ impl Grid {
             types: Vec::new(),
             rows: Vec::new(),
             truncated: HashSet::new(),
+            added: 0,
+            unset: HashSet::new(),
+            target: None,
+            first: 0,
+            widths: Vec::new(),
+            measured: None,
+            menu: None,
             selected: None,
             anchor: None,
             editing: None,
@@ -70,10 +102,26 @@ impl Grid {
         self.truncated = result
             .map(|r| r.truncated.iter().map(|t| (t.row as usize, t.column as usize)).collect())
             .unwrap_or_default();
-        self.editing = None;
-        self.heat = None;
+        (self.added, self.editing, self.heat) = (0, None, None);
+        self.unset.clear();
         self.anchor = None;
         self.selected = self.selected.filter(|(r, c)| *r < self.rows.len() && *c < self.columns.len());
+        self.measure(cx);
+        cx.notify();
+    }
+
+    /// Shows `rows` of a text table: `columns` columns without names, the first row being row `first` of the table.
+    pub fn set_page(&mut self, columns: usize, rows: &[Vec<Option<String>>], first: usize, cx: &mut Context<Self>) {
+        self.set(None, cx);
+        self.columns = (1..=columns).map(|c| locale::message("Column {number}", "number", &c.to_string())).collect();
+        self.types = vec![String::new(); columns];
+        self.rows = rows.to_vec();
+        for row in &mut self.rows {
+            row.resize(columns, Some(String::new()));
+        }
+        self.first = first;
+        self.scroll.set_offset(Point::default());
+        self.measure(cx);
         cx.notify();
     }
 
@@ -114,8 +162,8 @@ impl Grid {
     }
 
     /// Scrolls so that column `col`, and `row`, are inside the view.
-    fn reveal(&self, row: Option<usize>, col: usize) {
-        let widths = self.widths();
+    pub(super) fn reveal(&self, row: Option<usize>, col: usize) {
+        let widths = &self.widths;
         let view = self.scroll.bounds().size;
         let mut offset = self.scroll.offset();
         let left = px(NUMBER) + widths[..col].iter().copied().sum::<Pixels>();
@@ -136,6 +184,11 @@ impl Grid {
         self.scroll.set_offset(offset);
     }
 
+    /// Where the cells are on screen.
+    pub fn view(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
     pub fn scroll_offset(&self) -> Point<Pixels> {
         self.scroll.offset()
     }
@@ -144,7 +197,7 @@ impl Grid {
     pub(super) fn menu_position(&self) -> Point<Pixels> {
         let origin = self.scroll.bounds().origin;
         let Some((row, col)) = self.selected.filter(|(_, c)| *c < self.columns.len()) else { return origin };
-        let left = px(NUMBER) + self.widths()[..col].iter().copied().sum::<Pixels>();
+        let left = px(NUMBER) + self.widths[..col].iter().copied().sum::<Pixels>();
         origin + self.scroll.offset() + point(left, px(ROW * (row + 2) as f32))
     }
 
@@ -178,7 +231,11 @@ impl Grid {
     pub fn commit(&mut self, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some((row, col, _)) = self.editing.take() else { return };
         window.focus(&self.focus, cx);
-        if self.rows[row][col] != value {
+        if row >= self.first_added() {
+            self.rows[row][col] = value;
+            self.unset.remove(&(row, col));
+            self.heat = None;
+        } else if self.rows[row][col] != value {
             self.rows[row][col] = value.clone();
             self.heat = None;
             cx.emit(GridEvent::Commit(row, col, value));
@@ -197,20 +254,28 @@ impl Grid {
         window.focus(&self.focus, cx);
     }
 
-    fn widths(&self) -> Vec<Pixels> {
-        (0..self.columns.len())
-            .map(|c| {
-                let longest = self
-                    .rows
-                    .iter()
-                    .take(100)
-                    .map(|r| r[c].as_deref().map_or(4, |v| v.chars().count().min(60)))
-                    .chain([self.columns[c].chars().count() + 2])
-                    .max()
-                    .unwrap_or(4);
-                px((longest as f32 * 7.5 + 16.).clamp(56., 420.))
-            })
-            .collect()
+    /// Works out the column widths: enough for the name and the widest of the first values, up to a limit.
+    pub(super) fn measure(&mut self, cx: &App) {
+        const SAMPLE: usize = 100;
+        const LONGEST: usize = 60;
+        let size = metrics::fs_ui();
+        let text = cx.text_system();
+        let font = text.resolve_font(&font(theme::CODE_FONT));
+        let mut known: HashMap<char, Pixels> = HashMap::new();
+        let mut width = |s: &str| {
+            // A character the font lacks comes from another one: a full em fits it.
+            let mut of = |c| *known.entry(c).or_insert_with(|| text.advance(font, size, c).map_or(size, |a| a.width));
+            s.chars().take(LONGEST).map(&mut of).sum::<Pixels>()
+        };
+        let widths = self.columns.iter().enumerate().map(|(c, name)| {
+            let shown =
+                |v: &Option<String>| v.as_deref().unwrap_or("<null>").lines().next().unwrap_or_default().to_owned();
+            let cells = self.rows.iter().take(SAMPLE).map(|r| width(&shown(&r[c]))).fold(px(0.), Pixels::max);
+            // The cell's padding and border, and a little air.
+            (width(name).max(cells) + px(24.)).ceil().clamp(px(56.), px(420.))
+        });
+        self.widths = widths.collect();
+        self.measured = Some(size);
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -230,6 +295,14 @@ impl Grid {
                 self.selected = Some((last_row, c));
                 cx.stop_propagation();
                 return cx.notify();
+            }
+            "c" if held.secondary(cx) && !held.shift && !held.alt => {
+                self.copy(CopyAs::Text, cx);
+                return cx.stop_propagation();
+            }
+            "v" if held.secondary(cx) && !held.shift && !held.alt => {
+                self.paste(cx);
+                return cx.stop_propagation();
             }
             _ if held.secondary(cx) || held.alt => return,
             "up" => (r.saturating_sub(1), c),
@@ -356,6 +429,10 @@ pub(super) fn tool_button(id: &'static str, icon: &'static str, label: &'static 
 
 impl Render for Grid {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.measured != Some(metrics::fs_ui()) {
+            self.measure(cx);
+        }
+        let widths = self.widths.clone();
         let p = *theme::palette(cx);
         let settings = self.backend.effective().database;
         if self.heat.as_ref().is_none_or(|(s, _)| *s != settings) {
@@ -373,7 +450,6 @@ impl Render for Grid {
         let striped = settings.alternate_row_colors;
         let current = self.selected_rows();
         let current_row = if striped { p.grid_row_hover } else { p.current_line };
-        let widths = self.widths();
         let cell = |w: Pixels| {
             div().w(w).flex_none().h(px(24.)).px_2().flex().items_center().overflow_hidden().whitespace_nowrap()
         };
@@ -399,7 +475,11 @@ impl Render for Grid {
                 .border_color(if striped { transparent_black() } else { p.border })
                 .when(stripe, |d| d.bg(p.current_line).debug_selector(move || format!("db-stripe-{r}")))
                 .when(is_current, |d| d.bg(current_row).debug_selector(move || format!("db-current-row-{r}")))
-                .child(cell(px(NUMBER)).text_color(p.fg_muted).child((r + 1).to_string()))
+                .child(cell(px(NUMBER)).text_color(p.fg_muted).child(if r < self.first_added() {
+                    (self.first + r + 1).to_string()
+                } else {
+                    "+".to_owned()
+                }))
                 .children(row.iter().zip(&widths).enumerate().map(|(c, (value, w))| {
                     let selected = is_current && current_col == Some(c);
                     let editing = self.editing.as_ref().filter(|(er, ec, _)| (*er, *ec) == (r, c));
@@ -422,7 +502,23 @@ impl Render for Grid {
                             .into_any_element(),
                         None => base
                             .when_some(value.as_ref(), |d, v| d.child(v.lines().next().unwrap_or_default().to_owned()))
-                            .when(value.is_none(), |d| d.text_color(p.fg_muted).child("<null>"))
+                            .when(value.is_none(), |d| {
+                                let what = if self.is_unset((r, c)) { "<default>" } else { "<null>" };
+                                d.text_color(p.fg_muted).child(what)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                    if !this.selected_rows().is_some_and(|rows| rows.contains(&r)) {
+                                        this.select(r, c, false, cx);
+                                    } else {
+                                        this.selected = Some((this.selected.map_or(r, |(r, _)| r), c));
+                                    }
+                                    window.focus(&this.focus, cx);
+                                    this.open_menu(e.position, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                                 this.select(r, c, e.modifiers().shift, cx);
                                 window.focus(&this.focus, cx);
@@ -445,6 +541,7 @@ impl Render for Grid {
                     cx.emit(GridEvent::DeleteRows)
                 }
             }))
+            .on_action(cx.listener(|this, _: &crate::actions::CopyReference, _, cx| this.copy_reference(cx)))
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -460,7 +557,7 @@ impl Render for Grid {
                     .children((!self.columns.is_empty()).then_some(header))
                     .children(rows),
             );
-        let menu = self.coloring.map(|at| self.coloring_menu(at, cx));
+        let menu = self.coloring.map(|at| self.coloring_menu(at, cx)).or_else(|| self.cell_menu(cx));
         let panel = self.details.open.then(|| self.details_panel(cx));
         div()
             .size_full()

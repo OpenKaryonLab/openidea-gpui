@@ -377,6 +377,20 @@ impl InputBaseState<EditorMode> {
         );
     }
 
+    /// OpenIDEA: asks the provider again for the word the open list is for, when the rest of its answer has arrived
+    /// (a slow server's items behind the first ones). Leaves the list alone once another row is selected.
+    pub fn refresh_completions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = &self.extras.context_menu_content.completion;
+        let Some((start, query)) = menu.trigger_start_offset.map(|start| (start, menu.query.clone())) else { return };
+        if !menu.session || menu.selected != 0 {
+            return;
+        }
+        let Some(provider) = self.extras.lsp.completion_provider.clone() else { return };
+        let context =
+            CompletionContext { trigger_kind: lsp_types::CompletionTriggerKind::INVOKED, trigger_character: None };
+        self.request_completions(provider, start, query, context, window, cx);
+    }
+
     /// Record the word a menu is for and ask `provider` about the caret.
     fn request_completions(
         &mut self,

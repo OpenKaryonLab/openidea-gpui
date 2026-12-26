@@ -106,12 +106,11 @@ fn restricted_rig(cx: &mut TestAppContext, env: &mut Env, fake: Option<fn(&Path)
         std::fs::write(project.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
         std::fs::write(project.join("sample.rs"), "let w = x\n\t+ 1;\n").unwrap();
         if let Some(fake) = fake {
-            use std::os::unix::fs::PermissionsExt;
             let outside = project.parent().unwrap();
             let bin = outside.join("tools");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::write(bin.join("evcxr"), fake(&outside.join("go"))).unwrap();
-            std::fs::set_permissions(bin.join("evcxr"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&bin.join("evcxr"));
             let path = std::env::var_os("PATH").unwrap_or_default();
             env.set("PATH", std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap());
         }

@@ -14,10 +14,13 @@ pub const PROJECT: &str = "project";
 
 pub(super) struct Virtual {
     /// The id the plugin gave it.
-    id: String,
+    pub(super) id: String,
     /// The real folder whose children it groups.
     pub(super) dir: PathBuf,
-    icon: Option<String>,
+    pub(super) icon: Option<String>,
+    /// The solution or project file a row of the Solution pane stands for, and the project folder shown below it.
+    pub(super) file: Option<PathBuf>,
+    pub(super) files: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -136,12 +139,14 @@ impl Tree {
 
     /// The plugins that are live changed: the chosen pane may have come or gone.
     pub fn plugin_panes_changed(&mut self, cx: &mut Context<Self>) {
-        let declared = crate::plugins::ui::project_panes(cx);
+        let declared = crate::plugins::ui::project_panes(&self.backend.window, cx);
         let active = self.panes.chosen.clone().filter(|c| declared.iter().any(|p| (&p.plugin, &p.id) == (&c.0, &c.1)));
         if active != self.panes.active {
             self.panes.forget();
             self.panes.active = active;
         } else if active.is_none() {
+            self.rebuild();
+            cx.notify();
             return;
         } else {
             self.panes.answers.values_mut().for_each(|a| a.stale = true);
@@ -272,13 +277,19 @@ impl Tree {
 
     /// The virtual folders of the grouped folders on screen, by the path of their row.
     pub(super) fn note_virtuals(&mut self) {
+        if self.is_solution_pane() {
+            self.panes.virtuals = self.solution_virtuals();
+            return;
+        }
         let mut found = HashMap::new();
         if let Some(pane) = &self.panes.active {
             for (dir, answer) in &self.panes.answers {
                 for node in answer.nodes.iter().flatten() {
                     if let Projected::VirtualFolder { id, icon, .. } = node {
-                        let folder = Virtual { id: id.clone(), dir: dir.clone(), icon: icon.clone() };
-                        found.insert(virtual_path(pane, dir, id), folder);
+                        let (id, icon) = (id.clone(), icon.clone());
+                        let at = virtual_path(pane, dir, &id);
+                        let folder = Virtual { id, dir: dir.clone(), icon, file: None, files: None };
+                        found.insert(at, folder);
                     }
                 }
             }
@@ -348,11 +359,14 @@ impl Tree {
 
     /// The menu rows that choose the pane; none while no plugin adds one.
     pub(super) fn pane_rows(&self, cx: &App) -> Vec<MenuRow> {
-        let panes = crate::plugins::ui::project_panes(cx);
-        if panes.is_empty() {
+        let panes = crate::plugins::ui::project_panes(&self.backend.window, cx);
+        let solution = self.solution_pane_row();
+        if panes.is_empty() && solution.is_none() {
             return Vec::new();
         }
-        let mut rows = vec![MenuRow::item(cmd::PANE, "Project").active(self.panes.active.is_none())];
+        let project = self.panes.active.is_none() && !self.is_solution_pane();
+        let mut rows = vec![MenuRow::item(cmd::PANE, "Project").active(project)];
+        rows.extend(solution);
         rows.extend(panes.into_iter().enumerate().map(|(i, p)| {
             let on = self.panes.active.as_ref().is_some_and(|a| (&a.0, &a.1) == (&p.plugin, &p.id));
             MenuRow::data(cmd::PANE + 1 + i, p.title).active(on)
@@ -362,14 +376,15 @@ impl Tree {
     }
 
     pub(super) fn pick_pane(&mut self, n: usize, cx: &mut Context<Self>) {
-        let panes = crate::plugins::ui::project_panes(cx);
+        let panes = crate::plugins::ui::project_panes(&self.backend.window, cx);
         let chosen = n.checked_sub(1).and_then(|i| panes.into_iter().nth(i)).map(|p| (p.plugin, p.id));
         self.choose_pane(chosen, cx);
     }
 
     /// The selected rows, virtual folders included, as `projectViewContext` entries are told them.
     pub(super) fn pane_context(&self) -> serde_json::Value {
-        let view = self.panes.active.as_ref().map_or(PROJECT.to_owned(), |(p, v)| format!("plugin:{p}:{v}"));
+        let built_in = if self.is_solution_pane() { solution::VIEW } else { PROJECT };
+        let view = self.panes.active.as_ref().map_or(built_in.to_owned(), |(p, v)| format!("plugin:{p}:{v}"));
         let nodes = self.rows.iter().filter(|r| !r.new && self.is_selected(&r.path));
         let nodes: Vec<_> = nodes
             .map(|r| match self.panes.virtuals.get(&r.path) {

@@ -166,7 +166,12 @@ pub fn overflowing(items: &[(Item, f32)], available: f32, gap: f32, more: f32) -
     out
 }
 
-/// The JSON Schema widget of a YAML document: the schemas yaml-language-server validates it with.
+/// Whether files of `language` are checked against JSON schemas, which the schema widget shows.
+fn has_schemas(language: &str) -> bool {
+    matches!(language, "yaml" | "json" | "jsonc")
+}
+
+/// The JSON Schema widget of a YAML or JSON document: the schemas its server validates it with.
 struct SchemaInfo {
     doc: DocId,
     /// `None` until the server answers.
@@ -176,7 +181,7 @@ struct SchemaInfo {
     all: Vec<YamlSchema>,
     chosen: Option<String>,
     tries: u32,
-    /// Another, non-YAML tab became active: the mapping may have changed meanwhile.
+    /// Another tab without schemas became active: the mapping may have changed meanwhile.
     away: bool,
     /// The row of the popup Enter picks.
     selected: usize,
@@ -192,9 +197,10 @@ struct SchemaRow {
 }
 
 /// The schema popup's rows for the filter `query`: Automatic when the file has its own choice,
-/// No JSON Schema, then the schemas matching `query`; how many more match beyond those shown.
+/// No JSON Schema, then the schemas matching `query` and the address `query` is; how many more match beyond those shown.
 fn schema_rows(info: &SchemaInfo, query: &str) -> (Vec<SchemaRow>, usize) {
-    let query = query.trim().to_lowercase();
+    let address = query.trim();
+    let query = address.to_lowercase();
     let none = info.chosen.as_deref() == Some(NO_SCHEMA_URL);
     let mut rows = Vec::new();
     if info.chosen.is_some() {
@@ -208,6 +214,13 @@ fn schema_rows(info: &SchemaInfo, query: &str) -> (Vec<SchemaRow>, usize) {
         .iter()
         .filter(|s| s.label().to_lowercase().contains(&query) || s.uri.to_lowercase().contains(&query))
         .collect();
+    let web = query.starts_with("https://") || query.starts_with("http://");
+    if web && !address.contains(char::is_whitespace) && !matching.iter().any(|s| s.uri == address) {
+        let schema = YamlSchema { uri: address.to_owned(), ..YamlSchema::default() };
+        let (id, label) = ("schema-address".to_owned(), address.to_owned());
+        let choice = SchemaChoice::Schema { name: schema.label(), uri: schema.uri };
+        rows.push(SchemaRow { id, label, checked: false, choice });
+    }
     let more = matching.len().saturating_sub(SCHEMA_ROWS);
     rows.extend(matching.into_iter().take(SCHEMA_ROWS).enumerate().map(|(i, s)| SchemaRow {
         id: format!("schema-{i}"),
@@ -615,7 +628,7 @@ impl StatusBar {
         match self.tasks.iter().find(|t| t.id == id).and_then(|t| t.plugin.as_ref()) {
             Some(task) => {
                 if let Some(host) = self.backend.plugins() {
-                    host.cancel_task(task);
+                    host.cancel_task(&self.backend.window, task);
                 }
             }
             None => {
@@ -843,6 +856,12 @@ impl StatusBar {
         }
     }
 
+    /// The table whose rows are in front.
+    fn table_view(&self, cx: &App) -> Option<Entity<crate::db::TableView>> {
+        let area = self.editors.read(cx);
+        area.extra(&area.front_extra()?)?.downcast().ok()
+    }
+
     fn view(&self, cx: &App) -> Option<Entity<DocView>> {
         self.editors.read(cx).active().cloned()
     }
@@ -887,7 +906,7 @@ impl StatusBar {
             }
             Item::Schema => {
                 let v = v?;
-                let info = self.schema.as_ref().filter(|s| s.doc == v.doc && v.language == "yaml")?;
+                let info = self.schema.as_ref().filter(|s| s.doc == v.doc && has_schemas(&v.language))?;
                 info.label.clone()
             }
             Item::ReadOnly => v.map(|_| String::new()),
@@ -1028,14 +1047,14 @@ impl StatusBar {
         self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
-    /// Asks the YAML server for the schemas of the active document when it is a new one.
+    /// Asks the YAML or JSON server for the schemas of the active document when it is a new one.
     fn follow_schema(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.view(cx) else { return };
-        let (doc, yaml) = {
+        let (doc, checked) = {
             let v = view.read(cx);
-            (v.doc, v.language == "yaml")
+            (v.doc, has_schemas(&v.language))
         };
-        if !yaml {
+        if !checked {
             if let Some(info) = self.schema.as_mut() {
                 info.away = true;
             }
@@ -1686,22 +1705,36 @@ impl Render for StatusBar {
         let restricted = self.workspace.read_with(cx, |w, _| w.project().is_some_and(|p| !p.trusted)).unwrap_or(false);
         self.python.update(cx, |py, cx| py.sync(root.as_deref(), !restricted, cx));
         self.ruby.update(cx, |r, cx| r.sync(root.as_deref(), !restricted, cx));
-        let crumbs = view.as_ref().map(|v| crate::deco_ui::crumbs(v.read(cx), root.as_deref(), cx)).unwrap_or_default();
+        let crumbs = match &view {
+            Some(v) => crate::deco_ui::crumbs(v.read(cx), root.as_deref(), cx),
+            None => self.table_view(cx).map(|t| t.read(cx).crumbs()).unwrap_or_default(),
+        };
         self.widths.borrow_mut().follow(window.text_style().font(), metrics::fs_ui());
         let crumb_width: f32 = crumbs.iter().map(|c| self.text_width(&c.label, window) + 36.).sum();
         let last = crumbs.len().saturating_sub(1);
         let crumb_row = div().flex().flex_row().items_center().flex_none().gap(px(2.)).children(
             crumbs.into_iter().enumerate().map(|(i, c)| {
-                let at = c.at;
+                let (at, node) = (c.at, c.node);
                 div()
                     .id(("crumb", i))
+                    .debug_selector(move || format!("crumb-{i}"))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(4.))
                     .px(px(4.))
                     .rounded(metrics::control_radius())
-                    .when(at.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
+                    .when(at.is_some() || node.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(p.hover)))
+                    .when_some(node, |d, node| {
+                        d.on_click(cx.listener(move |this, _, window, cx| {
+                            let node = node.clone();
+                            let show = |w: &mut Workspace, cx: &mut Context<Workspace>| {
+                                w.open_tool(crate::workspace::ToolId::Database, window, cx);
+                                w.database_panel().update(cx, |d, cx| d.reveal(node, cx));
+                            };
+                            this.workspace.update(cx, show).ok();
+                        }))
+                    })
                     .when_some(at, |d, at| {
                         d.on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(v) = this.view(cx) {
@@ -2058,6 +2091,11 @@ mod tests {
             [("No JSON Schema".into(), false), ("Compose".into(), false), ("Kubernetes".into(), true)]
         );
         assert_eq!(labels(&info, "kube"), [("No JSON Schema".into(), false), ("Kubernetes".into(), true)]);
+        let address = "https://example.com/My.schema.json";
+        assert_eq!(labels(&info, address), [("No JSON Schema".into(), false), (address.into(), false)]);
+        let SchemaChoice::Schema { uri, .. } = &schema_rows(&info, address).0[1].choice else { panic!("a schema") };
+        assert_eq!(uri, address, "an address no server knows can be typed");
+        assert_eq!(labels(&info, "https://example.com/kubernetes.json").len(), 2);
         info.chosen = Some(NO_SCHEMA_URL.into());
         let rows = schema_rows(&info, "kube").0;
         assert_eq!(rows[0].choice, SchemaChoice::Automatic);

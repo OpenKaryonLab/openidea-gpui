@@ -62,6 +62,8 @@ pub struct SyncOptions {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CachedMavenProject {
     key: String,
+    #[serde(default)]
+    pom: Option<String>,
     plugins: Vec<MavenPlugin>,
     /// Effective direct dependencies, with transitive ones when `dependency:tree` ran.
     dependencies: Vec<MavenDependency>,
@@ -110,6 +112,82 @@ struct GradleCache {
     /// The source sets report the `Test` tasks running them; older caches are stale.
     #[serde(default)]
     test_tasks: bool,
+    /// The projects report their Android model (an ordinary project has none); older caches are stale.
+    #[serde(default)]
+    android: bool,
+    /// After a failed sync, the Android modules of the last successful one.
+    #[serde(default)]
+    last_android: Vec<ReportedProject>,
+}
+
+/// What the sbt report plugin printed for the last sync of one build.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SbtCache {
+    at_ms: f64,
+    error: Option<String>,
+    #[serde(default)]
+    projects: Vec<crate::sbt::ReportedSbtProject>,
+    /// The build files as evaluated ([`hash_sbt_files`]); empty in caches written before it.
+    #[serde(default)]
+    hash: String,
+    /// The resolved dependencies of the projects; empty in caches from before they were read.
+    #[serde(default)]
+    deps: Vec<crate::sbt::ReportedSbtDependencies>,
+}
+
+/// Like [`hash_gradle_files`]: a comment or whitespace edit does not make the sync stale.
+fn hash_sbt_files(files: &[PathBuf]) -> String {
+    hash_contents(files, |f| {
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        let script = f.extension().is_some_and(|e| e == "sbt" || e == "scala");
+        if script { gradle::script_fingerprint(&text) } else { text }.into_bytes()
+    })
+}
+
+/// Marks `build` (in `root`) as evaluated and whether its build files changed since.
+pub fn apply_sbt_cache(root: &Path, cache_dir: &Path, build: &mut crate::sbt::SbtBuild) {
+    let Some(cache) = read_cache::<SbtCache>(&crate::sbt::cache_dir(cache_dir, &build.dir), SBT_CACHE) else {
+        return;
+    };
+    build.synced_at = Some(cache.at_ms);
+    build.stale = cache.hash != hash_sbt_files(&crate::sbt::build_files(&root.join(&build.dir)));
+}
+
+/// The projects of the last sbt sync of `cache_dir`, memoised on the cache file's mtime and
+/// length so the UI's root lookups do not re-read it on every call.
+pub fn reported_sbt_projects(cache_dir: &Path) -> Arc<Vec<crate::sbt::ReportedSbtProject>> {
+    type Memo = HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Vec<crate::sbt::ReportedSbtProject>>)>;
+    static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Default::default);
+    let path = cache_dir.join(SBT_CACHE);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        MEMO.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+        return Arc::default();
+    };
+    let stamp = (meta.modified().ok(), meta.len());
+    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((modified, len, projects)) = memo.get(&path)
+        && (*modified, *len) == stamp
+    {
+        return projects.clone();
+    }
+    let projects = Arc::new(read_cache::<SbtCache>(cache_dir, SBT_CACHE).map(|c| c.projects).unwrap_or_default());
+    memo.insert(path, (stamp.0, stamp.1, projects.clone()));
+    projects
+}
+
+/// Merges the external libraries the last sbt sync of each build resolved into the model's
+/// projects, so the tool window lists them without running sbt. Projects absent from the cache
+/// keep none.
+pub fn apply_sbt_dependencies(cache_dir: &Path, builds: &mut [crate::sbt::SbtBuild]) {
+    for build in builds.iter_mut() {
+        let dir = crate::sbt::cache_dir(cache_dir, &build.dir);
+        let Some(cache) = read_cache::<SbtCache>(&dir, SBT_CACHE) else { continue };
+        for deps in &cache.deps {
+            if let Some(p) = build.projects.iter_mut().find(|p| p.id == deps.id) {
+                p.dependencies = deps.dependencies.clone();
+            }
+        }
+    }
 }
 
 /// Init script printing every project, its source sets and Java version once configured.
@@ -176,6 +254,7 @@ fn sync_maven_options(options: &[String]) -> Vec<String> {
     out
 }
 const GRADLE_CACHE: &str = "gradle.json";
+const SBT_CACHE: &str = "sbt.json";
 const MAVEN_PROFILES: &str = "maven-profiles.json";
 const MAVEN_OFFLINE: &str = "maven-offline.json";
 
@@ -224,7 +303,7 @@ pub(crate) fn write_cache<T: Serialize>(dir: &Path, name: &str, value: &T) -> Id
     let json = serde_json::to_vec(value).map_err(|e| IdeError::internal(e.to_string()))?;
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, dir.join(name))?;
+    ide_core::replace::rename_over(&tmp, &dir.join(name))?;
     Ok(())
 }
 
@@ -312,7 +391,9 @@ pub fn apply_maven_cache(root: &Path, cache_dir: &Path, model: &mut MavenModel) 
         return;
     }
     for p in &mut model.projects {
-        if let Some(c) = cache.projects.iter().find(|c| c.key == p.key()) {
+        let key = p.key();
+        if let Some(c) = cache.projects.iter().find(|c| c.key == key && c.pom.as_ref().is_none_or(|pom| pom == &p.pom))
+        {
             if !c.plugins.is_empty() {
                 p.plugins = c.plugins.clone();
             }
@@ -321,27 +402,47 @@ pub fn apply_maven_cache(root: &Path, cache_dir: &Path, model: &mut MavenModel) 
     }
 }
 
-/// The projects of the last successful Gradle sync.
+/// The projects of the last Gradle sync; after a failed one, the Android modules of the last
+/// successful sync, so their variants, devices and source roots stay available.
 /// Parsed once per change of the cache file (modification time and size): content and source
 /// roots are read on hot paths (every references search, Find in Files, repository scans).
 pub fn reported_gradle_projects(cache_dir: &Path) -> Arc<Vec<ReportedProject>> {
-    type Memo = HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Vec<ReportedProject>>)>;
+    reported_gradle_cache(cache_dir).0
+}
+
+/// What the last Gradle sync of a build says of its Android modules: `Some(true)` when it reported
+/// one (or a failed sync kept one), `Some(false)` when a successful sync that read the Android
+/// model reported none, `None` when it can't tell (no sync, a failed first one, an older cache).
+pub fn reported_android(cache_dir: &Path) -> Option<bool> {
+    let (projects, model_read) = reported_gradle_cache(cache_dir);
+    if projects.iter().any(|p| p.android.is_some()) { Some(true) } else { model_read.then_some(false) }
+}
+
+/// The reported projects, and whether a successful sync that read the Android model reported them.
+fn reported_gradle_cache(cache_dir: &Path) -> (Arc<Vec<ReportedProject>>, bool) {
+    type Memo = HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Vec<ReportedProject>>, bool)>;
     static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Default::default);
     let path = cache_dir.join(GRADLE_CACHE);
     let Ok(meta) = std::fs::metadata(&path) else {
         MEMO.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-        return Arc::default();
+        return (Arc::default(), false);
     };
     let stamp = (meta.modified().ok(), meta.len());
     let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((modified, len, projects)) = memo.get(&path)
+    if let Some((modified, len, projects, model_read)) = memo.get(&path)
         && (*modified, *len) == stamp
     {
-        return projects.clone();
+        return (projects.clone(), *model_read);
     }
-    let projects = Arc::new(read_cache::<GradleCache>(cache_dir, GRADLE_CACHE).map(|c| c.projects).unwrap_or_default());
-    memo.insert(path, (stamp.0, stamp.1, projects.clone()));
-    projects
+    let (projects, model_read) = read_cache::<GradleCache>(cache_dir, GRADLE_CACHE).map_or_else(
+        || (Vec::new(), false),
+        |c| {
+            if c.projects.is_empty() { (c.last_android, false) } else { (c.projects, c.android && c.error.is_none()) }
+        },
+    );
+    let projects = Arc::new(projects);
+    memo.insert(path, (stamp.0, stamp.1, projects.clone(), model_read));
+    (projects, model_read)
 }
 
 /// Merges the cached task list into `model`.
@@ -360,14 +461,16 @@ pub fn apply_gradle_cache(root: &Path, cache_dir: &Path, model: &mut GradleModel
     // A successful sync from before projects were cached has not seen computed includes,
     // nor, before resources were read, which launches need Gradle to process them, nor, before
     // test tasks were read, which task runs the tests of a test suite.
-    // Nor, before they were read, the tasks of included builds.
+    // Nor, before they were read, the tasks of included builds, nor the Android modules and their build
+    // variants (asked of Android builds only: every other one would offer a reload it doesn't need).
     let has_included_tasks = |p: &ReportedProject| p.build.as_ref().is_some_and(|b| !b.ends_with(":buildSrc"));
     let outdated = cache.error.is_none()
         && (cache.projects.is_empty()
             || !cache.resources
             || !cache.kotlin
             || !cache.test_tasks
-            || (!cache.included_tasks && cache.projects.iter().any(has_included_tasks)));
+            || (!cache.included_tasks && cache.projects.iter().any(has_included_tasks))
+            || (!cache.android && crate::android::build_names_android_plugin(&root.join(&model.dir))));
     model.synced_at = Some(cache.at_ms);
     model.sync_error = cache.error;
     model.stale = outdated || cache.hash != hash_gradle_files(&gradle::build_files(root, model));
@@ -409,6 +512,12 @@ pub(crate) fn truncation_note(out: &Output) -> Option<String> {
     })
 }
 
+/// The first error line of a failed build's console text.
+pub(crate) fn error_headline(text: String) -> String {
+    let summary = error_summary(&Output { success: false, text, truncated: false });
+    summary.lines().next().unwrap_or_default().to_owned()
+}
+
 /// The first error lines of a failed build, for the tool window.
 pub(crate) fn error_summary(output: &Output) -> String {
     let text = &output.text;
@@ -425,16 +534,45 @@ pub(crate) fn error_summary(output: &Output) -> String {
         }
         return summary;
     }
+    // sbt's compiler errors of a build definition (`/p/build.sbt:106: error: not found: value x`),
+    // printed without an `[error]` prefix; the `[error]` lines after them only say `EvalException`.
+    let definition: Vec<&str> =
+        text.lines().map(str::trim).filter(|l| l.contains(".sbt:") && l.contains(": error: ")).take(4).collect();
+    if !definition.is_empty() {
+        let mut summary = definition.join("\n");
+        if output.truncated {
+            summary.push_str("\n[the build printed more than the retained output; this summary may miss lines]");
+        }
+        return summary;
+    }
     let lines: Vec<&str> = text
         .lines()
         .filter(|l| {
+            let l = l.trim_start();
             l.starts_with("[ERROR]")
+                || l.starts_with("[error]")
                 || l.starts_with("FAILURE:")
                 || l.starts_with("* What went wrong")
                 || (l.starts_with("> ") && !l.starts_with("> Task ") && !l.starts_with("> Configure "))
         })
-        .map(|l| l.trim_start_matches("[ERROR]").trim())
-        .filter(|l| !l.is_empty() && !l.starts_with("Re-run Maven") && !l.starts_with("To see the full stack trace"))
+        .map(|l| {
+            let l = l.trim_start();
+            let l = l.strip_prefix("[ERROR]").or_else(|| l.strip_prefix("[error]")).unwrap_or(l);
+            l.trim()
+        })
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("Re-run Maven")
+                && !l.starts_with("To see the full stack trace")
+                // sbt's interactive retry prompt when project loading fails.
+                && !l.starts_with("(r)etry")
+        })
+        // Maven's reactor summary and its links; the errors are between them.
+        .filter(|l| {
+            *l != "BUILD FAILURE"
+                && !(l.contains(" FAILURE [") && l.contains("..."))
+                && !["For more information about the errors", "-> [Help ", "[Help "].iter().any(|p| l.starts_with(p))
+        })
         .take(4)
         .collect();
     let mut summary = if lines.is_empty() {
@@ -585,6 +723,7 @@ pub fn sync_maven_skipping(
             args.push("-T1".into());
         }
         args.push(maven::LOCAL_REPO_TRACKING_ARG.into());
+        args.extend(top.pom_args().into_iter().flatten().map(str::to_owned));
         args.extend(sync_maven_options(&options.maven_options));
         if options.offline {
             args.push("-o".into());
@@ -610,14 +749,24 @@ pub fn sync_maven_skipping(
             .map(|t| maven::parse_effective_pom_in(&t, repo.as_deref()))
             .unwrap_or_default();
         let trees = maven::parse_dependency_tree(&out.text);
+        let members: HashMap<_, _> =
+            maven::reactor_projects(&model, top).into_iter().map(|project| (project.key(), &project.pom)).collect();
+        let start = cache.projects.len();
         for (key, plugins, deps) in effective_projects {
+            let Some(pom) = members.get(&key) else { continue };
             let dependencies = trees.iter().find(|(k, _)| *k == key).map(|(_, t)| t.clone()).unwrap_or(deps);
-            cache.projects.push(CachedMavenProject { key, plugins, dependencies });
+            cache.projects.push(CachedMavenProject { key, pom: Some((*pom).clone()), plugins, dependencies });
         }
         // Modules whose effective POM could not be written still get their tree.
         for (key, tree) in trees {
-            if !cache.projects.iter().any(|c| c.key == key) {
-                cache.projects.push(CachedMavenProject { key, plugins: Vec::new(), dependencies: tree });
+            let Some(pom) = members.get(&key) else { continue };
+            if !cache.projects[start..].iter().any(|c| c.key == key) {
+                cache.projects.push(CachedMavenProject {
+                    key,
+                    pom: Some((*pom).clone()),
+                    plugins: Vec::new(),
+                    dependencies: tree,
+                });
             }
         }
         if !out.success {
@@ -675,7 +824,7 @@ pub fn sync_gradle_model(
             args.push(gradle::ISOLATED_PROJECTS_ARG.into());
         } else {
             // The init script reports the evaluated projects, even when a build enables the configuration cache.
-            args.push("-Dorg.gradle.configuration-cache=false".into());
+            args.extend(gradle::NO_CONFIGURATION_CACHE.map(String::from));
             args.extend(gradle::no_isolated_projects(&build_dir, &options.env));
         }
         args.extend([
@@ -728,6 +877,16 @@ pub fn sync_gradle_model(
     let projects = if out.success { parse_reported_projects(&out.text) } else { Vec::new() };
     // Hash the build files of the reported projects, or the model is stale right after the sync.
     gradle::merge_reported_projects(root, &mut model, &projects);
+    // Read and replaced in one go: a sync of another window that succeeded meanwhile is the last one.
+    static COMMIT: Mutex<()> = Mutex::new(());
+    let _commit = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let last_android = if out.success {
+        Vec::new()
+    } else {
+        // A module whose folder is gone (moved, deleted) is not one to keep.
+        let kept = |p: &&ReportedProject| p.android.is_some() && Path::new(&p.dir).is_dir();
+        reported_gradle_projects(&cache_dir).iter().filter(kept).cloned().collect()
+    };
     let cache = GradleCache {
         hash: hash_gradle_files(&gradle::build_files(root, &model)),
         at_ms: now_ms(),
@@ -744,6 +903,8 @@ pub fn sync_gradle_model(
         kotlin: true,
         test_tasks: true,
         included_tasks: true,
+        android: true,
+        last_android,
     };
     write_cache(&cache_dir, GRADLE_CACHE, &cache)?;
     // A fallback alone tells us nothing about isolated mode. Keep the original stamp so a
@@ -752,13 +913,111 @@ pub fn sync_gradle_model(
         return Ok(());
     }
     let stamp = cache_dir.join(ISOLATED_FAILED);
-    match isolated_failed.then(|| isolated_failed_stamp(root, &model.dir, &cache.projects)).flatten() {
+    // The projects as `isolated_projects_failed` reads them: a failed sync keeps the last Android modules.
+    let reported = if cache.projects.is_empty() { &cache.last_android } else { &cache.projects };
+    match isolated_failed.then(|| isolated_failed_stamp(root, &model.dir, reported)).flatten() {
         Some(text) => std::fs::write(&stamp, text)?,
         None => {
             let _ = std::fs::remove_file(&stamp);
         }
     }
     Ok(())
+}
+
+/// Runs this build's `openideaReport` task and caches what sbt evaluated. The report plugin is
+/// injected from a temporary folder with `--addPluginSbtFile` (as IntelliJ does), so nothing is
+/// written into the user's build; a build whose launcher cannot start is cached as an error
+/// rather than failing the whole reload. Returns that error, if any.
+pub fn sync_sbt(
+    root: &Path,
+    cache_dir: &Path,
+    build: &crate::sbt::SbtBuild,
+    options: &SyncOptions,
+    cancel: &CancellationToken,
+    progress: &dyn Fn(SyncProgress),
+) -> IdeResult<Option<String>> {
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    let build_root = root.join(&build.dir);
+    let cache_dir = crate::sbt::cache_dir(cache_dir, &build.dir);
+    std::fs::create_dir_all(&cache_dir)?;
+    // One import at a time per build, across windows and processes: each loads and compiles
+    // the same `project/` definition.
+    let _lock = lock_sbt_build(&build_root, cancel, progress)?;
+    // Removed when dropped, on every exit path.
+    let plugin = tempfile::Builder::new().prefix("openidea-sbt-").tempdir()?;
+    let plugin_sbt = crate::sbt::write_report_plugin(plugin.path())?;
+    // The inputs sbt starts evaluating, not the files after it exits: an edit saved during the
+    // run stays stale. Recorded after a failure too, so the banner waits for the next edit.
+    let input_hash = hash_sbt_files(&crate::sbt::build_files(&build_root));
+    let args: Vec<String> = vec![
+        "-batch".into(),
+        "-Dsbt.color=false".into(),
+        format!("--addPluginSbtFile={}", plugin_sbt.display()),
+        "openideaReport".into(),
+    ];
+    let scope = if build.dir.is_empty() { String::new() } else { format!(" in {}", build.dir) };
+    progress(SyncProgress::step(format!("Reading sbt projects{scope}"), None));
+    progress(SyncProgress::line(command_line(&build.command, &args)));
+    let out = match run(&build.command, &args, &build_root, &options.env, cancel, |line| {
+        if !crate::sbt::is_report_line(line) {
+            progress(SyncProgress::line(line));
+        }
+    }) {
+        Ok(out) => out,
+        Err(_) if cancel.is_cancelled() => return Err(IdeError::cancelled()),
+        Err(error) if error.kind == ide_core::error::ErrorKind::Unavailable => {
+            Output { success: false, text: error.message, truncated: false }
+        }
+        Err(error) => return Err(error),
+    };
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    let projects = if out.success { crate::sbt::parse_reported_projects(&out.text) } else { Vec::new() };
+    // The build's own modules are not libraries: a `dependsOn` sibling is filtered out here.
+    let deps = if out.success {
+        crate::sbt::external_dependencies(&crate::sbt::parse_reported_sbt_dependencies(&out.text), &projects)
+    } else {
+        Vec::new()
+    };
+    let error = if !out.success { Some(error_summary(&out)) } else { truncation_note(&out) };
+    let cache = SbtCache { at_ms: now_ms(), error: error.clone(), projects, hash: input_hash, deps };
+    write_cache(&cache_dir, SBT_CACHE, &cache)?;
+    Ok(error)
+}
+
+/// An exclusive OS lock on a file in the temp folder named after the canonical build
+/// folder, released when the returned file is dropped (or its process dies).
+fn lock_sbt_build(
+    build_root: &Path,
+    cancel: &CancellationToken,
+    progress: &dyn Fn(SyncProgress),
+) -> IdeResult<std::fs::File> {
+    let canonical = dunce::canonicalize(build_root).unwrap_or_else(|_| build_root.to_path_buf());
+    let key = canonical
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let path = std::env::temp_dir().join(format!("openidea-sbt-import-{key:016x}.lock"));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+    let mut told = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        if !told {
+            progress(SyncProgress::step("Waiting for another sbt import of this build", None));
+            told = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 #[cfg(test)]
@@ -858,7 +1117,7 @@ BUILD FAILED in 4s\n";
         }
         let wrapper = root.join("b/gradlew");
         std::fs::write(&wrapper, "#!/bin/sh\nprintf '%s\\n' 'Build tasks' '-----------' 'healthy - ok'\n").unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&wrapper);
         let settings = ide_core::settings::GradleSettings {
             linked_projects: Some(vec!["a".into(), "b".into()]),
             ..Default::default()
@@ -906,7 +1165,6 @@ BUILD FAILED in 4s\n";
     #[cfg(unix)]
     #[test]
     fn independent_syncs_do_not_share_tasks_launchers_environments_or_failures() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         for dir in ["a", "b"] {
@@ -920,7 +1178,7 @@ BUILD FAILED in 4s\n";
                 &launcher,
                 format!("#!/bin/sh\npwd > actual-cwd\nprintf '%s' \"$JAVA_HOME\" > actual-env\nprintf '%s\\n' '@openidea-model\t{report}' 'Build tasks' '-----------' 'app:custom{dir} - custom task'\n"),
             ).unwrap();
-            std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&launcher);
         }
         let settings = ide_core::settings::GradleSettings {
             linked_projects: Some(vec!["a".into(), "b".into()]),
@@ -962,20 +1220,98 @@ BUILD FAILED in 4s\n";
         assert_eq!(std::fs::read(gradle::cache_dir(&cache, "a").join(GRADLE_CACHE)).unwrap(), before);
         let unlinked = ide_core::settings::GradleSettings { linked_projects: Some(vec![]), ..Default::default() };
         assert!(crate::load_linked(root, &cache, None, &Default::default(), &unlinked).gradle.is_empty());
-        assert!(crate::gradle_source_roots(root, &cache, &unlinked).is_empty());
+        assert!(crate::gradle_source_roots(root, &cache, &unlinked, &Default::default()).is_empty());
+    }
+
+    /// The last Android modules a failed sync keeps count the same when it records that Isolated
+    /// Projects failed and when the next one reads it: that one goes straight to the fallback.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_isolated_android_build_is_tried_isolated_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // Included by a computed name: only the report lists `:app`, whose script is hashed too.
+        std::fs::write(root.join("settings.gradle"), "include(*names)").unwrap();
+        std::fs::write(root.join("gradle.properties"), "org.gradle.isolated-projects=true\n").unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("app/build.gradle"), "plugins { id 'com.android.application' }").unwrap();
+        let cache = root.join("cache");
+        let launcher = root.join("gradlew");
+        let runs = root.join("runs");
+        let options = SyncOptions {
+            env: BTreeMap::from([("GRADLE_USER_HOME".into(), root.join("gradle-home").to_string_lossy().into_owned())]),
+            ..Default::default()
+        };
+        // One character per Gradle run: `i` with Isolated Projects kept, `f` the fallback.
+        let sync = |script: &str| {
+            let _ = std::fs::remove_file(&runs);
+            let log = "case \"$*\" in *-Popenidea.isolated=true*) printf i >> runs;; *) printf f >> runs;; esac";
+            std::fs::write(&launcher, format!("#!/bin/sh\n{log}\n{script}\n")).unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sync_gradle(root, &cache, &options, &CancellationToken::new(), &|_| {}).unwrap();
+            std::fs::read_to_string(&runs).unwrap()
+        };
+        let app = serde_json::json!({
+            "path": ":app", "dir": root.join("app"),
+            "android": {"type": "application", "buildTypes": [{"name": "debug"}]},
+        });
+        assert_eq!(sync(&format!("printf '%s\\n' '@openidea-model\t{app}'")), "i");
+        assert_eq!(sync("exit 1"), "if");
+        assert_eq!(sync("exit 1"), "f");
+        std::fs::write(root.join("app/build.gradle"), "plugins { id 'com.android.library' }").unwrap();
+        assert_eq!(sync("exit 1"), "if", "tried again once a build file changed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sync_keeps_the_last_android_modules() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("settings.gradle"), "include 'app', 'lib'").unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let cache = root.join("cache");
+        let launcher = root.join("gradlew");
+        let sync = |script: String| {
+            std::fs::write(&launcher, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sync_gradle(root, &cache, &SyncOptions::default(), &CancellationToken::new(), &|_| {}).unwrap();
+            let paths: Vec<_> =
+                crate::android_modules(root, &cache, &Default::default()).into_iter().map(|m| m.path).collect();
+            paths
+        };
+        let report = |v: serde_json::Value| format!("printf '%s\\n' '@openidea-model\t{v}'");
+        let lib = report(serde_json::json!({"path": ":lib", "dir": root.join("lib")}));
+        let app = report(serde_json::json!({
+            "path": ":app", "dir": root.join("app"),
+            "android": {"type": "application", "buildTypes": [{"name": "debug"}]},
+        }));
+        let fail = "echo FAILURE; exit 1".to_owned();
+        assert_eq!(sync(format!("{lib}\n{app}")), [":app"]);
+        assert_eq!(sync(fail.clone()), [":app"]);
+        assert_eq!(sync(fail.clone()), [":app"], "kept through repeated failures");
+        let mut model = gradle::load(root).unwrap();
+        apply_gradle_cache(root, &cache, &mut model);
+        assert!(model.sync_error.is_some());
+        assert!(model.projects.iter().any(|p| p.path == ":lib"), "the scripts still list the other modules");
+        assert!(sync(lib.clone()).is_empty(), "a successful sync confirms the removal");
+        assert!(sync(fail.clone()).is_empty());
+        assert_eq!(sync(format!("{lib}\n{app}")), [":app"]);
+        std::fs::rename(root.join("app"), root.join("moved")).unwrap();
+        assert!(sync(fail).is_empty(), "its folder is gone");
     }
 
     #[cfg(unix)]
     #[test]
     fn gradle_sync_uses_resolved_command_and_environment() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("build.gradle"), "").unwrap();
         let launcher = root.join("configured-gradle");
         std::fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$JAVA_HOME\" \"$GRADLE_USER_HOME\" > actual-env\n")
             .unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let options = SyncOptions {
             gradle_command: Some(launcher.to_string_lossy().into_owned()),
             env: BTreeMap::from([
@@ -992,13 +1328,12 @@ BUILD FAILED in 4s\n";
     #[cfg(unix)]
     #[test]
     fn gradle_sync_without_isolated_projects_keeps_its_command_line() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join("build.gradle"), "").unwrap();
         let launcher = root.join("gradle-stub");
         std::fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> actual-args\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let options = SyncOptions {
             gradle_command: Some(launcher.to_string_lossy().into_owned()),
             env: BTreeMap::from([("GRADLE_USER_HOME".into(), root.join("gradle-home").to_string_lossy().into_owned())]),
@@ -1010,6 +1345,7 @@ BUILD FAILED in 4s\n";
         let expected = [
             "--console=plain",
             "-Dorg.gradle.configuration-cache=false",
+            "-Dorg.gradle.unsafe.configuration-cache=off",
             "--init-script",
             script.as_str(),
             "tasks",
@@ -1138,6 +1474,7 @@ BUILD FAILED in 4s\n";
             option_hash: None,
             projects: vec![CachedMavenProject {
                 key: "g:a".into(),
+                pom: None,
                 plugins: vec![maven::plugin(
                     "org.apache.maven.plugins",
                     "maven-clean-plugin",
@@ -1190,6 +1527,7 @@ BUILD FAILED in 4s\n";
             option_hash: None,
             projects: vec![CachedMavenProject {
                 key: "g:a".into(),
+                pom: None,
                 plugins: vec![maven::plugin(
                     "org.apache.maven.plugins",
                     "maven-clean-plugin",
@@ -1264,7 +1602,7 @@ BUILD FAILED in 4s\n";
         let src = |p: &str| PathBuf::from(core_src(p));
         let core = PathBuf::from(format!("{b}/modules/core"));
         assert_eq!(
-            gradle::reported_source_roots(&projects),
+            gradle::reported_source_roots(&projects, &Default::default()),
             [
                 (src("main/java"), gradle::ReportedRoot::Source, core.clone()),
                 (src("main/resources"), gradle::ReportedRoot::Resources, core.clone()),
@@ -1331,6 +1669,8 @@ BUILD FAILED in 4s\n";
             kotlin: true,
             test_tasks: true,
             included_tasks: true,
+            android: true,
+            last_android: Vec::new(),
         };
         write_cache(&cache_dir, GRADLE_CACHE, &cache).unwrap();
         apply_gradle_cache(&root, &cache_dir, &mut model);
@@ -1353,6 +1693,21 @@ BUILD FAILED in 4s\n";
         let mut m = gradle::load(&root).unwrap();
         apply_gradle_cache(&root, &cache_dir, &mut m);
         assert!(m.stale, "synced before the Kotlin model was read");
+        write_cache(&cache_dir, GRADLE_CACHE, &GradleCache { android: false, ..cache.clone() }).unwrap();
+        let mut m = gradle::load(&root).unwrap();
+        apply_gradle_cache(&root, &cache_dir, &mut m);
+        assert!(!m.stale, "a build without Android needs no new sync for the Android model");
+        std::fs::write(root.join("app/build.gradle"), "plugins { id 'com.android.application' }").unwrap();
+        let mut m = gradle::load(&root).unwrap();
+        let hash = hash_gradle_files(&gradle::build_files(&root, &m));
+        write_cache(&cache_dir, GRADLE_CACHE, &GradleCache { hash: hash.clone(), ..cache.clone() }).unwrap();
+        apply_gradle_cache(&root, &cache_dir, &mut m);
+        assert!(!m.stale, "the same scripts, synced with the Android model");
+        write_cache(&cache_dir, GRADLE_CACHE, &GradleCache { hash, android: false, ..cache.clone() }).unwrap();
+        let mut m = gradle::load(&root).unwrap();
+        apply_gradle_cache(&root, &cache_dir, &mut m);
+        assert!(m.stale, "an Android build synced before the Android model was read");
+        std::fs::write(root.join("app/build.gradle"), "apply plugin: 'java'").unwrap();
         write_cache(&cache_dir, GRADLE_CACHE, &cache).unwrap();
 
         let stale_after = |script: &str| {
@@ -1391,6 +1746,7 @@ BUILD FAILED in 4s\n";
             kotlin: true,
             test_tasks: true,
             included_tasks: true,
+            android: true,
             ..Default::default()
         };
         write_cache(&cache_dir, GRADLE_CACHE, &cache).unwrap();
@@ -1497,6 +1853,9 @@ BUILD FAILED in 4s\n";
         let text = "[INFO] x\n[ERROR] Failed to execute goal\n[ERROR] \n[ERROR] Re-run Maven using -X\n";
         let out = |text: &str, truncated| crate::process::Output { success: false, text: text.to_owned(), truncated };
         assert_eq!(error_summary(&out(text, false)), "Failed to execute goal");
+        let text = "[INFO] root ... SUCCESS [  0.001 s]\n[ERROR] lib ........ FAILURE [  0.040 s]\n[ERROR] BUILD FAILURE\n\
+                    [ERROR] Plugin x:y:1 could not be resolved: -> [Help 1]\n[ERROR] [Help 1] http://x\n";
+        assert_eq!(error_summary(&out(text, false)), "Plugin x:y:1 could not be resolved: -> [Help 1]");
         assert_eq!(error_summary(&out("one\nlast line\n\n", false)), "last line");
         let missing_jar = "错误: 找不到或无法加载主类 org.gradle.wrapper.GradleWrapperMain\n";
         assert!(error_summary(&out(missing_jar, false)).starts_with("gradle/wrapper/gradle-wrapper.jar is missing"));
@@ -1506,6 +1865,25 @@ BUILD FAILED in 4s\n";
         assert!(summary.contains("Cannot find a Java installation") && !summary.contains("> Task"), "{summary}");
         // A truncated capture says so instead of hiding that lines are missing.
         assert!(error_summary(&out(text, true)).ends_with("this summary may miss lines]"));
+        // sbt prints lowercase `[error]` lines and, when loading fails, an interactive
+        // retry prompt that must not become the summary.
+        let sbt = "[warn] Project loading failed: (r)etry, (q)uit, (l)ast, or (i)gnore? (default: r)\n\
+                   [error] /p/build.sbt:1:8: not found: value garbage\n\
+                   [error] one error found\n";
+        assert_eq!(error_summary(&out(sbt, false)), "/p/build.sbt:1:8: not found: value garbage\none error found");
+        // sbt 1.13 prints the definition's compiler errors unprefixed, then only `EvalException`.
+        let sbt = "/p/build.sbt:106: error: value setngs is not a member of sbt.Project\n\
+                   \x20 .setngs(cnSettings)\n\
+                   /p/build.sbt:143: error: not found: value commttings\n\
+                   sbt.compiler.EvalException: Type error in expression\n\
+                   [error] sbt.compiler.EvalException: Type error in expression\n\
+                   [error] Use 'last' for the full log.\n\
+                   [warn] Project loading failed: (r)etry, (q)uit, (l)ast, or (i)gnore? (default: r)\n";
+        assert_eq!(
+            error_summary(&out(sbt, false)),
+            "/p/build.sbt:106: error: value setngs is not a member of sbt.Project\n\
+             /p/build.sbt:143: error: not found: value commttings"
+        );
     }
 
     #[test]
@@ -1574,11 +1952,46 @@ BUILD FAILED in 4s\n";
         assert_eq!(std::fs::metadata(&mvnw).unwrap().permissions().mode() & 0o777, 0o644);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn maven_sync_keeps_alternate_pom_results_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pom = "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+        for name in ["pom.xml", "pom-xc.xml"] {
+            std::fs::write(root.join(name), pom).unwrap();
+        }
+        std::fs::write(
+            root.join("mvnw"),
+            r#"#!/bin/sh
+dep=default
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-f" ] && [ "$2" = "pom-xc.xml" ]; then dep=alternate; fi
+    shift
+done
+printf '%s\n' '[INFO] --- dependency:3.8.1:tree (default-cli) @ a ---' '[INFO] g:a:jar:1' "[INFO] \- g:$dep:jar:1:compile"
+"#,
+        )
+        .unwrap();
+        let options = SyncOptions {
+            maven_settings: ide_core::settings::MavenSettings {
+                linked_projects: vec!["pom-xc.xml".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cache = root.join("cache");
+        sync_maven(root, &cache, &options, &CancellationToken::new(), &|_| {}).unwrap();
+        let mut model = maven::load_linked(root, &options.maven_settings);
+        apply_maven_cache(root, &cache, &mut model);
+        assert_eq!(model.projects[0].dependencies[0].artifact_id, "default");
+        assert_eq!(model.projects[1].dependencies[0].artifact_id, "alternate");
+    }
+
     /// `root` with module `core`, and what `profile` adds when the JDK activates it: the module
     /// `modern` or only a property. Synced with `jdk` by a launcher printing `core`'s tree.
     #[cfg(unix)]
     fn synced_with_a_jdk_profile(base: &Path, profile: &str, jdk: Option<u32>) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let (root, cache) = (base.join("p"), base.join("cache"));
         let project = "<project><groupId>g</groupId><version>1</version>";
         for module in ["core", "modern"] {
@@ -1596,7 +2009,7 @@ BUILD FAILED in 4s\n";
         let tree = "[INFO] --- dependency:3.8.1:tree (default-cli) @ core ---\\n[INFO] g:core:jar:1\\n\
                     [INFO] \\\\- g:lib:jar:1:compile\\n[INFO]    \\\\- g:transitive:jar:1:compile\\n";
         std::fs::write(&launcher, format!("#!/bin/sh\nprintf '{tree}'\n")).unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let options = SyncOptions {
             maven_command: Some(launcher.to_string_lossy().into_owned()),
             jdk_version: jdk,
@@ -1668,7 +2081,6 @@ BUILD FAILED in 4s\n";
     #[cfg(unix)]
     #[test]
     fn maven_sync_runs_the_daemon_command_serially() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("p");
         std::fs::create_dir_all(&root).unwrap();
@@ -1676,7 +2088,7 @@ BUILD FAILED in 4s\n";
             .unwrap();
         let launcher = tmp.path().join("mvnd");
         std::fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" > mvnd-args\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let options =
             SyncOptions { maven_command: Some(launcher.to_string_lossy().into_owned()), ..Default::default() };
         sync_maven(&root, &tmp.path().join("cache"), &options, &CancellationToken::new(), &|_| {}).unwrap();
@@ -1691,7 +2103,6 @@ BUILD FAILED in 4s\n";
     #[cfg(unix)]
     #[test]
     fn maven_sync_leaves_the_thread_flag_out_for_plain_maven() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("p");
         std::fs::create_dir_all(&root).unwrap();
@@ -1699,13 +2110,71 @@ BUILD FAILED in 4s\n";
             .unwrap();
         let launcher = tmp.path().join("mvn");
         std::fs::write(&launcher, "#!/bin/sh\nprintf '%s\\n' \"$@\" > mvn-args\n").unwrap();
-        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let options =
             SyncOptions { maven_command: Some(launcher.to_string_lossy().into_owned()), ..Default::default() };
         sync_maven(&root, &tmp.path().join("cache"), &options, &CancellationToken::new(), &|_| {}).unwrap();
         let args = std::fs::read_to_string(root.join("mvn-args")).unwrap();
         assert!(!args.contains("-T1"), "args: {args}");
         assert!(args.contains("maven-help-plugin:"), "args: {args}");
+    }
+
+    /// Needs sbt (`OPENIDEA_TEST_SBT`, else `sbt` on the search path) and a JDK.
+    #[test]
+    fn sbt_sync_reports_projects_the_root_does_not_aggregate() {
+        let sbt = std::env::var_os("OPENIDEA_TEST_SBT")
+            .map(PathBuf::from)
+            .or_else(|| ide_core::process::find_executable("sbt", &ide_core::tool_path::search_path()));
+        let Some(sbt) = sbt else {
+            eprintln!("skipped: needs sbt (OPENIDEA_TEST_SBT)");
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        // Unix permits a quote in the path; on Windows, the temp path exercises backslash escaping.
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        #[cfg(not(windows))]
+        let root = root.join("a\"build");
+        let files = [
+            ("project/build.properties", "sbt.version=1.10.7\n"),
+            (
+                "build.sbt",
+                "lazy val core = project\nlazy val bench = project.dependsOn(core)\nlazy val root = (project in file(\".\")).aggregate(core)\n",
+            ),
+        ];
+        for (rel, text) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut build = crate::sbt::load(&root).remove(0);
+        build.command = sbt.to_string_lossy().into_owned();
+        let cache = root.join(".cache");
+        let error =
+            sync_sbt(&root, &cache, &build, &SyncOptions::default(), &CancellationToken::new(), &|_| {}).unwrap();
+        assert_eq!(error, None);
+        let projects = reported_sbt_projects(&crate::sbt::cache_dir(&cache, ""));
+        let mut ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["bench", "core", "root"], "each project once, aggregated or not");
+        let bench = projects.iter().find(|p| p.id == "bench").unwrap();
+        assert_eq!(PathBuf::from(&bench.base), root.join("bench"));
+        // Every project resolved its classpath: sbt puts scala-library on all of them.
+        let cached: SbtCache = read_cache(&crate::sbt::cache_dir(&cache, ""), SBT_CACHE).unwrap();
+        for id in ["core", "bench", "root"] {
+            let deps = cached.deps.iter().find(|d| d.id == id).unwrap_or_else(|| panic!("{id} has no deps line"));
+            assert!(
+                deps.dependencies.iter().any(|x| x.group == "org.scala-lang" && x.name == "scala-library"),
+                "{id} resolved without scala-library: {:?}",
+                deps.dependencies
+            );
+        }
+        // `bench` depends on `core`: the sibling is a project of the build, not a library.
+        let bench_deps = cached.deps.iter().find(|d| d.id == "bench").unwrap();
+        assert!(
+            !bench_deps.dependencies.iter().any(|x| x.group == "core" && x.version == "0.1.0-SNAPSHOT"),
+            "the dependsOn sibling leaked into the libraries: {:?}",
+            bench_deps.dependencies
+        );
     }
 
     /// The sync leaves Isolated Projects and the configuration cache on (#8261): the second sync
@@ -1796,5 +2265,271 @@ BUILD FAILED in 4s\n";
         std::fs::write(root.join("build.gradle"), "tasks.named('tasks') { enabled = false }\n").unwrap();
         let read: Vec<String> = sync().0.into_iter().map(|p| p.path).collect();
         assert_eq!(read, [":", ":app", ":buildSrc", ":inc", ":inc:tool", ":lib"]);
+    }
+
+    /// Shell lines setting `$src` to the plugin source folder the `--addPluginSbtFile` file adds.
+    #[cfg(unix)]
+    const FIND_PLUGIN_SOURCE: &str = "plugin=; for a in \"$@\"; do case $a in --addPluginSbtFile=*) plugin=${a#--addPluginSbtFile=};; esac; done\n\
+         src=$(sed -n 's/.*file(\"\\(.*\\)\").*/\\1/p' \"$plugin\")\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn sbt_sync_reports_evaluated_roots_without_writing_into_the_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("build.sbt"), "").unwrap();
+        let report = serde_json::json!({
+            "id": "core", "base": root.join("core"),
+            "mainSrc": [root.join("core/src/main/scala")], "testSrc": [],
+            "mainRes": [], "testRes": [], "target": root.join("core/target"),
+        });
+        // The fake sbt follows `--addPluginSbtFile` to the plugin source, records that it was
+        // there while it ran and where it was, then prints the line the real plugin prints.
+        let launcher = root.join("sbt");
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n{FIND_PLUGIN_SOURCE}\
+                 test -f \"$src/OpenideaReport.scala\" && echo yes > plugin-was-there\n\
+                 echo \"$src\" > plugin-dir\n\
+                 printf '@openidea-model\\t{report}\\n'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = root.join("cache");
+        let builds = crate::sbt::load(root);
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].command, "./sbt");
+        let error =
+            sync_sbt(root, &cache, &builds[0], &SyncOptions::default(), &CancellationToken::new(), &|_| {}).unwrap();
+        assert_eq!(error, None);
+        assert_eq!(std::fs::read_to_string(root.join("plugin-was-there")).unwrap(), "yes\n");
+        // The plugin lived outside the build and is gone; the build's `project/` was never touched.
+        let plugin_dir = PathBuf::from(std::fs::read_to_string(root.join("plugin-dir")).unwrap().trim());
+        assert!(!plugin_dir.starts_with(root), "{plugin_dir:?}");
+        assert!(!plugin_dir.exists(), "{plugin_dir:?}");
+        assert!(!root.join("project").exists());
+        let projects = reported_sbt_projects(&crate::sbt::cache_dir(&cache, ""));
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "core");
+        // Fresh after the sync; a comment does not change that, a real edit does.
+        let state = || {
+            let mut b = crate::sbt::load(root).remove(0);
+            apply_sbt_cache(root, &cache, &mut b);
+            (b.synced_at.is_some(), b.stale)
+        };
+        assert_eq!(state(), (true, false));
+        std::fs::write(root.join("build.sbt"), "// a note\n").unwrap();
+        assert_eq!(state(), (true, false));
+        std::fs::write(root.join("build.sbt"), "lazy val core = project\n").unwrap();
+        assert_eq!(state(), (true, true));
+        std::fs::write(root.join("build.sbt"), "").unwrap();
+        std::fs::create_dir_all(root.join("project")).unwrap();
+        std::fs::write(root.join("project/Dependencies.scala"), "object Dependencies").unwrap();
+        assert_eq!(state(), (true, true), "project/*.scala is part of the build");
+        std::fs::remove_file(root.join("project/Dependencies.scala")).unwrap();
+        std::fs::write(root.join("project/metals.sbt"), "addSbtPlugin(x)").unwrap();
+        assert_eq!(state(), (true, false), "Metals' own plugin file is not the user's build");
+        let roots = crate::sbt_source_roots(root, &cache);
+        assert_eq!(
+            roots
+                .iter()
+                .map(|(d, k, _)| (d.strip_prefix(root).unwrap().to_string_lossy().into_owned(), *k))
+                .collect::<Vec<_>>(),
+            [
+                ("core/src/main/scala".to_string(), crate::gradle::ReportedRoot::Source),
+                ("core/target".to_string(), crate::gradle::ReportedRoot::Excluded),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sbt_sync_keeps_an_edit_during_evaluation_stale() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cache = root.join("cache");
+        std::fs::write(root.join("build.sbt"), "name := \"before\"\n").unwrap();
+        let launcher = root.join("sbt");
+        // Save new input after the launcher has consumed the old one, without a timing race.
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\nset -e\ncp build.sbt evaluated\nprintf '%s\\n' 'name := \"after\"' > build.sbt\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut build = crate::sbt::load(root).remove(0);
+        for (evaluated, stale) in [("before", true), ("after", false)] {
+            let error =
+                sync_sbt(root, &cache, &build, &SyncOptions::default(), &CancellationToken::new(), &|_| {}).unwrap();
+            assert_eq!(error, None);
+            assert_eq!(std::fs::read_to_string(root.join("evaluated")).unwrap(), format!("name := \"{evaluated}\"\n"));
+            apply_sbt_cache(root, &cache, &mut build);
+            assert_eq!(build.stale, stale, "evaluated {evaluated}");
+        }
+    }
+
+    /// The dependency lines are cached without the build's own modules, and the next model load
+    /// merges them into the projects. A cache from before dependencies were read merges none.
+    #[cfg(unix)]
+    #[test]
+    fn sbt_sync_caches_dependencies_and_the_model_merges_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("build.sbt"), "lazy val core = project\nlazy val bench = project.dependsOn(core)\n")
+            .unwrap();
+        let model = serde_json::json!({
+            "id": "core", "org": "com.acme", "version": "1.0", "base": root.join("core"),
+            "mainSrc": [], "testSrc": [], "mainRes": [], "testRes": [], "target": root.join("core/target"),
+        });
+        let deps = serde_json::json!({
+            "id": "core",
+            "dependencies": [
+                {"group": "org.scala-lang", "name": "scala-library", "version": "2.13.16"},
+                {"group": "com.acme", "name": "core_2.13", "version": "1.0"},
+            ],
+        });
+        // The fake sbt prints the lines the real plugin prints.
+        let launcher = root.join("sbt");
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\nprintf '@openidea-model\\t{model}\\n@openidea-deps\\t{deps}\\n'"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = root.join("cache");
+        let mut build = crate::sbt::load(root).remove(0);
+        build.command = "./sbt".into();
+        let error =
+            sync_sbt(root, &cache, &build, &SyncOptions::default(), &CancellationToken::new(), &|_| {}).unwrap();
+        assert_eq!(error, None);
+        let cached: SbtCache = read_cache(&crate::sbt::cache_dir(&cache, ""), SBT_CACHE).unwrap();
+        let core = cached.deps.iter().find(|d| d.id == "core").unwrap();
+        let names: Vec<&str> = core.dependencies.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["scala-library"], "the dependsOn sibling is not a library");
+        // The next model load lists them under the project.
+        let mut builds = crate::sbt::load(root);
+        apply_sbt_dependencies(&cache, &mut builds);
+        let core = builds[0].projects.iter().find(|p| p.id == "core").unwrap();
+        let names: Vec<String> = core.dependencies.iter().map(|d| format!("{}:{}", d.group, d.name)).collect();
+        assert_eq!(names, ["org.scala-lang:scala-library"]);
+        assert!(builds[0].projects.iter().find(|p| p.id == "bench").unwrap().dependencies.is_empty());
+        // A cache from before dependencies were read merges none.
+        let dir = crate::sbt::cache_dir(&cache, "");
+        std::fs::write(dir.join(SBT_CACHE), r#"{"at_ms":0,"error":null,"projects":[]}"#).unwrap();
+        let mut builds = crate::sbt::load(root);
+        apply_sbt_dependencies(&cache, &mut builds);
+        assert!(builds[0].projects.iter().all(|p| p.dependencies.is_empty()));
+    }
+
+    #[test]
+    fn sbt_sync_caches_a_launcher_that_cannot_start_and_honours_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("build.sbt"), "").unwrap();
+        let build = crate::sbt::SbtBuild {
+            dir: String::new(),
+            command: "./missing-sbt".into(),
+            version: None,
+            projects: Vec::new(),
+            synced_at: None,
+            stale: false,
+        };
+        let cache = root.join("cache");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(sync_sbt(root, &cache, &build, &SyncOptions::default(), &cancel, &|_| {}).is_err());
+        // A launcher that cannot start is an error of the sync, not of the whole reload.
+        let error =
+            sync_sbt(root, &cache, &build, &SyncOptions::default(), &CancellationToken::new(), &|_| {}).unwrap();
+        assert!(error.is_some());
+        let cached: SbtCache = read_cache(&crate::sbt::cache_dir(&cache, ""), SBT_CACHE).unwrap();
+        assert!(cached.error.is_some());
+        assert!(cached.projects.is_empty());
+        assert!(!root.join("project").exists());
+        // A failed reload of unchanged files is not offered again until a build file changes.
+        let stale = || {
+            let mut b = build.clone();
+            apply_sbt_cache(root, &cache, &mut b);
+            b.stale
+        };
+        assert!(!stale());
+        std::fs::write(root.join("build.sbt"), "lazy val core = project\n").unwrap();
+        assert!(stale());
+    }
+
+    /// Two windows reloading one build: the first import's sbt is still running when the
+    /// second starts. Both compile the same `project/` definition, so they take turns, and
+    /// each still finds its own plugin source until its sbt exits.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_sbt_syncs_of_one_build_both_get_the_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::write(root.join("build.sbt"), "").unwrap();
+        let report = serde_json::json!({
+            "id": "core", "base": root.join("core"),
+            "mainSrc": [root.join("core/src/main/scala")], "testSrc": [],
+            "mainRes": [], "testRes": [], "target": root.join("core/target"),
+        });
+        // The first launcher (it wins the `mkdir`) stays open until the second import has
+        // started: its sbt running (`second-started`) or it waiting for this build
+        // (`second-waiting`). A launcher that overlaps another (`running` exists) fails, as
+        // two sbt processes compiling one `project/target` would; every launcher prints the
+        // report only if its plugin source is still there after a pause.
+        let launcher = root.join("sbt");
+        std::fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\n{FIND_PLUGIN_SOURCE}\
+                 mkdir running 2>/dev/null || {{ echo overlap >> reported; exit 1; }}\n\
+                 if mkdir first 2>/dev/null; then\n\
+                   i=0; while [ ! -e second-started ] && [ ! -e second-waiting ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 else\n\
+                   touch second-started\n\
+                 fi\n\
+                 sleep 0.5\n\
+                 rmdir running\n\
+                 test -f \"$src/OpenideaReport.scala\" || exit 0\n\
+                 echo run >> reported\n\
+                 printf '@openidea-model\\t{report}\\n'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let build = crate::sbt::load(&root).remove(0);
+        let sync = |cache: PathBuf, waiting: Option<PathBuf>| {
+            let (root, build) = (root.clone(), build.clone());
+            std::thread::spawn(move || {
+                let progress = move |p: SyncProgress| {
+                    if let Some(w) = &waiting
+                        && p.message.starts_with("Waiting")
+                    {
+                        std::fs::write(w, "").unwrap();
+                    }
+                };
+                sync_sbt(&root, &cache, &build, &SyncOptions::default(), &CancellationToken::new(), &progress).unwrap()
+            })
+        };
+        let first = sync(root.join("cache-a"), None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !root.join("first").exists() {
+            assert!(std::time::Instant::now() < deadline, "the first launcher never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let second = sync(root.join("cache-b"), Some(root.join("second-waiting")));
+        assert_eq!(first.join().unwrap(), None);
+        assert_eq!(second.join().unwrap(), None);
+        assert_eq!(std::fs::read_to_string(root.join("reported")).unwrap(), "run\nrun\n");
+        for cache in ["cache-a", "cache-b"] {
+            let projects = reported_sbt_projects(&crate::sbt::cache_dir(&root.join(cache), ""));
+            assert_eq!(projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["core"], "{cache}");
+        }
+        assert!(!root.join("project").exists());
     }
 }

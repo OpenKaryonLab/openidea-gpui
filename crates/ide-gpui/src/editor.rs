@@ -63,6 +63,8 @@ pub enum DocEvent {
     },
     /// Stage the change at these lines (first, count) of the file.
     StageHunk(PathBuf, u32, u32),
+    /// Commit only this change.
+    CommitHunk(Box<crate::git::ShownHunk>),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
     /// Run with Coverage.
@@ -73,6 +75,8 @@ pub enum DocEvent {
     HttpRequest(u32),
     /// The gutter icon of a request mapping was clicked.
     Endpoint(Box<ide_host::ops::routes::Endpoint>),
+    /// Generate Request in HTTP Client on this URL.
+    UrlRequest(String),
     /// Find Usages of the file itself: Show component usages.
     FileUsages,
     Saved,
@@ -122,6 +126,14 @@ impl Library {
 }
 
 /// The last refactoring that changed this file, while the text is still what it left.
+/// How breakpoints and bookmarks follow edits that come from the host.
+enum Replaced {
+    /// Another view of the document moved them already.
+    Moved,
+    /// A reload or refactoring of this text.
+    Text(String),
+}
+
 /// What a second view tells its owner about edits the host has not taken.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Unsent {
@@ -232,6 +244,7 @@ pub struct DocView {
     pub intro: Option<crate::javadlg::IntroduceCard>,
     pub chooser: Option<crate::memberchooser::Chooser>,
     pub(crate) cpp: crate::cppcode::State,
+    pub(crate) fields: Option<crate::fieldchooser::FieldChooser>,
     /// The file changed (`Some(false)`) or vanished (`Some(true)`) on disk under unsaved edits.
     pub conflict: Option<bool>,
     /// Recovered unsaved text of a file that no longer exists on disk.
@@ -246,13 +259,24 @@ pub struct DocView {
     pub updates: crate::depupdates::Updates,
     /// The check of the names a pydantic `field_validator` lists.
     pub pydantic: crate::pydantic::Check,
+    pub csharp_unused: crate::csharpunused::Check,
     pub httpjson: Option<Task<()>>,
+    pub workflow_needs: Option<Task<()>>,
+    pub editorconfig: Option<Task<()>>,
+    pub pomdup: crate::pomdup::Check,
+    pub cucumber: crate::cucumber::Check,
     /// The tab stops of the snippet just inserted, while the user walks them.
-    snippet: Option<Session>,
+    pub(crate) snippet: Option<Session>,
+    /// The `{{ end }}`s added to a Go template that are still as they were written.
+    pub(crate) added_ends: Vec<crate::goblocks::AddedEnd>,
+    /// The one of the edit whose change event has not come yet.
+    pub(crate) pending_end: Option<crate::goblocks::AddedEnd>,
     /// Whether the completion list was open at the last frame: the kit closes it before the Escape key reaches us.
     list_open: bool,
     /// Edits of the snippet's mirrors still to come back through `on_edits`.
     mirrored: usize,
+    /// The next edits come from the host, not from typing here.
+    replaced: Option<Replaced>,
     hints: Hints,
     /// The newer-version check of a `Cargo.toml`.
     manifest: Option<crate::manifest::Check>,
@@ -298,10 +322,17 @@ pub struct DocView {
     fold_open: bool,
     pub decor: Decor,
     pub(crate) plugin_marks: crate::plugins::decorations::Marks,
+    pub(crate) tab_title: crate::plugins::tabtitles::TabTitle,
+    /// What the plugin's gutter icon under the pointer means: where the pointer came over it, its row and slot.
+    pub(crate) marker_tip: Option<(Point<Pixels>, usize, usize, String)>,
     pub lens: Lens,
     jumped: bool,
     pub(crate) menu: Option<crate::ctxmenu::Menu>,
     pub(crate) surround: Option<crate::tplui::Surround>,
+    /// What a smart key just typed, until the next key.
+    pub(crate) added: Option<crate::smartkeys::Added>,
+    /// What Find Next steps through after Find Usages in File.
+    pub(crate) usages: Option<crate::fileusages::Usages>,
     focus_pending: bool,
     /// First row to scroll to once the editor has been laid out (a restored session).
     pending_top: Option<usize>,
@@ -331,7 +362,8 @@ pub struct DocView {
     idle_task: Option<Task<()>>,
     /// The next edit event is the editor's own (restored text): it does not start the pause.
     idle_skip: bool,
-    /// The host refused an idle save (the file changed on disk): no more until an explicit save or a reload.
+    /// The file changed on disk, and the host refused an idle save or the user kept this text: no more until an explicit
+    /// save or a reload.
     idle_refused: bool,
     saving: bool,
     typed: Option<TypedFormat>,
@@ -405,6 +437,7 @@ impl DocView {
         let Services { backend, intel, breakpoints, bookmarks, debugger, recovery, requirements, load_changes } =
             services;
         let plain = info.too_large || info.large;
+        bookmarks.update(cx, |b, cx| b.settle_text(&info.path, || info.text.to_string(), cx));
         let language = info.language.0.clone();
         let language_id = language.clone();
         let settings = backend.effective();
@@ -439,7 +472,8 @@ impl DocView {
             state.update(cx, |state, cx| state.set_readonly(true, cx));
         }
         let python = language == "python";
-        let hints = Hints::new();
+        let mut hints = Hints::new();
+        hints.cron = matches!(&*language, "java" | "kotlin");
         let provider = (!plain).then(|| {
             Provider::new(cx.weak_entity(), info.id, python, backend.clone(), intel.clone(), debugger.clone())
         });
@@ -448,6 +482,8 @@ impl DocView {
             state.update(cx, |state, _| {
                 provider.install(state);
                 Hints::install(provider, hints.answer(), state);
+                crate::pomdup::Fix::install(weak.clone(), &info.path, state);
+                crate::cucumber::Fix::install(weak.clone(), &info.path, state);
                 if crate::depupdates::applies(&info.path) {
                     crate::depupdates::Fix::install(weak, state);
                 }
@@ -482,29 +518,111 @@ impl DocView {
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.insert(0, Rc::new(fixes)));
         }
         if provider.is_some() && crate::javaintent::applies(&info.path) {
-            let copy = crate::javaintent::CopyString { backend: backend.clone() };
-            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(copy)));
+            let strings = crate::javaintent::Strings { backend: backend.clone(), view: cx.weak_entity() };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(strings)));
+        }
+        if provider.is_some() && !info.read_only && crate::cssintent::applies(&language) {
+            let intentions = crate::cssintent::Intentions { language: language.to_string() };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(intentions)));
+        }
+        if let Some(provider) = provider.clone().filter(|_| !info.read_only && crate::schemafix::applies(&language)) {
+            let fixes = crate::schemafix::Fixes {
+                provider,
+                intel: intel.clone(),
+                path: info.path.to_path_buf(),
+                language: language.to_string(),
+                view: cx.weak_entity(),
+            };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(fixes)));
+        }
+        if provider.is_some() && !info.read_only && language == "http" {
+            let separate = crate::httpintent::Separate { indent: indent.unit() };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(separate)));
+        }
+        if provider.is_some() && crate::httpintent::has_urls(&language) {
+            let request = crate::httpintent::UrlRequest {
+                backend: backend.clone(),
+                view: cx.weak_entity(),
+                language: language.clone(),
+            };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(request)));
+        }
+        if provider.is_some() && crate::jsintent::applies(&language) {
+            let intentions = crate::jsintent::Intentions { backend: backend.clone(), view: cx.weak_entity() };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(intentions)));
         }
         if provider.is_some() && language == "php" {
             let intentions = crate::phpintent::Intentions { backend: backend.clone() };
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(intentions)));
         }
+        if provider.is_some() && crate::services::image::PullIntention::applies(&info.path) {
+            let pull = crate::services::image::PullIntention { path: info.path.to_path_buf() };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(pull)));
+        }
+        if let Some(provider) = provider.as_ref().filter(|_| crate::intentions::supported(&backend, &language)) {
+            let intentions = crate::intentions::Intentions {
+                backend: backend.clone(),
+                language: language.to_string(),
+                provider: provider.clone(),
+                view: cx.weak_entity(),
+            };
+            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(intentions)));
+        }
         if let Some(provider) = provider.as_ref().filter(|_| crate::manifest::is_manifest(&info.path)) {
             provider.cargo_manifest.set(!info.read_only);
+            if !info.read_only {
+                let toggle = crate::cargofeatures::Toggle { view: cx.weak_entity() };
+                let specification = crate::intentions::Intentions {
+                    backend: backend.clone(),
+                    language: crate::langactions::CARGO.to_owned(),
+                    provider: provider.clone(),
+                    view: cx.weak_entity(),
+                };
+                state.update(cx, |state, _| {
+                    let providers = &mut state.lsp_mut().code_action_providers;
+                    providers.push(Rc::new(toggle));
+                    providers.push(Rc::new(specification));
+                });
+            }
+        }
+        if let Some(provider) = provider.as_ref().filter(|_| crate::pomcomplete::is_pom(&info.path)) {
+            provider.pom.set(!info.read_only);
         }
         if let Some(provider) = &provider {
             provider.rust.set(language == "rust" && !info.read_only);
         }
         let manifest = (provider.is_some() && !info.read_only && crate::manifest::is_manifest(&info.path)).then(|| {
-            let (path, intel) = (info.path.to_path_buf(), intel.clone());
-            cx.on_release(move |_, cx| crate::manifest::forget(path, &intel, cx)).detach();
+            crate::pydantic::track(info.path.to_path_buf(), crate::manifest::PRODUCER, intel.clone(), cx);
             crate::manifest::Check::default()
         });
         if provider.is_some() && crate::pydantic::applies(&info.path) {
             crate::pydantic::track(info.path.to_path_buf(), crate::pydantic::PRODUCER, intel.clone(), cx);
         }
+        if provider.is_some() && crate::csharpunused::applies(&info.path) {
+            crate::pydantic::track(info.path.to_path_buf(), crate::csharpunused::PRODUCER, intel.clone(), cx);
+        }
+        if crate::editorconfig::applies(&info.path) {
+            for producer in crate::editorconfig::PRODUCERS {
+                crate::pydantic::track(info.path.to_path_buf(), producer, intel.clone(), cx);
+            }
+            if provider.is_some() && !info.read_only {
+                let fixes = crate::editorconfig::Fixes { backend: backend.clone() };
+                state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(fixes)));
+            }
+        }
         if crate::httpjson::applies(&info.path) {
             crate::pydantic::track(info.path.to_path_buf(), crate::httpjson::PRODUCER, intel.clone(), cx);
+        }
+        if crate::workflowneeds::applies(&info.path) {
+            for producer in [crate::workflowneeds::UNDEFINED, crate::workflowneeds::CYCLIC] {
+                crate::pydantic::track(info.path.to_path_buf(), producer, intel.clone(), cx);
+            }
+        }
+        if crate::pomdup::is_xml(&info.path) {
+            crate::pydantic::track(info.path.to_path_buf(), crate::pomdup::PRODUCER, intel.clone(), cx);
+        }
+        if crate::cucumber::is_feature(&info.path) {
+            crate::pydantic::track(info.path.to_path_buf(), crate::cucumber::PRODUCER, intel.clone(), cx);
         }
         let find = crate::find::Find::new(&state, window, cx);
         let rename_marks = crate::rename::new_marks(&state, cx);
@@ -548,6 +666,9 @@ impl DocView {
                 if matches!(event, IntelEvent::Ready) {
                     this.ask_again(window, cx);
                 }
+                if matches!(event, IntelEvent::Cucumber) {
+                    crate::cucumber::schedule(this, false, cx);
+                }
             }),
             cx.subscribe_in(&state, window, |this, _, event: &InputEditsEvent, window, cx| {
                 this.on_edits(event, window, cx)
@@ -562,8 +683,14 @@ impl DocView {
                 {
                     this.format_typed(ch, window, cx);
                 }
+                if let InputEvent::Typed(text) = event {
+                    crate::smartkeys::typed(this, text.as_str(), window, cx);
+                }
                 if matches!(event, InputEvent::Typed(text) if text.as_str() == "/") {
                     this.document_typed(window, cx);
+                }
+                if matches!(event, InputEvent::Typed(text) if text.as_str() == "#") {
+                    this.hash_typed(window, cx);
                 }
                 if let (InputEvent::CompletionAccepted(data), Some(p)) = (event, &this.provider) {
                     let calls = p.accepted(data.as_ref().and_then(|d| d.as_u64()).map(|n| n as usize), cx);
@@ -605,8 +732,11 @@ impl DocView {
         let blame =
             cx.new(|cx| crate::blame::Blame::new(info.path.to_path_buf(), info.id, state.clone(), backend.clone(), cx));
         let mut this = Self {
+            fields: None,
             blame,
             plugin_marks,
+            tab_title: Default::default(),
+            marker_tip: None,
             delimited: delimited::State::load(&info.path, &backend.dirs.data),
             path: info.path.to_path_buf(),
             root: None,
@@ -654,10 +784,18 @@ impl DocView {
             provider,
             updates: Default::default(),
             pydantic: Default::default(),
+            csharp_unused: Default::default(),
             httpjson: None,
+            workflow_needs: None,
+            editorconfig: None,
+            pomdup: Default::default(),
+            cucumber: Default::default(),
             snippet: None,
+            added_ends: Vec::new(),
+            pending_end: None,
             list_open: false,
             mirrored: 0,
+            replaced: None,
             hints,
             manifest,
             diags: Vec::new(),
@@ -692,6 +830,8 @@ impl DocView {
             jumped: false,
             menu: None,
             surround: None,
+            added: None,
+            usages: None,
             focus_pending: true,
             pending_top: None,
             reveal_pending: false,
@@ -736,9 +876,16 @@ impl DocView {
         decor::open(&mut this, cx);
         crate::depupdates::schedule(&mut this, true, cx);
         crate::pydantic::schedule(&mut this, true, cx);
+        crate::csharpunused::schedule(&mut this, cx);
         crate::httpjson::schedule(&mut this, true, cx);
+        crate::workflowneeds::schedule(&mut this, true, cx);
+        crate::editorconfig::schedule(&mut this, true, cx);
+        crate::pomdup::schedule(&mut this, true, cx);
+        crate::cucumber::schedule(&mut this, true, cx);
         this.ktlint_check(cx);
         this.check_requirements(cx);
+        // The file may have its lost lines again since it was last open.
+        this.move_marks(None, cx);
         this
     }
 
@@ -811,6 +958,11 @@ impl DocView {
         self.quick.text()
     }
 
+    /// The import statement Quick Documentation offers to copy.
+    pub fn quick_doc_import(&self) -> Option<&str> {
+        self.quick.extra().0
+    }
+
     pub fn quick_doc_coloured(&self) -> usize {
         self.quick.coloured()
     }
@@ -846,6 +998,15 @@ impl DocView {
     /// The byte ranges plugins marked.
     pub fn plugin_marked(&self) -> Vec<std::ops::Range<usize>> {
         self.plugin_marks.ranges()
+    }
+
+    /// The labels plugins put over the text, as they were painted last.
+    pub fn drawn_plugin_labels(&self) -> Vec<crate::plugins::decorations::DrawnLabel> {
+        self.plugin_marks.drawn_labels()
+    }
+
+    fn plugin_labels(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        self.plugin_marks.has_labels().then(|| self.plugin_marks.paint_labels(&self.state, cx))
     }
 
     /// The byte ranges plugins coloured from the syntax tree.
@@ -1038,7 +1199,7 @@ impl DocView {
                     if let Some(card) = this.sig.as_mut() {
                         card.busy = false;
                     }
-                    this.say(Level::Error, e.to_string(), cx)
+                    this.say(Level::Error, crate::hints::failure(e.as_ref()).message, cx)
                 })
                 .ok();
             }
@@ -1079,6 +1240,17 @@ impl DocView {
 
     pub(crate) fn say(&self, level: Level, text: String, cx: &mut Context<Self>) {
         self.overlay.update(cx, |o, cx| o.notify(level, text, cx));
+    }
+
+    /// The Python name at the caret, for what is looked up about it.
+    pub(crate) fn asked_python(&self, cx: &App) -> crate::pydoc::Asked {
+        let state = self.state.read(cx);
+        crate::pydoc::Asked {
+            doc: self.doc,
+            path: self.path.clone(),
+            text: state.text().clone(),
+            caret: state.cursor(),
+        }
     }
 
     pub(crate) fn has_provider(&self) -> bool {
@@ -1208,38 +1380,26 @@ impl DocView {
 
     /// Safe Delete: asks, looks for usages outside the declaration, deletes its lines or lists what still uses it.
     fn safe_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use ide_core::SymbolKind::*;
         let cannot = |this: &Self, why: &str, cx: &mut Context<Self>| {
             this.say(Level::Info, format!("Cannot perform refactoring. {why}"), cx)
         };
         if self.read_only {
             return cannot(self, "The file is read-only", cx);
         }
-        let row = self.state.read(cx).text().offset_to_point(self.state.read(cx).cursor()).row as u32;
+        let caret = lsp::pos_at(self.state.read(cx).text(), self.state.read(cx).cursor());
         let outline = &self.decor.outline;
-        let found = (0..outline.len())
-            .map(|i| outline.node(i))
-            .rfind(|n| {
-                n.at.0 == row
-                    && matches!(
-                        n.kind,
-                        Class
-                            | Interface
-                            | Struct
-                            | Enum
-                            | Trait
-                            | Function
-                            | Method
-                            | Constructor
-                            | Field
-                            | Property
-                            | Constant
-                    )
-            })
-            .map(|n| (n.name.clone(), n.kind, n.start, n.end, Pos::new(n.at.0, n.at.1)));
-        let Some((name, kind, start, end, at)) = found else {
+        let Some(found) = outline.deletable((caret.line, caret.col)) else {
             return cannot(self, "Caret should be positioned at the name of the element to be refactored", cx);
         };
+        let n = outline.node(found);
+        let (name, kind, start, end, at) = (n.name.clone(), n.kind, n.start, n.end, Pos::new(n.at.0, n.at.1));
+        if outline.shares_row(found) {
+            let text = crate::locale::messages(
+                "Cannot perform refactoring. '{name}' shares its line with other code",
+                &[("name", &name)],
+            );
+            return self.say(Level::Info, text, cx);
+        }
         let (view, kind) = (cx.entity(), format!("{kind:?}").to_lowercase());
         let prompt = Prompt {
             title: "Safe Delete".into(),
@@ -1644,7 +1804,7 @@ impl DocView {
         self.rename.is_some()
     }
 
-    /// Copy Reference: the YAML key path at the caret (`jobs.build.steps[0].uses`); elsewhere
+    /// Copy Reference: the key path at the caret in YAML and JSON (`jobs.build.steps[0].uses`); elsewhere
     /// the path from the project root and the caret's line, as `src/main.rs:12`.
     pub(crate) fn reference(&self, cx: &App) -> String {
         let state = self.state.read(cx);
@@ -1654,7 +1814,19 @@ impl DocView {
         if let Ok(Some(path)) = ide_host::ops::yaml::key_path(host, &self.backend.window, self.doc, &text, pos) {
             return path;
         }
-        self.path_with_line(false, cx)
+        let json = self.json_path(cx).map(|path| crate::jsonpath::reference(&path));
+        json.filter(|path| !path.is_empty()).unwrap_or_else(|| self.path_with_line(false, cx))
+    }
+
+    fn json_path(&self, cx: &App) -> Option<Vec<crate::jsonpath::Step>> {
+        let state = self.state.read(cx);
+        crate::jsonpath::is_json(&self.language)
+            .then(|| crate::jsonpath::at(&state.text().to_string(), state.selected_range().start))
+    }
+
+    /// The RFC 6901 pointer to the JSON value at the caret; `None` outside JSON and at the root of the document.
+    pub(crate) fn json_pointer(&self, cx: &App) -> Option<String> {
+        self.json_path(cx).map(|path| crate::jsonpath::pointer(&path)).filter(|p| !p.is_empty())
     }
 
     /// The path (from the project root unless `absolute`) and the caret's line, as `src/main.rs:12`.
@@ -1879,9 +2051,12 @@ impl DocView {
             (!r.is_empty())
                 .then(|| ide_core::Range { start: lsp::pos_at(s.text(), r.start), end: lsp::pos_at(s.text(), r.end) })
         };
-        if !changed_only && range.is_none() && tool.is_none() && crate::ktlint::applies(&self.path) {
+        let changed_text = crate::reformat::changed_text_only(&self.backend);
+        if !changed_only && !changed_text && range.is_none() && tool.is_none() && crate::ktlint::applies(&self.path) {
             return self.ktlint_format(window, cx);
         }
+        // Reformat Code follows the Only VCS changed text of Reformat File….
+        let remembered = !changed_only && range.is_none() && tool.is_none() && changed_text;
         let path = self.path.clone();
         let format = self.format_indent;
         self.ask(
@@ -1894,6 +2069,8 @@ impl DocView {
                     tool,
                 };
                 let version = ops::doc::doc_snapshot(&host, &w, doc).await?.version;
+                let changed_only =
+                    changed_only || remembered && crate::reformat::tracked(&host, &w, doc, &path).await.0;
                 let edits = if changed_only {
                     ops::lsp::lsp_format_changed(&host, &w, doc, options).await?
                 } else {
@@ -2037,6 +2214,11 @@ impl DocView {
             return path.split('?').next().and_then(|p| p.rsplit('/').next()).unwrap_or_default().to_owned();
         }
         self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+
+    /// What its tab is called: as a plugin names it, else the file's name.
+    pub fn tab_name(&self) -> String {
+        self.tab_title.title().map_or_else(|| self.name(), str::to_owned)
     }
 
     /// Unsaved work: what the backend holds unsaved, what has not reached it yet, and recovered text of a file that no
@@ -2498,9 +2680,34 @@ impl DocView {
         }
     }
 
+    /// Keeps the text over what is on disk. Automatic saves would still be refused, and ask again: they wait for an
+    /// explicit save or a reload.
     pub fn keep_mine(&mut self, cx: &mut Context<Self>) {
         self.conflict = None;
+        match self.owner.as_ref().and_then(|o| o.upgrade()) {
+            Some(owner) => owner.update(cx, |v, _| v.idle_refused = true),
+            None => self.idle_refused = true,
+        }
         cx.notify();
+    }
+
+    /// Breakpoints and bookmarks after an edit: a text the host put here moves them line by line.
+    fn move_marks(&mut self, replaced: Option<Replaced>, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        match replaced {
+            Some(Replaced::Moved) => {}
+            Some(Replaced::Text(old)) => {
+                let new = self.text(cx);
+                self.breakpoints.update(cx, |b, cx| b.replaced(&path, &old, &new, cx));
+                self.bookmarks.update(cx, |b, cx| b.replaced(&path, &old, &new, cx));
+            }
+            None => {
+                if self.breakpoints.read(cx).has_lost(&path, self.state.read(cx).text().len()) {
+                    let text = self.text(cx);
+                    self.breakpoints.update(cx, |b, cx| b.text_is(&path, &text, cx));
+                }
+            }
+        }
     }
 
     fn on_edits(&mut self, event: &InputEditsEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2511,11 +2718,16 @@ impl DocView {
         crate::depupdates::schedule(self, false, cx);
         crate::pydantic::schedule(self, false, cx);
         crate::httpjson::schedule(self, false, cx);
+        crate::workflowneeds::schedule(self, false, cx);
+        crate::editorconfig::schedule(self, false, cx);
+        crate::pomdup::schedule(self, false, cx);
+        crate::cucumber::schedule(self, false, cx);
         let mut last = None;
         let mut typed_here = false;
         let mut pasted_cr = false;
         let breakpoints = self.breakpoints.clone();
         let bookmarks = self.bookmarks.clone();
+        let replaced = self.replaced.take();
         let mut inside = None;
         let mut dedent = None;
         self.block = None;
@@ -2550,10 +2762,13 @@ impl DocView {
             crate::rename::edited(self, edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             decor::shifted(self, row_edit);
             self.hints.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
+            crate::goblocks::edited(&mut self.added_ends, edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             self.plugin_marks.edited(edit.start_byte, edit.old_end_byte, edit.new_end_byte);
             self.blame.update(cx, |b, cx| b.edited(row_edit.start.0, row_edit.old_end.0, row_edit.new_end.0, cx));
-            breakpoints.update(cx, |b, cx| b.shift(&path, row_edit, cx));
-            bookmarks.update(cx, |b, cx| b.shift(&path, row_edit, cx));
+            if replaced.is_none() {
+                breakpoints.update(cx, |b, cx| b.shift(&path, row_edit, cx));
+                bookmarks.update(cx, |b, cx| b.shift(&path, row_edit, cx));
+            }
             let bottom = if row_edit.old_end.0 == row_edit.new_end.0 { row_edit.old_end.0 } else { usize::MAX };
             for source in self.intel.read(cx).producers(&self.path) {
                 let parts = match self.touched.get_mut(source) {
@@ -2578,7 +2793,14 @@ impl DocView {
                     self.start_snippet(&taken.snippet, edit.start_byte, cx);
                 }
                 if !taken.edits.is_empty() {
-                    self.add_edits(taken.edits, edit.start_byte, after, window, cx);
+                    let end = edit.new_end_byte;
+                    let behind = taken.behind.into_iter().map(|(r, text)| (end + r.start..end + r.end, text)).collect();
+                    self.add_edits(taken.edits, edit.start_byte, behind, after, window, cx);
+                    self.state.update(cx, |s, _| {
+                        if s.text() != after {
+                            s.join_history_steps();
+                        }
+                    });
                 } else if let Some(index) = taken.unresolved {
                     late = Some((index, edit.start_byte, edit.new_end_byte));
                 }
@@ -2587,10 +2809,10 @@ impl DocView {
             // The backend holds `\n` only; the editor is fixed up below. Edits arrive from the highest
             // offset down, so the lines the paste adds do not move the offsets still to come.
             let insert = ide_text::normalize_line_endings(&insert);
-            // Only matched JSX tags follow each other. Capture the deleted text before updating the mirror.
+            // Only matched tags follow each other. Capture the deleted text before updating the mirror.
             if !own
                 && event.edits().len() == 1
-                && crate::jsxtags::is_jsx(&self.language)
+                && (crate::jsxtags::is_jsx(&self.language) || crate::marktags::is_markup(&self.language))
                 && !self.sync.has_echoes()
                 && let Some(deleted) = self.sync.byte_slice(edit.start_byte..edit.old_end_byte)
             {
@@ -2609,17 +2831,21 @@ impl DocView {
                 && insert.len() == 1
                 && let Some((span, indent)) = {
                     let text = after.to_string();
-                    crate::indent::dedent_close(&text, edit.start_byte).or_else(|| {
-                        (self.language == "svelte")
-                            .then(|| crate::indent::dedent_svelte(&text, edit.start_byte))
-                            .flatten()
-                    })
+                    crate::indent::dedent_close(&text, edit.start_byte)
+                        .or_else(|| {
+                            (self.language == "svelte")
+                                .then(|| crate::indent::dedent_svelte(&text, edit.start_byte))
+                                .flatten()
+                        })
+                        .or_else(|| crate::jschain::on_dot(&self.language, &text, edit.start_byte, &self.indent.unit()))
                 }
             {
                 dedent = Some((span, indent));
             }
             last = Some(after);
         }
+        self.move_marks(replaced, cx);
+        self.added_ends.extend(self.pending_end.take());
         if let Some((index, before, end)) = late {
             self.late_edits(index, before, end, window, cx);
         }
@@ -2805,6 +3031,33 @@ impl DocView {
         self.typed = Some(TypedFormat { text, caret, saves, _task: task });
     }
 
+    /// `#` typed in a Ruby string that interpolates starts `#{}` (Smart Keys › Ruby). The braces are a step of their
+    /// own, so one undo leaves the bare `#`.
+    fn hash_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || self.snippet.is_some() || self.rename_active() || self.language != "ruby" {
+            return;
+        }
+        let read = |s: &ide_core::settings::Settings| s.editor.smart_keys.ruby_interpolation_on_hash;
+        let on = match self.backend.host.project(&self.backend.window) {
+            Ok(project) => project.settings.read_effective(read),
+            Err(_) => self.backend.host.global_settings.read_effective(read),
+        };
+        if !on {
+            return;
+        }
+        let (text, carets) = {
+            let s = self.state.read(cx);
+            let sels = crate::actions::selections(s);
+            if sels.iter().any(|s| s.anchor != s.head) {
+                return;
+            }
+            (s.text().to_string(), sels.iter().map(|s| s.head).collect::<Vec<_>>())
+        };
+        if self.backend.host.syntax().ruby_starts_interpolation(&text, &carets) {
+            self.state.update(cx, |s, cx| s.insert_pair("{", "}", window, cx));
+        }
+    }
+
     fn apply_typed(&mut self, edits: Vec<ide_core::TextEdit>, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_stale_typed(cx);
         let Some(_asked) = self.typed.take() else { return };
@@ -2814,7 +3067,7 @@ impl DocView {
         self.state.update(cx, |state, cx| apply_text_edits(state, &edits, &[], window, cx));
     }
 
-    /// JSX: `>` closes the tag, `</` completes the closing tag, and the other tag of a pair takes a tag's new name
+    /// JSX: `>` closes the tag and `</` completes the closing tag. In every markup, the other tag of a pair takes a tag's new name
     /// (Smart Keys › Simultaneous tag editing).
     fn follow_tags(
         &mut self,
@@ -2848,7 +3101,11 @@ impl DocView {
                 Ok(project) => project.settings.read_effective(read),
                 Err(_) => self.backend.host.global_settings.read_effective(read),
             };
-            on.then(|| crate::jsxtags::rename_partner(lang, &text, start, end, deleted)).flatten()
+            on.then(|| {
+                crate::jsxtags::rename_partner(lang, &text, start, end, deleted)
+                    .or_else(|| crate::marktags::rename_partner(lang, &text, start, end, deleted))
+            })
+            .flatten()
         });
         let Some(f) = follow else { return };
         let caret = f.caret.unwrap_or_else(|| {
@@ -2883,22 +3140,11 @@ impl DocView {
 
     /// The code action list of alt-enter with the actions of `only` alone (Generate, Refactor items of the text menu).
     fn actions_only(&mut self, only: Only, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(provider) = self.provider.clone() else { return };
-        provider.only.set(Some(only));
         let handle = self.state.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
-        window.dispatch_action(ToggleCodeActions.boxed_clone(), cx);
-        // The list reads it when the action runs; an action that never reaches the provider must not leave it for the next alt-enter.
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-            if provider.only.get() == Some(only) {
-                provider.only.set(None);
-            }
-        })
-        .detach();
+        self.list_actions(Some(only), window, cx);
     }
 
-    /// Generate may still wait for its list: the filter it left is not for the quick fixes.
     fn all_actions(&self) {
         if let Some(provider) = &self.provider {
             provider.only.set(None);
@@ -2907,26 +3153,59 @@ impl DocView {
 
     /// The list alt-enter shows, without going through the focus: the kit's handler is crate-private.
     pub(crate) fn show_quick_fixes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.all_actions();
+        self.list_actions(None, window, cx);
+    }
+
+    fn list_actions(&mut self, only: Option<Only>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(provider) = &self.provider {
+            provider.only.set(only);
+        }
         let state = self.state.clone();
         state.update(cx, reveal_caret);
         state.update(cx, |s, cx| s.clear_hover_state(cx));
-        let range = state.read(cx).selected_range();
-        let providers = state.read(cx).lsp().code_action_providers.clone();
-        let tasks: Vec<_> =
-            providers.iter().map(|p| (p.id(), p.code_actions(state.clone(), range.clone(), window, cx))).collect();
-        cx.spawn(async move |_, cx| {
-            let mut items = Vec::new();
-            for (provider_id, task) in tasks {
-                let actions = task.await.unwrap_or_default();
-                items.extend(actions.into_iter().map(|action| gpui_kit::component::input::CodeActionItem {
-                    provider_id: provider_id.clone(),
-                    action,
-                }));
+        let this = cx.weak_entity();
+        // The providers read this tab, which is free once its update is over.
+        window.defer(cx, move |window, cx| {
+            let range = state.read(cx).selected_range();
+            let providers = state.read(cx).lsp().code_action_providers.clone();
+            let tasks: Vec<_> =
+                providers.iter().map(|p| (p.id(), p.code_actions(state.clone(), range.clone(), window, cx))).collect();
+            cx.spawn(async move |cx| {
+                let (mut items, mut failed) = (Vec::new(), None);
+                for (provider_id, task) in tasks {
+                    let actions = task.await.unwrap_or_else(|e| {
+                        failed.get_or_insert(hints::failure(e.as_ref()));
+                        Vec::new()
+                    });
+                    items.extend(actions.into_iter().map(|action| gpui_kit::component::input::CodeActionItem {
+                        provider_id: provider_id.clone(),
+                        action,
+                    }));
+                }
+                // Alt+Enter with nothing to show stays quiet; what the user asked for by name does not.
+                if let Some(only) = only.filter(|_| items.is_empty()) {
+                    this.update(cx, |this, cx| this.no_actions(only, failed, cx)).ok();
+                }
+                state.update(cx, |s, cx| s.present_code_actions(items, cx));
+            })
+            .detach();
+        });
+    }
+
+    fn no_actions(&self, only: Only, failed: Option<ide_core::IdeError>, cx: &mut Context<Self>) {
+        match failed {
+            Some(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {}
+            Some(e) => self.say(Level::Warning, e.message, cx),
+            None => {
+                let refusal = self.provider.as_ref().and_then(|p| p.refusal.take());
+                let reason = refusal.unwrap_or_else(|| only.missing());
+                let text = match only {
+                    Only::Generate => reason,
+                    _ => crate::locale::messages("Cannot perform refactoring. {reason}", &[("reason", &reason)]),
+                };
+                self.say(Level::Info, text, cx)
             }
-            state.update(cx, |s, cx| s.present_code_actions(items, cx));
-        })
-        .detach();
+        }
     }
 
     /// alt-shift-enter: the first fix of the list alt-enter shows (quick fixes first, preferred first), without the list.
@@ -3017,12 +3296,15 @@ impl DocView {
         while to > from && text[..to].ends_with(char::is_whitespace) {
             to -= text[..to].chars().next_back().map_or(1, char::len_utf8);
         }
-        let selection = text[from..to].to_owned();
         let last_end = line_end(to);
         let lines = !selected || (from == first + indent.len() && text[to..last_end].trim().is_empty());
+        if lines && self.language == "ruby" {
+            to = Some(t::heredocs_end(&text, last_end)).filter(|end| *end > last_end).unwrap_or(to);
+        }
+        let selection = text[from..to].to_owned();
         let inline = selected && line_start(to) == first && !selection.trim().is_empty();
         let user = t::User::load(&self.backend.dirs.config);
-        let entries = t::surround_entries(&user, &self.language, lines, inline, templates_only);
+        let entries = t::surround_entries(&user, &self.language, lines, inline, !indent.is_empty(), templates_only);
         if entries.is_empty() {
             return;
         }
@@ -3059,7 +3341,15 @@ impl DocView {
         }
         let (unit, path) = (self.indent.unit(), self.path.to_string_lossy().into_owned());
         let before = lsp::text_before(&text, pop.range.start);
-        let site = t::Site { before: &before, language: &self.language, path: &path, in_code: true, unit: &unit };
+        let site = t::Site {
+            before: &before,
+            language: &self.language,
+            path: &path,
+            in_code: true,
+            context: None,
+            unit: &unit,
+            go_return: None,
+        };
         let snippet = crate::snippet::parse(&t::surround_snippet(entry, &pop.selection, &pop.indent, &site));
         provider.extras.expect(pop.range.start, snippet.clone());
         self.state.update(cx, |s, cx| {
@@ -3090,7 +3380,16 @@ impl DocView {
         let unit = self.indent.unit();
         let path = self.path.to_string_lossy().into_owned();
         let user = t::User::load(&self.backend.dirs.config);
-        let site = t::Site { before: &before, language: &self.language, path: &path, in_code, unit: &unit };
+        let context = lsp::template_context(&self.language, &text, range.start);
+        let site = t::Site {
+            before: &before,
+            language: &self.language,
+            path: &path,
+            in_code,
+            context,
+            unit: &unit,
+            go_return: None,
+        };
         let Some(row) = t::tab_row(&site, &user) else { return false };
         if !row.postfix {
             self.apply_row(&row, range.start, window, cx);
@@ -3105,7 +3404,12 @@ impl DocView {
         let task = provider.ask(&provider.action, len, cx, move |host, w, _, doc| async move {
             ide_host::ops::doc::doc_selection_ranges(&host, &w, doc, offset).await
         });
-        let done = move |this: &mut Self, ranges: Vec<ide_core::Range>, window: &mut Window, cx: &mut Context<Self>| {
+        let go_return = lsp::go_return(&self.backend, &self.language, &text, range.start, cx);
+        let done = move |this: &mut Self,
+                         ranges: Vec<ide_core::Range>,
+                         go_return: Option<String>,
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
             // A tab switch invalidates the key even if focus has yet to move or has already returned.
             if this.away != away || !this.focused(window, cx) {
                 return;
@@ -3124,7 +3428,15 @@ impl DocView {
                 .collect();
             let path = this.path.to_string_lossy().into_owned();
             let user = t::User::load(&this.backend.dirs.config);
-            let site = t::Site { before: &before, language: &language, path: &path, in_code: true, unit: &unit };
+            let site = t::Site {
+                before: &before,
+                language: &language,
+                path: &path,
+                in_code: true,
+                context: None,
+                unit: &unit,
+                go_return: go_return.as_deref(),
+            };
             let mut rows = t::tab_postfix(&site, &user, &spans);
             match rows.len() {
                 0 => this.plain_tab(window, cx),
@@ -3160,7 +3472,8 @@ impl DocView {
         cx.spawn_in(window, async move |this, cx| {
             // Restricted mode refuses the host call: the innermost expression still expands.
             let ranges = task.await.unwrap_or_default();
-            this.update_in(cx, |this, window, cx| done(this, ranges, window, cx)).ok();
+            let go_return = go_return.await;
+            this.update_in(cx, |this, window, cx| done(this, ranges, go_return, window, cx)).ok();
         })
         .detach();
         true
@@ -3193,7 +3506,7 @@ impl DocView {
         });
     }
 
-    /// Tab with the completion list open accepts the selected item and replaces the rest of the word behind the caret.
+    /// Choose Lookup Item Replace (Tab): with the completion list open, accepts the selected item and replaces the rest of the word behind the caret.
     fn accept_on_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let state = self.state.read(cx);
         let menu = state.completion_menu_state();
@@ -3279,7 +3592,7 @@ impl DocView {
                     return;
                 }
                 let inside = this.call_inside;
-                this.add_edits(edits, before, &text, window, cx);
+                this.add_edits(edits, before, Vec::new(), &text, window, cx);
                 this.call_inside = inside;
             })
             .ok();
@@ -3291,26 +3604,33 @@ impl DocView {
         &mut self,
         mut edits: Vec<ide_core::TextEdit>,
         before: usize,
+        behind: Vec<(std::ops::Range<usize>, String)>,
         after: &gpui_kit::component::input::Rope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.col)));
-        let replaces = edits
+        let mut replaces: Vec<Replace> =
+            behind.into_iter().map(|(r, text)| Replace { start: r.start, end: r.end, text }).collect();
+        replaces.sort_by_key(|r| std::cmp::Reverse(r.start));
+        let ahead = edits
             .into_iter()
             .map(|e| Replace {
                 start: lsp::offset_of(after, e.range.start),
                 end: lsp::offset_of(after, e.range.end),
                 text: e.new_text,
             })
-            .filter(|r| r.end <= before)
-            .collect();
+            .filter(|r| r.end <= before);
+        replaces.extend(ahead);
         self.show(replaces, window, cx);
     }
 
     fn on_backend(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
         decor::backend_event(self, event, cx);
         crate::pydantic::on_event(self, event, cx);
+        crate::csharpunused::on_event(self, event, cx);
+        crate::pomdup::on_event(self, event, cx);
+        crate::cucumber::on_event(self, event, cx);
         if let BackendEvent::Ide(IdeEvent::LspRefresh { server, kind: ide_core::event::LspRefreshKind::InlayHints }) =
             event
             && (self.path.extension().is_some_and(|e| e == "dart")
@@ -3339,7 +3659,7 @@ impl DocView {
             });
             self.margin_column = Backend::hard_wrap_of(&settings, &self.language);
             crate::viewopts::reapply(&self.state, &self.path, self.provider.is_none(), &settings, window, cx);
-            if lsp::is_c_family(&self.path) {
+            if lsp::is_c_family(&self.path) || self.language.starts_with(crate::customtype::ID_PREFIX) {
                 self.state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
             }
             if let Some(provider) = self.provider.clone() {
@@ -3367,7 +3687,7 @@ impl DocView {
 
     /// The host detected another language for the document (File Types, Override File Type): the open
     /// view takes its highlighting, indentation and margin, and keeps its text, caret and selection.
-    fn change_language(&mut self, language: String, cx: &mut Context<Self>) {
+    fn change_language(&mut self, language: String, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.backend.effective();
         // A large file opened without highlighting stays without it.
         if !self.state.read(cx).language_name().is_empty() && self.highlighting != Highlighting::None {
@@ -3385,7 +3705,12 @@ impl DocView {
         });
         self.tab_size = indent.tab_size;
         self.margin_column = Backend::hard_wrap_of(&settings, &language);
+        let custom = |l: &str| l.starts_with(crate::customtype::ID_PREFIX);
+        let recolour = custom(&self.language) || custom(&language);
         self.language = language;
+        if recolour {
+            self.state.update(cx, |s, cx| s.refresh_semantic_tokens(window, cx));
+        }
         cx.notify();
     }
 
@@ -3447,6 +3772,12 @@ impl DocView {
             Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone: false, file_move: true, touched: true });
     }
 
+    /// Refactoring `id` moved this file here, or its undo moved it back: the host takes that back or repeats it.
+    fn remember_refactoring(&mut self, id: u32, undone: bool, cx: &mut Context<Self>) {
+        self.refactor =
+            Some(Refactor { id, hash: recovery::hash(&self.text(cx)), undone, file_move: false, touched: false });
+    }
+
     /// The text is still what a refactoring left, so the next undo goes to the host.
     pub fn refactoring(&self) -> bool {
         self.refactor.is_some_and(|r| !r.undone)
@@ -3503,7 +3834,7 @@ impl DocView {
                 if quiet && !replaces.is_empty() {
                     // The editor cannot map its steps through a foreign edit, so they would undo at the wrong place.
                     self.state.update(cx, |s, _| s.set_history_paused(true));
-                    self.show(replaces, window, cx);
+                    self.show_from(replaces, true, window, cx);
                     self.state.update(cx, |s, _| {
                         s.set_history_paused(false);
                         s.clear_history();
@@ -3534,7 +3865,7 @@ impl DocView {
             BackendEvent::Ide(IdeEvent::DocLanguage { doc, language, .. })
                 if *doc == self.doc && language.0 != self.language =>
             {
-                self.change_language(language.0.clone(), cx);
+                self.change_language(language.0.clone(), window, cx);
             }
             BackendEvent::Ide(IdeEvent::DocEncoding { doc, encoding, line_ending, has_bom }) if *doc == self.doc => {
                 self.has_bom = *has_bom;
@@ -3660,9 +3991,15 @@ impl DocView {
 
     /// Puts what the backend changed into the editor, keeping the selection where it was.
     fn show(&mut self, replaces: Vec<Replace>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_from(replaces, false, window, cx);
+    }
+
+    /// [`Self::show`]; `sibling` when another view of the document made the change.
+    fn show_from(&mut self, replaces: Vec<Replace>, sibling: bool, window: &mut Window, cx: &mut Context<Self>) {
         if replaces.is_empty() {
             return;
         }
+        let before = self.state.read(cx).text().clone();
         let inside = self.call_inside.take();
         let locked = self.read_only;
         self.state.update(cx, |state, cx| {
@@ -3690,6 +4027,11 @@ impl DocView {
                 state.set_readonly(true, cx);
             }
         });
+        // The host's own changes reach every view: the one that owns the document moves the marks.
+        if *self.state.read(cx).text() != before {
+            let moved = sibling || self.owner.as_ref().is_some_and(|o| o.upgrade().is_some());
+            self.replaced = Some(if moved { Replaced::Moved } else { Replaced::Text(before.to_string()) });
+        }
         self.settle_echoes(window, cx);
     }
 
@@ -4020,7 +4362,7 @@ impl Render for DocView {
         decor::tick(self, cx);
         crate::rainbow::tick(self, cx);
         crate::plugins::decorations::tick(self, cx);
-        crate::vim::tick(self, cx);
+        crate::vim::tick(self, window, cx);
         lens::tick(self, cx);
         crate::find::tick(self, cx);
         let find_bar = crate::find::bar(self, cx);
@@ -4033,6 +4375,7 @@ impl Render for DocView {
             .when(self.language == "python", |d| d.key_context("PythonEditor"))
             .when(self.language == "ruby", |d| d.key_context("RubyEditor"))
             .when(self.language == "rust", |d| d.key_context("RustEditor"))
+            .when(matches!(self.language.as_str(), "markdown" | "mdx"), |d| d.key_context("MarkdownEditor"))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|_, _, window, cx| window.dispatch_action(crate::lsp::NavBack.boxed_clone(), cx)),
@@ -4046,6 +4389,9 @@ impl Render for DocView {
             }))
             .on_action(cx.listener(|this, _: &FindReferences, window, cx| this.find_references(window, cx)))
             .on_action(cx.listener(|this, _: &ShowUsages, window, cx| this.show_usages_popup(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::fileusages::FindUsagesInFile, _, cx| {
+                crate::fileusages::find(this, cx);
+            }))
             .on_action(cx.listener(|this, _: &NextProblem, window, cx| decor::goto_problem(this, true, window, cx)))
             .on_action(cx.listener(|this, _: &PrevProblem, window, cx| decor::goto_problem(this, false, window, cx)))
             .on_action(cx.listener(|this, _: &GotoSuperMethod, window, cx| this.super_method(window, cx)))
@@ -4053,6 +4399,7 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &crate::lsp::SwitchHeaderSource, w, cx| this.switch_header_source(w, cx)))
             .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| crate::rename::start(this, window, cx)))
             .on_action(cx.listener(|this, _: &FormatDocument, window, cx| this.format_document(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::reformat::ReformatFile, w, cx| this.reformat_file(w, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::ReformatChangedText, window, cx| {
                 this.format_scope(None, true, window, cx)
             }))
@@ -4111,6 +4458,8 @@ impl Render for DocView {
             .on_action(cx.listener(|this, _: &RefactorMove, w, cx| {
                 if this.language == "python" {
                     this.start_python_move(w, cx)
+                } else if this.language == "http" {
+                    this.start_request_move(w, cx)
                 } else {
                     this.actions_only(Only::Move, w, cx)
                 }
@@ -4134,7 +4483,7 @@ impl Render for DocView {
                 }
             }))
             .on_action(cx.listener(|this, _: &RefactorSignature, w, cx| {
-                if matches!(this.language.as_str(), "java" | "kotlin" | "python") {
+                if matches!(this.language.as_str(), "java" | "kotlin" | "python" | "go") {
                     this.start_signature(w, cx)
                 } else {
                     this.actions_only(Only::Signature, w, cx)
@@ -4180,6 +4529,12 @@ impl Render for DocView {
                     }),
                 )
             })
+            .on_action(cx.listener(|this, _: &crate::lsp::ChooseLookupItemReplace, w, cx| {
+                // Without an open list the key goes on to its next binding.
+                if !this.accept_on_tab(w, cx) {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ParameterInfo, _, cx| {
                 if let Some(provider) = this.provider.clone() {
                     let state = this.state.clone();
@@ -4194,6 +4549,9 @@ impl Render for DocView {
                         crate::quickdoc::QuickDoc::open_macro_expansion(view, &provider, &state, cx)
                     });
                 }
+            }))
+            .on_action(cx.listener(|this, _: &crate::lsp::ExternalDocumentation, _, cx| {
+                crate::pydoc::open_external(this, cx);
             }))
             .on_action(cx.listener(|this, _: &QuickDocumentation, window, cx| {
                 if this.quick.pin_open() {
@@ -4214,7 +4572,11 @@ impl Render for DocView {
                     if this.state.update(cx, |s, cx| s.route_overlay_action(Box::new(action.clone()), w, cx)) {
                         cx.stop_propagation();
                     }
-                } else if crate::doccomment::enter(this, w, cx) {
+                } else if !this.state.read(cx).code_action_menu_state().open
+                    && (crate::smartkeys::enter(this, w, cx)
+                        || crate::doccomment::enter(this, w, cx)
+                        || crate::goblocks::enter(this, w, cx))
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -4264,7 +4626,10 @@ impl Render for DocView {
                 }
                 if std::mem::take(&mut this.plain_tab) {
                     this.rename_key(true, w, cx);
-                } else if this.accept_on_tab(w, cx) || this.snippet_step(true, cx) || this.expand_template(w, cx) {
+                } else if this.snippet_step(true, cx)
+                    || this.expand_template(w, cx)
+                    || crate::smartkeys::table_tab(this, true, cx)
+                {
                     cx.stop_propagation();
                 } else {
                     this.rename_key(true, w, cx);
@@ -4274,7 +4639,7 @@ impl Render for DocView {
                 if !this.focused(w, cx) {
                     return;
                 }
-                if this.snippet_step(false, cx) {
+                if this.snippet_step(false, cx) || crate::smartkeys::table_tab(this, false, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -4288,8 +4653,8 @@ impl Render for DocView {
                         cx.stop_propagation();
                         cx.notify();
                     }
-                    if this.sig.as_ref().is_some_and(|c| c.python) {
-                        this.close_python_card(window, cx);
+                    if this.has_card() {
+                        this.close_card(window, cx);
                         cx.stop_propagation();
                     }
                     if this.moving.is_some() {
@@ -4343,6 +4708,15 @@ impl Render for DocView {
                                 .relative()
                                 .font_features(self.features.clone())
                                 .capture_any_mouse_down(cx.listener(Self::gutter_click))
+                                .id("doc-text")
+                                .on_mouse_move(
+                                    cx.listener(|this, event, _, cx| crate::plugins::markers::hovered(this, event, cx)),
+                                )
+                                .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                                    if !over && this.marker_tip.take().is_some() {
+                                        cx.notify();
+                                    }
+                                }))
                                 .child(
                                     Editor::new(&self.state)
                                         .readonly(self.read_only)
@@ -4353,6 +4727,7 @@ impl Render for DocView {
                                         .gutter_style(theme::gutter_style(theme::palette(cx))),
                                 )
                                 .child(lens::paint(self, cx))
+                                .children(self.plugin_labels(cx))
                                 .child(self.hints.paint_bulb(&self.state, cx))
                                 .children(signature)
                                 .children(quick_doc)
@@ -4362,8 +4737,10 @@ impl Render for DocView {
                                 .children(self.java_card_view(cx))
                                 .children(self.move_card_view(cx))
                                 .children(self.chooser_view(cx))
-                                .children(crate::cppcode::chooser_view(self, cx))
+                                .children(crate::fieldchooser::render(self, cx))
                                 .children(deco_ui::overlays(self, cx))
+                                .children(crate::plugins::markers::tip(self, cx))
+                                .children(self.plugin_marks.more_menu(cx))
                                 .children(crate::ctxmenu::menu_view(self, window, cx))
                                 .children(self.surround.as_ref().map(|s| crate::tplui::view(s, &cx.entity(), cx)))
                                 .child(self.blame.clone()),
@@ -4400,7 +4777,7 @@ pub fn formatted_lines(edits: &[ide_core::TextEdit]) -> usize {
 
 /// An action on save (Tools › Actions on Save; Reformat Code on save is `editor.formatOnSave`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SaveStep {
+pub(crate) enum SaveStep {
     OptimizeImports,
     Rearrange,
     /// The first source action of this kind (or below it) of the n-th server that offers one.
@@ -4475,7 +4852,7 @@ struct TypedFormat {
 }
 
 /// The edits `step` makes to `doc` as the host has it.
-async fn save_step(
+pub(crate) async fn save_step(
     host: &ide_host::Host,
     window: &str,
     doc: DocId,
@@ -4715,6 +5092,8 @@ type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 pub enum AreaEvent {
     /// A .NET assembly: it opens as its types.
     Assembly(PathBuf),
+    /// A CSV or TSV file too large to edit: it opens as a read-only table.
+    LargeTable(PathBuf),
     /// The host accepted an edit of the document.
     Edited {
         path: PathBuf,
@@ -4728,6 +5107,7 @@ pub enum AreaEvent {
     Changed,
     Diff(PathBuf),
     StageHunk(PathBuf, u32, u32),
+    CommitHunk(Box<crate::git::ShownHunk>),
     /// Find Usages of this file.
     FileUsages(PathBuf),
     Run(Box<ide_run::RunConfig>),
@@ -4735,6 +5115,7 @@ pub enum AreaEvent {
     Coverage(Box<ide_run::RunConfig>),
     Profile(Box<ide_run::RunConfig>),
     Endpoint(Box<ide_host::ops::routes::Endpoint>),
+    UrlRequest(String),
     /// Send request `index` of `text`, the buffer of the `.http` file `path`.
     Http {
         path: PathBuf,
@@ -4813,6 +5194,16 @@ struct Group {
 }
 
 impl Group {
+    /// The place of the shown tab in the strip: the documents, the diff, then the views of their own.
+    fn front_slot(&self) -> usize {
+        let diff = self.tabs.len();
+        match self.extra_front {
+            Some(i) => diff + usize::from(self.diff.is_some()) + i,
+            None if self.diff_front => diff,
+            None => self.active,
+        }
+    }
+
     fn new(id: usize) -> Self {
         Self {
             id,
@@ -4957,6 +5348,15 @@ enum OpenMode {
     Restore,
 }
 
+/// A tab whose file a refactoring moves.
+struct MovedTab {
+    from: PathBuf,
+    to: PathBuf,
+    pos: Pos,
+    group: usize,
+    mode: OpenMode,
+}
+
 pub struct EditorArea {
     menu: Option<Pop>,
     menu_focus: FocusHandle,
@@ -4981,6 +5381,8 @@ pub struct EditorArea {
     /// Opens and closes of documents run in the order they were asked: a reopen must see the close before it.
     docs: Serial<DocOp>,
     reveal: bool,
+    /// The group and the place in its strip that `reveal` was last set for.
+    revealed: (usize, usize),
     close_when_clean: Vec<Entity<DocView>>,
     when_clean: Option<Then>,
     /// Recovered text waiting for its tab to open.
@@ -5012,6 +5414,12 @@ pub struct EditorArea {
     want_preview: Option<PathBuf>,
     /// A file move of the Project tree and where it put a file whose tab opens again there.
     file_move: Option<(u32, PathBuf)>,
+    /// The files the last refactoring that moved any moved: its undo and redo take their tabs along.
+    moves: (u32, Vec<ide_core::FileMove>),
+    /// The tabs an undo or redo on its way moves, asked before the watcher closes them.
+    moving: Vec<MovedTab>,
+    /// The files whose tab opens again after refactoring `id` moved them, and whether it was undone.
+    moved: HashMap<PathBuf, (u32, bool)>,
     /// Paths of the documents closed last, newest at the end.
     closed: Vec<PathBuf>,
 }
@@ -5040,7 +5448,10 @@ impl EditorArea {
                         let opened = if let Some(mode) = missing {
                             match host.project(&w) {
                                 Ok(project) => host
-                                    .blocking(move || project.documents.open_missing(&path, mode))
+                                    .blocking(move || {
+                                        let path = ide_core::real_path::from_root(&project.root, path);
+                                        project.documents.open_missing(&path, mode)
+                                    })
                                     .await
                                     .map(|info| (info, false, Library::default())),
                                 Err(e) => Err(e),
@@ -5080,6 +5491,7 @@ impl EditorArea {
             services,
             status: std::collections::HashMap::new(),
             reveal: true,
+            revealed: (0, 0),
             close_when_clean: Vec::new(),
             when_clean: None,
             recovered: HashMap::new(),
@@ -5099,6 +5511,9 @@ impl EditorArea {
             preview: None,
             want_preview: None,
             file_move: None,
+            moves: Default::default(),
+            moving: Vec::new(),
+            moved: HashMap::new(),
             closed: Vec::new(),
         }
     }
@@ -5259,7 +5674,7 @@ impl EditorArea {
     pub fn active_tab_visible(&self) -> bool {
         let g = self.cur();
         let (strip, shift) = (g.scroll.bounds(), g.scroll.offset().x);
-        let tab = g.scroll.bounds_for_item(g.active);
+        let tab = g.scroll.bounds_for_item(g.front_slot());
         tab.is_some_and(|tab| tab.left() + shift >= strip.left() && tab.right() + shift <= strip.right() + px(1.))
     }
 
@@ -5376,7 +5791,7 @@ impl EditorArea {
         }
     }
 
-    fn mark(&self, view: &Entity<DocView>, cx: &App) -> (Option<ide_vcs::ChangeKind>, bool) {
+    pub(crate) fn mark(&self, view: &Entity<DocView>, cx: &App) -> (Option<ide_vcs::ChangeKind>, bool) {
         let path = &view.read(cx).path;
         let errors = self.services.intel.read(cx).has_errors(path);
         (self.status.get(path).copied(), errors)
@@ -5421,6 +5836,10 @@ impl EditorArea {
     fn changed(&mut self, cx: &mut Context<Self>) {
         if self.visited.0 != self.focus {
             self.visited = (self.focus, Some(self.visited.0));
+        }
+        let front = (self.focus, self.cur().front_slot());
+        if self.revealed != front {
+            (self.revealed, self.reveal) = (front, true);
         }
         // What is shown or open changed: a model's file may be one of them.
         for view in self.shown() {
@@ -5511,6 +5930,20 @@ impl EditorArea {
 
     /// Closes an extra tab; a notebook with unsaved edits asks Save / Don't Save / Cancel first.
     pub fn close_extra_asking(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let diff = self.extra(key).and_then(|v| v.downcast::<DiffTab>().ok());
+        if diff.is_some_and(|d| d.read(cx).has_unsent_comment(cx)) {
+            let (area, key) = (cx.entity(), key.to_owned());
+            let prompt = Prompt {
+                title: crate::locale::text("Discard the comment?").into(),
+                body: "The text you wrote was not posted.".into(),
+                input: None,
+                choices: vec![
+                    Choice::new("Discard", move |_, _, cx| area.update(cx, |a, cx| a.close_extra(&key, cx))).danger(),
+                    Choice::cancel(),
+                ],
+            };
+            return self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+        }
         let notebook = self.extra(key).and_then(|v| v.downcast::<crate::notebook::NotebookView>().ok());
         let Some(notebook) = notebook.filter(|n| n.read(cx).is_dirty(cx)) else { return self.close_extra(key, cx) };
         let (area, area2, key, key2) = (cx.entity(), cx.entity(), key.to_owned(), key.to_owned());
@@ -6068,6 +6501,13 @@ impl EditorArea {
             cx.emit(AreaEvent::Assembly(path));
             return;
         }
+        if (activate || restore) && crate::csvpreview::opens(&path) {
+            if restore {
+                self.restored_one(&path, None, cx);
+            }
+            cx.emit(AreaEvent::LargeTable(path));
+            return;
+        }
         if activate {
             self.wanted = Some((path.clone(), mode));
         }
@@ -6109,6 +6549,9 @@ impl EditorArea {
                                 let view = cx.new(|cx| DocView::new(info, overlay, services, window, cx));
                                 if let Some((id, _)) = this.file_move.take_if(|(_, p)| *p == path) {
                                     view.update(cx, |v, cx| v.remember_file_move(id, cx));
+                                }
+                                if let Some((id, undone)) = this.moved.remove(&path) {
+                                    view.update(cx, |v, cx| v.remember_refactoring(id, undone, cx));
                                 }
                                 view.update(cx, |v, _| {
                                     v.root = this.root.clone();
@@ -6248,8 +6691,10 @@ impl EditorArea {
                 let _ = from;
             }
             DocEvent::StageHunk(path, start, lines) => cx.emit(AreaEvent::StageHunk(path.clone(), *start, *lines)),
+            DocEvent::CommitHunk(shown) => cx.emit(AreaEvent::CommitHunk(shown.clone())),
             DocEvent::Run(config) => cx.emit(AreaEvent::Run(config.clone())),
             DocEvent::Endpoint(endpoint) => cx.emit(AreaEvent::Endpoint(endpoint.clone())),
+            DocEvent::UrlRequest(url) => cx.emit(AreaEvent::UrlRequest(url.clone())),
             DocEvent::FileUsages => cx.emit(AreaEvent::FileUsages(view.read(cx).path.clone())),
             DocEvent::HttpRequest(row) => {
                 let text = view.read(cx).text(cx);
@@ -6267,6 +6712,7 @@ impl EditorArea {
             DocEvent::Refactoring { id, redo, file_move: false } => {
                 let (id, redo) = (*id, *redo);
                 self.pause_for(id, false, cx);
+                self.moving = if self.moves.0 == id { self.moved_tabs(!redo, window, cx) } else { Vec::new() };
                 view.read(cx).backend.call_ordered(move |host, w| async move {
                     let result = if redo {
                         ops::lsp::redo_workspace_edit(&host, &w, id).await
@@ -6519,6 +6965,75 @@ impl EditorArea {
             }
         }
         self.file_move = reopened.map(|path| (id, path));
+    }
+
+    /// The tabs of files a refactoring moved, or its undo or redo, open again where the files are now.
+    pub fn refactoring_event(&mut self, event: &BackendEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            BackendEvent::Ide(IdeEvent::WorkspaceEditApplied { id, moves, .. }) if !moves.is_empty() => {
+                self.moves = (*id, moves.clone());
+                let tabs = self.moved_tabs(false, window, cx);
+                self.follow_moves(*id, false, tabs, window, cx);
+            }
+            BackendEvent::Refactored { id, redo, file_move: false, result } => {
+                let tabs = std::mem::take(&mut self.moving);
+                if result.is_ok() {
+                    self.follow_moves(*id, !*redo, tabs, window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The tabs of the files in `moves`, or with `back` of the files where they were moved to.
+    fn moved_tabs(&self, back: bool, window: &Window, cx: &App) -> Vec<MovedTab> {
+        let active = self.active().cloned();
+        let mut tabs = Vec::new();
+        for view in &self.tabs {
+            let v = view.read(cx);
+            let to = self.moves.1.iter().find_map(|m| {
+                let (from, to) = if back { (&m.to, &m.from) } else { (&m.from, &m.to) };
+                let rest = v.path.strip_prefix(&**from).ok()?;
+                Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+            });
+            let Some(to) = to else { continue };
+            let state = v.state.read(cx);
+            let elsewhere =
+                window.focused(cx).is_some_and(|f| !gpui_kit::Focusable::focus_handle(state, cx).contains(&f, window));
+            tabs.push(MovedTab {
+                from: v.path.clone(),
+                to,
+                pos: lsp::pos_at(state.text(), state.cursor()),
+                group: self.groups.iter().find(|g| g.tabs.contains(view)).map_or(self.focus, |g| g.id),
+                mode: match active.as_ref() == Some(view) {
+                    true if elsewhere => OpenMode::KeepTreeFocus,
+                    true => OpenMode::Focus,
+                    false => OpenMode::Behind,
+                },
+            });
+        }
+        tabs
+    }
+
+    fn follow_moves(
+        &mut self,
+        id: u32,
+        undone: bool,
+        tabs: Vec<MovedTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in tabs {
+            self.forget_under(&tab.from, window, cx);
+            // One typed in since stays as it is.
+            let kept = self.tabs.iter().any(|t| t.read(cx).path == tab.from);
+            if kept || !self.services.backend.is_file(&tab.to) {
+                continue;
+            }
+            self.moved.insert(tab.to.clone(), (id, undone));
+            let group = if self.at(tab.group).is_some() { tab.group } else { self.focus };
+            self.open_in(tab.to, Some(tab.pos), group, tab.mode, window, cx);
+        }
     }
 
     /// Edits the host makes while refactoring `id` is undone stay out of the tabs' histories.
@@ -6875,7 +7390,7 @@ impl EditorArea {
         let relative =
             self.root.as_ref().and_then(|r| view.read(cx).path.strip_prefix(r).ok()).map(|p| p.display().to_string());
         let mut rows = vec![
-            Row::item(CLOSE, "Close").hint("\u{2318}W"),
+            hinted(Row::item(CLOSE, "Close"), &crate::workspace::CloseTab, cx),
             Row::item(OTHERS, "Close Other Tabs").when(g.tabs.len() > 1),
             Row::item(ALL, "Close All Tabs"),
             Row::item(UNMODIFIED, "Close Unmodified Tabs"),
@@ -6921,7 +7436,7 @@ impl EditorArea {
                 .collect(),
             },
             Row::Sep,
-            Row::item(SPLIT_RIGHT, "Split Right").hint("\u{2318}\\"),
+            hinted(Row::item(SPLIT_RIGHT, "Split Right"), &crate::workspace::SplitRight, cx),
             Row::item(MOVE_RIGHT, "Split and Move Right"),
             Row::item(SPLIT_DOWN, "Split Down"),
             Row::item(MOVE_DOWN, "Split and Move Down"),
@@ -6959,7 +7474,8 @@ impl EditorArea {
         }
         rows.extend([
             Row::Sep,
-            Row::item(REOPEN, "Reopen Closed Tab").hint("\u{2325}\u{21E7}\u{2318}T").when(!self.closed.is_empty()),
+            hinted(Row::item(REOPEN, "Reopen Closed Tab"), &crate::workspace::ReopenClosedTab, cx)
+                .when(!self.closed.is_empty()),
             Row::Sep,
             Row::item(REVEAL, "Reveal in Finder").when(!self.services.backend.is_remote()),
             Row::Sep,
@@ -7045,7 +7561,7 @@ impl EditorArea {
                 });
             }
             REOPEN => self.reopen_closed(window, cx),
-            REVEAL => cx.reveal_path(&path),
+            REVEAL => cx.reveal_path(&ide_vfs::file_manager_path(&path)),
             SWIFT_RESOLVE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Resolve, path)),
             SWIFT_UPDATE => cx.emit(AreaEvent::SwiftPackage(crate::swift::PackageOperation::Update, path)),
             SYNC_REQUIREMENTS => cx.emit(AreaEvent::SyncRequirements(path)),
@@ -7145,7 +7661,7 @@ impl EditorArea {
 
     fn extra_menu(&self, at: Point<Pixels>, key: String, cx: &mut Context<Self>) -> AnyElement {
         const RENAME: usize = 1;
-        let mut rows = vec![Row::item(cmd::CLOSE, "Close").hint("\u{2318}W")];
+        let mut rows = vec![hinted(Row::item(cmd::CLOSE, "Close"), &crate::workspace::CloseTab, cx)];
         if crate::agent::tab::tab_task(&key).is_some() {
             rows.extend([Row::Sep, Row::item(RENAME, "Rename\u{2026}")]);
         }
@@ -7192,7 +7708,7 @@ impl EditorArea {
                     .tabs
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Row::data(cmd::TAB + i, t.read(cx).name()).active(i == g.active))
+                    .map(|(i, t)| Row::data(cmd::TAB + i, t.read(cx).tab_name()).active(i == g.active))
                     .collect();
                 (*at, *gid, None, rows, "tabs-menu")
             }
@@ -7242,6 +7758,7 @@ impl EditorArea {
         let dirty = v.is_dirty();
         let name = v.name();
         let icon = icons::file_icon(&name, metrics::ICON, cx);
+        let (name, tooltip) = (v.tab_name(), v.tab_title.tooltip().map(str::to_owned));
         let active = self.shows(gi, i);
         let (close_view, middle_view) = (view.clone(), view.clone());
         let pinned = self.pinned.contains(&view.entity_id());
@@ -7264,6 +7781,7 @@ impl EditorArea {
             })
             .on_drop(cx.listener(move |this, d: &DraggedDocTab, _, cx| this.drop_tab(d, gid, i, cx)))
             .debug_selector(move || tab_key.clone())
+            .when_some(tooltip, |d, tip| d.tooltip(theme::tooltip(tip)))
             .group(group.clone())
             .flex()
             .flex_none()
@@ -7454,7 +7972,7 @@ impl EditorArea {
                 self.reveal = false;
             } else {
                 let g = &self.groups[gi];
-                g.scroll.scroll_to_item(g.active);
+                g.scroll.scroll_to_item(g.front_slot());
             }
         }
         let views = self.groups[gi].tabs.clone();
@@ -7464,7 +7982,7 @@ impl EditorArea {
         }
         if let Some(diff) = self.groups[gi].diff.clone() {
             let front = self.groups[gi].diff_front;
-            let name = format!("{} (diff)", diff.read(cx).title());
+            let name = diff.read(cx).tab_name();
             tabs.push(
                 div()
                     .id(("diff-tab", id))
@@ -7770,6 +8288,14 @@ const EMPTY_HINTS: [(&str, Option<HintAction>); 6] = [
     ("Navigation Bar", Some(|| Box::new(crate::quick::NavigationBar))),
     ("Drop files here to open them", None),
 ];
+
+/// The row with the keys of its action.
+fn hinted(row: Row, action: &dyn Action, cx: &App) -> Row {
+    match crate::ctxmenu::keys(action, cx) {
+        Some(keys) => row.hint(&keys),
+        None => row,
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 const HINT_FALLBACKS: [Option<&str>; 5] = [Some("Double Shift"), None, None, None, None];

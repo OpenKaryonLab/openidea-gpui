@@ -1,6 +1,7 @@
-//! The HTTP endpoints a project declares: a scan for the files that could declare a route (Spring and JAX-RS, Flask and
-//! FastAPI, Laravel and Symfony, ASP.NET Core, Node.js) and their list, which Search Everywhere, the Endpoints tool
-//! window and the editor's endpoint icons show. Each framework has its parser in a module of its own.
+//! The HTTP endpoints a project declares: a scan for the files that could declare a route (Spring, Micronaut and
+//! JAX-RS, Flask, FastAPI and Django, Laravel and Symfony, ASP.NET Core, Node.js, Go) and their list, which Search
+//! Everywhere, the Endpoints tool window and the editor's endpoint icons show. Each framework has its parser in a
+//! module of its own.
 
 use crate::Host;
 use ide_command::command;
@@ -12,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod aspnet;
+mod django;
+mod go;
 mod jvm;
 mod node;
 mod php;
@@ -64,9 +67,11 @@ const PACKAGES: &[&str] = &["site-packages"];
 
 /// Java / Kotlin web routes:
 /// - Spring Web: sources that name a request mapping annotation and a controller, a Feign client
-///   or an interface (such as an OpenAPI-generated `…Api`), excluding MapStruct `@Mapping` DTOs.
+///   or an interface (such as an OpenAPI-generated `…Api`), excluding MapStruct `@Mapping` DTOs;
+///   and every controller, since its mappings may all be on the interface it implements.
 /// - JAX-RS (`jakarta.ws.rs` / `javax.ws.rs`): resources, `Application` subclasses, custom
 ///   `@HttpMethod` meta-annotations and sub-resources without a class-level `@Path`.
+/// - Micronaut: controllers and the interfaces and base classes whose mappings they inherit.
 ///
 /// Generated interfaces live in the build's output.
 pub(crate) const SPRING: RouteFiles = RouteFiles {
@@ -77,18 +82,26 @@ pub(crate) const SPRING: RouteFiles = RouteFiles {
             owners: &["Controller", "FeignClient", "interface"],
         },
         RouteRule {
+            words: &["@RestController", "@Controller", "annotation.RestController", "stereotype.Controller"],
+            owners: &[],
+        },
+        RouteRule {
             words: &["jakarta.ws.rs", "javax.ws.rs"],
             owners: &["Path", "Application", "HttpMethod", "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
         },
+        RouteRule { words: &["io.micronaut.http.annotation"], owners: &[] },
     ],
     skipped: PACKAGES,
     generated: &["target/generated-sources", "build/generated"],
 };
-/// Flask and FastAPI routes: Python sources that import either (blueprints, routers and the
-/// modules registering them all do).
+/// Flask, FastAPI and Django routes: Python sources that import either of the first two (blueprints, routers and
+/// the modules registering them all do), Django's URLconfs and the settings that name the root one.
 pub(crate) const PYTHON: RouteFiles = RouteFiles {
     extensions: &["py"],
-    rules: &[RouteRule { words: &["flask", "fastapi"], owners: &[] }],
+    rules: &[RouteRule {
+        words: &["flask", "fastapi", "urlpatterns", "django.urls", "django.conf.urls", "ROOT_URLCONF"],
+        owners: &[],
+    }],
     skipped: PACKAGES,
     generated: &[],
 };
@@ -172,12 +185,54 @@ pub(crate) const NODE: RouteFiles = RouteFiles {
     generated: &[],
 };
 
+/// Go routes (`net/http`, Gin, Chi, Gorilla mux): sources that import a router or register a
+/// route, the constants their paths are made of, and `go.mod`, which says what an import path
+/// names. A file with a server's routes often imports no router: it is a field another file
+/// declares. Not the installed packages, nor what Go itself leaves out of a build.
+const GO: RouteFiles = RouteFiles {
+    extensions: &["go", "mod"],
+    rules: &[RouteRule {
+        words: &[
+            "\"github.com/gin-gonic/gin\"",
+            "\"github.com/go-chi/chi",
+            "\"github.com/gorilla/mux\"",
+            "ServeMux",
+            "HandleFunc(",
+            ".Handle(",
+            "StripPrefix(",
+            ".GET(",
+            ".POST(",
+            ".PUT(",
+            ".PATCH(",
+            ".DELETE(",
+            ".Get(\"/",
+            ".Post(\"/",
+            ".Put(\"/",
+            ".Patch(\"/",
+            ".Delete(\"/",
+            ".Group(",
+            ".PathPrefix(",
+            ".Subrouter(",
+            ".Route(",
+            ".Mount(",
+            // A constant with a path, and the module of a `go.mod`.
+            "= \"/",
+            "\ngo 1.",
+        ],
+        owners: &[],
+    }],
+    skipped: &["vendor", "node_modules", "testdata"],
+    generated: &[],
+};
+
 impl RouteFiles {
     fn declares_routes(&self, path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| self.extensions.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
             && !path.components().any(|c| self.skipped.iter().any(|folder| c.as_os_str() == *folder))
+            // Go tests register routes of their own.
+            && !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_test.go"))
     }
 }
 
@@ -276,7 +331,7 @@ fn scan_roots(root: &Path, content_roots: Vec<PathBuf>) -> Vec<PathBuf> {
     roots
 }
 
-const KINDS: &[RouteFiles] = &[SPRING, PYTHON, PHP, ASPNET, NODE];
+const KINDS: &[RouteFiles] = &[SPRING, PYTHON, PHP, ASPNET, NODE, GO];
 /// Java and Kotlin sources that call an endpoint: the clients Find Clients lists.
 const CLIENTS: RouteFiles = RouteFiles {
     extensions: &["java", "kt"],
@@ -290,10 +345,13 @@ async fn route_sources(host: &Host, window: &str, kinds: &'static [RouteFiles]) 
     let project = host.project(window)?;
     host.blocking(move || {
         let mut out = Vec::new();
-        for root in scan_roots(&project.root, project.content_roots()) {
-            let excludes = project.search_excludes_in(&root);
-            kinds.iter().for_each(|kind| out.extend(sources_in(&root, &excludes, *kind)));
+        let roots = scan_roots(&project.root, project.content_roots());
+        for root in &roots {
+            let excludes = project.search_excludes_in(root);
+            kinds.iter().for_each(|kind| out.extend(sources_in(root, &excludes, *kind)));
         }
+        let named = python::named_modules(&out, &roots);
+        out.extend(named);
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out.dedup_by(|a, b| a.path == b.path);
         tracing::debug!("routes: {} route sources under {:?}", out.len(), project.root);
@@ -446,11 +504,13 @@ async fn project_endpoints(host: &Host, window: &str) -> IdeResult<Arc<Vec<Endpo
 fn index_endpoints(sources: &[RouteSource]) -> Vec<Endpoint> {
     let jvm = jvm::Jvm::new(sources);
     let mut found = jvm.spring();
+    found.extend(jvm.micronaut_routes());
     found.extend(jvm.jaxrs());
     found.extend(python::endpoints(sources));
     found.extend(php::endpoints(sources));
     found.extend(aspnet::endpoints(sources));
     found.extend(node::endpoints(sources));
+    found.extend(go::endpoints(sources));
     found.sort_by(|a, b| {
         let key = |e: &Endpoint| (e.url.len(), e.url.clone(), e.method.clone(), e.path.clone(), e.line);
         key(a).cmp(&key(b))
@@ -577,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn python_sources_that_import_flask_or_fastapi_are_read_outside_installed_packages() {
+    fn python_route_sources_are_read_outside_installed_packages() {
         let tmp = tempfile::tempdir().unwrap();
         let write = |rel: &str, text: &str| {
             let path = tmp.path().join(rel);
@@ -586,12 +646,31 @@ mod tests {
         };
         write("app.py", "from flask import Flask\n");
         write("api/routers/items.py", "from fastapi import APIRouter\n");
+        write("shop/models.py", "from django.db import models\n");
+        write("shop/settings.py", "ROOT_URLCONF = \"shop.urls\"\n");
+        write("shop/urls.py", "from django.urls import path\nurlpatterns = []\n");
         write("util.py", "import os\n");
         write("venv/lib/python3.12/site-packages/flask/app.py", "import flask\n");
         let files = sources_in(tmp.path(), &[], PYTHON);
-        assert_eq!(files.len(), 2, "{:?}", files.iter().map(|f| &f.path).collect::<Vec<_>>());
-        assert!(files[0].path.ends_with("api/routers/items.py"), "{:?}", files[0].path);
-        assert!(files[1].path.ends_with("app.py"), "{:?}", files[1].path);
+        let names: Vec<_> = files
+            .iter()
+            .map(|f| f.path.0.strip_prefix(tmp.path()).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(names, ["api/routers/items.py", "app.py", "shop/settings.py", "shop/urls.py"]);
+    }
+
+    #[test]
+    fn micronaut_sources_are_read_with_the_types_controllers_inherit_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(tmp.path().join(name), text).unwrap();
+        write("Users.java", "import io.micronaut.http.annotation.*;\n@Controller(\"/users\") class Users {}");
+        write("UsersApi.java", "import io.micronaut.http.annotation.Get;\ninterface UsersApi { @Get void all(); }");
+        write("Users.kt", "import io.micronaut.http.annotation.Controller\n@Controller class KtUsers");
+        write("Replies.java", "import io.micronaut.http.HttpResponse;\nclass Replies {}");
+        let files = sources_in(tmp.path(), &[], SPRING);
+        let names: Vec<_> =
+            files.iter().map(|f| f.path.0.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["Users.java", "Users.kt", "UsersApi.java"]);
     }
 
     #[test]
@@ -621,6 +700,31 @@ mod tests {
         let names: Vec<_> = files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["Client.java", "Ctl.java"]);
         assert!(files[1].text.contains("@GetMapping"));
+    }
+
+    #[test]
+    fn go_sources_that_register_or_import_a_router_are_read_outside_vendor_and_tests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("go.mod", "module example.com/shop\n\ngo 1.25\n");
+        write("server/paths.go", "const usersPath = \"/users\"\n");
+        write("main.go", "import \"github.com/go-chi/chi/v5\"\n");
+        write("server/routes.go", "func (s *server) routes() { s.router.Get(\"/users\", s.users()) }\n");
+        write("server/mux.go", "func (s *server) mux() { http.HandleFunc(\"GET /ping\", ping) }\n");
+        write("server/headers.go", "func id(r *http.Request) string { return r.Header.Get(\"X-Id\") }\n");
+        write("server/routes_test.go", "func TestRoutes(t *testing.T) { http.HandleFunc(\"/fake\", fake) }\n");
+        write("server/testdata/src/a.go", "func f() { http.HandleFunc(\"/fixture\", f) }\n");
+        write("vendor/github.com/go-chi/chi/v5/mux.go", "import \"github.com/go-chi/chi/v5\"\n");
+        let files = sources_in(tmp.path(), &[], GO);
+        let found: Vec<String> = files
+            .iter()
+            .map(|f| Path::new(&*f.path).strip_prefix(tmp.path()).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(found, ["go.mod", "main.go", "server/mux.go", "server/paths.go", "server/routes.go"]);
     }
 
     #[test]

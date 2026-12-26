@@ -3,6 +3,7 @@
 
 use crate::settings::{Draft, Opt, PageScope, PageSpec, Section, groups};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Styled as _,
@@ -142,6 +143,15 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             .section(Section::new(
                 "Background Image",
                 vec![
+                    Opt::custom("This project only", &["project background"], |draft, _, _, cx| {
+                        let (here, available) = (draft.read(cx).background_here(), draft.read(cx).has_project());
+                        let draft = draft.clone();
+                        Checkbox::new("settings-background-project")
+                            .checked(here)
+                            .disabled(!available)
+                            .on_click(move |on, _, cx| draft.update(cx, |d, cx| d.set_background_here(*on, cx)))
+                            .into_any_element()
+                    }),
                     Opt::text("appearance.backgroundImage.path", "Image")
                         .hint("Empty shows the image of the theme, if it has one."),
                     Opt::int("appearance.backgroundImage.opacity", "Opacity (%)", 0, 100),

@@ -378,8 +378,7 @@ fn accept_conflict_side_preserves_binary_blob_mode_and_deletion() {
     // Keep the checkout's mode in step with the index so `core.fileMode` sees no local change.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&binary);
     }
     fx.git(&["rm", "gone.txt"]);
     fx.git(&["--literal-pathspecs", "add", "--chmod=+x", "--", "asset [1].bin"]);
@@ -1272,8 +1271,7 @@ fn selected_stash_branch_rechecks_the_list_after_checkout() {
     fx.write(hook, &format!("#!/bin/sh\ngit stash store -m 'created during checkout' {payload}\n"));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(fx.path(hook), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&fx.path(hook));
     }
 
     let result = repo.unstash_selected(&selected, false, false, Some("from-selected")).unwrap();
@@ -1467,8 +1465,7 @@ fn commit_with_author_and_without_hooks() {
     std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hook);
     }
     let repo = fx.repo();
     fx.write("a", "2\n");
@@ -2141,8 +2138,7 @@ fn partial_commit_of_chosen_hunks_leaves_worktree_and_index_alone() {
     std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hook);
     }
     let head = fx.git(&["rev-parse", "HEAD"]);
     let hunks = diff_hunks(edited, &fx.read("f.txt"));
@@ -2677,6 +2673,53 @@ fn utf16_and_utf8_boms_survive_partial_staging() {
 }
 
 #[test]
+fn a_part_of_a_file_with_a_clean_filter_is_not_staged_unfiltered() {
+    let fx = Fixture::new();
+    fx.write(".gitattributes", "*.secret filter=mask\n*.off filter=missing\n");
+    fx.git(&["config", "filter.mask.clean", "tr a-y b-z"]);
+    let (old, new) = ("one\ntwo\n", "one\nchanged\n");
+    for name in ["a.secret", "a.off"] {
+        fx.write(name, old);
+    }
+    fx.commit_all("base");
+    let repo = fx.repo();
+    let staged = |name: &str| fx.git(&["show", &format!(":{name}")]);
+    let masked = staged("a.secret");
+    assert_ne!(masked.trim(), old.trim(), "the filter ran");
+    let utf8 = |_: &Path| Ok(encoding_rs::UTF_8);
+    for name in ["a.secret", "new.secret"] {
+        let path = fx.path(name);
+        fx.write(name, new);
+        let patch = build_partial_patch(name, "", new, &[0]);
+        let options = CommitOptions {
+            partial: vec![PartialCommitFile {
+                path: path.clone().into(),
+                hunks: vec![range(&diff_hunks(old, new)[0])],
+                line_hunks: Vec::new(),
+                prepared: None,
+            }],
+            ..Default::default()
+        };
+        for refused in [
+            repo.stage_hunks(&path, new, &[0], encoding_rs::UTF_8).unwrap_err(),
+            repo.stage_patch(&patch, &utf8).unwrap_err(),
+            repo.commit_with("partial", &options, &utf8).unwrap_err(),
+        ] {
+            assert!(refused.message.contains("Git filter `mask`"), "{name}: {}", refused.message);
+        }
+    }
+    assert_eq!(staged("a.secret"), masked);
+    assert_eq!(fx.git(&["ls-files", "new.secret"]), "");
+    assert_eq!(fx.git(&["rev-list", "--count", "HEAD"]).trim(), "1");
+    // The whole file goes through the filter, and a filter that isn't set up doesn't count.
+    repo.stage(&[fx.path("a.secret")]).unwrap();
+    assert!(!staged("a.secret").contains("changed"));
+    fx.write("a.off", new);
+    repo.stage_hunks(&fx.path("a.off"), new, &[0], encoding_rs::UTF_8).unwrap();
+    assert_eq!(staged("a.off").trim(), new.trim());
+}
+
+#[test]
 fn gbk_text_patch_keeps_utf8_paths_and_encoded_payload() {
     let fx = Fixture::new();
     let path = fx.path("中文.java");
@@ -2873,8 +2916,7 @@ fn smart_checkout_restores_its_own_stash() {
     fx.write(hook, &format!("#!/bin/sh\ngit stash store -m 'created during checkout' {payload}\n"));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(fx.path(hook), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&fx.path(hook));
     }
 
     fx.write("f.txt", "1\n2\n3\n4\nlocal\n");
@@ -3314,8 +3356,7 @@ fn amend_earlier_commit_can_keep_the_prepared_conflict_without_overwriting_stage
     fx.write(".git/hooks/pre-commit", "#!/bin/sh\nprintf x >> .git/hooks-ran\n");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hook);
     }
     assert!(hook.is_file());
     let date = "2019-04-01T02:34:56+02:00";

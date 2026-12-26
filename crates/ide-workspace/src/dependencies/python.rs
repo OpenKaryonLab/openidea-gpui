@@ -1,11 +1,54 @@
-//! Python requirements in `requirements*.txt`, `pyproject.toml` and `Pipfile`. Whether one is
+//! Python requirements in requirements files, `pyproject.toml` and `Pipfile`. Whether one is
 //! satisfied is up to the interpreter (`ide-sdk`): markers and PEP 440 depend on it.
 use super::ManifestDependency;
+use std::path::Path;
 use toml_edit::{Document, Item};
 
-/// `requirements.txt`, `requirements-dev.txt`, `requirements/base.txt`'s siblings named alike.
+/// `requirements.txt`, `requirements-dev.txt`, `dev-requirements.txt`.
 pub fn is_requirements_file(name: &str) -> bool {
-    name.starts_with("requirements") && name.ends_with(".txt")
+    name.strip_suffix(".txt").is_some_and(|stem| {
+        stem.match_indices("requirements").any(|(at, _)| at == 0 || stem[..at].ends_with(['-', '_', '.']))
+    })
+}
+
+/// A `.txt` in a `requirements` folder (`requirements/base.txt`) that isn't a constraints file.
+fn in_requirements_folder(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "requirements")
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".txt"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains("constraints"))
+}
+
+/// Whether the file at `path` lists pip requirements by its name or folder. The folder of the project or
+/// workspace member that has it, `root`, is not a `requirements` folder.
+pub fn is_requirements_path(path: &Path, root: Option<&Path>) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(is_requirements_file)
+        || path.parent() != root && in_requirements_folder(path)
+}
+
+/// Whether every line can be pip's: a `requirements` folder may hold specifications in prose instead.
+fn reads_as_requirements(text: &str) -> bool {
+    logical_lines(text).iter().all(|(line, _)| {
+        let line = strip_comment(line).trim_start();
+        if let Some(option) = line.strip_prefix('-') {
+            return option.strip_prefix('-').unwrap_or(option).starts_with(|c: char| c.is_ascii_alphabetic());
+        }
+        // `--hash` and other options of the requirement, not a dash in a sentence.
+        let options = line.match_indices(" --").find(|(at, _)| line[at + 3..].starts_with(|c: char| c.is_alphabetic()));
+        let requirement = options.map_or(line, |(at, _)| &line[..at]);
+        if named(requirement).is_none() {
+            // Nothing, or an environment variable, an archive, a path or a URL.
+            return line.is_empty()
+                || requirement.starts_with("${")
+                || requirement.contains(['/', '\\'])
+                || ARCHIVES.iter().any(|ext| requirement.to_ascii_lowercase().ends_with(ext));
+        }
+        let rest = requirement.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        let rest = rest.trim_start();
+        rest.is_empty() || rest.starts_with(['[', '(', '@', ';', '<', '>', '=', '!', '~'])
+    })
 }
 
 /// The requirements of a manifest, by file name; `requirement` is the PEP 508 string
@@ -22,6 +65,19 @@ pub fn requirements(file_name: &str, text: &str) -> Vec<ManifestDependency> {
     }
 }
 
+/// [`requirements`] of the manifest at `path` in the project or workspace member at `root`; a file known only by
+/// its `requirements` folder counts when it does not hold prose.
+pub fn requirements_of(path: &Path, root: Option<&Path>, text: &str) -> Vec<ManifestDependency> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !is_requirements_file(name) && is_requirements_path(path, root) && reads_as_requirements(text) {
+        return requirements_txt(text);
+    }
+    requirements(name, text)
+}
+
+const ARCHIVES: [&str; 11] =
+    [".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz", ".tar.lz", ".tlz"];
+
 /// The distribution name a requirement starts with, if it names one (not a URL, path or archive).
 fn named(requirement: &str) -> Option<ManifestDependency> {
     let end = requirement
@@ -32,7 +88,7 @@ fn named(requirement: &str) -> Option<ManifestDependency> {
     if name.is_empty()
         || !name.as_bytes()[0].is_ascii_alphanumeric()
         || rest.starts_with([':', '/', '\\'])
-        || !rest.starts_with('@') && [".whl", ".zip", ".tar.gz", ".tgz"].iter().any(|ext| requirement.ends_with(ext))
+        || !rest.starts_with('@') && ARCHIVES.iter().any(|ext| requirement.to_ascii_lowercase().ends_with(ext))
         || requirement.contains("://") && !rest.starts_with(['@', '['])
     {
         return None;
@@ -42,6 +98,40 @@ fn named(requirement: &str) -> Option<ManifestDependency> {
 
 fn utf16(text: &str, byte: usize) -> u32 {
     text[..byte].encode_utf16().count() as u32
+}
+
+/// pip's logical lines: a line ending in `\` continues on the next, except a comment line.
+/// Each comes with the byte offset in `text` of every byte it keeps.
+fn logical_lines(text: &str) -> Vec<(String, Vec<usize>)> {
+    let mut out = Vec::new();
+    let mut joined = String::new();
+    let mut origin = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let comment = body.trim_start().starts_with('#');
+        let continued = body.ends_with('\\') && !comment;
+        let kept = if continued { &body[..body.len() - 1] } else { body };
+        joined.push_str(kept);
+        origin.extend(start..start + kept.len());
+        start += line.len();
+        if !continued {
+            out.push((std::mem::take(&mut joined), std::mem::take(&mut origin)));
+        }
+    }
+    if !joined.is_empty() {
+        out.push((joined, origin));
+    }
+    out
+}
+
+/// The line without its comment: `#` at the start or after whitespace.
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let cut = (0..bytes.len())
+        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+        .unwrap_or(line.len());
+    line[..cut].trim_end()
 }
 
 fn requirements_txt(text: &str) -> Vec<ManifestDependency> {
@@ -189,10 +279,54 @@ mod tests {
 
     #[test]
     fn requirements_files_by_name() {
-        assert!(is_requirements_file("requirements.txt"));
-        assert!(is_requirements_file("requirements-dev.txt"));
-        assert!(!is_requirements_file("constraints.txt"));
-        assert!(requirements("notes.txt", "django\n").is_empty());
+        for path in [
+            "/p/requirements.txt",
+            "/p/requirements-dev.txt",
+            "/p/dev-requirements.txt",
+            "/p/test_requirements.txt",
+            "/p/requirements/base.txt",
+            "/p/requirements/dev-requirements.txt",
+        ] {
+            assert_eq!(requirements_of(Path::new(path), None, "django\n").len(), 1, "{path}");
+        }
+        for path in [
+            "/p/constraints.txt",
+            "/p/myrequirements.txt",
+            "/p/dev-requirements.in",
+            "/p/requirements/constraints.txt",
+            "/p/requirements/base.in",
+            "/p/requirements/old/base.txt",
+            "/p/dev-requirements/base.txt",
+        ] {
+            assert!(requirements_of(Path::new(path), None, "django\n").is_empty(), "{path}");
+        }
+        let own = Path::new("/w/requirements");
+        assert!(requirements_of(&own.join("notes.txt"), Some(own), "django\n").is_empty(), "the project's own folder");
+        assert!(requirements_of(Path::new("/p/notes.txt"), None, "django\n").is_empty());
+    }
+
+    #[test]
+    fn prose_in_a_requirements_folder_is_no_manifest() {
+        let count = |text: &str| requirements_of(Path::new("/p/requirements/login.txt"), None, text).len();
+        for prose in [
+            "Overview\n\nThe user signs in with an email.\n",
+            "Security\n--------\n",
+            "Overview\n- sign in\n",
+            "Overview:\nSecurity\n",
+            "Overview\n* sign in\n",
+            "Login - user signs in\nLogout -- user signs out\n",
+            "Overview\n\u{6982}\u{8ff0}\n",
+        ] {
+            assert_eq!(count(prose), 0, "{prose}");
+        }
+        let text = "# Base\n-r common.txt\n--no-binary :all:\n-e .\n./libs/own\nown-1.0.tar.gz\n${OWN_PACKAGE}\n\
+            git+https://example.com/a.git#egg=a\n\
+            django >= 5 ; python_version > '3.9'  # web\nuvicorn[standard]\nflask (>=3)\n\
+            pip @ https://example.com/pip.whl\nattrs==25.1.0 \\\n    --hash=sha256:0\n";
+        assert_eq!(count(text), 5);
+        // A file called requirements needs no such proof.
+        let named = requirements_of(Path::new("/p/requirements.txt"), None, "django\nnot a requirement\n");
+        assert_eq!(named.len(), 2);
     }
 
     #[test]

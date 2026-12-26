@@ -257,3 +257,46 @@ fn docs_a_server_sends_inline_show_when_the_setting_is_on(cx: &mut TestAppContex
         })
     });
 }
+
+#[gpui_kit::test]
+fn a_name_accepted_in_a_plain_python_string_makes_it_an_f_string(cx: &mut TestAppContext) {
+    let mut rig = common::rig_prepared(cx, &[("a.py", b"alpha = 1\ns = \"hi \"\n")], true, |project| {
+        let quoted = |path: std::path::PathBuf| format!("{:?}", path.to_string_lossy());
+        let script = quoted(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/fake_ls.py"));
+        let base = project.parent().unwrap();
+        let log = quoted(base.join("fake_ls.log"));
+        let settings = format!(
+            "[languageServers.basedpyright]\ncommand = \"python3\"\nargs = [{script}]\nenv = {{ FAKE_LS_LOG = {log} }}\n"
+        );
+        std::fs::create_dir_all(base.join("config")).unwrap();
+        std::fs::write(base.join("config/settings.toml"), settings).unwrap();
+    });
+    rig.trust();
+    let file = rig.project().join("a.py");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    rig.until("the server", move |cx| {
+        intel.read_with(cx, |i, _| i.server_lines().iter().any(|l| l == "basedpyright: ready"))
+    });
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let caret = "alpha = 1\ns = \"hi ".len();
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.focus(window, cx);
+        s.set_selected_range(caret..caret, cx);
+        s.insert("{", window, cx);
+    });
+    rig.cx.simulate_input("al");
+    let s = state.clone();
+    rig.until_clocked("alpha", move |cx| {
+        s.read_with(cx, |s, _| s.completion_menu_state().items.iter().any(|i| i.label == "alpha"))
+    });
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(state.read_with(&rig.cx, |s, _| s.text().to_string()), "alpha = 1\ns = f\"hi {alpha}\"\n");
+    rig.cx.dispatch_action(gpui_kit::component::input::Undo);
+    let undone = state.read_with(&rig.cx, |s, _| s.text().to_string());
+    assert!(!undone.contains("f\"") && !undone.contains("alpha}"), "one step takes it all back: {undone}");
+}

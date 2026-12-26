@@ -5,7 +5,7 @@ use crate::ctxpop::{self, Row};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::{CancellationToken, IdeError, IdeResult};
@@ -15,8 +15,65 @@ use serde_json::{Value, json};
 
 type Remote = (String, String);
 
+/// The states a list shows and their labels.
+const STATES: [(&str, &str); 3] = [("open", "Open"), ("closed", "Closed"), ("all", "All")];
+
 /// The filters by person: the name of the button and the qualifier of GitHub's search.
 const WHOSE: [(&str, &str); 2] = [("Your issues", "author:@me"), ("Assigned to you", "assignee:@me")];
+
+/// The orders of the list: name, and GitHub's `sort` and `order`.
+const SORTS: [(&str, &str, &str); 6] = [
+    ("Newest", "created", "desc"),
+    ("Oldest", "created", "asc"),
+    ("Most commented", "comments", "desc"),
+    ("Least commented", "comments", "asc"),
+    ("Recently updated", "updated", "desc"),
+    ("Least recently updated", "updated", "asc"),
+];
+
+/// A filter with a list to choose from.
+#[derive(Clone, Copy, PartialEq)]
+enum Chip {
+    Author,
+    Label,
+    Assignee,
+    Sort,
+}
+
+const CHIPS: [(Chip, &str); 4] =
+    [(Chip::Author, "Author"), (Chip::Label, "Label"), (Chip::Assignee, "Assignee"), (Chip::Sort, "Sort")];
+
+#[derive(Clone, Default, PartialEq)]
+struct Filters {
+    author: Option<String>,
+    label: Option<String>,
+    assignee: Option<String>,
+    sort: Option<usize>,
+}
+
+impl Filters {
+    fn text(&self, chip: Chip) -> Option<&str> {
+        match chip {
+            Chip::Author => self.author.as_deref(),
+            Chip::Label => self.label.as_deref(),
+            Chip::Assignee => self.assignee.as_deref(),
+            Chip::Sort => self.sort.map(|i| SORTS[i].0),
+        }
+    }
+
+    /// The qualifiers of GitHub's search.
+    fn terms(&self) -> Vec<String> {
+        let label = self.label.as_ref().map(|l| format!("label:\"{}\"", l.replace('"', "\\\"")));
+        let person = |key: &str, who: &Option<String>| who.as_ref().map(|w| format!("{key}:{w}"));
+        [person("author", &self.author), label, person("assignee", &self.assignee)].into_iter().flatten().collect()
+    }
+}
+
+/// What the filters offer: the labels of the repository and the people issues can be assigned to.
+struct Choices {
+    labels: Vec<String>,
+    people: Vec<String>,
+}
 
 /// The entries of an issue's menu.
 mod cmd {
@@ -140,12 +197,13 @@ fn encode(text: &str) -> String {
 }
 
 /// GitHub's issue search over the whole repository, in `state` unless that is `all`.
-fn search_request(repo: &str, state: &str, query: &str, page: u32) -> GhApiRequest {
+fn search_request(repo: &str, state: &str, query: &str, sort: Option<usize>, page: u32) -> GhApiRequest {
     let state = if state == "all" { String::new() } else { format!(" state:{state}") };
-    let q = encode(&format!("repo:{repo} is:issue{state} {query}"));
+    let q = encode(format!("repo:{repo} is:issue{state} {query}").trim_end());
+    let sort = sort.map(|i| format!("&sort={}&order={}", SORTS[i].1, SORTS[i].2)).unwrap_or_default();
     GhApiRequest {
         method: "GET".into(),
-        endpoint: format!("search/issues?q={q}&per_page=100&page={page}"),
+        endpoint: format!("search/issues?q={q}{sort}&per_page=100&page={page}"),
         host: Some("github.com".into()),
         body: None,
         paginate: false,
@@ -154,12 +212,14 @@ fn search_request(repo: &str, state: &str, query: &str, page: u32) -> GhApiReque
 
 /// One page of issues in `state`, or of those matching `query`, from `page` on; returns them and the
 /// page to load next, if any.
+#[allow(clippy::too_many_arguments)]
 async fn issue_page(
     host: &Host,
     w: &str,
     repo: &str,
     state: &str,
     query: Option<&str>,
+    sort: Option<usize>,
     mut page: u32,
     cancel: &CancellationToken,
 ) -> IdeResult<(Vec<Value>, Option<u32>)> {
@@ -178,7 +238,7 @@ async fn issue_page(
         }
         let route = format!("/issues?state={state}&per_page=100&page={page}");
         let found = match query {
-            Some(query) => api(host, w, search_request(repo, state, query, page)).await?["items"].take(),
+            Some(query) => api(host, w, search_request(repo, state, query, sort, page)).await?["items"].take(),
             None => api(host, w, request(repo, &route, "GET", None)).await?,
         };
         let more = append_page(&mut out, found)?;
@@ -247,6 +307,11 @@ pub struct Issues {
     query: Option<String>,
     /// The qualifier of [`WHOSE`] the list is limited by, or an empty text.
     whose: &'static str,
+    filters: Filters,
+    /// Loaded when the first of the filters opens; of the selected repository.
+    choices: Option<Choices>,
+    /// The filter whose list is open, and where.
+    choosing: Option<(Chip, Point<Pixels>)>,
     git: Option<Entity<crate::git::Git>>,
     /// The issue whose menu is open, and where.
     menu: Option<(u64, Point<Pixels>)>,
@@ -290,6 +355,9 @@ pub fn open(backend: Backend, window: &mut Window, cx: &mut App) -> Entity<Issue
             state: "open",
             query: None,
             whose: "",
+            filters: Filters::default(),
+            choices: None,
+            choosing: None,
             git: None,
             menu: None,
             next: None,
@@ -363,10 +431,144 @@ impl Issues {
     /// What GitHub is searched for: the text of the field, or a number, and whose issues. `None` lists them all.
     fn search_text(&self) -> Option<String> {
         let text = self.query.as_deref().unwrap_or_default();
-        if self.whose.is_empty() || issue_number(text).is_some() {
+        let terms = self.filters.terms();
+        let plain = self.whose.is_empty() && terms.is_empty() && self.filters.sort.is_none();
+        if plain || issue_number(text).is_some() {
             return self.query.clone();
         }
-        Some(format!("{} {text}", self.whose).trim_end().to_owned())
+        let whose = Some(self.whose.to_owned());
+        let all: Vec<_> = whose.into_iter().chain(terms).chain([text.to_owned()]).filter(|t| !t.is_empty()).collect();
+        Some(all.join(" "))
+    }
+
+    /// Opens the list of a filter; the first one asks GitHub for the labels and people of the repository.
+    fn choose(&mut self, chip: Chip, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.choosing = Some((chip, at));
+        cx.notify();
+        let Some(repo) = self.remote.as_ref().map(|r| r.1.clone()).filter(|_| self.choices.is_none()) else { return };
+        if chip == Chip::Sort {
+            return;
+        }
+        let (cancel, of) = (self.cancel.clone(), self.remote.clone());
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let labels = pages(&host, &w, &repo, "/labels", &cancel).await?;
+            let people = pages(&host, &w, &repo, "/assignees", &cancel).await?;
+            let named = |all: Vec<Value>, key: &str| -> Vec<String> {
+                all.iter().filter_map(|v| v[key].as_str().map(str::to_owned)).collect()
+            };
+            Ok(Choices { labels: named(labels, "name"), people: named(people, "login") })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.remote != of {
+                    return;
+                }
+                match result {
+                    Ok(choices) => this.choices = Some(choices),
+                    Err(e) => {
+                        this.choosing = None;
+                        if e.kind != ide_core::error::ErrorKind::Cancelled {
+                            this.error = Some(e.message);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What the list of a filter offers. Authors of the loaded issues need not be people issues can be assigned to.
+    fn offered(&self, chip: Chip) -> Vec<String> {
+        let Some(choices) = &self.choices else { return Vec::new() };
+        match chip {
+            Chip::Label => choices.labels.clone(),
+            Chip::Assignee => choices.people.clone(),
+            Chip::Author => {
+                let mut all = choices.people.clone();
+                all.extend(self.items.iter().filter_map(|i| i["user"]["login"].as_str().map(str::to_owned)));
+                all.sort_by_key(|a| a.to_lowercase());
+                all.dedup();
+                all
+            }
+            Chip::Sort => Vec::new(),
+        }
+    }
+
+    /// Takes row `id` of an open filter list; 0 lifts the filter.
+    fn set_filter(&mut self, chip: Chip, id: usize, cx: &mut Context<Self>) {
+        self.choosing = None;
+        cx.notify();
+        if self.sending || self.compose.is_some() {
+            return;
+        }
+        let at = id.checked_sub(1);
+        let picked = at.and_then(|i| self.offered(chip).get(i).cloned());
+        let mut filters = self.filters.clone();
+        match chip {
+            Chip::Author => filters.author = picked,
+            Chip::Label => filters.label = picked,
+            Chip::Assignee => filters.assignee = picked,
+            Chip::Sort => filters.sort = at.filter(|i| *i < SORTS.len()),
+        }
+        if filters == self.filters {
+            return;
+        }
+        self.filters = filters;
+        let person = match chip {
+            Chip::Author => WHOSE[0].1,
+            Chip::Assignee => WHOSE[1].1,
+            _ => "-",
+        };
+        if self.whose == person {
+            self.whose = "";
+        }
+        if let Some(remote) = self.remote.clone() {
+            self.fetch(remote.1, None, cx);
+        }
+    }
+
+    fn filter_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (chip, at) = self.choosing?;
+        let current = self.filters.text(chip);
+        let mut rows: Vec<Row> = match chip {
+            Chip::Sort => SORTS
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Row::item(i + 1, s.0).active(self.filters.sort == Some(i)))
+                .collect(),
+            _ if self.choices.is_none() => vec![Row::item(0, "Loading\u{2026}").when(false)],
+            _ => {
+                let all = self.offered(chip).into_iter().enumerate();
+                all.map(|(i, name)| {
+                    let on = current == Some(name.as_str());
+                    Row::data(i + 1, name).active(on)
+                })
+                .collect()
+            }
+        };
+        if current.is_some() {
+            rows.splice(0..0, [Row::item(0, "Any"), Row::Sep]);
+        } else if rows.is_empty() {
+            rows.push(Row::item(0, "Nothing to choose from").when(false));
+        }
+        let (me, page) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let pick = move |id| -> ctxpop::Pick {
+            let me = me.clone();
+            Box::new(move |_, _, cx| {
+                me.update(cx, |t, cx| t.set_filter(chip, id, cx)).ok();
+            })
+        };
+        let close = move |_: &mut Window, cx: &mut App| {
+            page.update(cx, |t, cx| {
+                t.choosing = None;
+                cx.notify();
+            })
+            .ok();
+        };
+        Some(ctxpop::menu("issues-filter-menu", at, &rows, pick, close, cx).into_any_element())
     }
 
     fn show_whose(&mut self, whose: &'static str, cx: &mut Context<Self>) {
@@ -374,6 +576,11 @@ impl Issues {
             return;
         }
         self.whose = if self.whose == whose { "" } else { whose };
+        // "Your issues" and an author, or "Assigned to you" and an assignee, would ask for two people at once.
+        match whose == WHOSE[0].1 {
+            true => self.filters.author = None,
+            false => self.filters.assignee = None,
+        }
         if let Some(remote) = self.remote.clone() {
             self.fetch(remote.1, None, cx);
         }
@@ -492,6 +699,12 @@ impl Issues {
         self.comments.clear();
         self.items.clear();
         self.next = None;
+        if self.remote != want {
+            // The labels and people are of the other repository.
+            self.filters = Filters { sort: self.filters.sort, ..Filters::default() };
+        }
+        self.choices = None;
+        self.choosing = None;
         self.remote = want.clone();
         self.writable = false;
         self.triage = false;
@@ -546,14 +759,14 @@ impl Issues {
             self.shifted = 0;
         }
         let state = self.state;
-        let query = self.search_text();
+        let (query, sort) = (self.search_text(), self.filters.sort);
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             if let Some(n) = number {
                 let comments = pages(&host, &w, &repo, &format!("/issues/{n}/comments"), &cancel).await?;
                 return Ok((None, comments, None));
             }
             let meta = api(&host, &w, request(&repo, "", "GET", None)).await?;
-            let (items, next) = issue_page(&host, &w, &repo, state, query.as_deref(), 1, &cancel).await?;
+            let (items, next) = issue_page(&host, &w, &repo, state, query.as_deref(), sort, 1, &cancel).await?;
             Ok((Some((can_post(&meta), can_triage(&meta))), items, next))
         });
         cx.spawn(async move |this, cx| {
@@ -590,11 +803,11 @@ impl Issues {
         let seq = self.seq;
         self.loading = true;
         self.error = None;
-        let (state, query) = (self.state, self.search_text());
+        let (state, query, sort) = (self.state, self.search_text(), self.filters.sort);
         // The first issue not loaded yet moved up by as many places as loaded ones left the list.
         let page = ((page - 1) * 100).saturating_sub(self.shifted) / 100 + 1;
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            issue_page(&host, &w, &remote.1, state, query.as_deref(), page, &cancel).await
+            issue_page(&host, &w, &remote.1, state, query.as_deref(), sort, page, &cancel).await
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -745,10 +958,11 @@ impl Render for Issues {
                     .small()
                     .label(r.0.clone())
                     .disabled(self.sending || composing)
-                    .when(Some(r) == self.remote.as_ref(), |b| b.primary())
+                    .ghost()
+                    .selected(Some(r) == self.remote.as_ref())
                     .on_click(cx.listener(move |this, _, _, cx| this.reload(Some(remote.clone()), cx)))
             }))
-            .child(div().flex_1().truncate().child(repo.clone()))
+            .child(div().flex_1().truncate().pl_1().text_color(p.fg_muted).child(repo.clone()))
             .child(
                 Button::new("issues-refresh")
                     .small()
@@ -769,6 +983,7 @@ impl Render for Issues {
         // GitHub already matched what was searched for; the field filters only what was listed.
         let searched = self.query.as_ref().is_some_and(|q| q.to_lowercase() == needle);
         let needle = if searched { String::new() } else { needle };
+        let by_number = self.query.as_deref().and_then(issue_number).is_some();
         let list = div()
             .w(px(326.))
             .flex_none()
@@ -785,23 +1000,43 @@ impl Render for Issues {
                         .child("Filtering loaded issues · Enter searches all of them on GitHub"),
                 )
             })
-            .child(div().flex().gap_1().children(["open", "closed", "all"].into_iter().map(|state| {
+            .child(div().flex().gap_1().children(STATES.into_iter().map(|(state, name)| {
                 Button::new(state)
                     .debug_selector(move || format!("issues-state-{state}"))
                     .small()
-                    .when(self.state == state, |b| b.primary())
+                    .ghost()
+                    .selected(self.state == state)
                     .disabled(self.sending || composing)
-                    .label(state)
+                    .label(crate::locale::text(name))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_state(state, cx)))
             })))
             .child(div().flex().gap_1().children(WHOSE.into_iter().enumerate().map(|(i, (label, whose))| {
                 Button::new(("issues-whose", i))
                     .debug_selector(move || format!("issues-whose-{i}"))
                     .small()
-                    .when(self.whose == whose, |b| b.primary())
+                    .ghost()
+                    .selected(self.whose == whose)
                     .disabled(self.sending || composing)
                     .label(crate::locale::text(label))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_whose(whose, cx)))
+            })))
+            .child(div().flex().flex_wrap().gap_1().children(CHIPS.into_iter().enumerate().map(|(i, (chip, name))| {
+                let name = crate::locale::text(name);
+                let label = match self.filters.text(chip) {
+                    None => name,
+                    Some(on) if chip == Chip::Sort => format!("{name}: {}", crate::locale::text(on)).into(),
+                    Some(on) => format!("{name}: {on}").into(),
+                };
+                Button::new(("issues-filter", i))
+                    .debug_selector(move || format!("issues-filter-{i}"))
+                    .small()
+                    .max_w_full()
+                    .ghost()
+                    .selected(self.filters.text(chip).is_some())
+                    .disabled(self.sending || composing || by_number)
+                    .when(by_number, |b| b.tooltip("Filters are ignored for #number lookup"))
+                    .label(label)
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| this.choose(chip, e.position(), cx)))
             })))
             .child(div().flex_1().min_h_0().id("issues-list").overflow_y_scroll().children(
                 self.items.iter().filter(|issue| matches_issue(issue, self.state, &needle)).map(|issue| {
@@ -827,10 +1062,11 @@ impl Render for Issues {
                                 .text_color(p.fg_muted)
                                 .child(div().flex_none().child(info(issue)))
                                 .when_some(issue["comments"].as_u64().filter(|c| *c > 0), |d, count| {
-                                    d.child(format!(
-                                        "\u{b7} {}",
-                                        crate::locale::message("{n} comments", "n", &count.to_string())
-                                    ))
+                                    let text = match count {
+                                        1 => crate::locale::text("1 comment").to_string(),
+                                        n => crate::locale::message("{n} comments", "n", &n.to_string()),
+                                    };
+                                    d.child(format!("\u{b7} {text}"))
                                 }),
                         )
                         .when(!names(issue, "labels", "name").is_empty(), |d| {
@@ -963,7 +1199,11 @@ impl Render for Issues {
                     ),
             );
         } else if self.selected.is_none() && !busy {
-            detail = detail.child("Select an issue to read its description and comments");
+            detail = detail.child(
+                div()
+                    .text_color(p.fg_muted)
+                    .child(crate::locale::text("Select an issue to read its description and comments")),
+            );
         }
         detail = detail.children(self.comments.iter().map(|v| {
             div()
@@ -991,6 +1231,7 @@ impl Render for Issues {
             .when_some(self.error.clone(), |d, e| d.child(div().text_color(p.danger).child(e)))
             .child(div().flex_1().min_h_0().flex().child(list).child(detail))
             .children(self.open_menu(cx))
+            .children(self.filter_menu(cx))
     }
 }
 
@@ -1020,13 +1261,24 @@ mod tests {
     fn a_search_names_an_issue_or_asks_github_across_the_repository() {
         assert_eq!(issue_number("#12"), Some(12));
         assert_eq!(issue_number("12 crash"), None);
-        let req = search_request("org/repo", "open", "data loss", 2);
+        let req = search_request("org/repo", "open", "data loss", None, 2);
         assert_eq!(req.method, "GET");
         assert_eq!(
             req.endpoint,
             "search/issues?q=repo%3Aorg%2Frepo%20is%3Aissue%20state%3Aopen%20data%20loss&per_page=100&page=2"
         );
-        assert!(!search_request("org/repo", "all", "x", 1).endpoint.contains("state"));
+        assert!(!search_request("org/repo", "all", "x", None, 1).endpoint.contains("state"));
+        let sorted = search_request("org/repo", "all", "", Some(3), 1).endpoint;
+        assert_eq!(
+            sorted,
+            "search/issues?q=repo%3Aorg%2Frepo%20is%3Aissue&sort=comments&order=asc&per_page=100&page=1"
+        );
+    }
+    #[test]
+    fn the_filters_are_qualifiers_of_the_search() {
+        let label = Some("needs \"care\"".to_owned());
+        let filters = Filters { author: Some("ann".into()), label, assignee: Some("bob".into()), sort: Some(0) };
+        assert_eq!(filters.terms(), ["author:ann", "label:\"needs \\\"care\\\"\"", "assignee:bob"]);
     }
     #[test]
     fn a_public_repository_takes_issues_and_comments_without_triage_access() {

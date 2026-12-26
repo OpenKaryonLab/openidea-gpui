@@ -1,7 +1,9 @@
 //! The text of a commit message: re-wrapping its body, and what completes at its cursor (the authors after a trailer
 //! such as `Co-authored-by:`, else the names of the files the commit takes).
 
+use regex::Regex;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 const TRAILERS: [&str; 5] = ["co-authored-by:", "signed-off-by:", "reviewed-by:", "acked-by:", "tested-by:"];
 /// A file name is offered by itself once this much of it is typed.
@@ -39,6 +41,30 @@ fn is_list_item(line: &str) -> bool {
     rest.starts_with(char::is_whitespace)
 }
 
+/// The line `git cherry-pick -x` adds, which git reads as a trailer.
+static CHERRY_PICK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\(cherry picked from commit [0-9a-f]+\)$").unwrap());
+/// A link in a reference list, alone on its line: `[1] https://…`, `[docs]: https://… "title"`.
+static LINK_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    let link = r#"(?i)^\[(?:\^?\d+\]|[^\]]+\]:)\s+<?[a-z][a-z0-9+.-]*://\S+(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*$"#;
+    Regex::new(link).unwrap()
+});
+/// A numbered note: `[1] text`, `[^1]: text`.
+static NOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\^?\d+\]:?(?:\s|$)").unwrap());
+
+/// The marker of a Markdown code fence and what follows it; backticks take no info string with a backtick.
+fn fence_of(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let (marker, info) = line.split_at(line.len() - line.trim_start_matches(mark).len());
+    (marker.len() >= 3 && (mark == '~' || !info.contains('`'))).then_some((marker, info))
+}
+
+fn is_table_row(line: &str) -> bool {
+    let line = line.trim_end();
+    line.len() > 1 && line.starts_with('|') && line.ends_with('|')
+}
+
 /// Blank lines, indented blocks, list items, quotes, comments and trailers keep their lines.
 fn keeps_its_line(line: &str) -> bool {
     line.trim().is_empty()
@@ -46,38 +72,78 @@ fn keeps_its_line(line: &str) -> bool {
         || line.starts_with(['>', '#'])
         || is_list_item(line)
         || is_trailer(line)
+        || CHERRY_PICK.is_match(line)
 }
 
 fn wrap(paragraph: &mut Vec<&str>, limit: usize, out: &mut Vec<String>) {
     let len = |s: &str| s.encode_utf16().count();
-    let mut line = String::new();
+    let mut words: Vec<String> = Vec::new();
     for word in paragraph.drain(..).flat_map(str::split_whitespace) {
-        if !line.is_empty() && len(&line) + 1 + len(word) > limit {
+        // A `[1]` in a sentence stays with the word before it: at the start of a line it would read as a note.
+        match words.last_mut() {
+            Some(last) if NOTE.is_match(word) && len(last) + 1 + len(word) <= limit => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => words.push(word.to_owned()),
+        }
+    }
+    let mut line = String::new();
+    for word in words {
+        if !line.is_empty() && len(&line) + 1 + len(&word) > limit {
             out.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
             line.push(' ');
         }
-        line.push_str(word);
+        line.push_str(&word);
     }
     if !line.is_empty() {
         out.push(line);
     }
 }
 
-/// `message` with the prose of its body wrapped at `limit` columns between words; the subject stays as it is.
+/// `message` with the prose of its body wrapped at `limit` columns between words. The subject, code fences, tables, lists
+/// of links and whatever `keeps_its_line` stay as they are; a numbered note (`[1] text`) is a paragraph of its own.
 pub fn reformat(message: &str, limit: usize) -> String {
-    let mut lines = message.split('\n');
-    let mut out = vec![lines.next().unwrap_or_default().to_owned()];
     if limit == 0 {
         return message.to_owned();
     }
+    let lines: Vec<&str> = message.split('\n').collect();
+    let line_at = |i: usize| lines.get(i).copied().unwrap_or_default();
+    let in_table =
+        |i: usize| is_table_row(line_at(i)) && (is_table_row(line_at(i - 1)) || is_table_row(line_at(i + 1)));
+    // A link with more prose below it is part of a sentence.
+    let in_links = |i: usize| {
+        let next = line_at(i + 1);
+        LINK_REFERENCE.is_match(line_at(i))
+            && (LINK_REFERENCE.is_match(next)
+                || NOTE.is_match(next)
+                || fence_of(next).is_some()
+                || keeps_its_line(next)
+                || in_table(i + 1))
+    };
+    let mut out = vec![lines[0].to_owned()];
     let mut paragraph = Vec::new();
-    for line in lines {
-        if keeps_its_line(line) {
+    let mut in_note = false;
+    let mut open: Option<&str> = None;
+    for (i, &line) in lines.iter().enumerate().skip(1) {
+        let fence = fence_of(line);
+        let in_fence = open.is_some();
+        match (open, fence) {
+            (None, Some((marker, _))) => open = Some(marker),
+            (Some(from), Some((marker, info))) if marker.starts_with(from) && info.trim().is_empty() => open = None,
+            _ => {}
+        }
+        if in_fence || fence.is_some() || keeps_its_line(line) || in_table(i) || in_links(i) {
             wrap(&mut paragraph, limit, &mut out);
+            in_note = false;
             out.push(line.to_owned());
         } else {
+            if NOTE.is_match(line) && (paragraph.is_empty() || in_note) {
+                wrap(&mut paragraph, limit, &mut out);
+                in_note = true;
+            }
             paragraph.push(line);
         }
     }
@@ -163,6 +229,53 @@ mod tests {
         assert_eq!(reformat(message, 13), expected);
         assert_eq!(reformat(expected, 13), expected, "a second time changes nothing");
         assert_eq!(reformat("only a subject", 4), "only a subject");
+    }
+
+    #[test]
+    fn reformat_keeps_fences_tables_links_and_cherry_pick_lines() {
+        let blocks = [
+            "```sh\npnpm install\npnpm vitest run src/features/vcs --reporter verbose\n\necho done\n```",
+            "~~~~\n~~~\n```\na\nb\n~~~~ x\nc\n~~~~~",
+            "```\nnever closed\nstays as it is to the very end of it",
+            "[1] https://example.com/issues/1\n[2] https://example.com/issues/2",
+            "[1]: https://example.com/a \"The first page\"\n[design doc]: <https://example.com/b>",
+            "[^1]: The first footnote\n[^2]: The second footnote",
+            "| Case | Before | After |\n| --- | ---: | ---: |\n| cold start | 1.2 s | 0.4 s |",
+            "(cherry picked from commit 0123456789abcdef0123456789abcdef01234567)",
+        ];
+        for block in blocks {
+            let message = |prose: &str| format!("Subject\n\n{prose}\n\n{block}");
+            let expected = message("A paragraph that needs\nwrapping above the block");
+            assert_eq!(reformat(&message("A paragraph that needs wrapping above the block"), 30), expected);
+            let alone = format!("Subject\n\n{block}");
+            assert_eq!(reformat(&alone, 200), alone);
+        }
+        let below = "\n[1] https://example.com/1\n| a | b |\n| 1 | 2 |\n(cherry picked from commit 0123456789abcdef)";
+        assert_eq!(reformat(&format!("S\n\nSee the\nlinks:{below}"), 30), format!("S\n\nSee the links:{below}"));
+        let around = "S\n\n~~~\na\n~~~\none\ntwo\n```inline``` three\nfour";
+        assert_eq!(reformat(around, 72), "S\n\n~~~\na\n~~~\none two ```inline``` three four");
+    }
+
+    #[test]
+    fn reformat_wraps_each_note_by_itself_and_joins_citations_again() {
+        let notes = "S\n\n[1] The first note is wrapped\nonto a second line\n[2] Second\n[3] Third";
+        let narrow = "S\n\n[1] The first note\nis wrapped onto a\nsecond line\n[2] Second\n[3] Third";
+        assert_eq!(reformat(notes, 20), narrow);
+        for body in [
+            "The design is explained in [1] https://example.com/x and was approved by the team",
+            "[1] https://example.com/abc is the doc that explains it",
+            "[1] This note supersedes [2] and the older design",
+            "[1]: https://example.com/x describes the whole design in many words",
+        ] {
+            let message = format!("S\n\n{body}");
+            let narrow = reformat(&message, 28);
+            assert!(narrow.lines().count() > 3, "{narrow}");
+            assert_eq!(reformat(&narrow, 200), message);
+        }
+        let prose = "S\n\nDescribed in\n[1] and [2], and\n[RFC] drafts\n|a| or |b|\n\n(cherry picked from commit list)\nby hand";
+        let joined =
+            "S\n\nDescribed in [1] and [2], and [RFC] drafts |a| or |b|\n\n(cherry picked from commit list) by hand";
+        assert_eq!(reformat(prose, 200), joined);
     }
 
     #[test]

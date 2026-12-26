@@ -11,6 +11,8 @@ use std::path::PathBuf;
 pub async fn doc_open(host: &Host, window: &str, path: PathBuf) -> IdeResult<DocumentInfo> {
     let project = host.project(window)?;
     host.blocking(move || {
+        // Language servers and the index know the project's files by its canonical root.
+        let path = ide_core::real_path::from_root(&project.root, path);
         let info = project.documents.open(&path)?;
         project.index.mark_recent(&path);
         if let Some(dir) = path.parent().filter(|_| project.light) {

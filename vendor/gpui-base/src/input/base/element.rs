@@ -116,7 +116,7 @@ const FOLD_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 /// the visible range and can even differ between identical compositions. Here
 /// a later style always wins, which is the order the editor's decoration
 /// layers document.
-fn combine_highlights(
+pub(super) fn combine_highlights(
     base: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     overrides: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {

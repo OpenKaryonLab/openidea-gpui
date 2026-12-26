@@ -19,7 +19,6 @@ use std::sync::{Arc, OnceLock};
 enum Mode {
     Stdio,
     Scheduler,
-    #[cfg(unix)]
     Daemon(PathBuf, ide_host::daemon::BuildId),
 }
 
@@ -152,6 +151,8 @@ fn parse_web_args(args: &[String]) -> Result<ParsedWebArgs, String> {
 }
 
 fn main() {
+    #[cfg(unix)]
+    ide_core::process::restore_interrupts();
     #[cfg(windows)]
     if let Some(code) = ide_run::run_interrupt_helper() {
         std::process::exit(code);
@@ -186,9 +187,10 @@ fn main() {
     }
 
     let base = server_home();
-    #[cfg(unix)]
     if args.first().is_some_and(|a| a == "--attach") {
-        let Some(project_path) = args.get(1).filter(|p| !p.is_empty()) else {
+        ide_host::daemon::merge_stderr();
+        let project_path = args.get(1).and_then(|p| ide_host::daemon::decode_project_path(p));
+        let Some(project_path) = project_path.filter(|p| !p.is_empty()) else {
             eprintln!("usage: openidea-server --attach <project-path> [--replace]");
             std::process::exit(2);
         };
@@ -196,7 +198,7 @@ fn main() {
         let replace = args.get(2).is_some_and(|a| a == "--replace");
         let home = dirs::home_dir().unwrap_or_default();
         let code =
-            match ide_host::daemon::attach(&base, &home, project_path, replace, std::io::stdin(), std::io::stdout()) {
+            match ide_host::daemon::attach(&base, &home, &project_path, replace, std::io::stdin(), std::io::stdout()) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("{e}");
@@ -230,16 +232,14 @@ fn main() {
     }
 
     let mode = match args.as_slice() {
-        #[cfg(unix)]
         [flag, sock, build] if flag == "--daemon" => {
             let Ok(build) = build.as_bytes().try_into() else {
                 eprintln!("invalid daemon build identifier");
                 std::process::exit(2);
             };
+            ide_host::daemon::redirect_log();
             Mode::Daemon(PathBuf::from(sock), build)
         }
-        #[cfg(not(unix))]
-        [flag, _] if flag == "--attach" => Mode::Stdio,
         _ if args.iter().any(|a| a == "--scheduler") => Mode::Scheduler,
         _ if args.iter().any(|a| a == "--stdio") => Mode::Stdio,
         _ => {
@@ -299,7 +299,7 @@ async fn run(base: PathBuf, mode: Mode) -> i32 {
     match mode {
         Mode::Stdio => {
             let peer = Arc::new(OnceLock::new());
-            let sink_peer = peer.clone();
+            let sinks = rpc::window_sinks(peer.clone(), tokio::runtime::Handle::current());
             let plugins_data = data_dir.clone();
             let host = Arc::new(
                 Host::new(HostConfig {
@@ -308,7 +308,7 @@ async fn run(base: PathBuf, mode: Mode) -> i32 {
                     data_dir,
                     languages,
                     syntax: Arc::default(),
-                    sink_for: Box::new(move |window| rpc::event_sink(sink_peer.clone(), Some(window.to_owned()))),
+                    sink_for: Box::new(move |window| sinks.sink(window)),
                     owner: |w| w,
                     runtime: tokio::runtime::Handle::current(),
                     project_environment: true,
@@ -383,10 +383,9 @@ async fn run(base: PathBuf, mode: Mode) -> i32 {
             shutdown_all(&host, None).await;
             0
         }
-        #[cfg(unix)]
         Mode::Daemon(socket, build) => {
             let peer = Arc::new(rpc::PeerSlot::default());
-            let sink_peer = peer.clone();
+            let sinks = rpc::window_sinks(peer.clone(), tokio::runtime::Handle::current());
             let plugins_data = data_dir.clone();
             let host = Arc::new(
                 Host::new(HostConfig {
@@ -395,7 +394,7 @@ async fn run(base: PathBuf, mode: Mode) -> i32 {
                     data_dir,
                     languages,
                     syntax: Arc::default(),
-                    sink_for: Box::new(move |window| rpc::event_sink(sink_peer.clone(), Some(window.to_owned()))),
+                    sink_for: Box::new(move |window| sinks.sink(window)),
                     owner: |w| w,
                     runtime: tokio::runtime::Handle::current(),
                     project_environment: true,
@@ -464,7 +463,7 @@ fn build_dispatcher(plugins: &Option<Arc<RemotePlugins>>, plugin_languages: Arc<
     dispatcher.add(SYNC_COMMAND, TrustClass::Trusted, move |c| {
         let remote = plugin_languages.clone();
         async move {
-            let report = remote.sync(c.arg("languages")?);
+            let report = remote.sync(c.arg("languages")?, c.arg::<Option<_>>("servers")?.unwrap_or_default());
             c.host.plugin_languages_changed();
             Ok(report)
         }

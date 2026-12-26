@@ -1011,3 +1011,161 @@ fn sql_folds_statements_and_their_subqueries(cx: &mut TestAppContext) {
     // The parentheses of `IN (`, and the INSERT with its SELECT.
     assert!(starts.contains(&2) && starts.contains(&7), "{starts:?}");
 }
+
+fn right_click(rig: &mut common::Rig, selector: &'static str) {
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let position = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    let button = MouseButton::Right;
+    rig.cx.simulate_mouse_down(position, button, Modifiers::none());
+    rig.cx.simulate_mouse_up(position, button, Modifiers::none());
+    rig.cx.run_until_parked();
+}
+
+fn clipboard(rig: &mut common::Rig) -> String {
+    rig.cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default()
+}
+
+const COPY: &str = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" };
+const PASTE: &str = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
+
+#[gpui_kit::test]
+fn added_and_duplicated_rows_are_written_together_by_submit(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "n");
+    let some = |s: &str| Some(s.to_owned());
+
+    // The copies leave out the primary key, which the database fills in.
+    click(&mut rig, "db-cell-1-1", 1);
+    press(&mut rig, "shift-down");
+    press(&mut rig, if cfg!(target_os = "macos") { "cmd-d" } else { "ctrl-d" });
+    assert_eq!(rows_of(&rig, &table)[3..], [[None, some("50"), some("b")], [None, some("100"), some("c")]]);
+    assert_eq!(table.read_with(&rig.cx, |t, cx| t.grid().read(cx).selected), Some((3, 1)));
+
+    // An added row is edited in place, and nothing is in the table before Submit.
+    click(&mut rig, "db-add-row", 1);
+    click(&mut rig, "db-cell-5-2", 2);
+    rig.cx.simulate_input("new");
+    press(&mut rig, "enter");
+    // One of them is taken back without a question.
+    click(&mut rig, "db-cell-4-1", 1);
+    click(&mut rig, "db-delete-rows", 1);
+    assert!(!on_screen(&mut rig, "db-delete-question"));
+    assert_eq!(rows_of(&rig, &table).len(), 5);
+    // A reload keeps the rows that wait.
+    click(&mut rig, "db-table-reload", 1);
+    loaded(&mut rig, &table);
+    assert_eq!(rows_of(&rig, &table).len(), 5);
+
+    click(&mut rig, "db-submit", 1);
+    loaded(&mut rig, &table);
+    assert_eq!(table.read_with(&rig.cx, |t, _| t.error.clone()), None);
+    assert_eq!(
+        rows_of(&rig, &table)[3..],
+        [[some("4"), some("50"), some("b")], [some("5"), None, some("new")]],
+        "read back from the table"
+    );
+    assert!(!on_screen(&mut rig, "db-submit"), "nothing waits any more");
+}
+
+#[gpui_kit::test]
+fn a_refused_submit_keeps_the_added_rows(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &["create table u(id integer primary key, name text not null)"]);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "u");
+    click(&mut rig, "db-add-row", 1);
+    click(&mut rig, "db-submit", 1);
+    loaded(&mut rig, &table);
+    assert!(table.read_with(&rig.cx, |t, _| t.error.as_ref().is_some_and(|e| e.contains("NOT NULL"))));
+    assert_eq!(rows_of(&rig, &table), [[None, None]]);
+    click(&mut rig, "db-revert", 1);
+    assert!(rows_of(&rig, &table).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_copied_insert_fills_a_new_row_by_column_name(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "n");
+    click(&mut rig, "db-cell-1-2", 1);
+    press(&mut rig, COPY);
+    assert_eq!(clipboard(&mut rig), "b");
+    press(&mut rig, "shift-down");
+    press(&mut rig, COPY);
+    assert_eq!(clipboard(&mut rig), "2\t50\tb\n3\t100\tc");
+
+    // The menu copies the column's qualified name and the row as a statement.
+    right_click(&mut rig, "db-cell-0-1");
+    click(&mut rig, "db-cell-menu-2", 1);
+    assert_eq!(clipboard(&mut rig), "main.n.v");
+    right_click(&mut rig, "db-cell-0-1");
+    click(&mut rig, "db-cell-menu-1", 1);
+    let insert = clipboard(&mut rig);
+    assert!(insert.starts_with("INSERT INTO \"main\".\"n\" "), "{insert}");
+
+    press(&mut rig, PASTE);
+    assert_eq!(rows_of(&rig, &table).len(), 3, "rows of the table are not pasted over");
+    click(&mut rig, "db-add-row", 1);
+    press(&mut rig, PASTE);
+    let first = rows_of(&rig, &table)[0].clone();
+    assert_eq!(rows_of(&rig, &table)[3], first);
+
+    // A statement for another table is refused, other text goes into the cell.
+    rig.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("INSERT INTO other (v) VALUES (1);".into()));
+    press(&mut rig, PASTE);
+    assert_eq!(rows_of(&rig, &table)[3], first);
+    assert!(table.read_with(&rig.cx, |t, _| t.error.is_some()));
+    rig.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("7".into()));
+    press(&mut rig, PASTE);
+    assert_eq!(rows_of(&rig, &table)[3][0].as_deref(), Some("7"));
+}
+
+#[gpui_kit::test]
+fn a_new_row_is_scrolled_to_and_long_column_names_fit(cx: &mut TestAppContext) {
+    let sql = [
+        "create table w(id integer primary key, a_rather_long_column_name_for_delivery_addresses text)",
+        "with recursive i(n) as (select 1 union all select n + 1 from i where n < 200) insert into w select n, 'x' from i",
+    ];
+    let (mut rig, panel, _) = prepared(cx, &sql);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "w");
+    click(&mut rig, "db-add-row", 1);
+    assert!(on_screen(&mut rig, "db-cell-200-0"));
+    let cell = rig.cx.debug_bounds("db-cell-200-0").unwrap();
+    let grid = table.read_with(&rig.cx, |t, cx| t.grid().read(cx).view());
+    assert!(cell.top() >= grid.top() && cell.bottom() <= grid.bottom(), "{cell:?} in {grid:?}");
+}
+
+#[gpui_kit::test]
+fn stop_cancels_the_running_statement(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(cx, &[]);
+    let endless = "with recursive i(n) as (select 1 union all select n + 1 from i) select count(*) from i";
+    rig.cx.update(|window, cx| console.update(cx, |c, cx| c.set_text(endless, window, cx)));
+    click(&mut rig, "db-console-run", 1);
+    let c = console.clone();
+    rig.until("the run", |cx| c.read_with(cx, |c, _| c.is_stoppable()));
+    click(&mut rig, "db-console-stop", 1);
+    let c = console.clone();
+    rig.until("the end of the statement", |cx| c.read_with(cx, |c, _| !c.running));
+    run(&mut rig, &console, "select 1");
+    assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("1".into()));
+}
+
+#[gpui_kit::test]
+fn the_status_bar_shows_the_path_of_the_table_in_front(cx: &mut TestAppContext) {
+    use ide_gpui::db::Node;
+    let (mut rig, panel, _) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    assert!(!on_screen(&mut rig, "crumb-0"), "a console has no path");
+    let table = open_table(&mut rig, &panel, &id, "n");
+    let labels = table.read_with(&rig.cx, |t, _| t.crumbs().into_iter().map(|c| c.label).collect::<Vec<_>>());
+    assert_eq!(labels, ["app.db", "main", "n"]);
+    let schema = Node::Schema(id.clone(), "main".into());
+    click(&mut rig, "crumb-1", 1);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.selected.clone()), Some(schema.clone()));
+    // A table that is folded away is unfolded to.
+    panel.update(&mut rig.cx, |p, cx| p.toggle(Node::Source(id.clone()), cx));
+    click(&mut rig, "crumb-2", 1);
+    assert_eq!(panel.read_with(&rig.cx, |p, _| p.selected.clone()), Some(Node::Table(id, "main".into(), "n".into())));
+}

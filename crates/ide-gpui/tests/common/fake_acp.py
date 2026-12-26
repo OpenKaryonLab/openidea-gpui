@@ -8,6 +8,7 @@ The first word of a prompt picks what the agent does:
   fails and the agent reports the denial.
 - `echo <text>`: replies "You said: <text>", listing the files sent with the prompt.
 - `markdown`: replies with a heading, a list, a fenced code block and a `README.md:1` link.
+- `confirm`: asks to run `touch a.txt` because the user's own hook wants it, then "Confirmed: <option>".
 - `edit <path> <text>`: writes <text> as the file's only line, reported as an edit with its diff.
 - `plan`: a thought, a plan, then a reply.
 - `slow [n]`: streams `tick 1`… `tick n` (default 40) 0.1 s apart; stops early when cancelled.
@@ -19,6 +20,7 @@ The first word of a prompt picks what the agent does:
 - `background`: starts a background task (`npm run watch`) that runs until it is stopped.
 - `retry [s]`: reports a pending API retry (attempt 2/5, Overloaded), waits `s` seconds (2), then replies.
 - `limits`: reports the account's usage limits (5-hour at 85%, weekly at 12%).
+- `suggest <text>`: replies, then suggests <text> as the next message.
 - `fail`: the prompt fails with an error.
 - `session/load` replays the Claude Code transcript of the session found under CLAUDE_CONFIG_DIR, if any.
 - The continuation prompt a resumed task sends (it opens with "The previous turn was interrupted") is answered
@@ -247,6 +249,16 @@ def default_turn(session):
         say(session, " The user denied running echo hi.")
 
 
+def confirm(session):
+    tool = {"toolCallId": "c1", "title": "Run touch a.txt", "kind": "execute", "rawInput": {"command": "touch a.txt"}}
+    reply = request("session/request_permission", {
+        "sessionId": session, "toolCall": tool, "options": ALLOW_DENY[:1] + ALLOW_DENY[2:],
+        "_meta": {"explicitAsk": {"reason": "confirm this command"}},
+    })
+    outcome = (reply.get("result") or {}).get("outcome") or {}
+    say(session, f"Confirmed: {outcome.get('optionId')}.")
+
+
 MARKDOWN = """# Summary
 
 The entry point is `main`:
@@ -416,6 +428,12 @@ def prompt(message):
     stop = "end_turn"
     if word == "echo":
         say(session, "You said: " + rest + ("" if not files else " (files: " + ", ".join(f for f in files if f) + ")"))
+    elif word == "suggest":
+        say(session, "Done.")
+        update(session, {"sessionUpdate": "prompt_suggestions_update",
+                         "suggestions": [{"prompt": [{"type": "text", "text": rest}]}]})
+    elif word == "confirm":
+        confirm(session)
     elif word == "markdown":
         say(session, MARKDOWN[:40])
         say(session, MARKDOWN[40:])

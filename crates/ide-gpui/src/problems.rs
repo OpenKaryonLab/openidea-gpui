@@ -197,11 +197,14 @@ pub fn by_inspection(items: Vec<Problem>) -> Vec<(Option<String>, Vec<Problem>)>
 
 /// "2 errors, 1 warning" for the problems of an inspection.
 fn severity_counts(items: &[Problem]) -> String {
-    let count = |of: fn(Severity) -> bool| items.iter().filter(|(d, _)| of(d.severity)).count();
+    let typos = items.iter().filter(|(d, _)| crate::lsp::is_typo(d)).count();
+    let count =
+        |of: fn(Severity) -> bool| items.iter().filter(|(d, _)| of(d.severity) && !crate::lsp::is_typo(d)).count();
     [
         (count(|s| s == Severity::Error), "1 error", "{count} errors"),
         (count(|s| s == Severity::Warning), "1 warning", "{count} warnings"),
         (count(|s| matches!(s, Severity::Info | Severity::Hint)), "1 info", "{count} infos"),
+        (typos, "1 typo", "{count} typos"),
     ]
     .into_iter()
     .filter(|(n, ..)| *n > 0)
@@ -492,8 +495,9 @@ pub fn shown(path: &Path, root: Option<&Path>) -> String {
     root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string()
 }
 
-fn mark(severity: Severity) -> &'static str {
-    match severity {
+fn mark(d: &Diagnostic) -> &'static str {
+    match d.severity {
+        _ if crate::lsp::is_typo(d) => "T",
         Severity::Error => "E",
         Severity::Warning => "W",
         Severity::Info => "I",
@@ -619,7 +623,11 @@ impl Render for ProblemsPanel {
         });
         let row_menu = self.row_menu.clone().map(|(path, pos, at)| {
             let (pick, close) = (cx.entity(), cx.entity());
-            let mut items = vec![ctxpop::Row::item(0, "Show Quick Fixes").hint("\u{2325}\u{21a9}")];
+            let mut items = vec![ctxpop::Row::item(0, "Show Quick Fixes").hint(if cfg!(target_os = "macos") {
+                "\u{2325}\u{21a9}"
+            } else {
+                "Alt+Enter"
+            })];
             let range = self.clicked.as_ref().map(|d| d.range);
             let row = self.selected_diag.as_ref().map(|(m, c)| (m.as_str(), c.as_deref(), range));
             if crate::detekt::pick(self.intel.read(cx).diagnostics_for(&path), pos, row).is_some() {
@@ -751,7 +759,7 @@ impl Render for ProblemsPanel {
                             .cursor_pointer()
                             .hover(|s| s.bg(list_hover))
                             .when(self.selected.as_ref() == Some(&(path.clone(), d.range.start)), |s| s.bg(p.selected))
-                            .child(div().text_color(colour).child(mark(d.severity)))
+                            .child(div().text_color(colour).child(mark(&d)))
                             .child(
                                 div()
                                     .flex_1()
@@ -959,6 +967,10 @@ mod tests {
         let shown: Vec<_> = groups.iter().map(|(name, list)| (name.as_deref(), lines(list))).collect();
         assert_eq!(shown, [(Some("eslint semi"), vec![1, 4]), (None, vec![2]), (Some("eslint no-undef"), vec![3])]);
         assert_eq!(severity_counts(&groups[0].1), "2 errors");
+        let typo = Diagnostic { source: Some("spelling".into()), ..diag(1, 0, Severity::Info, "Typo") };
+        assert_eq!(mark(&typo), "T");
+        let mixed = [typo, diag(2, 0, Severity::Info, "i")].map(|d| (d, Vec::new()));
+        assert_eq!(severity_counts(&mixed), "1 info, 1 typo");
     }
 
     #[test]

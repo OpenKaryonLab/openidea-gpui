@@ -908,6 +908,11 @@ pub struct CMakeProfile {
     #[serde(skip)]
     #[specta(skip)]
     pub debugger: Option<std::path::PathBuf>,
+    /// Set from the toolchain when profiles are put to use (never saved): a Docker toolchain
+    /// runs the profile's commands in a container, where this machine's paths mean nothing.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub container: bool,
 }
 
 impl Default for CMakeProfile {
@@ -925,8 +930,50 @@ impl Default for CMakeProfile {
             preset: None,
             cmake_program: None,
             debugger: None,
+            container: false,
         }
     }
+}
+
+/// Splits a profile's build options into the cache variables (`-DNAME=VALUE`) a configure
+/// takes and the options `cmake --build` takes (`-j 8`, `--clean-first`, `--target x`).
+///
+/// `cmake --build` rejects `-D` (it prints its option help and fails), while CLion's Build
+/// options accept cache variables for the configure step in the same field, so a profile
+/// written for CLion keeps working. Options after `--` belong to the native build tool and
+/// are always kept.
+pub fn split_build_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (own, native) = args.split_at(at);
+    let mut defines = Vec::new();
+    let mut build = Vec::new();
+    for arg in own {
+        if arg.starts_with("-D") && arg.len() > 2 {
+            defines.push(arg.clone());
+        } else {
+            build.push(arg.clone());
+        }
+    }
+    build.extend_from_slice(native);
+    (defines, build)
+}
+
+/// Whether a configured build directory already holds the values `defines` (`-DNAME=VALUE`, as
+/// `split_build_args` returns them) ask for. A configure that is skipped keeps the values it
+/// wrote, so the caller runs one when this is false.
+pub fn cache_holds(cache: &str, defines: &[String]) -> bool {
+    defines.iter().all(|define| {
+        let Some(entry) = define.strip_prefix("-D").filter(|d| !d.is_empty()) else { return true };
+        let (name, want) = entry.split_once('=').unwrap_or((entry, ""));
+        let name = name.split_once(':').map_or(name, |(name, _)| name);
+        cache.lines().any(|line| {
+            let Some((key, value)) = line.trim_end_matches('\r').split_once('=') else { return false };
+            let key = key.split_once(':').map_or(key, |(name, _)| name);
+            // CMake quotes a value holding a `;`, which the `-D` on the command line does not.
+            let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+            key == name && value == want
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -939,6 +986,11 @@ pub enum ToolchainKind {
     /// mingw32-make and gdb from there.
     #[serde(rename = "mingw")]
     MinGw,
+    /// A container of a Docker image: its CMake configures and builds the project folder,
+    /// mounted at the path it has here, so the recorded build directory and
+    /// `compile_commands.json` are the ones this machine reads.
+    #[serde(rename = "docker")]
+    Docker,
 }
 
 /// Build, Execution, Deployment › Toolchains (IDE-wide, as in CLion). Empty fields are
@@ -956,6 +1008,14 @@ pub struct Toolchain {
     pub c_compiler: String,
     pub cxx_compiler: String,
     pub debugger: String,
+    /// The image a Docker toolchain's CMake, compilers and make are in (`ubuntu:24.04`).
+    pub image: String,
+    /// A Docker connection (Services tool window) by id; empty = the CLI's daemon.
+    pub docker_connection: String,
+    /// Extra `docker run` options (`--network host`, `-e CCACHE_DIR=/ccache`).
+    pub run_options: String,
+    /// Run as the image's user rather than the project folder's owner (Linux only).
+    pub image_user: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1688,6 +1748,8 @@ pub struct FileSettings {
     pub local_history_max_mb: u32,
     /// File Types › Recognized File Types: the user's changes, by language id.
     pub file_types: BTreeMap<String, FileTypeAssociation>,
+    /// File types the user defined, by language id; their patterns are in `file_types`.
+    pub custom_file_types: BTreeMap<String, CustomFileType>,
     /// Override File Type: file (project-relative and `/`-separated, or absolute) → language id.
     pub file_type_overrides: BTreeMap<String, String>,
     /// File Types › Files opened in associated applications: file-name patterns
@@ -1718,6 +1780,20 @@ pub struct FileTypeAssociation {
     pub hashbangs: Vec<String>,
 }
 
+/// A user-defined file type: highlighting by words and comment delimiters, without a language server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CustomFileType {
+    pub name: String,
+    pub line_comment: String,
+    /// Block comments need both delimiters.
+    pub block_comment_start: String,
+    pub block_comment_end: String,
+    /// Up to four keyword groups, each with its own colour.
+    pub keywords: Vec<Vec<String>>,
+    pub ignore_case: bool,
+}
+
 impl Default for FileSettings {
     fn default() -> Self {
         Self {
@@ -1730,6 +1806,7 @@ impl Default for FileSettings {
             local_history_days: 5,
             local_history_max_mb: 512,
             file_types: BTreeMap::new(),
+            custom_file_types: BTreeMap::new(),
             file_type_overrides: BTreeMap::new(),
             associated_applications: vec![
                 "*.xlsx".into(),
@@ -1773,6 +1850,7 @@ pub struct LanguagesSettings {
     pub zig: ZigSettings,
     pub flutter: FlutterSettings,
     pub swift: SwiftSettings,
+    pub android: AndroidSettings,
     pub unity: UnitySettings,
 }
 
@@ -1810,6 +1888,7 @@ impl Default for LanguagesSettings {
             zig: ZigSettings::default(),
             flutter: FlutterSettings::default(),
             swift: SwiftSettings::default(),
+            android: AndroidSettings::default(),
             unity: UnitySettings::default(),
         }
     }
@@ -2003,6 +2082,9 @@ pub struct PythonSettings {
     /// Show matplotlib figures of Python runs in the Plots tool window (the IDE sets `MPLBACKEND`
     /// unless the run sets it); off: matplotlib's own window.
     pub show_plots_in_tool_window: bool,
+    /// Where External Documentation opens the names of a module or package, by its dotted name: an address with
+    /// `{qname}`, `{module}` and `{name}`. They come before the pages the IDE knows itself.
+    pub external_docs: BTreeMap<String, String>,
 }
 
 impl Default for PythonSettings {
@@ -2019,6 +2101,7 @@ impl Default for PythonSettings {
             test_runner: "auto".into(),
             profiler: "auto".into(),
             show_plots_in_tool_window: true,
+            external_docs: BTreeMap::new(),
         }
     }
 }
@@ -2173,6 +2256,19 @@ impl SwiftSettings {
         let path = std::path::Path::new(xcode);
         Some(if path.extension().is_some_and(|e| e == "app") { path.join("Contents/Developer") } else { path.into() })
     }
+}
+
+/// Android Studio's "Android SDK Location" and build variants.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidSettings {
+    /// Android SDK folder given to the project's children as `ANDROID_HOME`. Empty = `sdk.dir`
+    /// of the project's `local.properties`, then `ANDROID_HOME` / `ANDROID_SDK_ROOT`, then the
+    /// default folder.
+    pub sdk: String,
+    /// The build variant of each Android module, by Gradle path (`":app": "freeDebug"`); a
+    /// module missing here uses its first `debug` variant.
+    pub build_variants: BTreeMap<String, String>,
 }
 
 /// The Flutter plugin's "Flutter SDK path".
@@ -2952,6 +3048,67 @@ mod tests {
         assert_eq!(value["cmake"]["profiles"][0]["cmakeArgs"], serde_json::json!(profile.cmake_args));
         assert_eq!(value["cmake"]["profiles"][0]["buildArgs"], serde_json::json!(profile.build_args));
         assert_eq!(serde_json::from_value::<Settings>(value).unwrap(), settings);
+    }
+
+    #[test]
+    fn data_written_before_docker_toolchains_still_loads_and_the_new_fields_round_trip() {
+        // A toolchain and a profile as the previous version saved them.
+        let old: Settings = serde_json::from_str(
+            r#"{"toolchains":[{"name":"MinGW","kind":"mingw","path":"C:/msys64/mingw64","buildTool":"mingw32-make"}],
+                "cmake":{"profiles":[{"name":"Debug","buildType":"Debug","toolchain":"MinGW","buildArgs":["-j","8"]}]}}"#,
+        )
+        .unwrap();
+        let toolchain = &old.toolchains[0];
+        assert_eq!(toolchain.kind, ToolchainKind::MinGw);
+        assert!(toolchain.image.is_empty() && toolchain.docker_connection.is_empty());
+        assert!(toolchain.run_options.is_empty() && !toolchain.image_user);
+        let profile = &old.cmake.profiles.as_ref().unwrap()[0];
+        assert!(!profile.container, "resolved state is never read from a file");
+        let docker = Toolchain {
+            name: "Ubuntu".into(),
+            kind: ToolchainKind::Docker,
+            image: "ubuntu:24.04".into(),
+            docker_connection: "remote".into(),
+            run_options: "--network host".into(),
+            image_user: true,
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&docker).unwrap();
+        assert_eq!(saved["kind"], serde_json::json!("docker"));
+        assert_eq!(serde_json::from_value::<Toolchain>(saved).unwrap(), docker);
+    }
+
+    #[test]
+    fn cache_variables_written_into_build_options_move_to_the_configure() {
+        let args = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let (defines, build) = split_build_args(&args(&["-j", "8", "--clean-first"]));
+        assert!(defines.is_empty());
+        assert_eq!(build, ["-j", "8", "--clean-first"]);
+        // `cmake --build` fails on `-D`; a CLion profile puts cache variables in this field.
+        let (defines, build) =
+            split_build_args(&args(&["-DCMAKE_TOOLCHAIN_FILE=/w/t.cmake", "-j", "8", "-DDEBUG=0", "--", "VERBOSE=1"]));
+        assert_eq!(defines, ["-DCMAKE_TOOLCHAIN_FILE=/w/t.cmake", "-DDEBUG=0"]);
+        assert_eq!(build, ["-j", "8", "--", "VERBOSE=1"], "what follows -- is the native tool's, kept as written");
+        // After `--` nothing is CMake's, so a stray `-D` stays with the native build tool.
+        let (defines, build) = split_build_args(&args(&["--", "-DSOMETHING=else"]));
+        assert!(defines.is_empty());
+        assert_eq!(build, ["--", "-DSOMETHING=else"]);
+    }
+
+    #[test]
+    fn a_configure_is_skipped_only_when_the_cache_already_holds_the_defines() {
+        let args = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let cache = "# a comment\nCMAKE_BUILD_TYPE:STRING=Debug\nDEBUG:BOOL=0\nQUOTED:STRING=\"a;b\"\n";
+        assert!(cache_holds(cache, &[]), "no defines needs no configure");
+        assert!(cache_holds(cache, &args(&["-DDEBUG=0"])), "the value it holds");
+        assert!(cache_holds(cache, &args(&["-DDEBUG:BOOL=0"])), "a typed name names the same entry");
+        assert!(cache_holds(cache, &args(&["-DQUOTED=a;b"])), "quotes are the cache's, not the value's");
+        // What makes a configure necessary: a new value, one the cache never had, a name that only
+        // shares a prefix, and an empty `-D`.
+        assert!(!cache_holds(cache, &args(&["-DDEBUG=1"])));
+        assert!(!cache_holds(cache, &args(&["-DUNSET=1"])));
+        assert!(!cache_holds(cache, &args(&["-DDEBU=0"])));
+        assert!(!cache_holds(cache, &args(&["-DDEBUG=0", "-DUNSET=1"])), "every define counts");
     }
 
     #[test]

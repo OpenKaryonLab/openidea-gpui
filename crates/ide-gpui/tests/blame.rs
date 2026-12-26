@@ -214,3 +214,27 @@ fn the_gutter_menu_goes_back_a_revision_ignores_whitespace_and_ignores_a_commit(
     rig.cx.update(|_, cx| blame.update(cx, |b, cx| b.run_menu(0, ide_gpui::blame::item::CLOSE, at, cx)));
     assert!(!blame.read_with(&rig.cx, |b, _| b.annotate));
 }
+
+/// A link of the project to a file of a repository elsewhere is annotated with the history of that file.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_linked_file_is_annotated_with_the_history_of_its_target(cx: &mut TestAppContext) {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let dir = dunce::canonicalize(elsewhere.path()).unwrap();
+    std::fs::write(dir.join("notes.txt"), "one\ntwo\n").unwrap();
+    git_cli(&dir, &["init", "-q"]);
+    for args in [["config", "user.name", "Target"], ["config", "user.email", "t@example.com"]] {
+        git_cli(&dir, &args);
+    }
+    git_cli(&dir, &["add", "-A"]);
+    git_cli(&dir, &["commit", "-q", "-m", "notes"]);
+    let mut rig = rig_with(cx, &[("a.txt", b"plain\n")]);
+    std::os::unix::fs::symlink(dir.join("notes.txt"), rig.project().join("linked.txt")).unwrap();
+    rig.trust();
+    let view = open(&mut rig, "linked.txt");
+    let blame = view.read_with(&rig.cx, |v, _| v.blame.clone());
+    rig.cx.update(|_, cx| blame.update(cx, |b, cx| b.toggle_annotate(cx)));
+    wait(&mut rig, "the blame", |cx| blame.read_with(cx, |b, _| b.is_fresh()));
+    let authors = blame.read_with(&rig.cx, |b, _| b.lines().iter().map(|l| l.author.clone()).collect::<Vec<_>>());
+    assert_eq!(authors, ["Target", "Target"]);
+}

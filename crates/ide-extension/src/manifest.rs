@@ -34,7 +34,11 @@ use std::path::{Component, Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "plugin.toml";
 /// The plugin API (engine) version this host implements.
-pub const ENGINE_VERSION: &str = "1.23.0";
+pub const ENGINE_VERSION: &str = "1.26.0";
+/// The most `[[screenshots]]` a plugin may have.
+pub const MAX_SCREENSHOTS: usize = 5;
+/// The longest `alt` of a screenshot, in characters.
+pub const MAX_SCREENSHOT_ALT: usize = 300;
 /// The longest `[capabilities.reasons]` entry, in characters: a sentence or two.
 pub const MAX_CAPABILITY_REASON: usize = 500;
 /// The 0.1 API, still accepted for contribution-only packages and 0.1 components.
@@ -66,6 +70,8 @@ pub struct Manifest {
     pub icon: Option<PathBuf>,
     /// Its variant for dark themes.
     pub icon_dark: Option<PathBuf>,
+    /// `[[screenshots]]` (API 1.26): pictures for the Overview, in order.
+    pub screenshots: Vec<Screenshot>,
     /// `engines.openidea` (a semver requirement), or the legacy `openidea-api`.
     pub engine: String,
     /// Written in the 0.1 format.
@@ -80,6 +86,16 @@ pub struct Manifest {
     pub extension_points: Vec<PointDecl>,
     /// `contributes.<point>` → its declarations, validated by the extension points.
     pub contributes: toml::Table,
+}
+
+/// A picture of the plugin at work, shipped in its package.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screenshot {
+    /// PNG, JPEG or WebP file.
+    pub path: PathBuf,
+    /// What it shows, for people who can't see it.
+    pub alt: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -173,6 +189,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "run-exited",
     "terminal-exited",
     "content-tab-action",
+    "diff-review-action",
     "file-closed",
     "settings-changed",
     "input-mode-changed",
@@ -185,11 +202,14 @@ pub const EVENT_KINDS: &[&str] = &[
     "action-performed",
     "vcs-changed",
     "problems-changed",
+    "problems-changed-paths",
     "project-closed",
     "watched-files-changed",
     "project-tree-expanded",
     "build-synced",
     "java-classes-redefined",
+    "agent-limits-changed",
+    "http-environment-changed",
 ];
 
 impl std::fmt::Display for ActivationEvent {
@@ -232,6 +252,8 @@ struct Raw {
     icon: Option<PathBuf>,
     #[serde(default)]
     icon_dark: Option<PathBuf>,
+    #[serde(default)]
+    screenshots: Vec<Screenshot>,
     #[serde(default)]
     engines: Option<Engines>,
     /// 0.1 format.
@@ -331,6 +353,7 @@ impl Manifest {
             declared_categories: raw.categories,
             icon: raw.icon,
             icon_dark: raw.icon_dark,
+            screenshots: raw.screenshots,
             engine,
             legacy,
             wasm: raw.wasm,
@@ -428,8 +451,14 @@ impl Manifest {
             if matches!(cap, Capability::BuildRead) {
                 self.needs_api(&format!("capability `{cap}`"), 10)?;
             }
+            if matches!(cap, Capability::AgentsLimits) {
+                self.needs_api(&format!("capability `{cap}`"), 24)?;
+            }
             if matches!(cap, Capability::BuildRun) {
                 self.needs_api(&format!("capability `{cap}`"), 23)?;
+            }
+            if matches!(cap, Capability::ProjectStructure) {
+                self.needs_api(&format!("capability `{cap}`"), 24)?;
             }
             if matches!(cap, Capability::ClipboardRead) {
                 self.needs_api(&format!("capability `{cap}`"), 11)?;
@@ -457,12 +486,36 @@ impl Manifest {
                     "`java.agent` comes from `[[contributes.javaAgents]]`: remove it from [capabilities]".into()
                 );
             }
+            if matches!(cap, Capability::UrlHandle(_)) {
+                return Err(
+                    "`url.handle:<host>` comes from `[[contributes.urlHandlers]]`: remove it from [capabilities]"
+                        .into(),
+                );
+            }
         }
         if let Some(dark) = &self.icon_dark {
             if self.icon.is_none() {
                 return Err("`icon-dark` needs `icon`".into());
             }
             check_relative(dark, "icon-dark")?;
+        }
+        if !self.screenshots.is_empty() {
+            self.needs_api("`screenshots`", 26)?;
+        }
+        if self.screenshots.len() > MAX_SCREENSHOTS {
+            return Err(format!("`screenshots`: at most {MAX_SCREENSHOTS}"));
+        }
+        for (i, shot) in self.screenshots.iter().enumerate() {
+            check_relative(&shot.path, "screenshots: `path`")?;
+            if self.screenshots[..i].iter().any(|s| s.path == shot.path) {
+                return Err(format!("screenshots: {:?} is listed twice", shot.path.display()));
+            }
+            if shot.alt.trim().is_empty() || shot.alt.chars().count() > MAX_SCREENSHOT_ALT {
+                return Err(format!(
+                    "screenshots: the `alt` of {:?} must be 1 to {MAX_SCREENSHOT_ALT} characters",
+                    shot.path.display()
+                ));
+            }
         }
         if self.wasm.is_none() && !self.activation.is_empty() {
             return Err("`activation` needs `wasm`: there is no code to activate".into());
@@ -495,6 +548,16 @@ impl Manifest {
             if matches!(event, ActivationEvent::Event(kind) if matches!(kind.as_str(), "run-started" | "run-output" | "project-tree-expanded"))
             {
                 self.needs_api(&format!("`{event}`"), 21)?;
+            }
+            if matches!(event, ActivationEvent::Event(kind) if kind == "problems-changed-paths") {
+                self.needs_api(&format!("`{event}`"), 26)?;
+            }
+            if matches!(event, ActivationEvent::Event(kind) if kind == "http-environment-changed") {
+                self.needs_api(&format!("`{event}`"), 25)?;
+            }
+            if matches!(event, ActivationEvent::Event(kind) if matches!(kind.as_str(), "agent-limits-changed" | "diff-review-action"))
+            {
+                self.needs_api(&format!("`{event}`"), 24)?;
             }
             if matches!(event, ActivationEvent::Event(kind) if matches!(kind.as_str(), "build-synced" | "java-classes-redefined"))
             {
@@ -555,13 +618,28 @@ impl Manifest {
 
     /// Capabilities the plugin's contributions bring without being listed under `[capabilities]`:
     /// `java.agent` from `[[contributes.javaAgents]]`, `project.read` from
-    /// `[[contributes.documentIndexers]]` (the extension points in `ide-host` add them to the grant).
+    /// `[[contributes.documentIndexers]]`, and `url.handle:<host>` from
+    /// `[[contributes.urlHandlers]]` (the extension points in `ide-host` add them to the grant).
     pub fn derived_capabilities(&self) -> Vec<Capability> {
-        [("javaAgents", Capability::JavaAgent), ("documentIndexers", Capability::ProjectRead)]
-            .into_iter()
-            .filter(|(point, _)| self.contributes.contains_key(*point))
-            .map(|(_, cap)| cap)
-            .collect()
+        let mut out: Vec<Capability> =
+            [("javaAgents", Capability::JavaAgent), ("documentIndexers", Capability::ProjectRead)]
+                .into_iter()
+                .filter(|(point, _)| self.contributes.contains_key(*point))
+                .map(|(_, cap)| cap)
+                .collect();
+        for decl in self.declarations("urlHandlers") {
+            if let Some(hosts) = decl.get("hosts").and_then(toml::Value::as_array) {
+                for raw in hosts.iter().filter_map(toml::Value::as_str) {
+                    if let Ok(host) = crate::capability::valid_url_handler_host(raw) {
+                        let cap = Capability::UrlHandle(host);
+                        if !out.contains(&cap) {
+                            out.push(cap);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Declared capabilities and any additional ones from validated contributions,
@@ -904,13 +982,28 @@ required = [\"lsp:phoxite\"]
 
     #[test]
     fn capability_reasons_explain_capabilities_that_contributions_bring() {
-        let src = |rest: &str| format!("{}{rest}", BASE.replace("^1.2", "^1.19"));
+        let src = |rest: &str| format!("{}{rest}", BASE.replace("^1.2", "^1.26"));
         let reason = "[capabilities.reasons]\n\"java.agent\" = \"Captures the SQL MyBatis runs.\"\n";
         let agent = "[[contributes.javaAgents]]\npath = \"agent.jar\"\n";
         let m = Manifest::parse(&src(&format!("{reason}{agent}"))).unwrap();
         assert_eq!(m.derived_capabilities(), [Capability::JavaAgent]);
         assert_eq!(m.capabilities.reason(&Capability::JavaAgent), Some("Captures the SQL MyBatis runs."));
         assert!(err(&src(reason)).contains("nor comes from a contribution"), "no javaAgents declaration");
+
+        let url_reason = "[capabilities.reasons]\n\"url.handle:*.slack.com\" = \"Opens Slack links in tabs.\"\n";
+        let handler = "[[contributes.urlHandlers]]\nhosts = [\"*.Slack.com\", \"app.slack.com\"]\ncommand = \"open\"\n";
+        let m = Manifest::parse(&src(&format!("{url_reason}{handler}"))).unwrap();
+        assert_eq!(
+            m.derived_capabilities(),
+            [Capability::UrlHandle("*.slack.com".into()), Capability::UrlHandle("app.slack.com".into())]
+        );
+        assert_eq!(
+            m.capabilities.reason(&Capability::UrlHandle("*.slack.com".into())),
+            Some("Opens Slack links in tabs.")
+        );
+        assert!(err(&src(url_reason)).contains("nor comes from a contribution"), "no urlHandlers declaration");
+        let direct = "[capabilities]\noptional = [\"url.handle:*.slack.com\"]\n";
+        assert!(err(&src(direct)).contains("contributes.urlHandlers"));
     }
 
     #[test]
@@ -949,6 +1042,21 @@ required = [\"lsp:phoxite\"]
         assert_eq!(m.icon.as_deref(), Some(Path::new("icon.svg")));
         assert_eq!(m.icon_dark.as_deref(), Some(Path::new("icon_dark.svg")));
         assert_eq!(Manifest::parse(BASE).unwrap().icon, None);
+    }
+
+    #[test]
+    fn screenshots_need_alt_text_and_a_path_in_the_package() {
+        let base = BASE.replace("^1.2", "^1.26");
+        let shot = |path: &str, alt: &str| format!("\n[[screenshots]]\npath = \"{path}\"\nalt = \"{alt}\"\n");
+        let m = Manifest::parse(&format!("{base}{}{}", shot("a.png", "Endpoints"), shot("b.png", "Settings"))).unwrap();
+        assert_eq!(m.screenshots.iter().map(|s| s.alt.as_str()).collect::<Vec<_>>(), ["Endpoints", "Settings"]);
+        assert!(err(&format!("{base}{}", shot("a.png", " "))).contains("must be 1 to"));
+        assert!(err(&format!("{base}{}", shot("../a.png", "A"))).contains("relative path"));
+        assert!(err(&format!("{base}{}{}", shot("a.png", "A"), shot("a.png", "B"))).contains("listed twice"));
+        let six: String = (0..6).map(|i| shot(&format!("{i}.png"), "A")).collect();
+        assert!(err(&format!("{base}{six}")).contains("at most 5"));
+        let old = base.replace("^1.26", "^1.25");
+        assert!(err(&format!("{old}{}", shot("a.png", "A"))).contains("new in plugin API 1.26"));
     }
 
     #[test]
@@ -1169,6 +1277,50 @@ mod net_ask_api_tests {
             } else {
                 assert!(parsed.unwrap_err().contains("new in plugin API 1.21"), "{engine}");
             }
+        }
+    }
+
+    #[test]
+    fn http_environment_events_require_api_1_25() {
+        let manifest = |engine: &str| {
+            format!(
+                "id = 'test'\nname = 'Test'\nversion = '0.1.0'\nwasm = 'plugin.wasm'\nengines.openidea = '{engine}'\nactivation = [\"on-event:http-environment-changed\"]\n"
+            )
+        };
+        Manifest::parse(&manifest("^1.25")).unwrap();
+        assert!(Manifest::parse(&manifest("^1.24")).unwrap_err().contains("new in plugin API 1.25"));
+    }
+
+    #[test]
+    fn problems_changed_paths_requires_api_1_26() {
+        for engine in ["^1.25", "^1.26"] {
+            let manifest = format!(
+                "id = 'test'\nname = 'Test'\nversion = '0.1.0'\nwasm = 'plugin.wasm'\nengines.openidea = '{engine}'\nactivation = [\"on-event:problems-changed-paths\"]\n"
+            );
+            let parsed = Manifest::parse(&manifest);
+            if engine == "^1.26" {
+                parsed.unwrap();
+            } else {
+                assert!(parsed.unwrap_err().contains("new in plugin API 1.26"), "{engine}");
+            }
+        }
+    }
+
+    #[test]
+    fn agent_limits_require_api_1_24() {
+        for declaration in [
+            "activation = ['on-event:agent-limits-changed']",
+            "[capabilities]\nrequired = ['agents.limits']",
+            "[capabilities]\noptional = ['agents.limits']",
+        ] {
+            let manifest = |engine: &str| {
+                format!(
+                    "id='test'\nname='Test'\nversion='1.0.0'\nwasm='plugin.wasm'\nengines.openidea='{engine}'\n{declaration}"
+                )
+            };
+            let error = Manifest::parse(&manifest("^1.23")).unwrap_err();
+            assert!(error.contains("new in plugin API 1.24"), "{declaration}: {error}");
+            Manifest::parse(&manifest("^1.24")).unwrap();
         }
     }
 

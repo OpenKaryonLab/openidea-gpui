@@ -3,9 +3,11 @@
 
 use super::ui::{self, RunCommand};
 use crate::backend::Backend;
+use crate::ctxpop::{self, Row};
 use crate::editor::DocView;
 use crate::lsp::Slot;
 use crate::theme::{self, Palette, metrics};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{
     EditorState, InlayHint, Rope, RopeExt as _, TextDecoration, TextDecorationCollection,
 };
@@ -17,18 +19,24 @@ use gpui_kit::*;
 use ide_host::plugins::commands;
 use ide_host::plugins::ui_points::file_icon_asset;
 use ide_host::plugins::{DecorationSet, PluginHost};
-use ide_plugin::{CardAction, Decoration, DecorationColors, FileDecoration, SyntaxNodeSnapshot};
+use ide_plugin::{
+    CardAction, Decoration, DecorationColors, DecorationFont, DecorationFontFamily, DecorationFontStyle,
+    DecorationFontWeight, FileDecoration, SyntaxNodeSnapshot,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// How long the text rests before the plugins are asked to colour it, and the wait for a parse under way.
 const SYNTAX_DELAY: Duration = Duration::from_millis(50);
 const PARSE_POLL: Duration = Duration::from_millis(100);
 const MAX_SYNTAX_NODES: usize = 8192;
+/// How much higher than its text a label is.
+const LABEL_HEIGHT: f32 = 1.3;
 
 /// The published sets by plugin, the languages whose text plugins colour, and a count of the plugin changes.
 #[derive(Default)]
@@ -41,7 +49,8 @@ struct Published {
 impl Global for Published {}
 
 /// Replaces what `plugin` published.
-pub fn set(plugin: &str, sets: Vec<DecorationSet>, cx: &mut App) {
+pub fn set(plugins: &PluginHost, plugin: &str, mut sets: Vec<DecorationSet>, cx: &mut App) {
+    sets.retain(|s| plugins.is_enabled_for_path(plugin, Some(&s.root)));
     let known = cx.try_global::<Published>().and_then(|p| p.sets.get(plugin));
     if known == Some(&sets) || (known.is_none() && sets.is_empty()) {
         return;
@@ -56,7 +65,11 @@ pub fn set(plugin: &str, sets: Vec<DecorationSet>, cx: &mut App) {
 
 /// Catches up with everything published, for a window opened later or a plugin that went away.
 pub fn refresh(plugins: &PluginHost, cx: &mut App) {
-    let sets: BTreeMap<_, _> = plugins.decoration_sets().into_iter().filter(|(_, s)| !s.is_empty()).collect();
+    let mut sets: BTreeMap<_, _> = plugins.decoration_sets().into_iter().collect();
+    for (plugin, sets) in &mut sets {
+        sets.retain(|s| plugins.is_enabled_for_path(plugin, Some(&s.root)));
+    }
+    sets.retain(|_, s| !s.is_empty());
     let languages = plugins.syntax_decoration_languages();
     let known = cx.try_global::<Published>();
     let same = known.map_or(sets.is_empty() && languages.is_empty(), |p| {
@@ -115,8 +128,26 @@ fn hex(color: Option<&String>) -> Option<Hsla> {
     Some(Rgba::try_from(color?.as_str()).ok()?.into())
 }
 
-/// How marked text looks; `None` for a style this version does not know.
-fn mark_style(style: &str, colors: Option<&DecorationColors>, p: &Palette) -> Option<HighlightStyle> {
+fn weight_of(font: Option<&DecorationFont>) -> Option<FontWeight> {
+    Some(match font?.weight? {
+        DecorationFontWeight::Normal => FontWeight::NORMAL,
+        DecorationFontWeight::Medium => FontWeight::MEDIUM,
+        DecorationFontWeight::Semibold => FontWeight::SEMIBOLD,
+        DecorationFontWeight::Bold => FontWeight::BOLD,
+    })
+}
+
+fn slant_of(font: Option<&DecorationFont>) -> Option<FontStyle> {
+    Some(match font?.style? {
+        DecorationFontStyle::Normal => FontStyle::Normal,
+        DecorationFontStyle::Italic => FontStyle::Italic,
+    })
+}
+
+/// How marked text looks; `None` for a style this version does not know. The editor lays its text out in one family
+/// and size, so of a font only the weight and the slant show in it.
+fn mark_style(item: &Decoration, p: &Palette) -> Option<HighlightStyle> {
+    let (style, colors, font) = (item.style.as_str(), item.colors.as_ref(), item.font.as_ref());
     let fill = |c: Hsla| HighlightStyle { background_color: Some(c.opacity(0.18)), ..Default::default() };
     let line = |c: Hsla, wavy: bool| HighlightStyle {
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(c), wavy }),
@@ -138,13 +169,14 @@ fn mark_style(style: &str, colors: Option<&DecorationColors>, p: &Palette) -> Op
             ..Default::default()
         },
         "weak" | "muted" => HighlightStyle { color: Some(p.fg_muted), ..Default::default() },
-        "" if colors.is_some() => HighlightStyle::default(),
+        "" if colors.is_some() || font.is_some() => HighlightStyle::default(),
         _ => return None,
     };
     if let Some(colors) = colors {
         look.color = hex(colors.foreground.as_ref()).or(look.color);
         look.background_color = hex(colors.background.as_ref()).or(look.background_color);
     }
+    (look.font_weight, look.font_style) = (weight_of(font), slant_of(font));
     Some(look)
 }
 
@@ -163,22 +195,56 @@ struct Card {
     actions: Vec<CardAction>,
 }
 
+/// The buttons a card shows; one fewer and a More Actions menu when it has more actions.
+const CARD_BUTTONS: usize = 4;
+
+/// The menu of the actions a card has no button for. It outlives the card, which closes as the editor loses the focus.
+#[derive(Clone)]
+struct More {
+    at: Point<Pixels>,
+    plugin: String,
+    actions: Vec<CardAction>,
+}
+
+/// The character at `at` with what is joined to it (an emoji sequence, a letter with its accents); empty at a line end.
+fn character_at(text: &Rope, at: usize) -> Range<usize> {
+    let start = text.line_start_offset(text.offset_to_point(at).row);
+    let line = text.slice(start..line_end(text, at)).to_string();
+    let found = line.grapheme_indices(true).map(|(i, c)| start + i..start + i + c.len()).find(|r| r.contains(&at));
+    found.unwrap_or(at..at)
+}
+
+/// Where a label starts: with its character, or, when it would cross the `edge` there, so that it ends with it.
+fn label_x(character: Range<Pixels>, width: Pixels, edge: Pixels) -> Pixels {
+    if character.start + width > edge { character.end - width } else { character.start }
+}
+
+/// A label as it was painted last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnLabel {
+    pub text: String,
+    pub bounds: Bounds<Pixels>,
+}
+
 /// What plugins drew in one editor.
 pub struct Marks {
     marks: Vec<Mark>,
     text: TextDecorationCollection,
     card: Rc<RefCell<Option<Card>>>,
+    more: Rc<RefCell<Option<More>>>,
+    labels: Rc<RefCell<Vec<DrawnLabel>>>,
     syntax: Syntax,
 }
 
 impl Marks {
     pub fn new(state: &mut EditorState, cx: &mut Context<EditorState>) -> Self {
         let card: Rc<RefCell<Option<Card>>> = Rc::default();
-        let (shown, weak) = (card.clone(), cx.weak_entity());
+        let more: Rc<RefCell<Option<More>>> = Rc::default();
+        let (shown, opened, weak) = (card.clone(), more.clone(), cx.weak_entity());
         state.lsp_mut().hover_card = Some(Rc::new(move |hover: &lsp_types::Hover, _: &mut Window, _: &mut App| {
             let card = shown.borrow().clone()?;
             let lsp_types::HoverContents::Markup(m) = &hover.contents else { return None };
-            (m.value == card.markdown).then(|| action_row(&card, &weak))
+            (m.value == card.markdown).then(|| action_row(&card, &opened, &weak))
         }));
         let syntax = Syntax {
             text: state.create_decorations_collection(Vec::new(), cx),
@@ -186,7 +252,30 @@ impl Marks {
             slot: Slot::default(),
             task: None,
         };
-        Self { marks: Vec::new(), text: state.create_decorations_collection(Vec::new(), cx), card, syntax }
+        let text = state.create_decorations_collection(Vec::new(), cx);
+        Self { marks: Vec::new(), text, card, more, labels: Rc::default(), syntax }
+    }
+
+    /// The More Actions menu of a card, while it is open.
+    pub fn more_menu(&self, cx: &App) -> Option<AnyElement> {
+        let More { at, plugin, actions } = self.more.borrow().clone()?;
+        let rows: Vec<Row> = actions.iter().enumerate().map(|(i, a)| Row::data(i, a.label.clone())).collect();
+        let (picked, closed) = (self.more.clone(), self.more.clone());
+        let pick = move |id: usize| -> ctxpop::Pick {
+            let (more, run) = (picked.clone(), actions.get(id).map(|a| command_of(&plugin, a)));
+            Box::new(move |_, window, cx| {
+                more.take();
+                window.refresh();
+                if let Some(run) = &run {
+                    window.dispatch_action(run.boxed_clone(), cx);
+                }
+            })
+        };
+        let close = move |window: &mut Window, _: &mut App| {
+            closed.take();
+            window.refresh();
+        };
+        Some(ctxpop::menu("plugin-card-menu", at, &rows, pick, close, cx).into_any_element())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -229,8 +318,12 @@ impl Marks {
             .filter(|(_, s)| !s.tree && *s.path == *path)
             .flat_map(|(plugin, s)| s.items.iter().map(move |item| (plugin, item)))
             .filter_map(|(plugin, item)| {
-                mark_style(&item.style, item.colors.as_ref(), p)?;
-                let range = offset(item.range.start)?..offset(item.range.end)?;
+                let range = if item.label.is_some() {
+                    character_at(&text, offset(item.range.start)?)
+                } else {
+                    mark_style(item, p)?;
+                    offset(item.range.start)?..offset(item.range.end)?
+                };
                 (range.start <= range.end).then(|| Mark { plugin: plugin.clone(), item: item.clone(), range })
             })
             .collect();
@@ -253,10 +346,12 @@ impl Marks {
             }
         };
         self.marks.retain_mut(|m| {
+            let empty = m.range.is_empty();
             let end = map(m.range.end, false);
-            let begin = if m.range.is_empty() { end } else { map(m.range.start, true) };
+            let begin = if empty { end } else { map(m.range.start, true) };
             m.range = begin..end;
-            begin <= end
+            // A label goes with its character.
+            begin <= end && !(m.item.label.is_some() && !empty && begin == end)
         });
     }
 
@@ -265,12 +360,94 @@ impl Marks {
         let marks = self
             .marks
             .iter()
-            .filter(|m| !m.range.is_empty())
-            .filter_map(|m| {
-                Some(TextDecoration::new(m.range.clone(), mark_style(&m.item.style, m.item.colors.as_ref(), &p)?))
-            })
+            .filter(|m| !m.range.is_empty() && m.item.label.is_none())
+            .filter_map(|m| Some(TextDecoration::new(m.range.clone(), mark_style(&m.item, &p)?)))
             .collect();
         self.text.set(marks, cx);
+    }
+
+    pub fn has_labels(&self) -> bool {
+        self.marks.iter().any(|m| m.item.label.is_some())
+    }
+
+    /// The labels as they were painted last.
+    pub fn drawn_labels(&self) -> Vec<DrawnLabel> {
+        if self.has_labels() { self.labels.borrow().clone() } else { Vec::new() }
+    }
+
+    /// The labels, painted over the characters they mark; one that would cross the right edge of the text goes to the
+    /// left of its character's end.
+    pub fn paint_labels(&self, state: &Entity<EditorState>, cx: &App) -> impl IntoElement + use<> {
+        let p = *theme::palette(cx);
+        let (own, ui) = (cx.theme().mono_font_family.clone(), cx.theme().font_family.clone());
+        let size = crate::viewopts::code_size();
+        let labels: Vec<_> = self
+            .marks
+            .iter()
+            .filter_map(|m| {
+                let (label, font) = (m.item.label.clone()?, m.item.font.as_ref());
+                let color = |of: fn(&DecorationColors) -> &Option<String>| {
+                    hex(m.item.colors.as_ref().and_then(|c| of(c).as_ref()))
+                };
+                let family = match font.and_then(|f| f.family) {
+                    Some(DecorationFontFamily::Ui) => ui.clone(),
+                    Some(DecorationFontFamily::Editor | DecorationFontFamily::Monospace) | None => own.clone(),
+                };
+                let run = TextRun {
+                    len: label.len(),
+                    font: Font {
+                        family,
+                        weight: weight_of(font).unwrap_or(FontWeight::SEMIBOLD),
+                        style: slant_of(font).unwrap_or_default(),
+                        ..Font::default()
+                    },
+                    color: color(|c| &c.foreground).unwrap_or(p.on_accent),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let size = size * (font.and_then(|f| f.size_percent).unwrap_or(100) as f32 / 100.);
+                Some((m.range.clone(), label, run, size, color(|c| &c.background).unwrap_or(p.accent)))
+            })
+            .collect();
+        let (state, drawn) = (state.clone(), self.labels.clone());
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                drawn.borrow_mut().clear();
+                let s = state.read(cx);
+                let (Some(area), Some(row_height)) = (s.text_bounds(), s.line_height()) else { return };
+                let spots: Vec<_> = labels
+                    .into_iter()
+                    .filter_map(|(at, label, run, size, fill)| {
+                        let place = s.range_to_bounds(&at)?;
+                        Some((place, at.is_empty(), label, run, size, fill))
+                    })
+                    .collect();
+                window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                    for (place, at_end, label, run, font_size, fill) in spots {
+                        let line = window.text_system().shape_line(label.clone().into(), font_size, &[run], None);
+                        let height = (font_size * LABEL_HEIGHT).min(row_height);
+                        let end = if at_end { place.left() } else { place.right() };
+                        let x = label_x(place.left()..end, line.width, area.right());
+                        let origin = point(x, place.top() + (row_height - height) / 2.);
+                        let bounds = Bounds::new(origin, gpui_kit::size(line.width, height));
+                        window.paint_quad(quad(
+                            bounds,
+                            metrics::control_radius(),
+                            fill,
+                            px(0.),
+                            transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                        line.paint(origin, height, TextAlign::Left, None, window, cx).ok();
+                        drawn.borrow_mut().push(DrawnLabel { text: label, bounds });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 
     /// The messages, each at the end of the line its range ends on.
@@ -462,14 +639,11 @@ fn escape(text: &str) -> String {
 }
 
 /// The buttons over a card; each runs a command of the plugin and closes the card.
-fn action_row(card: &Card, state: &WeakEntity<EditorState>) -> AnyElement {
-    let buttons = card.actions.iter().enumerate().map(|(i, action)| {
-        let run = RunCommand {
-            plugin: card.plugin.clone(),
-            command: action.command.clone(),
-            arg: action.argument.clone(),
-            ..Default::default()
-        };
+fn action_row(card: &Card, more: &Rc<RefCell<Option<More>>>, state: &WeakEntity<EditorState>) -> AnyElement {
+    let shown = if card.actions.len() > CARD_BUTTONS { CARD_BUTTONS - 1 } else { card.actions.len() };
+    let (shown, rest) = card.actions.split_at(shown);
+    let buttons = shown.iter().enumerate().map(|(i, action)| {
+        let run = command_of(&card.plugin, action);
         let state = state.clone();
         let icon = action.icon.as_deref().filter(|name| crate::icons::known(name)).map(str::to_owned);
         let tip = action.tooltip.clone().unwrap_or_else(|| action.label.clone());
@@ -482,27 +656,60 @@ fn action_row(card: &Card, state: &WeakEntity<EditorState>) -> AnyElement {
                 state.update(cx, |s, cx| s.replace_hover(None, cx)).ok();
             });
         let button = match icon {
-            Some(name) => button.child(IconChild(name)),
+            Some(name) => button.child(crate::icons::IconChild(name)),
             None => button.label(action.label.clone()),
         };
         div().id(("plugin-card-tip", i)).tooltip(theme::tooltip_raw(tip)).child(button)
     });
-    div().flex().flex_row().justify_end().gap(px(2.)).children(buttons).into_any_element()
+    let overflow = (!rest.is_empty()).then(|| {
+        let (more, state) = (more.clone(), state.clone());
+        let (plugin, actions) = (card.plugin.clone(), rest.to_vec());
+        let name = crate::locale::text("More Actions");
+        let button = Button::new("plugin-card-more")
+            .ghost()
+            .xsmall()
+            .debug_selector(|| "plugin-card-more".into())
+            .accessibility_label(name.clone())
+            .child(crate::icons::IconChild("more".into()))
+            .on_click(move |e: &ClickEvent, window, cx| {
+                let (plugin, actions) = (plugin.clone(), actions.clone());
+                more.replace(Some(More { at: e.position(), plugin, actions }));
+                state.update(cx, |s, cx| s.replace_hover(None, cx)).ok();
+                window.refresh();
+            });
+        div().id("plugin-card-more-tip").tooltip(theme::tooltip(name.to_string())).child(button)
+    });
+    div().flex().flex_row().justify_end().gap(px(2.)).children(buttons).children(overflow).into_any_element()
 }
 
-/// An icon of the app's set, looked up when it is drawn.
-#[derive(IntoElement)]
-struct IconChild(String);
-
-impl RenderOnce for IconChild {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        crate::icons::icon(&self.0, metrics::ICON, cx)
+fn command_of(plugin: &str, action: &CardAction) -> RunCommand {
+    RunCommand {
+        plugin: plugin.to_owned(),
+        command: action.command.clone(),
+        arg: action.argument.clone(),
+        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::{character_at, escape, label_x};
+    use gpui_kit::component::input::Rope;
+    use gpui_kit::px;
+
+    #[test]
+    fn a_label_stays_left_of_the_edge_of_the_text() {
+        assert_eq!(label_x(px(50.)..px(58.), px(16.), px(100.)), px(50.));
+        assert_eq!(label_x(px(90.)..px(98.), px(16.), px(100.)), px(82.));
+    }
+
+    #[test]
+    fn a_label_marks_a_whole_character() {
+        let text = Rope::from("a\ne\u{301}👩‍💻x\n");
+        assert_eq!(character_at(&text, 2), 2..5);
+        assert_eq!(character_at(&text, 5), 5..16);
+        assert_eq!(character_at(&text, 1), 1..1, "the end of a line has none");
+    }
 
     #[test]
     fn plain_text_is_shown_as_written() {

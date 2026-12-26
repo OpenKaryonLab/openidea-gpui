@@ -591,10 +591,13 @@ fn tiberius_cell(cell: &tiberius::ColumnData<'_>, ty: tiberius::ColumnType) -> O
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
+    // A table rather than `format!`: a page of blobs would allocate a string per byte.
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut s = String::with_capacity(2 + bytes.len() * 2);
     s.push_str("0x");
-    for b in bytes {
-        s.push_str(&format!("{b:02X}"));
+    for &b in bytes {
+        s.push(DIGITS[usize::from(b >> 4)] as char);
+        s.push(DIGITS[usize::from(b & 0x0F)] as char);
     }
     s
 }
@@ -2021,6 +2024,14 @@ mod tests {
 
     fn rows(cells: Vec<Vec<Option<String>>>) -> QueryResult {
         query_result("select", (Vec::new(), cells, None, false, None), Instant::now())
+    }
+
+    #[test]
+    fn hex_writes_two_upper_case_digits_per_byte() {
+        assert_eq!(hex(&[]), "0x");
+        let every: Vec<u8> = (0..=255).collect();
+        let expected: String = every.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(hex(&every), format!("0x{expected}"));
     }
 
     #[test]

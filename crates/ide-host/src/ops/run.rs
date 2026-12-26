@@ -602,13 +602,27 @@ async fn start_inner(
     }
     let mut config = config;
     let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
+    // What a Docker toolchain built runs in its container.
+    if let Some(name) = super::build::cmake_toolchain_of(&config).map(str::to_owned) {
+        let mut wrapped = config.clone();
+        let (tool_settings, docker_dir, project_root) = (settings.clone(), host.data_dir.clone(), root.clone());
+        config = host
+            .blocking(move || {
+                super::build::wrap_cmake_container(&mut wrapped, &project_root, &tool_settings, &name, &docker_dir)?;
+                Ok(wrapped)
+            })
+            .await?;
+    }
     let root = &root;
     // Configurations made in the UI name bare tools (`godot`) that may live outside PATH.
     // Maven re-applies too: a config listed before a settings change (daemon toggle,
     // Maven home) keeps the launcher that was current then; re-resolving at launch is
     // what makes the setting take effect without reopening the project.
     if config.kind == "maven" {
-        ide_sdk::apply::prepare_maven_run(&mut config, root, &settings);
+        let primary =
+            fallback.as_deref().map(|p| (p, ide_workspace::SettingsStore::load(&host.config_dir, Some(p)).effective()));
+        let primary = primary.as_ref().map(|(p, settings)| (*p, settings));
+        ide_sdk::apply::prepare_maven_run_in(&mut config, root, primary, &settings);
     } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit" | "kotlin-file") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),

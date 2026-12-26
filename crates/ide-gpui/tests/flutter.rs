@@ -195,7 +195,6 @@ while True:
 /// A Flutter project whose SDK is the fake [`TOOL`], trusted.
 #[cfg(unix)]
 fn fake_flutter(cx: &mut TestAppContext) -> (common::Rig, gpui_kit::Entity<Run>, RunConfig) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = common::rig_prepared(
         cx,
         &[
@@ -209,8 +208,7 @@ fn fake_flutter(cx: &mut TestAppContext) -> (common::Rig, gpui_kit::Entity<Run>,
         false,
         |root| {
             for tool in ["flutter", "dart"] {
-                std::fs::set_permissions(root.join("fake-sdk/bin").join(tool), std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
+                ide_core::script::make_executable(&root.join("fake-sdk/bin").join(tool));
             }
         },
     );
@@ -308,7 +306,6 @@ fn debug_rerun_runs_on_the_device_chosen_since(cx: &mut TestAppContext) {
 #[cfg(unix)]
 #[gpui_kit::test]
 fn chooser_persists_the_device_and_run_renders_machine_output_and_reloads(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = common::rig_prepared(
         cx,
         &[
@@ -321,8 +318,7 @@ fn chooser_persists_the_device_and_run_renders_machine_output_and_reloads(cx: &m
         false,
         |root| {
             for tool in ["flutter", "dart"] {
-                std::fs::set_permissions(root.join("fake-sdk/bin").join(tool), std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
+                ide_core::script::make_executable(&root.join("fake-sdk/bin").join(tool));
             }
         },
     );
@@ -372,7 +368,6 @@ fn chooser_persists_the_device_and_run_renders_machine_output_and_reloads(cx: &m
 #[gpui_kit::test]
 fn dart_server_publishes_widgets_and_edits_properties_at_the_caret(cx: &mut TestAppContext) {
     use ide_gpui::workspace::ToolId;
-    use std::os::unix::fs::PermissionsExt;
     let mut rig = common::rig_prepared(
         cx,
         &[
@@ -385,8 +380,7 @@ fn dart_server_publishes_widgets_and_edits_properties_at_the_caret(cx: &mut Test
         false,
         |root| {
             for tool in ["flutter", "dart"] {
-                std::fs::set_permissions(root.join("fake-sdk/bin").join(tool), std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
+                ide_core::script::make_executable(&root.join("fake-sdk/bin").join(tool));
             }
         },
     );
@@ -394,8 +388,7 @@ fn dart_server_publishes_widgets_and_edits_properties_at_the_caret(cx: &mut Test
     let path = rig.project().join("lib/main.dart");
     let ws = rig.ws.clone();
     rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path, Some(ide_core::Pos::new(0, 9)), window, cx)));
-    rig.until("the Flutter outline and closing labels", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    rig.until_clocked("the Flutter outline and closing labels", |cx| {
         ws.read_with(cx, |w, cx| {
             w.structure().read(cx).rows(cx).contains(&"Padding".to_owned())
                 && w.active_editor(cx)

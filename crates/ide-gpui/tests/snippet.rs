@@ -8,6 +8,7 @@ use gpui_kit::{Entity, TestAppContext};
 use std::time::Duration;
 
 fn open(rig: &mut Rig) -> Entity<EditorState> {
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
     let file = rig.project().join("a.fk");
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
     let ws = rig.ws.clone();

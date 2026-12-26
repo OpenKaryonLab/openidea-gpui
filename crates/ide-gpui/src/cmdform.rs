@@ -191,7 +191,7 @@ async fn answer(
             choose(field, items, existence & NEW != 0, window, cx, move |picked| match picked {
                 Picked::Item(i) => reply.send(ide_lsp::path_to_uri_string(&files[i])),
                 Picked::Text(typed) => reply.send(uri(&root, &typed)),
-                Picked::Many(_) => {}
+                Picked::Many(_) | Picked::Keys(_) => {}
             })?;
             Ok(rx.await.ok())
         }

@@ -9,7 +9,6 @@ mod common;
 
 use common::rig_with;
 use gpui_kit::TestAppContext;
-use std::os::unix::fs::PermissionsExt as _;
 
 const PRICES: &str = "package shop\n\nfun total(a: Int, b: Int): Int {\n    return a + b\n}\n";
 
@@ -50,7 +49,7 @@ fn ktlint_reports_problems_and_reformats_by_the_editorconfig(cx: &mut TestAppCon
     std::fs::create_dir_all(&bin).unwrap();
     let fake = bin.join("ktlint");
     std::fs::write(&fake, FAKE).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&fake);
     // SAFETY: this test binary holds this one test, so nothing reads the environment meanwhile.
     unsafe { std::env::set_var("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())) };
 

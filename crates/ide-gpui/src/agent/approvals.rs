@@ -24,6 +24,8 @@ pub struct Pending {
     pub id: u32,
     pub title: String,
     pub command: Option<String>,
+    /// Why the user's own agent settings ask about it.
+    pub reason: Option<String>,
     pub options: Vec<AgentPermissionOption>,
 }
 
@@ -36,6 +38,14 @@ pub fn option_for_key<'a>(options: &'a [AgentPermissionOption], key: &str) -> Op
             .find(|o| o.kind == "reject_once")
             .or_else(|| options.iter().find(|o| o.kind.starts_with("reject"))),
         digit => digit.parse::<usize>().ok().filter(|n| *n >= 1).and_then(|n| options.get(n - 1)),
+    }
+}
+
+/// An option's name for its button, and what it allows for the session, which the tooltip shows: the list can be long.
+pub fn split_name(option: &AgentPermissionOption) -> (&str, Option<&str>) {
+    match option.name.split_once(": ") {
+        Some((name @ "Allow for this session", allows)) => (name, Some(allows)),
+        _ => (&option.name, None),
     }
 }
 
@@ -75,7 +85,7 @@ impl AgentPanel {
         let task = self.selected.as_deref()?;
         let entries = self.entries.get(task)?;
         entries.iter().enumerate().rev().find_map(|(index, e)| match e {
-            AgentEntry::Permission { id, title, command, options, questions, form: None, chosen: None }
+            AgentEntry::Permission { id, title, command, reason, options, questions, form: None, chosen: None }
                 if questions.is_empty() =>
             {
                 Some(Pending {
@@ -83,6 +93,7 @@ impl AgentPanel {
                     id: *id,
                     title: title.clone(),
                     command: command.clone(),
+                    reason: reason.clone(),
                     options: options.clone(),
                 })
             }
@@ -132,17 +143,22 @@ impl AgentPanel {
             let (task, option) = (task.clone(), o.id.clone());
             let always = o.kind.ends_with("_always");
             let number = if i < 9 { format!("{} ", i + 1) } else { String::new() };
-            let label = if always && !o.name.to_lowercase().contains("always") {
-                format!("{number}{} (always)", o.name)
+            let (name, allows) = split_name(o);
+            let label = if always && !name.to_lowercase().contains("always") {
+                format!("{number}{name} (always)")
             } else {
-                format!("{number}{}", o.name)
+                format!("{number}{name}")
+            };
+            let tooltip = match allows {
+                Some(allows) => crate::locale::message("Also allows later in this session: {allows}", "allows", allows),
+                None => crate::locale::text("Also answers later requests like this one").to_string(),
             };
             Button::new(SharedString::from(selector.clone()))
                 .debug_selector(move || selector)
                 .small()
                 .label(label)
                 .when(o.kind.starts_with("allow") && !always, |b| b.primary())
-                .when(always, |b| b.tooltip("Also answers later requests like this one"))
+                .when(always, |b| b.tooltip(tooltip))
                 .on_click(cx.listener(move |this, _, _, cx| this.respond(&task, id, Some(option.clone()), cx)))
         });
         Some(
@@ -178,6 +194,13 @@ impl AgentPanel {
                         .font_family(theme::CODE_FONT)
                         .text_size(metrics::fs_small())
                         .child(c)
+                }))
+                .children(pending.reason.map(|reason| {
+                    div()
+                        .debug_selector(|| "agent-pending-reason".into())
+                        .text_size(metrics::fs_small())
+                        .text_color(p.fg_secondary)
+                        .child(reason)
                 }))
                 .child(div().flex().flex_row().flex_wrap().gap_1().children(buttons))
                 .child(
@@ -468,6 +491,16 @@ impl AgentPanel {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_session_answer_keeps_its_button_short() {
+        let option =
+            |name: &str| AgentPermissionOption { id: "a".into(), name: name.into(), kind: "allow_always".into() };
+        let long = option("Allow for this session: Bash(git log: *), access to /srv");
+        assert_eq!(split_name(&long), ("Allow for this session", Some("Bash(git log: *), access to /srv")));
+        let other = option("Yes, and allow: everything");
+        assert_eq!(split_name(&other), ("Yes, and allow: everything", None));
+    }
 
     #[test]
     fn keys_pick_the_usual_answers() {

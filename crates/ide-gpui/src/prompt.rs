@@ -65,7 +65,7 @@ const STICKY_MS: u64 = 5 * 60 * 1000;
 const MAX_BALLOONS: usize = 3;
 const MAX_LOG: usize = 200;
 
-type NoticeAction = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type NoticeAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// A notification as the log keeps it; the balloon on screen is the same entry until its time runs out.
 pub struct Entry {

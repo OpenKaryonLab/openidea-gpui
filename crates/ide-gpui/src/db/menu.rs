@@ -26,7 +26,8 @@ impl PluginEntries {
 impl DatabasePanel {
     pub(super) fn plugin_entries(&self, node: &Node, cx: &App) -> PluginEntries {
         let (slot, about, arg) = self.about(node);
-        PluginEntries { list: ui::menu(slot, &ui::facts(&self.backend, cx), &[about], cx), arg: arg.to_string() }
+        let list = ui::menu(slot, &ui::facts(&self.backend, cx), &[about], &self.backend.window, cx);
+        PluginEntries { list, arg: arg.to_string() }
     }
 
     fn driver(&self, id: &str) -> Value {

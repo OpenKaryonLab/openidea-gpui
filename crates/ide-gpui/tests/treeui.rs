@@ -249,6 +249,8 @@ fn from_template_in_the_new_menu_offers_every_template_even_without_its_build_fi
     let mut rig = rig(cx);
     let name = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
     let rust = ide_gpui::newfile::TEMPLATES.iter().position(|t| t.name == "Rust File").unwrap();
+    let kinds = ide_gpui::newfile::TEMPLATES[rust].kinds;
+    let structure = kinds.iter().position(|k| k.label == "Struct").unwrap();
     assert!(!rig.project.join("Cargo.toml").exists());
     right_click(&mut rig, "tree-row-0");
     let hover = |rig: &mut Rig, selector: &'static str| {
@@ -262,7 +264,7 @@ fn from_template_in_the_new_menu_offers_every_template_even_without_its_build_fi
         .expect("the From Template submenu");
     hover(&mut rig, name(format!("tree-menu-0-sub-{from}")));
     hover(&mut rig, name(format!("tree-menu-0-{from}-sub-{rust}")));
-    rig.click(name(format!("tree-menu-0-{from}-{rust}-{}", 1000 + rust * 16 + 1)));
+    rig.click(name(format!("tree-menu-0-{from}-{rust}-{}", 1000 + rust * 16 + structure)));
     for _ in 0..40 {
         rig.cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
@@ -271,6 +273,69 @@ fn from_template_in_the_new_menu_offers_every_template_even_without_its_build_fi
     rig.cx.simulate_keystrokes("enter");
     rig.until("the new file", |r| std::fs::metadata(r.project.join("sub/made.rs")).is_ok_and(|m| m.len() > 0));
     assert!(std::fs::read_to_string(rig.project.join("sub/made.rs")).unwrap().contains("pub struct"));
+}
+
+#[gpui_kit::test]
+fn a_new_rust_module_is_declared_in_the_parent_the_user_picks(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| {
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/lib.rs"), "").unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+    });
+    let rust = ide_gpui::newfile::TEMPLATES.iter().position(|t| t.name == "Rust File").unwrap();
+    let make = |rig: &mut Rig, kind: usize, name: &str| {
+        let tree = rig.tree();
+        rig.cx.update(|window, cx| tree.update(cx, |t, cx| t.new_from_template(rust, kind, window, cx)));
+        rig.cx.run_until_parked();
+        rig.cx.simulate_input(name);
+        rig.cx.simulate_keystrokes("enter");
+    };
+    let read = |rig: &Rig, file: &str| std::fs::read_to_string(rig.project.join(file)).unwrap_or_default();
+    make(&mut rig, 0, "src/net");
+    let chooser = rig.ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    rig.until("the parents", |r| chooser.read_with(&r.cx, |c, _| c.is_open()));
+    assert!(!rig.project.join("src/net.rs").exists(), "nothing is made before the choice");
+    rig.cx.simulate_keystrokes("down enter");
+    rig.until("the module", |r| r.project.join("src/net.rs").is_file());
+    rig.until("the declaration", |r| read(r, "src/main.rs") == "fn main() {}\nmod net;\n");
+    assert_eq!(read(&rig, "src/lib.rs"), "");
+
+    // One parent is no choice; a folder module sits in the folder of its name.
+    rig.until("the module's tab", |r| active_is(r, "net.rs"));
+    make(&mut rig, 1, "src/net/http");
+    rig.until("the nested module", |r| r.project.join("src/net/http/mod.rs").is_file());
+    rig.until("its declaration", |r| read(r, "src/net.rs").ends_with("mod http;\n"));
+}
+
+#[gpui_kit::test]
+fn a_resource_bundle_is_made_with_a_file_per_locale_and_keeps_existing_files(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| {
+        std::fs::create_dir_all(project.join("res")).unwrap();
+        std::fs::write(project.join("res/messages.properties"), "a=1\n").unwrap();
+    });
+    let dir = rig.project.join("res");
+    let ws = rig.ws.clone();
+    let dialog =
+        rig.cx.update(|window, cx| ws.update(cx, |w, cx| ide_gpui::resbundle::open(w, dir.clone(), window, cx)));
+    let fill = |rig: &mut Rig, name: &str, locales: &str| {
+        rig.cx.update(|window, cx| {
+            dialog.update(cx, |d, cx| {
+                d.name.update(cx, |i, cx| i.set_value(name.to_owned(), window, cx));
+                d.locales.update(cx, |i, cx| i.set_value(locales.to_owned(), window, cx));
+                d.submit(window, cx);
+            })
+        });
+        rig.cx.run_until_parked();
+    };
+    fill(&mut rig, "messages", "de, nowhere");
+    assert_eq!(dialog.read_with(&rig.cx, |d, _| d.error.clone()).as_deref(), Some("Not a locale: nowhere"));
+    assert!(!dir.join("messages_de.properties").exists());
+    fill(&mut rig, "messages", "de, pt-br");
+    rig.until("the files", |r| {
+        let dir = r.project.join("res");
+        dir.join("messages_de.properties").is_file() && dir.join("messages_pt_BR.properties").is_file()
+    });
+    assert_eq!(std::fs::read_to_string(dir.join("messages.properties")).unwrap(), "a=1\n");
 }
 
 #[gpui_kit::test]
@@ -634,6 +699,43 @@ fn compact_layout(project: &std::path::Path) {
     std::fs::write(project.join("pkg/a/b/d.txt"), "d").unwrap();
     std::fs::create_dir_all(project.join("src/main/kotlin/com/acme/orders")).unwrap();
     std::fs::write(project.join("src/main/kotlin/com/acme/orders/Order.kt"), "").unwrap();
+}
+
+#[gpui_kit::test]
+fn flatten_packages_lists_each_package_of_a_source_root_by_its_qualified_name(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| {
+        std::fs::write(project.join("pom.xml"), "<project/>").unwrap();
+        let java = project.join("src/main/java");
+        for dir in ["com/acme/orders/api", "com/acme/META-INF"] {
+            std::fs::create_dir_all(java.join(dir)).unwrap();
+        }
+        for file in ["Main.java", "com/acme/App.java", "com/acme/META-INF/x.txt", "com/acme/orders/api/Api.java"] {
+            std::fs::write(java.join(file), "").unwrap();
+        }
+    });
+    let has = |r: &Rig, names: &[&str]| names.iter().all(|n| r.visible().iter().any(|v| v == n));
+    rig.until("the source root", |r| r.visible().contains(&"src/main/java".to_owned()));
+    let row = rig.visible().iter().position(|n| n == "src/main/java").unwrap();
+    rig.click(Box::leak(format!("tree-row-{row}").into_boxed_str()));
+    run_command(&mut rig, 86);
+    rig.until("the packages", |r| has(r, &["com.acme", "com.acme.orders.api", "Main.java"]));
+    assert!(!has(&rig, &["com.acme.orders"]), "a package that only holds packages is left out");
+
+    let row = rig.visible().iter().position(|n| n == "com.acme").unwrap();
+    rig.click(Box::leak(format!("tree-row-{row}").into_boxed_str()));
+    rig.until("the content of the package", |r| has(r, &["App.java", "META-INF"]));
+    assert!(!has(&rig, &["orders"]), "its packages have rows of their own");
+
+    run_command(&mut rig, 41);
+    rig.until("the middle packages", |r| has(r, &["com", "com.acme.orders"]));
+    let api = rig.project.join("src/main/java/com/acme/orders/api");
+    let orders = api.parent().unwrap().to_path_buf();
+    rig.tree().read_with(&rig.cx, |t, _| {
+        assert_eq!(t.visible_depth(&api), t.visible_depth(&orders));
+        assert!(t.reads_empty(&orders), "nothing to open below it");
+    });
+    run_command(&mut rig, 86);
+    rig.until("the folders again", |r| has(r, &["orders"]) && !has(r, &["com.acme"]));
 }
 
 #[gpui_kit::test]
@@ -1204,4 +1306,18 @@ fn sticky_folders_stay_over_the_scrolled_list_and_scroll_back_on_a_click(cx: &mu
 fn scroll_top(rig: &mut Rig) {
     rig.focus_tree();
     rig.cx.simulate_keystrokes("home");
+}
+
+#[gpui_kit::test]
+fn an_empty_folder_loses_its_arrow_once_it_is_read_and_gets_it_back_with_a_file(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, |project| std::fs::create_dir(project.join("empty")).unwrap());
+    let empty = rig.project.join("empty");
+    rig.until("the folder", |r| r.visible().contains(&"empty".to_owned()));
+    let row = rig.visible().iter().position(|n| n == "empty").unwrap();
+    rig.click(Box::leak(format!("tree-row-{row}").into_boxed_str()));
+    let (tree, dir) = (rig.tree(), empty.clone());
+    rig.until("the folder to be read", |r| tree.read_with(&r.cx, |t, _| t.reads_empty(&dir)));
+    std::fs::write(empty.join("new.txt"), "x").unwrap();
+    let tree = rig.tree();
+    rig.until("the arrow", |r| tree.read_with(&r.cx, |t, _| !t.reads_empty(&empty)));
 }

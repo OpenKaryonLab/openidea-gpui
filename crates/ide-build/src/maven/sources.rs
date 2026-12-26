@@ -341,7 +341,6 @@ mod tests {
     #[test]
     fn downloads_sources_again_when_the_snapshot_binary_is_newer() {
         use std::fs::FileTimes;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
@@ -361,7 +360,7 @@ mod tests {
             "#!/bin/sh\nfor arg do\n  case \"$arg\" in\n    -DoutputDirectory=*) out=\"${arg#*=}\" ;;\n  esac\ndone\nprintf 'new sources' > \"$out/lib-1-SNAPSHOT-sources.jar\"\n",
         )
         .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&launcher);
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(download(dir.path(), &MavenProject::default(), &artifact, &repository, &cancel).is_err());

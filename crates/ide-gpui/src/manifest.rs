@@ -7,7 +7,7 @@ use crate::lsp::{Provider, Slot};
 use gpui_kit::component::input::EditorState;
 use gpui_kit::*;
 use ide_core::{Diagnostic, Pos, Severity};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -67,6 +67,17 @@ pub fn pos_of(text: &str, units: u32) -> Pos {
 /// The UTF-16 length of the first `bytes` of `text`.
 pub fn units(text: &str, bytes: usize) -> u32 {
     text[..text.floor_char_boundary(bytes)].encode_utf16().count() as u32
+}
+
+/// The byte offset of UTF-16 offset `at` of `text`.
+pub fn bytes(text: &str, at: u32) -> usize {
+    let mut seen = 0;
+    let found = text.char_indices().find(|(_, c)| {
+        let here = seen;
+        seen += c.len_utf16() as u32;
+        here >= at
+    });
+    found.map_or(text.len(), |(i, _)| i)
 }
 
 pub fn diagnostics(text: &str, items: &[Outdated]) -> Vec<Diagnostic> {
@@ -330,11 +341,6 @@ pub fn version_list(
         })
         .collect();
     ide_lsp::types::CompletionList { is_incomplete: true, items }
-}
-
-/// Takes the file's problems away once its last tab is gone.
-pub fn forget(path: PathBuf, intel: &Entity<crate::lsp::Intel>, cx: &mut App) {
-    intel.update(cx, |i, cx| i.publish(path, PRODUCER, Vec::new(), cx));
 }
 
 #[cfg(test)]

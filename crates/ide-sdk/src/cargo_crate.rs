@@ -496,11 +496,10 @@ mod tests {
     /// A `cargo` that makes the folder it is given (the last argument) like `cargo new`, then runs `after`.
     #[cfg(unix)]
     fn fake_cargo(dir: &Path, after: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("fake-cargo");
         let script = format!("#!/bin/sh\nfor a; do last=\"$a\"; done\nmkdir -p \"$last/src\"\n{after}\n");
         fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&path);
         path
     }
 
@@ -667,7 +666,7 @@ mod tests {
         let again = dir.path().join("fake-again");
         fs::write(&again, "#!/bin/sh\nfor a; do last=\"$a\"; done\nmkdir -p \"$last/src\"\nsed -i.bak 's/\"a\"/\"a\", \"c\"/' Cargo.toml\n")
             .unwrap();
-        fs::set_permissions(&again, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&again);
         create_of(&again, dir.path(), &dir.path().join("c"), "c", LIB).unwrap();
         assert_eq!(manifest(dir.path()).matches("\"c\"").count(), 1, "cargo added it, so we do not");
     }

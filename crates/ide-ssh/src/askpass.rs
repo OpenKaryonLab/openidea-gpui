@@ -694,11 +694,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_and_ssh_helpers_forward_different_arguments() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("helper with spaces");
         std::fs::write(&exe, b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ide_core::script::make_executable(&exe);
         let server = AskpassServer::start(exe, Arc::new(|_| {})).unwrap();
         let env: std::collections::HashMap<_, _> = server.env().into_iter().collect();
         let prompt = "Password for 'https://example.test':";

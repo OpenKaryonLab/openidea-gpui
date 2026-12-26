@@ -1,10 +1,10 @@
 //! What an agent asks the user (`QuestionForm.tsx`, `FormCard.tsx`): `AskUserQuestion` questions in a permission request
 //! or a non-blocking `Question` entry, answered by picking options or typing; and an elicitation form with typed fields.
 
-use super::AgentPanel;
+use super::{AgentPanel, SendPrompt};
 use crate::theme::{self, metrics};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,9 +16,18 @@ use serde_json::{Map, Value, json};
 pub struct Draft {
     /// Per question: the labels picked; per form field: the values chosen (a text field's is its input).
     pub picked: Vec<Vec<String>>,
-    /// Per question: the "Other" text field while Other is chosen; per form field: its text field.
+    /// Per form field: its text field.
     pub inputs: Vec<Option<Entity<InputState>>>,
+    /// Per question: the "Other" answer while Other is chosen.
+    pub other: Vec<Option<Entity<TextareaState>>>,
     pub focus: FocusHandle,
+}
+
+impl Draft {
+    /// The "Other" answer being typed, if any.
+    fn typing(&self, window: &Window, cx: &App) -> Option<&Entity<TextareaState>> {
+        self.other.iter().flatten().find(|i| i.focus_handle(cx).is_focused(window))
+    }
 }
 
 /// How an open card is answered.
@@ -140,11 +149,13 @@ impl AgentPanel {
                             })
                         })
                         .collect(),
+                    other: Vec::new(),
                     focus: cx.focus_handle(),
                 },
                 None => Draft {
                     picked: vec![Vec::new(); questions.len()],
-                    inputs: vec![None; questions.len()],
+                    inputs: Vec::new(),
+                    other: vec![None; questions.len()],
                     focus: cx.focus_handle(),
                 },
             };
@@ -156,6 +167,13 @@ impl AgentPanel {
         self.drafts
             .get(key)
             .map(|d| d.inputs.iter().map(|i| i.as_ref().map(|i| i.read(cx).value().to_string())).collect())
+            .unwrap_or_default()
+    }
+
+    fn draft_others(&self, key: &(String, usize), cx: &App) -> Vec<Option<String>> {
+        self.drafts
+            .get(key)
+            .map(|d| d.other.iter().map(|i| i.as_ref().map(|i| i.read(cx).value().to_string())).collect())
             .unwrap_or_default()
     }
 
@@ -173,20 +191,20 @@ impl AgentPanel {
             }
         } else {
             *picked = vec![label.to_owned()];
-            if let Some(input) = draft.inputs.get_mut(q) {
+            if let Some(input) = draft.other.get_mut(q) {
                 *input = None;
             }
         }
         cx.notify();
     }
 
-    /// Chooses (or drops) "Other" of question `q`: a text field to type the answer in.
+    /// Chooses (or drops) "Other" of question `q`: a text area to type the answer in, which grows with it.
     pub fn choose_other(&mut self, index: usize, q: usize, multi: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task) = self.selected.clone() else { return };
         let Some(draft) = self.drafts.get_mut(&(task, index)) else { return };
-        let Some(slot) = draft.inputs.get_mut(q) else { return };
+        let Some(slot) = draft.other.get_mut(q) else { return };
         if slot.take().is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type your answer"));
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).placeholder("Type your answer"));
             input.update(cx, |i, cx| i.focus(window, cx));
             *slot = Some(input);
             if !multi && let Some(picked) = draft.picked.get_mut(q) {
@@ -207,7 +225,7 @@ impl AgentPanel {
             return;
         };
         let key = (task.clone(), index);
-        let typed = self.draft_texts(&key, cx);
+        let typed = self.draft_others(&key, cx);
         let picked = self.drafts.get(&key).map(|d| d.picked.clone()).unwrap_or_default();
         if !skip && !questions_answered(&questions, &picked, &typed) {
             return;
@@ -290,14 +308,14 @@ impl AgentPanel {
                 .child(div().text_size(metrics::fs_small()).text_color(p.fg_muted).child(format!("Answered: {answer}")))
                 .into_any_element();
         };
-        let typed = self.draft_texts(&key, cx);
+        let typed = self.draft_others(&key, cx);
         let complete = questions_answered(questions, &draft.picked, &typed);
         let mut number = 0;
         let mut numbered: Vec<(usize, usize, Option<String>)> = Vec::new();
         let blocks = questions.iter().enumerate().map(|(q, question)| {
             let multi = question.multi_select;
             let picked = draft.picked.get(q).cloned().unwrap_or_default();
-            let other = draft.inputs.get(q).cloned().flatten();
+            let other = draft.other.get(q).cloned().flatten();
             let options = question.options.iter().enumerate().map(|(o, option)| {
                 number += 1;
                 numbered.push((q, number, Some(option.label.clone())));
@@ -337,14 +355,33 @@ impl AgentPanel {
                 .child(div().text_color(p.fg).child(question.question.clone()))
                 .children(options)
                 .child(other_row)
-                .children(other.map(|input| div().pl_6().child(Input::new(&input).small())))
+                .children(other.map(|input| {
+                    div()
+                        .debug_selector(move || format!("agent-question-{index}-{q}-answer"))
+                        .pl_6()
+                        .child(Textarea::new(&input).small())
+                }))
         });
         let blocks: Vec<_> = blocks.collect();
+        let draft_key = key.clone();
         let multi: Vec<bool> = questions.iter().map(|q| q.multi_select).collect();
         card.id(SharedString::from(format!("agent-question-card-{index}")))
+            .key_context("AgentQuestion")
             .track_focus(&draft.focus)
+            .on_action(cx.listener(move |this, _: &SendPrompt, _, cx| this.submit_questions(index, false, cx)))
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
+                let typing = this.drafts.get(&draft_key).and_then(|d| d.typing(window, cx)).cloned();
+                // Digits and Enter are the answer's own; Escape empties it before it skips the questions.
+                if let Some(input) = typing
+                    && !(key == "escape" && input.read(cx).value().is_empty())
+                {
+                    if key == "escape" {
+                        input.update(cx, |i, cx| i.set_value("", window, cx));
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 match key {
                     "enter" => this.submit_questions(index, false, cx),
                     "escape" => this.submit_questions(index, true, cx),

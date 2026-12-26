@@ -257,13 +257,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn javap_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt as _;
         ide_core::process::set_env_overlay(vec![("OPENIDEA_TEST_PREPARED".into(), Some("yes".into()))]);
         let jdk = tempfile::tempdir().unwrap();
         let javap = jdk.path().join("bin/javap");
         std::fs::create_dir_all(javap.parent().unwrap()).unwrap();
         std::fs::write(&javap, "#!/bin/sh\necho \"prepared=$OPENIDEA_TEST_PREPARED\"\n").unwrap();
-        std::fs::set_permissions(&javap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&javap);
         let out = disassemble(Some(jdk.path()), &[PathBuf::from("A.class")]).unwrap();
         assert_eq!(out.trim(), "prepared=yes");
     }

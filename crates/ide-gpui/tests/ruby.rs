@@ -375,8 +375,7 @@ fn the_status_bar_names_the_project_ruby_and_a_chosen_one_runs_the_project(cx: &
         std::fs::create_dir_all(&bin).unwrap();
         let script = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruby 3.9.9 (2030-01-01 revision 0) [x86_64-linux]'; else echo \"fake ruby ran $*\"; fi\n";
         std::fs::write(bin.join("ruby"), script).unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(bin.join("ruby"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&bin.join("ruby"));
         fake = Some(bin.join("ruby"));
     });
     let fake = fake.unwrap();

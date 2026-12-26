@@ -11,7 +11,7 @@ pub struct Intentions {
 }
 
 /// Where `caret` is once `edits` (in order, not overlapping) are made.
-fn moved(caret: usize, edits: &[(usize, usize, String)]) -> usize {
+pub(crate) fn moved(caret: usize, edits: &[(usize, usize, String)]) -> usize {
     let mut at = caret;
     for (from, to, insert) in edits.iter().take_while(|e| e.0 < caret) {
         // Inside a replaced escape: before it.
@@ -41,7 +41,7 @@ impl CodeActionProvider for Intentions {
             let Some(edits) = host.syntax().php_replace_quotes(&text, range.start) else { return Ok(Vec::new()) };
             let edits: Vec<_> = edits.into_iter().map(|(r, t)| (r.start, r.end, t)).collect();
             let caret = moved(range.start, &edits);
-            let carried = Carried { stamp: stamp(&text), edits, select: (caret, caret) };
+            let carried = Carried { stamp: stamp(&text), edits, select: (caret, caret), also: None };
             Ok(vec![lsp_types::CodeAction {
                 title,
                 kind: Some(lsp_types::CodeActionKind::REFACTOR_REWRITE),

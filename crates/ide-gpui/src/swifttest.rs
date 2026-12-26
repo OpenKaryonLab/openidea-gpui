@@ -13,8 +13,11 @@ use std::sync::LazyLock;
 /// macOS: `-[TallyTests.TallyXCTests testAdds]`; swift-corelibs-xctest (Linux, Windows): `TallyXCTests.testAdds`.
 const XC_NAME: &str = r"(?:-\[(\w+)\.(\w+) (\w+)\]|(\w+)\.(\w+))";
 static XC_CASE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^Test Case '{XC_NAME}' (started|passed|failed|skipped)\b(?: \((\d+(?:\.\d+)?) seconds\))?"))
-        .unwrap()
+    // Text the code under test printed without a newline can stand before it.
+    Regex::new(&format!(
+        r"Test Case '{XC_NAME}' (?:started(?:\.| at \S+ \S+)|(passed|failed|skipped) \((\d+(?:\.\d+)?) seconds\)\.?)$"
+    ))
+    .unwrap()
 });
 static XC_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^(.+\.swift):(\d+): (?:error|warning): {XC_NAME} : (.*)$")).unwrap());
@@ -177,6 +180,14 @@ pub struct TestParser {
     /// The package folder: XCTest on Linux names no module, so a class's module is read from its test target.
     package: Option<PathBuf>,
     modules: Option<HashMap<String, String>>,
+    /// The XCTest test between its `started` line and its result.
+    running: Option<String>,
+}
+
+/// The path of an XCTest failure, without text the code under test printed before it on the line.
+fn after_output(path: &str) -> &str {
+    static DRIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Za-z]:$").unwrap());
+    path.find('/').filter(|&at| !DRIVE.is_match(&path[..at])).map_or(path, |at| &path[at..])
 }
 
 static XC_CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bclass\s+(\w+)\s*:[^{]*\bXCTestCase\b").unwrap());
@@ -312,29 +323,39 @@ impl TestParser {
         out
     }
 
-    fn xctest(&mut self, line: &str) -> Vec<Event> {
-        let mut path = |m: &regex::Captures, at: usize| -> Vec<String> {
-            if let Some(module) = m.get(at) {
-                vec![module.as_str().to_owned(), m[at + 1].to_owned(), m[at + 2].to_owned()]
-            } else {
-                self.with_module(vec![m[at + 3].to_owned(), m[at + 4].to_owned()])
-            }
-        };
-        if let Some(m) = XC_CASE.captures(line) {
-            let path = path(&m, 1);
-            let status = match &m[6] {
-                "started" => Status::Running,
-                "passed" => Status::Passed,
-                "failed" => Status::Failed,
-                _ => Status::Skipped,
-            };
-            let ms = m.get(7).and_then(|d| d.as_str().parse::<f64>().ok()).map(|s| s * 1000.);
-            return vec![Event::Result { path, status, ms }];
+    fn xc_path(&mut self, m: &regex::Captures, at: usize) -> Vec<String> {
+        if let Some(module) = m.get(at) {
+            vec![module.as_str().to_owned(), m[at + 1].to_owned(), m[at + 2].to_owned()]
+        } else {
+            self.with_module(vec![m[at + 3].to_owned(), m[at + 4].to_owned()])
         }
+    }
+
+    fn xctest(&mut self, line: &str) -> Vec<Event> {
         if let Some(m) = XC_ERROR.captures(line).or_else(|| XC_SKIP.captures(line)) {
-            let path = path(&m, 3);
-            let target = FileTarget { path: m[1].to_owned(), line: m[2].parse().ok(), col: None, by_name: false };
+            let path = self.xc_path(&m, 3);
+            let target =
+                FileTarget { path: after_output(&m[1]).to_owned(), line: m[2].parse().ok(), col: None, by_name: false };
             return vec![Event::Location { path: path.clone(), target }, Event::Output { path, line: m[8].to_owned() }];
+        }
+        if let Some(m) = XC_CASE.captures(line) {
+            let name = (1..=5).filter_map(|i| m.get(i)).map(|n| n.as_str()).collect::<Vec<_>>().join(".");
+            let status = match m.get(6).map(|s| s.as_str()) {
+                None => Status::Running,
+                Some("passed") => Status::Passed,
+                Some("failed") => Status::Failed,
+                Some(_) => Status::Skipped,
+            };
+            // XCTest runs one test at a time: after other text, only its result or, between tests, a start is not a
+            // quote.
+            let expected = if status == Status::Running { None } else { Some(&name) };
+            if !line.starts_with("Test Case") && self.running.as_ref() != expected {
+                return Vec::new();
+            }
+            self.running = (status == Status::Running).then_some(name);
+            let ms = m.get(7).and_then(|d| d.as_str().parse::<f64>().ok()).map(|s| s * 1000.);
+            let path = self.xc_path(&m, 1);
+            return vec![Event::Result { path, status, ms }];
         }
         if let Some(m) = XC_TOTAL.captures(line) {
             // The last `Executed` line is the run's (`All tests`); the ones before it are its suites'.
@@ -908,5 +929,43 @@ mod tests {
         let re = regex::Regex::new(&rerun[6]).unwrap();
         assert!(re.is_match("TallyTests.TallyXCTests/testDeliberatelyFails"));
         assert!(rerun_args(&args, &[]).is_none());
+    }
+
+    #[test]
+    fn xctest_results_are_read_after_text_a_test_printed_without_a_newline() {
+        // swift-corelibs-xctest, Swift 6.1 on Linux.
+        let text = r#"setup Test Case 'XC.testA' started at 2026-12-23 18:21:24.276
+helloTest Case 'XC.testA' passed (0.001 seconds)
+Test Case 'XC.testB' started at 2026-12-23 18:21:24.276
+dots.../w/Tests/TallyTests/X.swift:5: error: XC.testB : XCTAssertEqual failed: ("1") is not equal to ("2") - 
+Test Case 'XC.testB' failed (0.0 seconds)
+helloTest Case '-[M.XC testC]' started.
+helloTest Case '-[M.XC testC]' passed (0.002 seconds)."#;
+        let (mut parser, mut results) = (TestParser::default(), crate::testtree::Results::default());
+        text.lines().for_each(|l| results.apply(parser.feed(l)));
+        let own = |path: &[&str]| results.nodes.iter().find(|n| n.path == path).and_then(|n| n.own);
+        assert_eq!(own(&["XC", "testA"]), Some(Status::Passed));
+        assert_eq!(own(&["XC", "testB"]), Some(Status::Failed));
+        assert_eq!(own(&["M", "XC", "testC"]), Some(Status::Passed));
+        let failed = results.nodes.iter().find(|n| n.name == "testB").unwrap();
+        assert_eq!(failed.location.as_ref().unwrap().path, "/w/Tests/TallyTests/X.swift");
+        for path in ["C:\\w\\X.swift", "C:/w/X.swift"] {
+            let events = TestParser::default().feed(&format!("{path}:5: error: XC.testB : failed - a/b"));
+            assert!(matches!(&events[0], Event::Location { target, .. } if target.path == path), "{events:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_xctest_lines_are_no_results() {
+        let mut parser = TestParser::default();
+        let quoted = "Test Case 'A.b' passed (0.1 seconds)";
+        assert!(parser.feed(&format!("expected: {quoted}")).is_empty());
+        assert_eq!(parser.feed("Test Case 'XC.testA' started at 2026-12-23 18:21:24.276").len(), 1);
+        assert!(parser.feed(&format!("expected: {quoted}")).is_empty());
+        assert!(parser.feed("expected: Test Case 'A.b' started.").is_empty());
+        let events = parser.feed(&format!("/w/X.swift:5: error: XC.testA : failed - got {quoted}"));
+        assert!(matches!(&events[1], Event::Output { line, .. } if *line == format!("failed - got {quoted}")));
+        let events = parser.feed("okTest Case 'XC.testA' failed (0.1 seconds)");
+        assert!(matches!(&events[..], [Event::Result { status: Status::Failed, .. }]), "{events:?}");
     }
 }

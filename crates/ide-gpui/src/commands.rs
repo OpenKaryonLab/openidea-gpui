@@ -13,14 +13,21 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// A relative sentinel distinguishes diff mode from real paths, which reach the instance socket as absolute paths.
 pub fn arguments(args: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut diff = false;
     args.enumerate()
         .map(|(i, p)| {
             if i == 0 && (p == Path::new("diff") || p == Path::new("--diff")) {
+                diff = true;
                 PathBuf::from("--diff")
             } else if p == Path::new(NEW_WINDOW) {
                 p
             } else {
-                std::path::absolute(&p).unwrap_or(p)
+                let p = std::path::absolute(&p).unwrap_or(p);
+                match p.parent() {
+                    // An Unreal project file stands for the folder it is in.
+                    Some(folder) if !diff && p.is_file() && ide_workspace::unreal::is_project_file(&p) => folder.into(),
+                    _ => p,
+                }
             }
         })
         .collect()
@@ -212,6 +219,16 @@ mod tests {
             assert!(files[1].ends_with("left") && files[2].ends_with("original") && files[3].ends_with("right"));
         }
         assert!(arguments(["./diff", "diff"].into_iter().map(PathBuf::from)).iter().all(|p| p.is_absolute()));
+    }
+
+    #[test]
+    fn an_unreal_project_file_opens_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Game.uproject");
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(arguments([file.clone()].into_iter()), [dir.path()]);
+        let compared = arguments([PathBuf::from("diff"), file.clone(), file.clone()].into_iter());
+        assert_eq!(compared[1..], [file.clone(), file], "a comparison is about the file");
     }
 
     #[test]

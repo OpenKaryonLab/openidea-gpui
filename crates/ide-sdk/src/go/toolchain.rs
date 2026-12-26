@@ -145,8 +145,7 @@ mod tests {
         fs::write(&exe, "").unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            ide_core::script::make_executable(&exe);
         }
         fs::write(dir.join("VERSION"), format!("go{release}\ntime 2026-01-01\n")).unwrap();
         exe
@@ -273,7 +272,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shim_reports_its_own_version_without_switching_toolchains() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join("go.mod"), "module demo\ngo 1.26\n").unwrap();
@@ -288,7 +286,7 @@ true
 "#,
         )
         .unwrap();
-        fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&go);
         // Set with `go env -w` or in the SDK's go.env: only Go knows.
         let mode = root.join("mode");
         let env = Env::from([

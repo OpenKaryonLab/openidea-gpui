@@ -1661,14 +1661,13 @@ fn merge_unrelated_histories_requires_the_explicit_option() {
 #[cfg(unix)]
 #[test]
 fn push_can_skip_a_failing_pre_push_hook() {
-    use std::os::unix::fs::PermissionsExt;
     let (fx, _bare) = Fixture::with_origin();
     let repo = fx.repo();
     assert!(!repo.has_hook("pre-push").unwrap());
     let hook = fx.path(".git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(&hook, "#!/bin/sh\necho refused >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&hook);
     assert!(repo.has_hook("pre-push").unwrap());
 
     fx.write("local.txt", "l\n");

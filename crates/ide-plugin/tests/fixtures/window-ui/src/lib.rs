@@ -5,8 +5,8 @@ use openidea_plugin::views::{
 };
 use openidea_plugin::{
     ConsoleLinkRule, ConsoleRule, ContentAction, ContentDiff, ContentTab, ContentTabAction, ContentTabReply, Error,
-    Event, EventKind, Invocation, PickItem, Plugin, RevisionComparison, RunConfigDraft, StatusItem, host,
-    register_plugin,
+    Event, EventKind, Invocation, NotificationLevel, PickItem, PickPage, Plugin, RevisionComparison, RunConfigDraft,
+    StatusItem, host, register_plugin,
 };
 
 #[derive(Default)]
@@ -33,6 +33,19 @@ impl Plugin for WindowUi {
         match id {
             "about" | "secret" => show(format!("{id}: {}", arg.unwrap_or("nothing"))),
             "pick" => show(host::pick("Choose a letter", &items())?.unwrap_or_else(|| "none".into())),
+            "pick-search" => {
+                let mut failed = false;
+                let keys = host::pick_search("Reviewers", &items()[..1], true, |text, cursor| {
+                    if text == "fail" && !failed {
+                        failed = true;
+                        return Err(Error::Failed("Try again".into()));
+                    }
+                    let key = cursor.map_or_else(|| text.to_owned(), str::to_owned);
+                    let next = cursor.is_none().then(|| format!("{text}-2"));
+                    Ok(PickPage { items: vec![PickItem::new(&key, &format!("User {key}"))], next })
+                })?;
+                show(keys.map_or_else(|| "none".into(), |k| k.join("+")))
+            }
             "pick-many" => {
                 show(host::pick_many("Choose letters", &items())?.map_or_else(|| "none".into(), |k| k.join("+")))
             }
@@ -66,6 +79,15 @@ impl Plugin for WindowUi {
                 host::set_view_badge(view, Some(badge).filter(|b| !b.is_empty()))?;
                 show("badged")
             }
+            "http-env" => {
+                host::subscribe(EventKind::HttpEnvironmentChanged)?;
+                let before = host::http_environment(None).unwrap_or_else(|| "none".into());
+                if let Some(environment) = arg {
+                    host::set_http_environment(None, Some(environment).filter(|e| !e.is_empty()))?;
+                }
+                show(before)
+            }
+            "look" => show(format!("{} {:?}", host::locale(), host::appearance())),
             "drain" => show(std::mem::take(&mut self.seen).join(" ")),
             "run" => {
                 let id = host::start_run("marked", &[], false)?;
@@ -145,6 +167,38 @@ impl Plugin for WindowUi {
                 } else {
                     show(format!("{} {}", v["configId"], v["running"]).replace('"', ""))
                 }
+            }
+            "save-passwords" => {
+                for name in ["connection/db.one", "connection/db-two"] {
+                    host::secret_set(name, "hunter2")?;
+                }
+                show("saved")
+            }
+            "open-link" => {
+                let url = arg.unwrap_or_default();
+                if url.ends_with("/other") {
+                    return Ok(Some("unhandled".into()));
+                }
+                show(format!("link {url}"))
+            }
+            "commits" => {
+                let subjects: Vec<_> = invocation.git_action_commits().into_iter().map(|c| c.subject).collect();
+                show(subjects.join("+"))
+            }
+            "paths" => {
+                let paths = invocation.selected_paths();
+                show(
+                    paths
+                        .iter()
+                        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
+            }
+            "node" => {
+                // Longer than a status bar item may be.
+                host::notify(NotificationLevel::Info, "node", arg.unwrap_or_default());
+                Ok(None)
             }
             "git" => {
                 let git = invocation.git_action_context().ok_or(Error::NotFound("the Git context".into()))?;

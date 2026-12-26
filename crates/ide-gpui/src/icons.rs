@@ -6,7 +6,9 @@
 mod table;
 
 use crate::theme;
-use gpui_kit::{AnyElement, App, AssetSource, Global, IntoElement, Pixels, SharedString, Styled, img, px, svg};
+use gpui_kit::{
+    AnyElement, App, AssetSource, Global, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, img, px, svg,
+};
 use rust_embed::RustEmbed;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -66,6 +68,16 @@ pub fn register_fonts(cx: &App) {
     }
 }
 
+/// An icon of the app's set, looked up when it is drawn.
+#[derive(IntoElement)]
+pub struct IconChild(pub String);
+
+impl RenderOnce for IconChild {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        icon(&self.0, crate::theme::metrics::ICON, cx)
+    }
+}
+
 /// Gutter icons are drawn as masks by the editor, so they are paths and not names.
 pub const GUTTER_RUN: &str = "ui-icons/expui/gutter/run.svg";
 pub const GUTTER_RUN_PASSED: &str = "ui-icons/expui/gutter/runSuccess.svg";
@@ -79,6 +91,9 @@ pub const GUTTER_STUB: &str = "ui-icons/expui/general/autoscrollToSource.svg";
 pub const GUTTER_ENDPOINT: &str = "ui-icons/openidea/gutter/endpoint.svg";
 /// A colour of a style sheet, in that colour.
 pub const GUTTER_COLOR: &str = "ui-icons/openidea/color.svg";
+/// The checkbox of a Cargo feature.
+pub const GUTTER_CHECKBOX: &str = "ui-icons/expui/diff/gutterCheckBox.svg";
+pub const GUTTER_CHECKBOX_ON: &str = "ui-icons/expui/diff/gutterCheckBoxSelected.svg";
 pub const GUTTER_BREAKPOINT: &str = "ui-icons/expui/breakpoints/breakpoint.svg";
 pub const GUTTER_BULB: &str = "ui-icons/expui/codeInsight/intentionBulb.svg";
 /// The execution point of the languages CLion, RustRover and Rider debug.
@@ -159,6 +174,11 @@ pub fn icon_tinted(name: &str, size: Pixels, tint: Option<gpui_kit::Hsla>, cx: &
     } else {
         img(path).size(size).flex_none().into_any_element()
     }
+}
+
+/// The file of the icon `name`, for what paints icons by path.
+pub fn path(name: &str) -> Option<String> {
+    base(name).map(|b| file(b, ""))
 }
 
 /// Whether `name` is an icon of the table.

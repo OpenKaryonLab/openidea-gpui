@@ -206,7 +206,7 @@ impl Yaml {
     }
 
     async fn completion(&self, doc: DocId, pos: Pos) -> Vec<String> {
-        ops::lsp::lsp_completion(&self.host, WINDOW, RequestId(3), doc, pos, None)
+        ops::lsp::lsp_completion(&self.host, WINDOW, RequestId(3), doc, pos, None, ops::Channel::new(|_| {}))
             .await
             .map(|l| l.items.into_iter().map(|i| i.label).collect())
             .unwrap_or_default()

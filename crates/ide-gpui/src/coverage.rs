@@ -18,7 +18,12 @@ use ide_run::RunConfig;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-actions!(coverage, [RunWithCoverage, ImportCoverageReport, HideCoverage, ShowCoverage, ShowCoveringTests]);
+actions!(
+    coverage,
+    [RunWithCoverage, ImportCoverageReport, HideCoverage, ShowCoverage, ShowCoveringTests, GenerateCoverageReport]
+);
+
+const REPORT_DIR: &str = "htmlReport";
 
 /// Keep space for the disclosure arrow, icon and filename in the default side dock.
 fn compact_metrics(width: Pixels, branches: bool) -> bool {
@@ -58,7 +63,7 @@ pub fn supports(config: &RunConfig) -> bool {
     if config.kind == "xcode-test" {
         return true;
     }
-    if ide_coverage::is_php_test(config) {
+    if ide_coverage::is_php_test(config) || ide_coverage::is_java_application(config) {
         return true;
     }
     let args = &config.args;
@@ -77,10 +82,11 @@ pub fn supports(config: &RunConfig) -> bool {
         "cargo" => {
             args.iter().find(|a| !a.starts_with('+')).is_some_and(|s| matches!(s.as_str(), "test" | "run" | "nextest"))
         }
-        "go" => args.first().is_some_and(|a| a == "test"),
+        "go" => args.first().is_some_and(|a| a == "test") || ide_coverage::is_go_program(config),
         "dotnet" => config.kind == "dotnet-test" || args.first().is_some_and(|a| a == "test"),
         "mvn" | "mvnw" | "gradle" | "gradlew" => jvm_tests(),
         "npm" | "pnpm" | "yarn" | "bun" | "bundle" | "rake" | "rails" => config.is_test,
+        "deno" => args.first().is_some_and(|a| matches!(a.as_str(), "test" | "run" | "task")),
         "node" | "npx" | "tsx" | "ts-node" | "ruby" | "rspec" | "jest" | "vitest" | "bunx" => true,
         "uv" | "poetry" => args.first().is_some_and(|a| a == "run"),
         program => {
@@ -301,6 +307,21 @@ pub fn rows(nodes: &[CovNode], expanded: &HashSet<PathBuf>) -> Vec<Row> {
     out
 }
 
+/// The folders above the file `path`, outermost first; none when the tree doesn't show the file.
+fn parents_of(nodes: &[CovNode], path: &Path) -> Option<Vec<PathBuf>> {
+    nodes.iter().find_map(|n| {
+        if !n.dir {
+            return (n.path == path).then(Vec::new);
+        }
+        let mut below = parents_of(&n.children, path)?;
+        below.insert(0, n.path.clone());
+        Some(below)
+    })
+}
+
+const SELECT_OPENED: &str = "coverage-select-opened";
+const SINGLE_CLICK: &str = "coverage-single-click";
+
 /// One run's or import's report.
 pub struct Suite {
     pub id: u64,
@@ -328,12 +349,24 @@ pub struct CoveragePanel {
     only_modified: bool,
     /// The files with local changes; `None` in a project without version control.
     changes: Option<HashSet<PathBuf>>,
+    /// Always Select Opened File: the tree selects the file of the active editor tab.
+    select_opened: bool,
+    /// Navigate with Single Click: selecting a file opens it.
+    single_click: bool,
+    /// The file the tree followed the editor to last.
+    followed: Option<PathBuf>,
+    scroll: gpui_kit::ScrollHandle,
     _editors: Subscription,
 }
 
 impl CoveragePanel {
     pub fn new(backend: Backend, editors: Entity<EditorArea>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.subscribe(&editors, |this, _, _: &crate::editor::AreaEvent, cx| this.sync_editors(cx));
+        let sub = cx.subscribe(&editors, |this, _, _: &crate::editor::AreaEvent, cx| {
+            this.sync_editors(cx);
+            this.follow_editor(cx);
+        });
+        let option = |key| crate::session::ui_load(&backend.dirs.data, key).unwrap_or(false);
+        let (select_opened, single_click) = (option(SELECT_OPENED), option(SINGLE_CLICK));
         Self {
             backend,
             editors,
@@ -351,6 +384,10 @@ impl CoveragePanel {
             hide_covered: false,
             only_modified: false,
             changes: None,
+            select_opened,
+            single_click,
+            followed: None,
+            scroll: Default::default(),
             _editors: sub,
         }
     }
@@ -568,6 +605,56 @@ impl CoveragePanel {
         }
     }
 
+    pub fn toggle_select_opened(&mut self, cx: &mut Context<Self>) {
+        self.select_opened = !self.select_opened;
+        crate::session::ui_store(&self.backend.dirs.data, SELECT_OPENED, &self.select_opened);
+        self.followed = None;
+        self.follow_editor(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_single_click(&mut self, cx: &mut Context<Self>) {
+        self.single_click = !self.single_click;
+        crate::session::ui_store(&self.backend.dirs.data, SINGLE_CLICK, &self.single_click);
+        cx.notify();
+    }
+
+    /// Always Select Opened File: selects the active editor's file when the tree shows it, opening its folders.
+    fn follow_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.select_opened || self.active.is_none() {
+            return;
+        }
+        let active = self.editors.read(cx).active_tab().map(|v| v.read(cx).path.clone());
+        if active == self.followed {
+            return;
+        }
+        self.followed = active.clone();
+        let Some((path, parents)) = active.and_then(|p| parents_of(&self.nodes(), &p).map(|dirs| (p, dirs))) else {
+            return;
+        };
+        if self.selected.as_ref() != Some(&path) {
+            let mut open: HashSet<PathBuf> =
+                self.visible_rows().into_iter().filter(|r| r.open).map(|r| r.path).collect();
+            open.extend(parents);
+            self.expanded = Some(open);
+            if let Some(row) = self.visible_rows().iter().position(|r| r.path == path) {
+                self.scroll.scroll_to_item(row);
+            }
+            self.selected = Some(path);
+        }
+        cx.notify();
+    }
+
+    /// Selects a row as the user does: Navigate with Single Click opens its file, the keyboard focus stays here.
+    fn pick(&mut self, path: PathBuf, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(path.clone(), cx);
+        if self.single_click && !dir {
+            // Its tab becoming active must not move the selection.
+            self.followed = Some(path.clone());
+            self.editors.update(cx, |e, cx| e.open_shown(path, false, true, false, window, cx));
+        }
+    }
+
     /// Reads the report a coverage run of `name` left behind.
     pub fn collect(
         &mut self,
@@ -640,6 +727,58 @@ impl CoveragePanel {
         .detach();
     }
 
+    /// Generate Coverage Report: asks for a folder and saves the shown suite there as an HTML report.
+    pub fn pick_report(&mut self, ws: WeakEntity<Workspace>, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(crate::locale::text("Save Report")),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.write_report(dir, ws, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Writes the shown suite into the `htmlReport` folder of `dir`, replacing an earlier report only.
+    pub fn write_report(&mut self, dir: PathBuf, ws: WeakEntity<Workspace>, cx: &mut Context<Self>) {
+        let Some(suite) = self.active() else { return };
+        let (data, name) = (suite.data.clone(), suite.name.clone());
+        let dir = if dir.ends_with(REPORT_DIR) { dir } else { dir.join(REPORT_DIR) };
+        let task = self.backend.call(cx, move |host, w| async move {
+            ops::coverage::coverage_write_report(&host, &w, data, name, dir.into()).await
+        });
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            ws.update(cx, |w, cx| match result {
+                Err(e) => {
+                    let text =
+                        crate::locale::message("Cannot generate the coverage report: {reason}", "reason", &e.message);
+                    w.notify(Level::Error, text, cx)
+                }
+                Ok(index) => {
+                    let path = index.0;
+                    let shown = path.display().to_string();
+                    let text = crate::locale::message("Coverage report generated: {path}", "path", &shown);
+                    let open = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                        if let Err(e) = crate::tree::open_with_system(&path, cx) {
+                            tracing::warn!("cannot open {}: {e}", path.display());
+                        }
+                    });
+                    w.overlay()
+                        .update(cx, |o, cx| o.notify_with(Level::Info, text, vec![("Open in Browser", open)], cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.selected = Some(path);
         cx.notify();
@@ -678,7 +817,8 @@ impl CoveragePanel {
                     (Some(i), "down") => (i + 1).min(rows.len() - 1),
                     (Some(i), _) => i.saturating_sub(1),
                 };
-                self.select(rows[next].path.clone(), cx);
+                self.scroll.scroll_to_item(next);
+                self.pick(rows[next].path.clone(), rows[next].dir, window, cx);
             }
             "enter" => {
                 if let Some(r) = row {
@@ -798,7 +938,7 @@ impl CoveragePanel {
             .when(branches, |d| d.child(self.metric(row.branches, p)))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
-                this.select(pick.0.clone(), cx);
+                this.pick(pick.0.clone(), pick.1, window, cx);
                 if e.click_count() == 2 {
                     this.activate(open.0.clone(), open.1, window, cx);
                 }
@@ -918,6 +1058,14 @@ impl Render for CoveragePanel {
                     .on_click(cx.listener(|this, _, window, cx| this.pick_import(window, cx))),
             )
             .child(
+                tool_button("coverage-export", "export", "Generate Coverage Report\u{2026}", &p, cx)
+                    .debug_selector(|| "coverage-export".into())
+                    .when(!has_suite, |d| d.opacity(0.4).cursor_default())
+                    .when(has_suite, |d| {
+                        d.on_click(|_, window, cx| window.dispatch_action(Box::new(GenerateCoverageReport), cx))
+                    }),
+            )
+            .child(
                 tool_button("coverage-visible", eye, eye_tip, &p, cx)
                     .when(!has_suite, |d| d.opacity(0.4).cursor_default())
                     .when(has_suite, |d| {
@@ -942,6 +1090,18 @@ impl Render for CoveragePanel {
                     .when(has_suite && has_vcs, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| this.toggle_only_modified(cx)))
                     }),
+            )
+            .child(
+                tool_button("coverage-select-opened", "locate", "Always Select Opened File", &p, cx)
+                    .debug_selector(|| "coverage-select-opened".into())
+                    .when(self.select_opened, |d| d.bg(p.tab_selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_select_opened(cx))),
+            )
+            .child(
+                tool_button("coverage-single-click", "autoscroll-to-source", "Navigate with Single Click", &p, cx)
+                    .debug_selector(|| "coverage-single-click".into())
+                    .when(self.single_click, |d| d.bg(p.tab_selected))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_single_click(cx))),
             );
         let body = match self.active() {
             None => self.empty(&p, cx).into_any_element(),
@@ -980,7 +1140,15 @@ impl Render for CoveragePanel {
                     .when(rows.is_empty(), |d| {
                         d.child(div().p_2().text_color(p.fg_muted).child(crate::locale::text(self.empty_text())))
                     })
-                    .child(div().id("coverage-rows").flex_1().min_h_0().overflow_y_scroll().children(drawn))
+                    .child(
+                        div()
+                            .id("coverage-rows")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .children(drawn),
+                    )
                     .into_any_element()
             }
         };
@@ -1031,10 +1199,15 @@ pub fn missing_text(tool: &str, message: &str, install: Option<&ide_coverage::In
 
 /// Run with Coverage on `config`: the host's plan runs in the Run tool window; once it ends, its report becomes a suite.
 pub fn run(ws: &mut Workspace, config: RunConfig, cx: &mut Context<Workspace>) {
+    if ide_coverage::is_java_application(&config) {
+        return run_java(ws, config, cx);
+    }
     let backend = ws.backend().clone();
     let prepare = config.clone();
-    let plan = backend
-        .call_trusted(cx, move |host, w| async move { ops::coverage::coverage_prepare(&host, &w, prepare).await });
+    let plan = backend.call_trusted(cx, move |host, w| async move {
+        let config = crate::python::with_project_interpreter(&host, &w, prepare).await;
+        ops::coverage::coverage_prepare(&host, &w, config).await
+    });
     cx.spawn(async move |ws, cx| {
         let plan = plan.await;
         ws.update(cx, |w, cx| match plan {
@@ -1072,6 +1245,27 @@ pub fn run(ws: &mut Workspace, config: RunConfig, cx: &mut Context<Workspace>) {
         .ok();
     })
     .detach();
+}
+
+/// [`run`] for a Java application, whose plan needs the resolved classpath. It usually runs until it is stopped: the
+/// agent writes its data then too.
+fn run_java(ws: &mut Workspace, config: RunConfig, cx: &mut Context<Workspace>) {
+    let (panel, weak, name) = (ws.coverage(), cx.entity().downgrade(), config.name.clone());
+    ws.show_tool(ToolId::Run, cx);
+    let run = ws.run_bar().read(cx).run().clone();
+    cx.defer(move |cx| {
+        run.update(cx, |r, cx| {
+            r.start_covered(
+                config,
+                move |report, cx| {
+                    if let Some(report) = report {
+                        panel.update(cx, |p, cx| p.collect(name, report, weak, cx));
+                    }
+                },
+                cx,
+            )
+        })
+    });
 }
 
 /// Run with Coverage on the selected configuration.
@@ -1128,6 +1322,10 @@ mod tests {
         assert!(supports(&config("cargo", &["+nightly", "test"])));
         assert!(!supports(&config("cargo", &["build"])));
         assert!(supports(&config("go", &["test", "./..."])));
+        assert!(supports(&config("go", &["run", "."])));
+        assert!(supports(&config("deno", &["task", "test"])));
+        assert!(!supports(&config("deno", &["fmt"])));
+        assert!(!supports(&config("go", &["build", "."])));
         assert!(supports(&config("python3.12", &["main.py"])));
         assert!(supports(&config("mvnw.cmd", &["verify"])));
         assert!(!supports(&config("make", &["all"])));

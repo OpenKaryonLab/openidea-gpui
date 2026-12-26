@@ -1,7 +1,7 @@
 //! Review comment threads of a pull request in the diff tab (`features/github/diff/reviewDiff.tsx`): each thread
 //! shows beneath its line, an outdated one (its line is gone from the diff) under the file header; a thread takes a
 //! reply, and the add button beside a line starts a new comment there. Posting is up to the owner of the review (the
-//! Pull Requests window), which hands the threads back once GitHub has them.
+//! Pull Requests window, or the plugin that opened the diff), which hands the threads back once it has them.
 
 use super::DiffTab;
 use crate::theme::{self, metrics};
@@ -34,7 +34,12 @@ pub struct ReviewThread {
     pub line: Option<u32>,
     pub original_line: Option<u32>,
     pub side: DiffSide,
+    /// The first line of a comment on several; `line` is the last.
+    pub start: Option<u32>,
     pub comments: Vec<ReviewComment>,
+    pub can_reply: bool,
+    pub can_resolve: bool,
+    pub resolved: bool,
 }
 
 /// The review comments as threads: each reply joins the thread of the comment it answers, in order.
@@ -62,7 +67,11 @@ pub fn threads_of(comments: &[ide_github::PrReviewComment]) -> Vec<ReviewThread>
                     line: c.line,
                     original_line: c.original_line,
                     side: if c.side.eq_ignore_ascii_case("LEFT") { DiffSide::Original } else { DiffSide::Modified },
+                    start: None,
                     comments: vec![comment],
+                    can_reply: true,
+                    can_resolve: false,
+                    resolved: false,
                 });
             }
         }
@@ -73,8 +82,22 @@ pub fn threads_of(comments: &[ide_github::PrReviewComment]) -> Vec<ReviewThread>
 /// What the review asks its owner to post.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewPost {
-    Reply { to: u64, body: String },
-    New { path: String, line: u32, side: DiffSide, body: String },
+    Reply {
+        to: u64,
+        body: String,
+    },
+    /// On the lines from `start` to `line`.
+    New {
+        path: String,
+        start: u32,
+        line: u32,
+        side: DiffSide,
+        body: String,
+    },
+    Resolve {
+        thread: u64,
+        resolved: bool,
+    },
 }
 
 pub type Poster = Rc<dyn Fn(ReviewPost, &mut App) -> Task<IdeResult<()>>>;
@@ -85,10 +108,20 @@ pub struct Review {
     threads: Vec<ReviewThread>,
     post: Poster,
     replies: HashMap<u64, Entity<InputState>>,
-    /// A new comment being written beneath a line.
-    draft: Option<(DiffLinePosition, Option<Entity<InputState>>)>,
+    draft: Option<Draft>,
+    can_comment: bool,
+    /// The thread Next and Previous Comment went to.
+    visited: Option<u64>,
     posting: bool,
     error: Option<String>,
+}
+
+/// A new comment being written beneath a line.
+struct Draft {
+    at: DiffLinePosition,
+    /// The first line it is about.
+    start: u32,
+    input: Option<Entity<InputState>>,
 }
 
 impl Review {
@@ -97,7 +130,7 @@ impl Review {
     }
 
     pub fn draft(&self) -> Option<&DiffLinePosition> {
-        self.draft.as_ref().map(|d| &d.0)
+        self.draft.as_ref().map(|d| &d.at)
     }
 
     pub fn is_posting(&self) -> bool {
@@ -120,15 +153,62 @@ enum Note {
 impl DiffTab {
     /// Shows `threads` in the diff and lets it post replies and new comments through `post`.
     pub fn set_review(&mut self, threads: Vec<ReviewThread>, post: Poster, cx: &mut Context<Self>) {
-        self.review = Some(Review { threads, post, replies: HashMap::new(), draft: None, posting: false, error: None });
+        self.review = Some(Review {
+            threads,
+            post,
+            replies: HashMap::new(),
+            draft: None,
+            can_comment: true,
+            visited: None,
+            posting: false,
+            error: None,
+        });
         cx.notify();
     }
 
     pub fn set_review_threads(&mut self, threads: Vec<ReviewThread>, cx: &mut Context<Self>) {
         if let Some(review) = self.review.as_mut() {
+            review.replies.retain(|id, _| threads.iter().any(|t| t.id == *id));
             review.threads = threads;
             cx.notify();
         }
+    }
+
+    /// Whether lines take new comments.
+    pub fn set_can_comment(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(review) = self.review.as_mut() {
+            review.can_comment = on;
+            cx.notify();
+        }
+    }
+
+    /// Whether a comment or a reply was written and not posted.
+    pub fn has_unsent_comment(&self, cx: &App) -> bool {
+        let Some(review) = &self.review else { return false };
+        let draft = review.draft.as_ref().and_then(|d| d.input.as_ref());
+        draft.into_iter().chain(review.replies.values()).any(|i| !i.read(cx).value().trim().is_empty())
+    }
+
+    /// Next Comment and Previous Comment: scrolls to the thread after or before the last one shown, round the end.
+    pub fn show_comment(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(review) = self.review.as_mut() else { return };
+        let mut threads: Vec<_> = review.threads.iter().filter_map(|t| Some((t.line?, t.id, t.side))).collect();
+        threads.sort_by_key(|t| t.0);
+        let last = threads.iter().position(|t| Some(t.1) == review.visited);
+        let next = match (last, forward) {
+            (None, true) => 0,
+            (None, false) => threads.len().saturating_sub(1),
+            (Some(i), true) => (i + 1) % threads.len(),
+            (Some(i), false) => (i + threads.len() - 1) % threads.len(),
+        };
+        let Some((line, id, side)) = threads.get(next).copied() else { return };
+        review.visited = Some(id);
+        self.show_line(side, line as usize, cx);
+        cx.notify();
+    }
+
+    pub fn set_resolved(&mut self, thread: u64, resolved: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(ReviewPost::Resolve { thread, resolved }, None, window, cx);
     }
 
     pub fn review(&self) -> Option<&Review> {
@@ -137,8 +217,16 @@ impl DiffTab {
 
     /// Starts a new comment beneath `line`; its field appears with the next frame.
     pub fn start_comment(&mut self, line: DiffLinePosition, cx: &mut Context<Self>) {
+        let start = line.line() as u32;
+        self.start_comment_from(start, line, cx);
+    }
+
+    /// Starts a new comment on the lines from `start` to `at`. Text already written moves along.
+    pub fn start_comment_from(&mut self, start: u32, at: DiffLinePosition, cx: &mut Context<Self>) {
         if let Some(review) = self.review.as_mut() {
-            review.draft = Some((line, None));
+            let written = review.draft.take().and_then(|d| d.input);
+            let input = written.filter(|i| !i.read(cx).value().trim().is_empty());
+            review.draft = Some(Draft { at, start, input });
             review.error = None;
             cx.notify();
         }
@@ -156,7 +244,7 @@ impl DiffTab {
         let review = self.review.as_ref()?;
         match thread {
             Some(id) => review.replies.get(&id).cloned(),
-            None => review.draft.as_ref().and_then(|d| d.1.clone()),
+            None => review.draft.as_ref().and_then(|d| d.input.clone()),
         }
     }
 
@@ -164,19 +252,33 @@ impl DiffTab {
     pub fn post_review(&mut self, thread: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.review_input(thread) else { return };
         let body = input.read(cx).value().trim().to_owned();
-        let Some(review) = self.review.as_mut() else { return };
-        if body.is_empty() || review.posting {
-            return;
-        }
+        let Some(review) = self.review.as_ref().filter(|_| !body.is_empty()) else { return };
         let post = match (thread, &review.draft) {
             (Some(to), _) => ReviewPost::Reply { to, body },
-            (None, Some((at, _))) => {
-                ReviewPost::New { path: at.path().to_string(), line: at.line() as u32, side: at.side(), body }
-            }
+            (None, Some(Draft { at, start, .. })) => ReviewPost::New {
+                path: at.path().to_string(),
+                start: *start,
+                line: at.line() as u32,
+                side: at.side(),
+                body,
+            },
             (None, None) => return,
         };
+        self.send(post, Some(input), window, cx);
+    }
+
+    /// Hands `post` to the owner of the review; `input` is emptied once it is through.
+    fn send(
+        &mut self,
+        post: ReviewPost,
+        input: Option<Entity<InputState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(review) = self.review.as_mut().filter(|r| !r.posting) else { return };
         review.posting = true;
         review.error = None;
+        let is_new = matches!(post, ReviewPost::New { .. });
         let task = (review.post.clone())(post, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -185,8 +287,10 @@ impl DiffTab {
                 review.posting = false;
                 match result {
                     Ok(()) => {
-                        input.update(cx, |i, cx| i.set_value("", window, cx));
-                        if thread.is_none() {
+                        if let Some(input) = input {
+                            input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        if is_new {
                             review.draft = None;
                         }
                     }
@@ -208,14 +312,14 @@ impl DiffTab {
     ) -> Option<(Vec<DiffAnnotation>, AnnotationRenderer)> {
         let state = self.state.clone();
         let review = self.review.as_mut()?;
-        for thread in &review.threads {
-            review
-                .replies
-                .entry(thread.id)
-                .or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Reply\u{2026}")));
+        for thread in review.threads.iter().filter(|t| t.can_reply) {
+            review.replies.entry(thread.id).or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Reply\u{2026}")))
+            });
         }
-        if let Some((_, input @ None)) = review.draft.as_mut() {
-            let field = cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment\u{2026}"));
+        if let Some(Draft { input: input @ None, .. }) = review.draft.as_mut() {
+            let field =
+                cx.new(|cx| InputState::new(window, cx).placeholder(crate::locale::text("Add a comment\u{2026}")));
             let focus = field.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             *input = Some(field);
@@ -243,7 +347,7 @@ impl DiffTab {
             annotations.push(DiffAnnotation::file(id.clone(), path));
             notes.insert(id, Note::Outdated(threads));
         }
-        if let Some((at, input)) = &review.draft {
+        if let Some(Draft { at, input, .. }) = &review.draft {
             let id = ElementId::Name("review-draft".into());
             annotations.push(DiffAnnotation::line(id.clone(), at.clone()));
             notes.insert(id, Note::Draft(input.clone()));
@@ -263,17 +367,21 @@ impl DiffTab {
         &self,
         cx: &Context<Self>,
     ) -> Option<impl Fn(&DiffLineRange, &mut Window, &mut App) + 'static> {
-        self.review.as_ref()?;
+        self.review.as_ref().filter(|r| r.can_comment)?;
         let me = cx.entity().downgrade();
         Some(move |range: &DiffLineRange, _: &mut Window, cx: &mut App| {
             let at = DiffLinePosition::new(range.path().clone(), range.end_side(), range.end());
-            me.update(cx, |t, cx| t.start_comment(at, cx)).ok();
+            // Lines picked across both sides have no common numbering: the comment is about the last one.
+            let start = if range.side() == range.end_side() { range.start().min(range.end()) } else { range.end() };
+            me.update(cx, |t, cx| t.start_comment_from(start as u32, at, cx)).ok();
         })
     }
 }
 
 fn comment(c: &ReviewComment, p: &theme::Palette) -> Div {
-    let day = c.created_at.get(..10).unwrap_or(&c.created_at).to_owned();
+    // A plugin gives a date to be shown as it is.
+    let day = c.created_at.split_once('T').filter(|(day, _)| day.len() == 10).map_or(&*c.created_at, |d| d.0);
+    let day = day.to_owned();
     div()
         .flex()
         .flex_col()
@@ -299,8 +407,15 @@ fn field(
     cancel: bool,
 ) -> Div {
     let Some(input) = input else { return div() };
-    let post = me.clone();
+    let (post, submit) = (me.clone(), me.clone());
     div()
+        .capture_key_down(move |e: &KeyDownEvent, window, cx| {
+            let m = e.keystroke.modifiers;
+            if e.keystroke.key == "enter" && m.secondary(cx) && !m.shift && !m.alt {
+                cx.stop_propagation();
+                submit.update(cx, |t, cx| t.post_review(thread, window, cx)).ok();
+            }
+        })
         .flex()
         .flex_row()
         .items_center()
@@ -310,16 +425,18 @@ fn field(
             Button::new(SharedString::from(format!("review-post-{}", thread.unwrap_or(0))))
                 .small()
                 .primary()
-                .label(action)
+                .label(crate::locale::text(action))
                 .disabled(posting)
                 .on_click(move |_, window, cx| {
                     post.update(cx, |t, cx| t.post_review(thread, window, cx)).ok();
                 }),
         )
         .when(cancel, |d| {
-            d.child(Button::new("review-cancel").small().label("Cancel").on_click(move |_, _, cx| {
-                me.update(cx, |t, cx| t.cancel_comment(cx)).ok();
-            }))
+            d.child(Button::new("review-cancel").small().label(crate::locale::text("Cancel")).on_click(
+                move |_, _, cx| {
+                    me.update(cx, |t, cx| t.cancel_comment(cx)).ok();
+                },
+            ))
         })
 }
 
@@ -346,15 +463,33 @@ fn render_note(note: &Note, me: WeakEntity<DiffTab>, posting: bool, error: Optio
     match note {
         Note::Thread(thread, input) => {
             let key = format!("review-thread-{}", thread.id);
-            error(frame(key.clone()).children(thread.comments.iter().map(|c| comment(c, &p))).child(field(
-                key,
-                input.clone(),
-                "Reply",
-                Some(thread.id),
-                me,
-                posting,
-                false,
-            )))
+            let (id, resolved) = (thread.id, thread.resolved);
+            let lines = thread.start.zip(thread.line).filter(|(from, to)| from < to).map(|(from, to)| {
+                let (from, to) = (from.to_string(), to.to_string());
+                crate::locale::messages("Lines {from}\u{2013}{to}", &[("from", &from), ("to", &to)])
+            });
+            let owner = me.clone();
+            let resolve = thread.can_resolve.then(|| {
+                let label = if resolved { "Unresolve" } else { "Resolve" };
+                div().debug_selector(move || format!("review-resolve-{id}")).child(
+                    Button::new(SharedString::from(format!("review-resolve-{id}")))
+                        .small()
+                        .ghost()
+                        .label(crate::locale::text(label))
+                        .disabled(posting)
+                        .on_click(move |_, window, cx| {
+                            owner.update(cx, |t, cx| t.set_resolved(id, !resolved, window, cx)).ok();
+                        }),
+                )
+            });
+            let reply = field(key.clone(), input.clone(), "Reply", Some(id), me, posting, false);
+            error(
+                frame(key)
+                    .when(resolved, |d| d.opacity(0.75))
+                    .children(lines.map(|l| div().text_color(p.fg_muted).child(l)))
+                    .children(thread.comments.iter().map(|c| comment(c, &p))),
+            )
+            .child(div().flex().flex_row().items_center().gap_1().child(reply.flex_1()).children(resolve))
             .into_any_element()
         }
         Note::Outdated(threads) => frame("review-outdated".into())

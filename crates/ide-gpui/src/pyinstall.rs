@@ -17,29 +17,125 @@ use std::sync::{Arc, Mutex};
 const MISSING_IMPORT_CODES: [&str; 5] =
     ["reportMissingImports", "reportMissingModuleSource", "unresolved-import", "missing-import", "import-error"];
 
-/// Import names whose distribution is called something else.
-const DISTRIBUTIONS: [(&str, &str); 21] = [
+/// Import names whose distribution is called something else. Dotted names are parts of a package several projects
+/// share; an empty distribution is such a package itself, whose other parts can't be told.
+const DISTRIBUTIONS: [(&str, &str); 116] = [
+    ("airflow", "apache-airflow"),
+    ("airflow.providers", ""),
+    ("allauth", "django-allauth"),
     ("attr", "attrs"),
+    ("Bio", "biopython"),
     ("bs4", "beautifulsoup4"),
+    ("cairo", "pycairo"),
+    ("corsheaders", "django-cors-headers"),
     ("Crypto", "pycryptodome"),
+    ("Cryptodome", "pycryptodomex"),
     ("cv2", "opencv-python"),
     ("dateutil", "python-dateutil"),
+    ("debug_toolbar", "django-debug-toolbar"),
+    ("decouple", "python-decouple"),
+    ("django_filters", "django-filter"),
+    ("dns", "dnspython"),
     ("docx", "python-docx"),
     ("dotenv", "python-dotenv"),
+    ("engineio", "python-engineio"),
+    ("environ", "django-environ"),
+    ("faiss", "faiss-cpu"),
     ("fitz", "PyMuPDF"),
     ("gi", "PyGObject"),
+    ("git", "GitPython"),
+    ("github", "PyGithub"),
+    ("gitlab", "python-gitlab"),
+    ("google", ""),
+    ("google.adk", "google-adk"),
+    ("google.api", "googleapis-common-protos"),
+    ("google.api_core", "google-api-core"),
+    ("google.auth", "google-auth"),
+    ("google.cloud.bigquery", "google-cloud-bigquery"),
+    ("google.cloud.firestore", "google-cloud-firestore"),
+    ("google.cloud.pubsub", "google-cloud-pubsub"),
+    ("google.cloud.pubsub_v1", "google-cloud-pubsub"),
+    ("google.cloud.secretmanager", "google-cloud-secret-manager"),
+    ("google.cloud.storage", "google-cloud-storage"),
+    ("google.genai", "google-genai"),
+    ("google.generativeai", "google-generativeai"),
+    ("google.oauth2", "google-auth"),
+    ("google.protobuf", "protobuf"),
+    ("google.rpc", "googleapis-common-protos"),
+    ("google.type", "googleapis-common-protos"),
+    ("googleapiclient", "google-api-python-client"),
+    ("gridfs", "pymongo"),
+    ("grpc", "grpcio"),
+    ("grpc_health", "grpcio-health-checking"),
+    ("grpc_reflection", "grpcio-reflection"),
+    ("grpc_status", "grpcio-status"),
+    ("grpc_tools", "grpcio-tools"),
+    ("hydra", "hydra-core"),
+    ("imblearn", "imbalanced-learn"),
+    ("jenkins", "python-jenkins"),
+    ("jose", "python-jose"),
     ("jwt", "PyJWT"),
+    ("kafka", "kafka-python"),
+    ("ldap", "python-ldap"),
     ("magic", "python-magic"),
+    ("mpl_toolkits", "matplotlib"),
+    ("mpl_toolkits.basemap", "basemap"),
     ("MySQLdb", "mysqlclient"),
+    ("nacl", "PyNaCl"),
+    ("nmap", "python-nmap"),
+    ("oauth2_provider", "django-oauth-toolkit"),
+    ("OpenGL", "PyOpenGL"),
     ("OpenSSL", "pyOpenSSL"),
+    ("osgeo", "GDAL"),
+    ("paho", "paho-mqtt"),
     ("PIL", "Pillow"),
     ("pptx", "python-pptx"),
+    ("pylab", "matplotlib"),
+    ("pynvml", "nvidia-ml-py"),
+    ("pythoncom", "pywin32"),
+    ("pythonjsonlogger", "python-json-logger"),
+    ("pywintypes", "pywin32"),
+    ("pywt", "PyWavelets"),
+    ("rest_framework", "djangorestframework"),
+    ("rest_framework_simplejwt", "djangorestframework-simplejwt"),
     ("serial", "pyserial"),
     ("skimage", "scikit-image"),
     ("sklearn", "scikit-learn"),
+    ("skopt", "scikit-optimize"),
+    ("slugify", "python-slugify"),
+    ("snappy", "python-snappy"),
+    ("socketio", "python-socketio"),
+    ("socks", "PySocks"),
+    ("speech_recognition", "SpeechRecognition"),
+    ("storages", "django-storages"),
+    ("tabula", "tabula-py"),
+    ("talib", "TA-Lib"),
+    ("telegram", "python-telegram-bot"),
+    ("umap", "umap-learn"),
     ("usb", "pyusb"),
+    ("vlc", "python-vlc"),
+    ("websocket", "websocket-client"),
+    ("webview", "pywebview"),
+    ("whisper", "openai-whisper"),
     ("win32api", "pywin32"),
+    ("win32clipboard", "pywin32"),
+    ("win32com", "pywin32"),
+    ("win32con", "pywin32"),
+    ("win32event", "pywin32"),
+    ("win32file", "pywin32"),
+    ("win32gui", "pywin32"),
+    ("win32pipe", "pywin32"),
+    ("win32print", "pywin32"),
+    ("win32process", "pywin32"),
+    ("win32security", "pywin32"),
+    ("win32service", "pywin32"),
+    ("win32serviceutil", "pywin32"),
+    ("wx", "wxPython"),
+    ("xdist", "pytest-xdist"),
+    ("Xlib", "python-xlib"),
     ("yaml", "PyYAML"),
+    ("z3", "z3-solver"),
+    ("zmq", "pyzmq"),
 ];
 
 /// `sys.stdlib_module_names` of Python 3.14, and modules removed since 3.11.
@@ -68,7 +164,7 @@ fn is_module(name: &str) -> bool {
     })
 }
 
-/// The top-level module an unresolved-import diagnostic names: the text it covers (`yaml.parser` in
+/// The dotted module an unresolved-import diagnostic names: the text it covers (`yaml.parser` in
 /// `from yaml.parser import …`), else the first quoted name of its message. `None` for other diagnostics and for
 /// relative imports.
 pub fn missing_module(code: Option<&str>, covered: &str, message: &str) -> Option<String> {
@@ -82,19 +178,29 @@ pub fn missing_module(code: Option<&str>, covered: &str, message: &str) -> Optio
         let quote = |c: char| matches!(c, '"' | '\'' | '`');
         message.split(quote).nth(1)?
     };
-    is_module(name).then(|| name.split('.').next().unwrap_or(name).to_owned())
+    is_module(name).then(|| name.to_owned())
 }
 
-/// The PyPI project to install for the top-level module `module`; `None` for the standard library.
+/// The PyPI project to install for the dotted `module`; `None` for the standard library, and where the project
+/// can't be told.
 pub fn package_for(module: &str) -> Option<&str> {
-    if module.starts_with('_') || STDLIB.split_whitespace().any(|m| m == module) {
+    let top = module.split('.').next()?;
+    if top.starts_with('_') || STDLIB.split_whitespace().any(|m| m == top) {
         return None;
     }
-    Some(DISTRIBUTIONS.iter().find(|(import, _)| *import == module).map_or(module, |(_, package)| package))
+    let mut prefix = Some(module);
+    while let Some(name) = prefix {
+        if let Some((_, package)) = DISTRIBUTIONS.iter().find(|(import, _)| *import == name) {
+            return Some(*package).filter(|p| !p.is_empty());
+        }
+        prefix = name.rfind('.').map(|at| &name[..at]);
+    }
+    Some(top)
 }
 
-/// Whether `module` is the project's own: next to the file, at the project root or in its `src/`.
+/// Whether the top-level package of `module` is the project's own: next to the file, at the project root or in its `src/`.
 fn is_project_module(module: &str, file: &Path, root: &Path) -> bool {
+    let module = module.split('.').next().unwrap_or(module);
     let folders = [file.parent().unwrap_or(root).to_path_buf(), root.to_path_buf(), root.join("src")];
     folders.iter().any(|dir| {
         dir.join(module).exists()
@@ -136,7 +242,7 @@ impl CodeActionProvider for Fixes {
             let covered = text.slice(from..to.max(from)).to_string();
             let Some(module) = missing_module(d.code.as_deref(), &covered, &d.message) else { continue };
             let Some(package) = package_for(&module).map(str::to_owned) else { continue };
-            if !packages.iter().any(|(m, _)| *m == module) {
+            if !packages.iter().any(|(_, p)| *p == package) {
                 packages.push((module, package));
             }
         }
@@ -254,11 +360,11 @@ mod tests {
     use super::{is_project_module, missing_module, package_for};
 
     #[test]
-    fn a_diagnostic_names_its_top_level_module() {
+    fn a_diagnostic_names_its_module() {
         let missing = Some("reportMissingImports");
         let named = |covered: &str, message: &str| missing_module(missing, covered, message);
-        assert_eq!(named("yaml.parser", "").as_deref(), Some("yaml"));
-        assert_eq!(named("import requests as r", "Cannot resolve `requests.api`").as_deref(), Some("requests"));
+        assert_eq!(named("yaml.parser", "").as_deref(), Some("yaml.parser"));
+        assert_eq!(named("import requests as r", "Cannot resolve `requests.api`").as_deref(), Some("requests.api"));
         assert_eq!(named(".models", "Import \".models\" could not be resolved"), None);
         assert_eq!(named("", "Import \"..x\" could not be resolved"), None);
         assert_eq!(missing_module(Some("reportUndefinedVariable"), "yaml", ""), None);
@@ -271,6 +377,29 @@ mod tests {
         assert_eq!(package_for("requests"), Some("requests"));
         assert_eq!(package_for("tomllib"), None);
         assert_eq!(package_for("_socket"), None);
+        assert_eq!(package_for("xml.missing"), None);
+    }
+
+    #[test]
+    fn a_shared_or_renamed_package_installs_the_right_project() {
+        for (module, package) in [
+            ("yaml.parser", "PyYAML"),
+            ("torch.nn.functional", "torch"),
+            ("slugify", "python-slugify"),
+            ("rest_framework.views", "djangorestframework"),
+            ("google.protobuf.message", "protobuf"),
+            ("google.api.annotations_pb2", "googleapis-common-protos"),
+            ("google.api_core.exceptions", "google-api-core"),
+            ("google.cloud.storage.blob", "google-cloud-storage"),
+            ("airflow.models", "apache-airflow"),
+            ("mpl_toolkits.basemap", "basemap"),
+            ("mpl_toolkits.mplot3d", "matplotlib"),
+        ] {
+            assert_eq!(package_for(module), Some(package), "{module}");
+        }
+        for module in ["google", "google.cloud", "google.protobuffer", "airflow.providers.google.cloud"] {
+            assert_eq!(package_for(module), None, "{module}");
+        }
     }
 
     #[test]
@@ -279,7 +408,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("src/shop")).unwrap();
         std::fs::write(tmp.path().join("tools.py"), "").unwrap();
         let file = tmp.path().join("tests/test_a.py");
-        assert!(is_project_module("shop", &file, tmp.path()));
+        assert!(is_project_module("shop.db", &file, tmp.path()));
         assert!(is_project_module("tools", &file, tmp.path()));
         assert!(!is_project_module("requests", &file, tmp.path()));
     }

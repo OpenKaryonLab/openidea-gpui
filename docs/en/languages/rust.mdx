@@ -39,6 +39,10 @@ If rust-analyzer is missing, OpenIDEA shows a **rust-analyzer is not installed**
 
 Crates and the Rust standard library appear under **External Libraries** in the Project view.
 
+### Cargo features
+
+In a `Cargo.toml` of the project, a checkbox in the gutter beside each entry of `[features]` turns the feature on or off, as do the context actions (`⌥↵` / `Alt+Enter`) on it. They are the checkboxes of the Cargo tool window: rust-analyzer and the runs of the package follow them. The `default` feature can't be turned off here.
+
 ## Paste JSON as Structs
 
 **Edit › Paste JSON as Structs**, the editor's context menu and Find Action (`rust.pasteJsonAsStructs`, no default shortcut) turn the JSON on the clipboard into Rust structs. The dialog shows the JSON in an editable field, a name for each inferred type (renaming one renames every use), the fields the sample does not decide (only `null`, an empty list, mixed types) and a preview of the code. A field missing from some items, or `null` in some, becomes `Option<T>`; keys that are keywords or not valid identifiers get a valid field name and, with serde, a `#[serde(rename = "…")]`. **Derive Serialize and Deserialize** is available when the crate's `Cargo.toml` already has `serde` with the `derive` feature; `Cargo.toml` is never changed. Insert adds the code after the item at the caret (or at a blank caret line) as one edit, so one undo removes it. Nothing is sent anywhere. The ordinary paste is unchanged.
@@ -79,6 +83,10 @@ A `.rs` file with no `Cargo.toml` that has a `[package]` in any folder above it 
 ## Publish order
 
 Select a workspace member in the **Cargo** tool window and click **Show Publish Order** (also in **Tools**) to preview what publishing it takes. The dialog lists the local crates it needs, dependencies first and the member last, each once; dev-only dependencies are left out. Each step shows why it is there and what blocks it: `publish = false`, a path dependency without a version, a dependency cycle, or a crate that is expected on crates.io but publishes only to other registries are blockers; an unreachable path dependency outside the workspace or an alternate registry that cannot be matched offline is marked unknown. Whether a version is already on the registry is never checked. Enter opens a step's `Cargo.toml`. It is a preview only: nothing is published and no manifest changes.
+
+## New modules
+
+**New › Rust File** in the Project tool window makes `name.rs`, or `name/mod.rs` with **Module (mod.rs)**, and declares it with `mod name;` in its parent module. With both a `lib.rs` and a `main.rs` in the folder, the IDE asks which one declares it.
 
 ## New Cargo Crate
 

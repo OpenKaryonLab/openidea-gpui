@@ -93,18 +93,52 @@ fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Index of the first `ch` at bracket depth 0 of `s`.
+/// The length of the name of an operator function written with angle brackets (`operator<`, `operator<<=`,
+/// `operator->`) at `i`.
+fn angle_operator(s: &str, i: usize) -> Option<usize> {
+    if i > 0 && is_word(s.as_bytes()[i - 1]) {
+        return None;
+    }
+    ANGLE_OPERATOR.find(s.get(i..)?).map(|m| m.end())
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Index of the first `ch` outside the brackets of `s`. `<` and `>` inside `()` or `[]`, and in the name of an
+/// operator function, are not brackets, nor is the shift in `1 << 4`.
 fn top_level(s: &str, ch: u8) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, c) in s.bytes().enumerate() {
-        if c == ch && depth == 0 {
+    let b = s.as_bytes();
+    let mut open: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'o'
+            && let Some(len) = angle_operator(s, i)
+        {
+            i += len;
+            continue;
+        }
+        let c = b[i];
+        if c == ch && open.is_empty() {
             return Some(i);
         }
-        if b"(<[{".contains(&c) {
-            depth += 1;
-        } else if b")>]}".contains(&c) {
-            depth = depth.saturating_sub(1);
+        match c {
+            b'<' if b.get(i + 1) == Some(&b'<') => i += 1,
+            b'<' if !matches!(open.last(), Some(b'(' | b'[')) => open.push(c),
+            b'>' if open.last() == Some(&b'<') => {
+                open.pop();
+            }
+            b'(' | b'[' | b'{' => open.push(c),
+            b')' | b']' | b'}' => {
+                while open.last() == Some(&b'<') {
+                    open.pop();
+                }
+                open.pop();
+            }
+            _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -148,10 +182,95 @@ pub struct Record {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub name: String,
-    /// The declared type with its qualifiers, `*` and `&` (`const std::string &`).
+    /// The declared type with its qualifiers, `*` and `&` (`const std::string &`); the element type of an array.
     pub ty: String,
+    /// The size of an array field, with its brackets (`[4]`).
+    pub array: Option<String>,
     /// `const` or a reference: no setter.
     pub read_only: bool,
+}
+
+impl Field {
+    /// The type as the chooser shows it (`int [4]`).
+    pub fn detail(&self) -> String {
+        self.array.as_ref().map_or_else(|| self.ty.clone(), |a| format!("{} {a}", self.ty))
+    }
+
+    /// The type without the reference and `const` of the field itself.
+    fn bare(&self) -> &str {
+        let ty = self.ty.trim_end_matches('&').trim_end();
+        strip_east_const(ty).unwrap_or(ty)
+    }
+
+    fn is_pointer(&self) -> bool {
+        self.bare().ends_with('*')
+    }
+
+    /// Whether it can be neither copied nor moved.
+    fn is_pinned(&self) -> bool {
+        PINNED.find(&self.ty).is_some_and(|m| !m.as_str().contains("atomic_ref") && names_itself(&self.ty, m.end()))
+            && !self.is_pointer()
+            && !self.ty.ends_with('&')
+    }
+
+    /// Whether its new value is moved into place.
+    fn is_moved(&self) -> bool {
+        if self.ty.ends_with('&') {
+            self.ty.ends_with("&&")
+        } else {
+            mentions(&self.ty, &MOVE_ONLY) && !self.is_pointer()
+        }
+    }
+
+    /// An array can't be initialized from or assigned a parameter.
+    fn is_assignable(&self) -> bool {
+        self.array.is_none() && !self.is_pinned()
+    }
+
+    /// A mutex, a latch…: no `==` or `<<` either. An atomic converts to its value.
+    fn is_lock(&self) -> bool {
+        self.is_pinned() && !self.bare().contains("atomic")
+    }
+
+    /// Whether it holds a callable, which has no `==` or `<<`. A pointer to one, smart or not, does.
+    fn is_callable(&self) -> bool {
+        mentions(&self.ty, &CALLABLE) && !self.is_pointer() && !SMART_POINTER.is_match(&self.ty)
+    }
+}
+
+/// `char *const` → `char *`, `int const` → `int`.
+fn strip_east_const(ty: &str) -> Option<&str> {
+    ty.strip_suffix("const").filter(|r| !r.as_bytes().last().is_some_and(|&b| is_word(b))).map(str::trim_end)
+}
+
+/// Whether the class name that ends at `end` of `ty` is the type meant, not a member type of it (`std::thread::id`).
+fn names_itself(ty: &str, end: usize) -> bool {
+    let b = ty.as_bytes();
+    let mut i = end;
+    let mut depth = 0;
+    while i < b.len() && (depth > 0 || b[i] == b'<') {
+        match b[i] {
+            b'<' => depth += 1,
+            b'>' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    !ty[i..].starts_with("::")
+}
+
+/// Whether `ty` is or has as an argument one of the `names`.
+fn mentions(ty: &str, names: &Regex) -> bool {
+    names.find_iter(ty).any(|m| names_itself(ty, m.end()))
+}
+
+/// Whether a type with parentheses is one from `std`. Whether others (`boost::signals2::signal<void()>`) can be
+/// copied is not known.
+fn is_std_type(ty: &str) -> bool {
+    STD_TYPE.is_match(ty) && SIGNATURE.captures_iter(ty).all(|m| STD_NAMED.is_match(&m[1]))
 }
 
 const ID: &str = "[A-Za-z_][A-Za-z0-9_]*";
@@ -168,10 +287,29 @@ pattern!(
 );
 pattern!(
     SCALAR,
-    r"^(const\s+)?(unsigned\s+|signed\s+)?(bool|char|char8_t|char16_t|char32_t|wchar_t|short|int|long|long\s+long|long\s+int|float|double|long\s+double|size_t|std::size_t|ptrdiff_t|std::ptrdiff_t|u?int(8|16|32|64|ptr|max)?_t|std::u?int(8|16|32|64|ptr|max)?_t|auto)$"
+    r"^(const\s+)?((unsigned|signed|short|long|int|char|double)(\s+(unsigned|signed|short|long|int|char|double))*|bool|char8_t|char16_t|char32_t|wchar_t|float|size_t|std::size_t|ptrdiff_t|std::ptrdiff_t|u?int(8|16|32|64|ptr|max)?_t|std::u?int(8|16|32|64|ptr|max)?_t|auto)$"
 );
+// Types that can only be moved, also as an argument of another type (`std::vector<std::unique_ptr<T>>`).
+pattern!(
+    MOVE_ONLY,
+    r"\bstd::(unique_ptr|unique_lock|shared_lock|future|promise|packaged_task|move_only_function|thread|jthread|[io]?fstream|[io]?stringstream)\b"
+);
+// Types that can be neither copied nor moved.
+pattern!(
+    PINNED,
+    r"^(const\s+)?(::)?std::(atomic\w*|\w*mutex|condition_variable(_any)?|once_flag|lock_guard|scoped_lock|latch|barrier|\w+_semaphore|stop_callback)\b"
+);
+// Types holding a callable, also as an argument of another type.
+pattern!(CALLABLE, r"\bstd::(function|function_ref|move_only_function|copyable_function|packaged_task)\b");
+pattern!(SMART_POINTER, r"^(const\s+)?(::)?std::(shared|unique)_ptr\b");
+// A template given a function signature (`std::function<void(int)>`).
+pattern!(SIGNATURE, r"([\w:]+)\s*<[^<>()]*\(");
+pattern!(STD_TYPE, r"^(const\s+)?(::)?std::");
+pattern!(STD_NAMED, r"^(::)?std::");
+pattern!(ANGLE_OPERATOR, r"^operator\s*(?:<=>|<<?=?|>>?=?|->\*?)");
+pattern!(UNSIZED, r"^\[\s*0?\s*\]$");
 pattern!(ATTRIBUTE, r"\[\[[^\]]*\]\]");
-pattern!(STATIC, r"\bstatic\b");
+pattern!(STATIC, r"\b(static|operator)\b");
 pattern!(LEADING_MUTABLE, r"^(mutable|inline)\s+");
 pattern!(BIT_FIELD, r":\s*\d+\s*$");
 pattern!(ACCESS_LABEL, r"(?:^|\s)(public|private|protected)\s*:$");
@@ -218,6 +356,16 @@ fn matching_brace(b: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// Whether what follows a `}` is not a new declaration: another initializer or the body (`,`, `{`), `;`, or the
+/// rest of an expression (`f({}) {`, `T{}.x`).
+fn goes_on(b: &[u8], from: usize) -> bool {
+    let Some(at) = (from..b.len()).find(|&n| !b[n].is_ascii_whitespace()) else { return false };
+    match b[at] {
+        c @ (b':' | b'[') => b.get(at + 1) != Some(&c),
+        c => b"{,;.()]<>=!?|&^+-*/%".contains(&c),
+    }
+}
+
 /// The statements directly in the body of `rec` (nested bodies left out) with the access each one has, and
 /// the access in effect at the end of the body.
 fn body_statements(masked: &str, rec: &Record) -> (Vec<(String, &'static str)>, &'static str) {
@@ -238,13 +386,10 @@ fn body_statements(masked: &str, rec: &Record) -> (Vec<(String, &'static str)>, 
         }
         if c == b'}' {
             depth -= 1;
-            // A function body ends its declaration without `;`; a brace initializer of a constructor's member
-            // list (`: x_{x}, y_{y} {}`) is followed by `,` or the body.
-            if depth == 0 && top_level(&text(&current), b'(').is_some() {
-                let next = (i + 1..rec.close).find(|&n| !b[n].is_ascii_whitespace()).map(|n| b[n]);
-                if !next.is_some_and(|n| b"{,;".contains(&n)) {
-                    current.clear();
-                }
+            // A function body (or a constructor's) ends its declaration without `;`, a brace initializer
+            // (`: x_{x}, y_{y} {}`, `Options o = {}`) doesn't.
+            if depth == 0 && top_level(&text(&current), b'(').is_some() && !goes_on(b, i + 1) {
+                current.clear();
             }
             continue;
         }
@@ -293,26 +438,43 @@ pub fn record_fields(masked: &str, rec: &Record) -> Vec<Field> {
             }
             let d = BIT_FIELD.replace(d, "");
             let d = d.trim();
-            // Functions and arrays are not fields these generators handle.
-            if d.contains('(') || d.contains('[') {
+            // Functions and pointers to functions are not fields these generators handle.
+            if top_level(d, b'(').is_some() {
                 if k == 0 {
                     break;
                 }
                 continue;
             }
+            let (d, array) = match top_level(d, b'[') {
+                Some(at) => (d[..at].trim(), Some(d[at..].to_owned())),
+                None => (d, None),
+            };
             let Some(m) = DECLARATOR.captures(d) else { break };
             let ty = if k == 0 { Some(m[1].trim().to_owned()) } else { base.clone() };
             let Some(ty) = ty.filter(|t| !t.is_empty() && !matches!(t.as_str(), "return" | "delete" | "default"))
             else {
                 break;
             };
+            // A function whose parameter list was taken for a template argument (`Table<N < 4> f() const`).
+            if ty.ends_with(')') || matches!(&m[3], "const" | "noexcept" | "override" | "final") {
+                break;
+            }
+            if ty.contains('(') && !is_std_type(&ty) {
+                break;
+            }
             if k == 0 {
                 base = Some(ty.clone());
             }
+            // Nor are arrays of arrays and arrays without a size (a flexible array member).
+            if array.as_ref().is_some_and(|a| top_level(&a[1..], b'[').is_some() || UNSIZED.is_match(a)) {
+                continue;
+            }
             let ptr: String = m[2].chars().filter(|c| !c.is_whitespace()).collect();
             let full = if ptr.is_empty() { ty.clone() } else { format!("{ty} {ptr}") };
-            let read_only = if is_const(&ty) && !ptr.contains('*') { true } else { ptr.contains('&') };
-            fields.push(Field { name: m[3].to_owned(), ty: full, read_only });
+            let read_only = is_const(&ty) && !ptr.contains('*')
+                || ptr.is_empty() && strip_east_const(&ty).is_some()
+                || ptr.contains('&');
+            fields.push(Field { name: m[3].to_owned(), ty: full, array, read_only });
         }
     }
     fields
@@ -377,10 +539,14 @@ fn strip_const(ty: &str) -> &str {
     if is_const(ty) { ty["const".len()..].trim_start() } else { ty }
 }
 
-/// How a field is passed or returned: by value for scalars and pointers, else by const reference.
-fn param_type(f: &Field) -> String {
-    let bare = f.ty.strip_suffix('&').map_or(f.ty.as_str(), str::trim_end).trim();
-    if bare.ends_with('*') {
+/// How a field is returned: by value for scalars and pointers, an array as a pointer to its first element, else by
+/// const reference.
+fn return_type(f: &Field) -> String {
+    let bare = f.bare();
+    if f.array.is_some() {
+        return if f.is_pointer() { format!("{bare}const *") } else { format!("const {} *", strip_const(bare)) };
+    }
+    if f.is_pointer() {
         return bare.to_owned();
     }
     if is_scalar(bare) {
@@ -389,12 +555,63 @@ fn param_type(f: &Field) -> String {
     format!("const {} &", strip_const(bare))
 }
 
+/// How a field's new value is passed: a reference field binds to the argument itself, a move-only one is moved from
+/// it.
+fn param_type(f: &Field) -> String {
+    if f.ty.ends_with('&') {
+        f.ty.clone()
+    } else if f.is_moved() {
+        strip_const(f.bare()).to_owned()
+    } else {
+        return_type(f)
+    }
+}
+
+/// Words that can't name a parameter, with the spelled-out operators (`and`, `not`).
+const KEYWORDS: &str = "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t \
+    char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield \
+    decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if \
+    inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public \
+    register reinterpret_cast requires return short signed sizeof static static_assert static_cast struct switch \
+    template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile \
+    wchar_t while xor xor_eq";
+
+/// Whether `ty` names the type `name`; a name before `::` is not looked up among the parameters.
+fn names_type(ty: &str, name: &str) -> bool {
+    let b = ty.as_bytes();
+    ty.match_indices(name).any(|(at, _)| {
+        let end = at + name.len();
+        !(at > 0 && (is_word(b[at - 1]) || b[at - 1] == b':'))
+            && !b.get(end).is_some_and(|&c| is_word(c))
+            && !ty[end..].trim_start().starts_with("::")
+    })
+}
+
+/// The parameters that set `fields`: `value` for `m_value`, or the field's own name when the short one is a keyword
+/// (`class_`), stands for another of the fields too, or would hide a type named after it (`state state_, state last_`).
+fn param_names(fields: &[Field]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    for (i, f) in fields.iter().enumerate() {
+        let base = base_name(&f.name);
+        let taken = KEYWORDS.split_whitespace().any(|k| k == base)
+            || fields.iter().any(|g| g.name == base)
+            || used.contains(&base)
+            || fields[i + 1..].iter().any(|g| names_type(&g.ty, &base));
+        used.push(if taken { f.name.clone() } else { base });
+    }
+    used
+}
+
+fn passed(f: &Field, param: &str) -> String {
+    if f.is_moved() { format!("std::move({param})") } else { param.to_owned() }
+}
+
 fn join(ty: &str, name: &str) -> String {
     if ty.ends_with(['*', '&']) { format!("{ty}{name}") } else { format!("{ty} {name}") }
 }
 
 pub fn getter_name(f: &Field) -> String {
-    format!("{}{}", if is_bool(&f.ty) { "is" } else { "get" }, cap(&base_name(&f.name)))
+    format!("{}{}", if is_bool(&f.ty) && f.array.is_none() { "is" } else { "get" }, cap(&base_name(&f.name)))
 }
 
 pub fn setter_name(f: &Field) -> String {
@@ -402,25 +619,27 @@ pub fn setter_name(f: &Field) -> String {
 }
 
 pub fn constructor_text(rec: &Record, fields: &[Field], indent: &str) -> String {
-    let params: Vec<String> = fields.iter().map(|f| join(&param_type(f), &base_name(&f.name))).collect();
-    let init: Vec<String> = fields.iter().map(|f| format!("{}({})", f.name, base_name(&f.name))).collect();
+    let names = param_names(fields);
+    let params: Vec<String> = fields.iter().zip(&names).map(|(f, n)| join(&param_type(f), n)).collect();
+    let init: Vec<String> = fields.iter().zip(&names).map(|(f, n)| format!("{}({})", f.name, passed(f, n))).collect();
     let explicit = if fields.len() == 1 { "explicit " } else { "" };
     let init = if init.is_empty() { String::new() } else { format!(" : {}", init.join(", ")) };
     format!("{indent}{explicit}{}({}){init} {{}}", rec.name, params.join(", "))
 }
 
 pub fn getter_text(f: &Field, indent: &str, unit: &str) -> String {
-    let ret = param_type(f);
+    let ret = return_type(f);
     format!("{indent}{}() const {{\n{indent}{unit}return {};\n{indent}}}", join(&ret, &getter_name(f)), f.name)
 }
 
 pub fn setter_text(f: &Field, indent: &str, unit: &str) -> String {
-    let p = base_name(&f.name);
+    let p = param_names(std::slice::from_ref(f)).remove(0);
     let target = if p == f.name { format!("this->{}", f.name) } else { f.name.clone() };
     format!(
-        "{indent}void {}({}) {{\n{indent}{unit}{target} = {p};\n{indent}}}",
+        "{indent}void {}({}) {{\n{indent}{unit}{target} = {};\n{indent}}}",
         setter_name(f),
-        join(&param_type(f), &p)
+        join(&param_type(f), &p),
+        passed(f, &p)
     )
 }
 
@@ -428,7 +647,14 @@ pub fn equality_text(rec: &Record, fields: &[Field], indent: &str, unit: &str) -
     let body = if fields.is_empty() {
         "true".to_owned()
     } else {
-        let parts: Vec<String> = fields.iter().map(|f| format!("{0} == other.{0}", f.name)).collect();
+        let equal = |f: &Field| {
+            let n = &f.name;
+            match f.array {
+                Some(_) => format!("std::equal(std::begin({n}), std::end({n}), std::begin(other.{n}))"),
+                None => format!("{n} == other.{n}"),
+            }
+        };
+        let parts: Vec<String> = fields.iter().map(equal).collect();
         parts.join(&format!(" &&\n{indent}{unit}{unit}"))
     };
     let name = &rec.name;
@@ -481,21 +707,30 @@ pattern!(INCLUDE_LINE, r"(?m)^#\s*include\b.*$");
 pattern!(PRAGMA_ONCE, r"(?m)^#\s*pragma\s+once\b.*$");
 pattern!(GUARD, r"(?m)^#\s*ifndef\s+(\w+)\s*\n#\s*define\s+(\w+)\b.*$");
 pattern!(OSTREAM, r"(?m)^#\s*include\s*<(ostream|iostream|sstream|fstream)>");
+pattern!(ALGORITHM, r"(?m)^#\s*include\s*<algorithm>");
+// Any of these declares std::begin and std::end.
+pattern!(
+    ITERATOR,
+    r"(?m)^#\s*include\s*<(iterator|array|deque|forward_list|list|map|regex|set|span|string|string_view|unordered_map|unordered_set|vector)>"
+);
 
-/// `#include <header>` after the last include (else after `#pragma once` or the include guard), unless an
-/// include gives `std::ostream` already.
-fn ensure_ostream(text: &str) -> Option<(usize, String)> {
-    if OSTREAM.is_match(text) {
+/// The `headers` whose pattern no include of `text` matches, included after the last include (else after
+/// `#pragma once` or the include guard).
+fn ensure_includes(text: &str, headers: &[(&str, &Regex)]) -> Option<(usize, String)> {
+    let missing: Vec<String> =
+        headers.iter().filter(|(_, by)| !by.is_match(text)).map(|(h, _)| format!("#include <{h}>")).collect();
+    if missing.is_empty() {
         return None;
     }
+    let missing = missing.join("\n");
     let last = INCLUDE_LINE
         .find_iter(text)
         .last()
         .or_else(|| PRAGMA_ONCE.find(text))
         .or_else(|| GUARD.captures_iter(text).find(|c| c[1] == c[2]).and_then(|c| c.get(0)));
     Some(match last {
-        Some(m) => (m.end(), "\n#include <ostream>".to_owned()),
-        None => (0, "#include <ostream>\n\n".to_owned()),
+        Some(m) => (m.end(), format!("\n{missing}")),
+        None => (0, format!("{missing}\n\n")),
     })
 }
 
@@ -576,12 +811,15 @@ impl Generator {
 
     fn wants(self, f: &Field, taken: &HashSet<String>) -> bool {
         let getter = !taken.contains(&getter_name(f));
-        let setter = !f.read_only && !taken.contains(&setter_name(f));
+        let setter = !f.read_only && f.is_assignable() && !taken.contains(&setter_name(f));
         match self {
+            Generator::Constructor => f.is_assignable(),
             Generator::Getter => getter,
             Generator::Setter => setter,
             Generator::GetterAndSetter => getter || setter,
-            _ => true,
+            Generator::Equality => !f.is_callable() && !f.is_lock(),
+            // `<<` writes the address of an array, and reads a `char` array up to a NUL it may not have.
+            Generator::StreamOutput => !f.is_callable() && !f.is_lock() && f.array.is_none(),
         }
     }
 
@@ -605,9 +843,8 @@ impl Generator {
             Generator::GetterAndSetter => chosen
                 .iter()
                 .flat_map(|f| {
-                    let getter = (!site.taken.contains(&getter_name(f))).then(|| getter_text(f, indent, unit));
-                    let setter =
-                        (!f.read_only && !site.taken.contains(&setter_name(f))).then(|| setter_text(f, indent, unit));
+                    let getter = Generator::Getter.wants(f, &site.taken).then(|| getter_text(f, indent, unit));
+                    let setter = Generator::Setter.wants(f, &site.taken).then(|| setter_text(f, indent, unit));
                     getter.into_iter().chain(setter)
                 })
                 .collect::<Vec<_>>()
@@ -616,7 +853,13 @@ impl Generator {
             Generator::StreamOutput => stream_text(rec, chosen, indent, unit),
         };
         let (at, block, first) = insert_into_record(text, &site.masked, rec, unit, members);
-        let include = (self == Generator::StreamOutput).then(|| ensure_ostream(text)).flatten();
+        let include = match self {
+            Generator::StreamOutput => ensure_includes(text, &[("ostream", &*OSTREAM)]),
+            Generator::Equality if chosen.iter().any(|f| f.array.is_some()) => {
+                ensure_includes(text, &[("algorithm", &*ALGORITHM), ("iterator", &*ITERATOR)])
+            }
+            _ => None,
+        };
         let shift = include.as_ref().map_or(0, |(_, t)| t.len());
         let mut edits: Vec<(Range<usize>, String)> = include.into_iter().map(|(i, t)| (i..i, t)).collect();
         edits.push((at..at, block));
@@ -1012,7 +1255,7 @@ mod tests {
     }
 
     fn field(name: &str, ty: &str, read_only: bool) -> Field {
-        Field { name: name.into(), ty: ty.into(), read_only }
+        Field { name: name.into(), ty: ty.into(), array: None, read_only }
     }
 
     #[test]
@@ -1071,8 +1314,10 @@ private:
                 field("x", "double", false),
                 field("y", "double *", false),
                 field("pairs_", "std::vector<std::pair<int, int>>", false),
+                field("callback_", "std::function<void(int)>", false),
                 field("ref_", "int &", true),
                 field("flags", "unsigned", false),
+                Field { array: Some("[4]".into()), ..field("arr_", "int", false) },
                 field("cached_", "bool", false),
             ]
         );
@@ -1126,6 +1371,198 @@ private:
         assert!(
             both.contains("void setA(int a)") && both.contains("int getB() const") && both.contains("void setB(int b)")
         );
+    }
+
+    fn listed(body: &str) -> Vec<String> {
+        let (_, fields) = fields_of(&format!("struct S {{\n{body}\n@\n}};")).unwrap();
+        fields.iter().map(|f| format!("{} {}{}", f.ty, f.name, f.array.as_deref().unwrap_or_default())).collect()
+    }
+
+    fn setters(out: &str) -> Vec<&str> {
+        re(r"set\w+").find_iter(out).map(|m| m.as_str()).collect()
+    }
+
+    #[test]
+    fn move_only_fields_are_passed_by_value_and_moved() {
+        let doc = "class Pool {\n    std::unique_ptr<Engine> engine_;\n    std::vector<std::unique_ptr<Task>> tasks_;\n    const std::unique_ptr<int> id_;\n    std::shared_ptr<Log> log_;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(out.contains("    Pool(std::unique_ptr<Engine> engine, std::vector<std::unique_ptr<Task>> tasks, std::unique_ptr<int> id, const std::shared_ptr<Log> &log) : engine_(std::move(engine)), tasks_(std::move(tasks)), id_(std::move(id)), log_(log) {}"), "{out}");
+        let out = run(doc, Generator::Setter);
+        assert!(
+            out.contains(
+                "void setEngine(std::unique_ptr<Engine> engine) {\n        engine_ = std::move(engine);\n    }"
+            )
+        );
+        assert!(!out.contains("setId"), "{out}");
+        assert!(run(doc, Generator::Getter).contains("const std::unique_ptr<Engine> &getEngine() const {"));
+    }
+
+    #[test]
+    fn fields_that_cannot_be_copied_or_moved_get_no_parameter() {
+        let doc = "class C {\n    mutable std::mutex mutex_;\n    std::atomic<int> hits_;\n    std::shared_ptr<std::mutex> shared_;\n    int n_;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(
+            out.contains("    C(const std::shared_ptr<std::mutex> &shared, int n) : shared_(shared), n_(n) {}"),
+            "{out}"
+        );
+        assert_eq!(setters(&run(doc, Generator::Setter)), ["setShared", "setN"]);
+        assert!(run(doc, Generator::GetterAndSetter).contains("const std::atomic<int> &getHits() const"));
+        let doc = "class C {\n    std::atomic<Node *> head_;\n    std::mutex *mutex_;\n    std::mutex *const lock_;\n    std::mutex &ref_;\n    std::unique_ptr<A> *out_;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(out.contains("    C(std::mutex *mutex, std::mutex *lock, std::mutex &ref, std::unique_ptr<A> *out) : mutex_(mutex), lock_(lock), ref_(ref), out_(out) {}"), "{out}");
+        assert_eq!(setters(&run(doc, Generator::Setter)), ["setMutex", "setOut"]);
+        let doc = "class W {\n    std::thread::id owner_;\n    std::mutex::native_handle_type handle_;\n    std::atomic<int>::value_type hits_;@\n};";
+        assert_eq!(setters(&run(doc, Generator::Setter)), ["setOwner", "setHandle", "setHits"]);
+    }
+
+    #[test]
+    fn reference_and_const_fields_get_the_parameter_they_need() {
+        let doc = "class V {\n    Model &model_;\n    int &count_;\n    const Theme &theme_;\n    Node *&head_;\n    Buf &&buf_;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(out.contains("    V(Model &model, int &count, const Theme &theme, Node *&head, Buf &&buf) : model_(model), count_(count), theme_(theme), head_(head), buf_(std::move(buf)) {}"), "{out}");
+        let out = run(doc, Generator::Getter);
+        assert!(out.contains("const Model &getModel() const") && out.contains("int getCount() const"), "{out}");
+        let doc = "struct S {\n    char *const buf;\n    const char *const label;\n    std::string const name;\n    int const id;\n    int const *p;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(
+            out.contains("    S(char *buf, const char *label, const std::string &name, int id, int const *p) :"),
+            "{out}"
+        );
+        assert_eq!(setters(&run(doc, Generator::Setter)), ["setP"]);
+        for ty in ["unsigned", "unsigned long long", "long long int", "long unsigned"] {
+            let out = run(&format!("struct S {{\n    {ty} n : 3;@\n}};"), Generator::Getter);
+            assert!(out.contains(&format!("    {ty} getN() const")), "{out}");
+        }
+        assert!(run("struct S {\n    unsigned_t n;@\n};", Generator::Getter).contains("const unsigned_t &getN()"));
+    }
+
+    #[test]
+    fn fields_with_brackets_in_their_type_size_or_initializer_are_listed() {
+        assert_eq!(
+            listed("int a[1 << 3], b, *c[N > 2 ? 4 : 2];"),
+            ["int a[1 << 3]", "int b", "int * c[N > 2 ? 4 : 2]"]
+        );
+        assert_eq!(listed("char buf[sizeof(int)] = {0};\nfloat m[2][3], w;"), ["char buf[sizeof(int)]", "float w"]);
+        assert_eq!(
+            listed("std::function<void()> f = [this](int a) { run(a); };\nint n;"),
+            ["std::function<void()> f", "int n"]
+        );
+        let none = "std::function<void()> handler() const;\nstd::vector<int> items(int n = 1 < 2);\nbool operator<(const S &o) const;\nstd::array<int, 1 << 4> data() const;\nstd::array<int, 1 << 4> more() noexcept override;\nboost::signals2::signal<void(int)> sig;\nstd::vector<absl::AnyInvocable<void()>> calls;\nvoid (*fn)(int);\nvoid (*table[3])(int);\nint (&ref)[3];\nint len;\nchar tail[];\nchar old[0];";
+        assert_eq!(listed(none), ["int len"]);
+    }
+
+    #[test]
+    fn callables_and_arrays_are_left_out_where_the_code_would_not_compile() {
+        let doc = "class C {\n    std::function<void(int)> cb_;\n    std::move_only_function<int()> once_;\n    std::shared_ptr<std::function<void()>> shared_;\n    std::function<void()> *ptr_;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(out.contains("cb_(cb), once_(std::move(once)), shared_(shared), ptr_(ptr) {}"), "{out}");
+        let out = run(doc, Generator::Equality);
+        assert!(out.contains("return shared_ == other.shared_ &&\n            ptr_ == other.ptr_;"), "{out}");
+        assert!(
+            run(doc, Generator::StreamOutput)
+                .contains("return os << \"shared_: \" << obj.shared_ << \" ptr_: \" << obj.ptr_;")
+        );
+        let doc = "struct S {\n    int a[4];\n    const char *names[2];\n    char *const args[2];\n    bool flags[8];\n    int n;@\n};";
+        let out = run(doc, Generator::GetterAndSetter);
+        for getter in
+            ["const int *getA()", "const char *const *getNames()", "char *const *getArgs()", "const bool *getFlags()"]
+        {
+            assert!(out.contains(getter), "{getter}: {out}");
+        }
+        assert_eq!(setters(&out), ["setN"]);
+        assert!(run(doc, Generator::Constructor).contains("    explicit S(int n) : n(n) {}"));
+        assert!(run(doc, Generator::StreamOutput).contains("return os << \"n: \" << obj.n;"));
+        let out = run("#include <cstdio>\nstruct S {\n    int a[4];\n    int n;@\n};", Generator::Equality);
+        assert!(out.starts_with("#include <cstdio>\n#include <algorithm>\n#include <iterator>\nstruct S {"), "{out}");
+        assert!(out.contains(
+            "return std::equal(std::begin(a), std::end(a), std::begin(other.a)) &&\n            n == other.n;"
+        ));
+    }
+
+    #[test]
+    fn the_field_after_an_operator_or_a_braced_default_argument_is_listed() {
+        for member in [
+            "bool operator<(const S &o) const { return a < o.a; }",
+            "bool operator <= (const S &o) const { return a <= o.a; }",
+            "S &operator<<=(int n) { a <<= n; return *this; }",
+            "friend std::ostream &operator<<(std::ostream &os, const S &s) { return os << s.a; }",
+            "auto operator<=>(const S &o) const { return a <=> o.a; }",
+            "S *operator->() { return this; }",
+            "bool operator()(int x) const { return x < a; }",
+            "operator std::vector<int>() const { return {a}; }",
+            "void f(Options o = {}) { run(o); }",
+            "void f(std::vector<int> v = {1, 2}) const;",
+            "S(T n) requires requires { n.x; } : a{n.x} {}",
+            "S() : a(Options{}.a) {}",
+            "S() : a(sum({1, 2})), b{0} { run({}); }",
+            "void each(std::function<void()> f = [] { run(); }) { f(); }",
+            "std::array<int, 1 << 4> table() const { return {}; }",
+            "void f(Options o = {}, std::bitset<1 << 4> b = {}) { run(o); }",
+        ] {
+            assert_eq!(listed(&format!("int a;\n{member}\nint b;")), ["int a", "int b"], "{member}");
+        }
+        assert_eq!(listed("int a;\nvoid f(int n) { run(n); }\n::ns::T b;"), ["int a", "::ns::T b"]);
+        assert_eq!(
+            listed(
+                "int sum = add(Point{1, 2}, {3, 4}), other = 0;\nstd::bitset<1 << 4> bits{0};\nunsigned mask = uint32_t{1} << pos(3) | uint32_t{1} << 4;\nint last;"
+            ),
+            ["int sum", "int other", "std::bitset<1 << 4> bits", "unsigned mask", "int last"]
+        );
+        for member in ["void f(\nvoid g() {}", "void f(\nprivate:\nvoid g() {}", "void f(int x { }"] {
+            assert_eq!(listed(&format!("{member}\nint c;\nint d;")), ["int c", "int d"], "{member}");
+        }
+    }
+
+    #[test]
+    fn parameters_get_names_that_compile() {
+        let doc =
+            "class Token {\n    int class_;\n    std::unique_ptr<int> m_new;\n    bool mDefault;\n    bool not_;@\n};";
+        let out = run(doc, Generator::Constructor);
+        assert!(out.contains("    Token(int class_, std::unique_ptr<int> m_new, bool mDefault, bool not_) : class_(class_), m_new(std::move(m_new)), mDefault(mDefault), not_(not_) {}"), "{out}");
+        let out = run(doc, Generator::Setter);
+        assert!(out.contains("    void setClass(int class_) {\n        this->class_ = class_;\n    }"), "{out}");
+        let out = run("struct S {\n    int x_;\n    int m_x;\n    int y;@\n};", Generator::Constructor);
+        assert!(out.contains("S(int x, int m_x, int y) : x_(x), m_x(m_x), y(y) {}"), "{out}");
+        let own = "struct S {\n    int _x;\n    int x;@\n};";
+        assert!(run(own, Generator::Constructor).contains("S(int _x, int x) : _x(_x), x(x) {}"));
+        assert!(run(own, Generator::Setter).contains("void setX(int x) {\n        _x = x;\n    }"));
+        let hides =
+            "struct S {\n    state state_;\n    state last_;\n    std::string string_;\n    std::string name_;@\n};";
+        let out = run(hides, Generator::Constructor);
+        assert!(
+            out.contains(
+                "S(const state &state_, const state &last, const std::string &string, const std::string &name) :"
+            ),
+            "{out}"
+        );
+        let scoped = "struct S {\n    int state_;\n    state::Kind kind_;@\n};";
+        assert!(run(scoped, Generator::Constructor).contains("S(int state, const state::Kind &kind) :"));
+    }
+
+    /// What Generate writes for awkward fields is accepted by a real compiler.
+    #[test]
+    fn generated_members_compile() {
+        let Some(cxx) = ["c++", "g++", "clang++"]
+            .into_iter()
+            .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+        else {
+            return;
+        };
+        let head = "#include <atomic>\n#include <functional>\n#include <memory>\n#include <mutex>\n#include <string>\n#include <vector>\n";
+        let doc = format!(
+            "{head}class Pool {{\n    std::unique_ptr<int> engine_;\n    std::vector<std::unique_ptr<int>> tasks_;\n    std::mutex mutex_;\n    std::atomic<int> hits_;\n    std::function<void(int)> cb_;\n    int class_;\n    int &ref_;\n    char *const buf_;\n    unsigned long long big_;\n    int arr_[4];\n    bool less(int a = 1 < 2) const {{ return a; }}\n    std::string last_;@\n}};\n"
+        );
+        let mut text = run(&doc, Generator::Constructor);
+        for g in [Generator::GetterAndSetter, Generator::Equality] {
+            let at = text.find("last_;").unwrap() + "last_;".len();
+            text.insert(at, '@');
+            text = run(&text, g);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pool.cpp");
+        std::fs::write(&file, &text).unwrap();
+        let out = std::process::Command::new(cxx).args(["-std=c++17", "-fsyntax-only"]).arg(&file).output().unwrap();
+        assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

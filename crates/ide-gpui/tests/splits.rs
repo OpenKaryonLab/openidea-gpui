@@ -243,6 +243,29 @@ fn a_file_in_two_groups_has_a_live_view_in_each(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_edit_moves_breakpoints_and_bookmarks_once_with_the_file_in_two_groups(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(cx, dir.path(), &[("a.txt", "one\ntwo\nthree\nfour\nfive\n")]);
+    split_open(&mut rig, "a.txt");
+    let file = rig.project.join("a.txt");
+    let (breakpoints, bookmarks) = rig.ws.read_with(&rig.cx, |w, _| (w.breakpoints().clone(), w.bookmarks()));
+    rig.cx.update(|_, cx| {
+        breakpoints.update(cx, |b, cx| b.toggle(&file, 2, cx));
+        bookmarks.update(cx, |b, cx| b.toggle(&file, 3, "four", None, cx));
+    });
+    for (view, at) in [(1, 3), (0, 4)] {
+        type_in(&mut rig, view, "\n");
+        same(&mut rig);
+        let lines = |r: &Rig| {
+            let points =
+                breakpoints.read_with(&r.cx, |b, _| b.in_file(&file).iter().map(|b| b.line).collect::<Vec<_>>());
+            (points, bookmarks.read_with(&r.cx, |b, _| b.lines_in(&file)))
+        };
+        assert_eq!(lines(&rig), (vec![at], vec![at + 1]), "after an edit in view {view}");
+    }
+}
+
+#[gpui_kit::test]
 fn fast_typing_in_both_views_ends_in_equal_texts(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = rig(cx, dir.path(), &[("a.txt", "hello\n")]);

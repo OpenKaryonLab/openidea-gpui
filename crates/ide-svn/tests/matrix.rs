@@ -2036,12 +2036,11 @@ fn m4_commit_of_a_folder_with_exclusions_leaves_a_nested_repository_out() {
 #[cfg(unix)]
 #[test]
 fn m4_a_rejected_commit_takes_back_what_it_scheduled() {
-    use std::os::unix::fs::PermissionsExt;
     let Some(repo) = repo() else { return };
     let wc = repo.checkout("wc");
     let hook = repo.base.join("repo/hooks/pre-commit");
     std::fs::write(&hook, "#!/bin/sh\necho 'not today' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&hook);
     let fresh = write(&wc, "fresh.txt", "f\n");
     let err = wc.commit("fresh", &chosen(&wc, std::slice::from_ref(&fresh)), &|_: &Path| Ok(utf8())).unwrap_err();
     assert!(err.message.contains("not today"), "{err:?}");

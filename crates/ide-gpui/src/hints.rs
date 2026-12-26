@@ -311,6 +311,14 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
             if off {
                 return Ok(lsp_types::SemanticTokens::default());
             }
+            let custom = language
+                .as_ref()
+                .and_then(|l| crate::customtype::of(&provider.backend().effective().files, l.as_str()));
+            if let Some(custom) = custom {
+                let data =
+                    cx.background_spawn(async move { crate::customtype::tokens(&custom, &text.to_string()) }).await;
+                return Ok(lsp_types::SemanticTokens { result_id: None, data });
+            }
             let known = answer.borrow().as_ref().filter(|l| l.by_range() && l.text == text).and_then(|l| {
                 let tokens = l.answer.as_ref().ok()?.clone();
                 Some((tokens, l.asked.clone(), l.file.clone()))
@@ -398,7 +406,7 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
 }
 
 /// The host's error behind the one the editor's providers return.
-fn failure(e: &(dyn std::error::Error + Send + Sync + 'static)) -> ide_core::IdeError {
+pub(crate) fn failure(e: &(dyn std::error::Error + Send + Sync + 'static)) -> ide_core::IdeError {
     e.downcast_ref::<ide_core::IdeError>().cloned().unwrap_or_else(|| ide_core::IdeError::internal(e.to_string()))
 }
 
@@ -474,6 +482,16 @@ static GENERATE_TITLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 });
 
 impl Only {
+    /// Why the list is empty when no server says so.
+    pub(crate) fn missing(self) -> String {
+        crate::locale::text(match self {
+            Only::Generate => "Nothing to generate here",
+            Only::Refactor => "No refactoring applies here",
+            _ => "The language server does not offer it here",
+        })
+        .to_string()
+    }
+
     /// The kinds to ask for: the servers answer `refactor` itself with all refactorings; generate actions are found by title.
     fn kinds(self) -> Vec<String> {
         if self == Only::Generate { Vec::new() } else { vec!["refactor".into()] }
@@ -507,7 +525,10 @@ impl Only {
                     && (kind.ends_with(".field") || named(r"^(introduce|extract)( to)? (field|property)\b"))
             }
             Only::TypeAlias => under("refactor") && named(r"^extract to (type alias|typedef)$"),
-            Only::Inline => under("refactor.inline") || (generic && title.starts_with("inline")),
+            // jdtls files Make Static under `refactor.inline` too, before Inline Method.
+            Only::Inline => {
+                (under("refactor.inline") && title != "make static") || (generic && title.starts_with("inline"))
+            }
             Only::Variable | Only::Constant | Only::Method => {
                 let extract = under("refactor.extract") || (generic && named(r"^(extract|introduce)\b"));
                 let what = format!("{} {title}", kind.strip_prefix("refactor.extract").unwrap_or(""));
@@ -551,8 +572,27 @@ impl Fixes {
     }
 }
 
+/// The red bulb is for fixes that repair an error: the listed fix carries the problems it is judged by.
+fn repairs_error(action: &lsp_types::CodeAction) -> bool {
+    let fix = action.kind.as_ref().is_some_and(|k| k.as_str() == "quickfix" || k.as_str().starts_with("quickfix."));
+    let error = |d: &lsp_types::Diagnostic| d.severity == Some(lsp_types::DiagnosticSeverity::ERROR);
+    fix && action.diagnostics.iter().flatten().any(error)
+}
+
+/// What [`repairs_error`] reads for a fix of problems with these severities; one that names none goes by whether
+/// its line has an error.
+fn judged_by(severities: impl Iterator<Item = ide_core::Severity>, line_error: bool) -> Vec<lsp_types::Diagnostic> {
+    use lsp_types::DiagnosticSeverity;
+    let mut found: Vec<bool> = severities.map(|s| s == ide_core::Severity::Error).collect();
+    if found.is_empty() {
+        found.push(line_error);
+    }
+    let of = |error| if error { DiagnosticSeverity::ERROR } else { DiagnosticSeverity::WARNING };
+    found.into_iter().map(|e| lsp_types::Diagnostic { severity: Some(of(e)), ..Default::default() }).collect()
+}
+
 fn action_icon(action: &lsp_types::CodeAction, cx: &App) -> gpui::AnyElement {
-    let fix = action.kind.as_ref().is_some_and(|k| k.as_str().starts_with("quickfix"));
+    let fix = repairs_error(action);
     crate::icons::icon(if fix { "bulb-fix" } else { "bulb" }, crate::theme::metrics::ICON, cx)
 }
 
@@ -569,7 +609,13 @@ impl CodeActionProvider for Fixes {
         cx: &mut App,
     ) -> Task<Result<Vec<lsp_types::CodeAction>>> {
         let text = state.read(cx).text().clone();
+        let row = text.offset_to_point(range.start).row;
+        let line = text.line_start_offset(row)..text.line_end_offset(row);
+        let line_error = state.read(cx).diagnostics().is_some_and(|all| {
+            all.range(line).any(|d| d.severity == gpui_kit::component::highlighter::DiagnosticSeverity::Error)
+        });
         let only = self.provider.only.take();
+        self.provider.limited.set(only);
         let updates = match only {
             None if !self.provider.outdated.borrow().items.is_empty() => {
                 crate::manifest::fixes_at(&self.provider, &text.to_string(), range.clone())
@@ -588,6 +634,12 @@ impl CodeActionProvider for Fixes {
         // The IDE's own C / C++ rows come first: the generators of Generate, the fixes of its own problems.
         let cpp =
             self.provider.cpp.borrow_mut().rows(&text, range.clone(), only == Some(Only::Generate), only.is_none());
+        let php = self.provider.view().upgrade().filter(|_| only == Some(Only::Generate)).and_then(|v| {
+            let v = v.read(cx);
+            let syntax = (v.language == "php").then(|| v.backend.host.syntax())?;
+            Some(crate::phpgenerate::entries(&syntax.php_class(&text.to_string(), range.start)?))
+        });
+        let php = php.unwrap_or_default();
         let range = ide_core::Range::new(pos_at(&text, range.start), pos_at(&text, range.end));
         let kinds = only.map(Only::kinds).unwrap_or_default();
         // Java's Generate entries open the member chooser instead of jdtls' generate-everything actions.
@@ -607,6 +659,8 @@ impl CodeActionProvider for Fixes {
             }
         });
         let (cache, updates_cache, derives_cache) = (self.cache.clone(), self.updates.clone(), self.derives.clone());
+        let provider = self.provider.clone();
+        provider.refusal.take();
         cx.spawn(async move |_| {
             let cpp: Vec<lsp_types::CodeAction> = cpp
                 .into_iter()
@@ -615,22 +669,30 @@ impl CodeActionProvider for Fixes {
                     title,
                     kind: Some(if fix { lsp_types::CodeActionKind::QUICKFIX } else { "source.generate".into() }),
                     is_preferred: Some(fix && i == 0),
+                    diagnostics: Some(judged_by(std::iter::empty(), line_error)),
                     ..Default::default()
                 })
                 .collect();
             let mut actions = match ask.await {
                 Ok(actions) => Self::order(actions),
-                Err(_) if !updates.is_empty() || !derives.is_empty() || !cpp.is_empty() => Vec::new(),
+                Err(_) if !updates.is_empty() || !derives.is_empty() || !cpp.is_empty() || !php.is_empty() => {
+                    Vec::new()
+                }
                 Err(e) => return Err(e),
             };
             if let Some(only) = only {
                 actions.retain(|a| only.keeps(a) && !(native && crate::memberchooser::replaced(&a.title)));
+            }
+            if only.is_some() {
+                *provider.refusal.borrow_mut() = actions.iter().find_map(|a| a.disabled_reason.clone());
+                actions.retain(|a| a.disabled_reason.is_none());
             }
             *cache.borrow_mut() = actions.clone();
             let local = updates.iter().map(|u| lsp_types::CodeAction {
                 title: crate::manifest::title(u),
                 kind: Some(lsp_types::CodeActionKind::QUICKFIX),
                 is_preferred: Some(true),
+                diagnostics: Some(judged_by(std::iter::empty(), line_error)),
                 ..Default::default()
             });
             let local: Vec<_> = local.collect();
@@ -648,10 +710,11 @@ impl CodeActionProvider for Fixes {
                 title: a.title.clone(),
                 kind: a.kind.clone().map(lsp_types::CodeActionKind::from),
                 is_preferred: Some(a.is_preferred),
+                diagnostics: Some(judged_by(a.diagnostics.iter().map(|d| d.severity), line_error)),
                 ..Default::default()
             });
             let first = if native { crate::memberchooser::generate_entries() } else { Vec::new() };
-            Ok(first.into_iter().chain(cpp).chain(local).chain(listed).chain(derived).collect())
+            Ok(first.into_iter().chain(cpp).chain(php).chain(local).chain(listed).chain(derived).collect())
         })
     }
 
@@ -676,6 +739,13 @@ impl CodeActionProvider for Fixes {
             let view = self.provider.view();
             window.defer(cx, move |window, cx| {
                 view.update(cx, |v, cx| v.start_generate(what, window, cx)).ok();
+            });
+            return Task::ready(Ok(()));
+        }
+        if let Some(what) = crate::phpgenerate::entry(&action) {
+            let view = self.provider.view();
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |v, cx| crate::phpgenerate::run(v, what, window, cx)).ok();
             });
             return Task::ready(Ok(()));
         }
@@ -712,6 +782,13 @@ impl CodeActionProvider for Fixes {
             window.defer(cx, move |_, cx| failed(None, cx));
             return Task::ready(Ok(()));
         };
+        if let Some(args) = crate::javamove::left_to_the_editor(wanted.command.as_ref()) {
+            // The kit calls this inside `state.update`: the pick list opens once that is over.
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |v, cx| v.start_java_refactoring(args, window, cx)).ok();
+            });
+            return Task::ready(Ok(()));
+        }
         // A slot of its own: the list, asked again as the caret moves, must not cancel what was chosen from it.
         let (provider, slot) = (self.provider.clone(), Slot::default());
         if let Some(command) = crate::tsmove::needs_target(wanted.command.as_ref()) {
@@ -736,7 +813,8 @@ impl CodeActionProvider for Fixes {
                         .downcast_ref::<ide_core::IdeError>()
                         .is_some_and(|e| e.kind == ide_core::error::ErrorKind::Cancelled);
                     if !cancelled {
-                        view.update(cx, |v, cx| v.say(crate::prompt::Level::Error, e.to_string(), cx)).ok();
+                        view.update(cx, |v, cx| v.say(crate::prompt::Level::Error, failure(e.as_ref()).message, cx))
+                            .ok();
                     }
                     return Ok(());
                 }
@@ -745,6 +823,14 @@ impl CodeActionProvider for Fixes {
                 let text = state.read(cx).text();
                 let (len, before) = (text.len(), naming.then(|| text.to_string()));
                 let ask = provider.ask(&slot, len, cx, move |host, w, _, doc| async move {
+                    let mut wanted = wanted;
+                    if wanted.kind.as_deref().is_some_and(|k| k.starts_with("refactor")) && does_nothing(&wanted) {
+                        wanted = ide_host::ops::lsp::lsp_resolve_code_action(&host, &w, doc, wanted).await?;
+                        // jdtls answers a refactoring it refuses with no edit and no reason.
+                        if does_nothing(&wanted) && wanted.disabled_reason.is_none() {
+                            return Err(ide_core::IdeError::invalid(crate::locale::text("nothing to change")));
+                        }
+                    }
                     ide_host::ops::lsp::lsp_apply_code_action(&host, &w, doc, wanted).await
                 });
                 (ask, before)
@@ -777,6 +863,11 @@ impl CodeActionProvider for Fixes {
     }
 }
 
+/// The action has nothing to run, or not yet: a server may compute the edit once the action is chosen.
+fn does_nothing(action: &ide_lsp::types::CodeAction) -> bool {
+    action.command.is_none() && action.edit.as_ref().is_none_or(|e| e.files.is_empty())
+}
+
 /// The signature popup that is open: the answer and the text it was asked on.
 struct Shown {
     help: SignatureHelp,
@@ -802,6 +893,9 @@ pub struct Hints {
     values: Vec<InlayHint>,
     /// The colours of Tailwind classes, before the class.
     swatches: Vec<InlayHint>,
+    /// The cron expressions of `@Scheduled` methods in words, in Java and Kotlin.
+    crons: Vec<InlayHint>,
+    pub cron: bool,
     /// What plugins wrote after line ends.
     plugins: Vec<InlayHint>,
     shown: Option<Shown>,
@@ -852,6 +946,8 @@ impl Hints {
             bulb_task: None,
             sig_slot: Slot::default(),
             sig_task: None,
+            crons: Vec::new(),
+            cron: false,
             inlay_slot: Slot::default(),
             inlay_task: None,
             answer: Rc::default(),
@@ -980,6 +1076,7 @@ impl Hints {
         self.seen = (len, cursor);
         self.bulb.set(None);
         if edited {
+            self.refresh_crons(&provider.backend().effective().editor, state, cx);
             self.lookup_inlay(provider, state, INLAY_DELAY, INLAY_RETRIES, cx);
         }
         self.lookup_bulb(provider, state, len, cursor, cx);
@@ -1057,11 +1154,29 @@ impl Hints {
         state: &Entity<EditorState>,
         cx: &mut Context<DocView>,
     ) {
+        self.refresh_crons(editor, state, cx);
         if !editor.inlay_hints && !self.lsp.is_empty() {
             self.lsp.clear();
             self.push(state, cx);
         }
         self.lookup_inlay(provider, state, Duration::ZERO, 0, cx);
+    }
+
+    fn refresh_crons(
+        &mut self,
+        editor: &ide_core::settings::EditorSettings,
+        state: &Entity<EditorState>,
+        cx: &mut Context<DocView>,
+    ) {
+        let shown = self.cron && shown(editor, ide_lsp::types::InlayKind::Other);
+        let text = if shown { state.read(cx).text().to_string() } else { String::new() };
+        let words = |c: &crate::cron::Literal| crate::cron::describe(c.expression, c.dialect);
+        let hint = |c| words(&c).map(|w| InlayHint { offset: c.end, label: format!(" {w}").into(), color: None });
+        let crons: Vec<InlayHint> = crate::cron::scheduled(&text).into_iter().filter_map(hint).collect();
+        if self.crons != crons {
+            self.crons = crons;
+            self.push(state, cx);
+        }
     }
 
     /// Shows the debug session's values after line ends (empty: none); they stay among the server's hints.
@@ -1098,7 +1213,7 @@ impl Hints {
 
     /// Moves the hints through an edit the way the kit moves the ones on screen.
     pub fn edited(&mut self, start: usize, old_end: usize, new_end: usize) {
-        for list in [&mut self.lsp, &mut self.values, &mut self.swatches] {
+        for list in [&mut self.lsp, &mut self.values, &mut self.swatches, &mut self.crons] {
             list.retain(|h| h.offset <= start || h.offset >= old_end);
             for h in list.iter_mut().filter(|h| h.offset >= old_end && h.offset > start) {
                 h.offset = h.offset - old_end + new_end;
@@ -1109,6 +1224,7 @@ impl Hints {
     fn push(&self, state: &Entity<EditorState>, cx: &mut App) {
         let mut all = self.lsp.clone();
         all.extend(self.swatches.iter().cloned());
+        all.extend(self.crons.iter().cloned());
         all.extend(self.values.iter().cloned());
         all.extend(self.plugins.iter().cloned());
         all.sort_by_key(|h| h.offset);
@@ -1356,6 +1472,9 @@ mod tests {
         assert!(Field.keeps(&action("Introduce property", "refactor")));
         assert!(!Field.keeps(&action("Extract to local variable", "refactor.extract.variable")));
         assert!(!Parameter.keeps(&action("Change signature", "refactor.rewrite")));
+        let make_static = action("Make Static", "refactor.inline");
+        assert!(!Inline.keeps(&make_static) && Refactor.keeps(&make_static));
+        assert!(Inline.keeps(&action("Inline Method", "refactor.inline")));
     }
 
     #[test]
@@ -1575,5 +1694,23 @@ mod tests {
         assert_eq!(at("f(a, *args)", "*args", 2), 1);
         assert_eq!(at("f(a, b)", "b", 2), 2, "one argument too many");
         assert_eq!(at("f(a, ...rest)", "...rest", 0), 0);
+    }
+
+    #[test]
+    fn only_the_fixes_of_an_error_get_the_red_bulb() {
+        use ide_core::Severity::*;
+        let red = |kind: &str, severities: &[ide_core::Severity], line_error| {
+            super::repairs_error(&lsp_types::CodeAction {
+                kind: Some(kind.to_owned().into()),
+                diagnostics: Some(super::judged_by(severities.iter().copied(), line_error)),
+                ..Default::default()
+            })
+        };
+        assert!(red("quickfix", &[Error], false));
+        assert!(red("quickfix.import", &[Warning, Error], false));
+        assert!(!red("quickfix", &[Warning], true), "another problem of the line is the error");
+        assert!(!red("quickfix", &[Hint], false));
+        assert!(red("quickfix", &[], true) && !red("quickfix", &[], false));
+        assert!(!red("refactor.extract", &[], true));
     }
 }

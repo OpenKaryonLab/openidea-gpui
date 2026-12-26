@@ -1363,13 +1363,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_resolution_needs_the_executable_bit() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("openidea-dap-unix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plugin.jar"), "PK").unwrap();
         std::fs::write(dir.join("adapter"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(dir.join("adapter"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&dir.join("adapter"));
         let dirs = [dir.clone()];
         assert_eq!(find_binary_in("plugin.jar", &dir, &dirs, false, None), None);
         assert_eq!(find_binary_in("adapter", &dir, &dirs, false, None), Some(dir.join("adapter")));

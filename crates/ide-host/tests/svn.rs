@@ -2,6 +2,8 @@
 //! `svn_*` ones, against throwaway `svnadmin` repositories (`file://` URLs).
 //! Skipped when `svn` or `svnadmin` is not installed.
 mod common;
+#[path = "svn/plugin_commit.rs"]
+mod plugin_commit;
 
 use ide_core::CancellationToken;
 use ide_host::Host;

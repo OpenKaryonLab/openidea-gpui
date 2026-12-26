@@ -355,6 +355,23 @@ impl UndoManager {
         Some(replay)
     }
 
+    /// OpenIDEA: the last two undo steps become one.
+    pub(super) fn join_last_transactions(&mut self) {
+        self.commit_all_transactions();
+        if self.undo_transactions.len() < 2 {
+            return;
+        }
+        let Some(last) = self.undo_transactions.pop() else { return };
+        let Some(joined) = self.undo_transactions.last_mut() else { return };
+        joined.intent = EditIntent::Atomic;
+        joined.last_batch_len = last.last_batch_len;
+        joined.recorded_changes += last.recorded_changes;
+        joined.changes.extend(last.changes);
+        joined.selections_after = last.selections_after;
+        joined.auto_closed_pairs_after = last.auto_closed_pairs_after;
+        self.coalescing_boundary = true;
+    }
+
     #[cfg(test)]
     pub(super) fn has_undos(&self) -> bool {
         !self.undo_transactions.is_empty()

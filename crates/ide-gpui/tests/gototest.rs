@@ -160,9 +160,10 @@ fn create_test_writes_nothing_through_a_test_root_that_leads_out_of_the_project(
 
     let before = overlay.read_with(&rig.cx, |o, _| o.log().len());
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| ide_gpui::gototest::run(w, true, window, cx)));
-    rig.until("the refusal", |cx| overlay.read_with(cx, |o, _| o.log().len() > before));
-    let text = overlay.read_with(&rig.cx, |o, _| o.log().last().unwrap().text.clone());
-    assert!(text.starts_with("Cannot create the test"), "{text}");
+    // Other notifications, such as a missing language server, may come in between.
+    rig.until("the refusal", |cx| {
+        overlay.read_with(cx, |o, _| o.log().iter().skip(before).any(|n| n.text.starts_with("Cannot create the test")))
+    });
     assert!(!outside.join("shop").exists(), "nothing is written outside the project");
 }
 
@@ -223,6 +224,54 @@ fn python_goes_to_its_test_and_back_and_create_test_extends_the_test_file(cx: &m
     assert!(text.contains("class TestTaskList:\n    def test_pending(self):\n"), "{text}");
     assert!(text.contains("\ndef test_helper():\n"), "{text}");
     assert!(rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<ide_gpui::testcreate::CreateTestDialog>().is_none()));
+}
+
+/// The dialog's fields choose where the test goes and how it is written; a class of that name that is no TestCase stays
+/// as it is.
+#[gpui_kit::test]
+fn create_test_writes_the_chosen_file_and_unittest_class(cx: &mut TestAppContext) {
+    use ide_gpui::testcreate::{CreateTestDialog, PyRunner};
+    let mut rig = rig_with(cx, &[("pyproject.toml", b"[project]\n"), ("models.py", MODELS)]);
+    rig.trust();
+    wait_indexed(&mut rig, "models.py");
+    let create = |rig: &mut Rig, class: &str| {
+        open(rig, "models.py");
+        rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| ide_gpui::gototest::run(w, true, window, cx)));
+        let ws = rig.ws.clone();
+        rig.until("the dialog", |cx| ws.read_with(cx, |w, _| w.deploy_dialog::<CreateTestDialog>().is_some()));
+        let dialog = rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<CreateTestDialog>()).unwrap();
+        let directory = rig.project().join("checks").display().to_string();
+        rig.cx.update(|window, cx| {
+            dialog.update(cx, |d, cx| {
+                d.set_runner(PyRunner::Unittest, cx);
+                d.toggle(0, cx);
+                d.file.update(cx, |s, cx| s.set_value("test_shop", window, cx));
+                assert_eq!(d.problem(cx), Some("The test file name must end with .py"));
+                d.file.update(cx, |s, cx| s.set_value("test_shop.py", window, cx));
+                d.directory.update(cx, |s, cx| s.set_value(directory, window, cx));
+                d.class.update(cx, |s, cx| s.set_value(class.to_owned(), window, cx));
+                assert_eq!(d.problem(cx), None);
+                d.submit(cx);
+            })
+        });
+    };
+    create(&mut rig, "ShopTest");
+    let test = rig.project().join("checks/test_shop.py");
+    wait_active(&mut rig, &test);
+    let text = std::fs::read_to_string(&test).unwrap();
+    assert!(text.contains("class ShopTest(unittest.TestCase):\n    def test_add(self):\n"), "{text}");
+
+    std::fs::write(&test, "class Plain:\n    pass\n").unwrap();
+    let ws = rig.ws.clone();
+    rig.until("the open tab to read the changed file", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).text(cx).starts_with("class Plain")))
+    });
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    create(&mut rig, "Plain");
+    rig.until("the refusal", |cx| {
+        overlay.read_with(cx, |o, _| o.log().iter().any(|n| n.text.contains("Plain already exists")))
+    });
+    assert_eq!(std::fs::read_to_string(&test).unwrap(), "class Plain:\n    pass\n");
 }
 
 /// Ruby: a class goes to its spec and a Minitest test back to its class under `lib/`; Create Test writes the test
@@ -318,4 +367,40 @@ fn a_go_to_chooser_shows_the_file_color_of_tests(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     let tints = rig.cx.update(|_, cx| quick.update(cx, |q, cx| q.row_tints(cx)));
     assert!(tints[0].is_none() && tints[1].is_some(), "{tints:?}");
+}
+
+/// From a method to its own test, and from the test back to the method.
+#[gpui_kit::test]
+fn python_goes_from_a_method_to_the_test_named_after_it(cx: &mut TestAppContext) {
+    let tests: &[u8] =
+        b"from tasks.models import TaskList\n\n\ndef test_other():\n    pass\n\n\ndef test_pending():\n    pass\n";
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("pyproject.toml", b"[project]\nname = \"tasks\"\n\n[tool.pytest.ini_options]\n"),
+            ("src/tasks/__init__.py", b""),
+            ("src/tasks/models.py", MODELS),
+            ("tests/test_models.py", tests),
+        ],
+    );
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    wait_indexed(&mut rig, "models.py");
+    wait_indexed(&mut rig, "test_models.py");
+    open(&mut rig, "src/tasks/models.py");
+    let models = std::str::from_utf8(MODELS).unwrap();
+    let row = models.lines().position(|l| l.contains("def pending")).unwrap() as u32;
+    let editor = |rig: &Rig| rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx).unwrap());
+    let view = editor(&rig);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.goto(ide_core::Pos::new(row, 9), window, cx)));
+    rig.cx.simulate_keystrokes("cmd-shift-t");
+    let test = rig.project().join("tests/test_models.py");
+    wait_active(&mut rig, &test);
+    rig.cx.run_until_parked();
+    assert_eq!(editor(&rig).read_with(&rig.cx, |v, cx| v.cursor(cx).line), 7);
+    rig.cx.simulate_keystrokes("cmd-shift-t");
+    let subject = rig.project().join("src/tasks/models.py");
+    wait_active(&mut rig, &subject);
+    rig.cx.run_until_parked();
+    assert_eq!(editor(&rig).read_with(&rig.cx, |v, cx| v.cursor(cx).line), row);
 }

@@ -27,4 +27,5 @@ libc = "0.2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+ide-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

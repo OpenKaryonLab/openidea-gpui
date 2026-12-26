@@ -18,8 +18,8 @@ pub use launch_resources::process_launch_resources;
 pub use modules::record_module_build;
 pub use single::{
     SingleFileTarget, compile_file_plan, compile_file_plan_cancellable, find_javac, gradle_compile_file_plan,
-    has_gradle_file_target, javac_step, maven_system_classpath, module_classpath, module_classpath_without_build,
-    module_classpaths, single_file_classpath, single_file_target,
+    gradle_source_set, has_gradle_file_target, javac_step, maven_system_classpath, module_classpath,
+    module_classpath_without_build, module_classpaths, single_file_classpath, single_file_target,
 };
 pub use structure::{
     StructureBuildContext, StructureJdk, StructureRoots, artifact_file, artifact_output, language_release,
@@ -32,7 +32,7 @@ pub use up_to_date::{menu_up_to_date, record_menu_build};
 use crate::process::{self, Stream};
 use crate::{BuildModel, maven};
 use ide_core::build_jobs::append_default_jobs;
-use ide_core::settings::CMakeProfile;
+use ide_core::settings::{CMakeProfile, split_build_args};
 use ide_core::{CancellationToken, Diagnostic, IdeError, IdeResult, Pos, Range, Severity};
 use parse::{ColUnit, Format, OutputParser, RawMessage};
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,15 @@ pub enum BuildSystem {
     SwiftPm,
 }
 
+/// A command run when a step is cancelled, to end what it started outside this machine's process
+/// tree: a `docker run` that dies leaves its container building.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cleanup {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
 /// One command of a build.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildStep {
@@ -87,6 +96,11 @@ pub struct BuildStep {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// The progress line of a step whose console echo is a long launcher (`cmake --build build`
+    /// inside a `docker run …`); the command line itself when unset.
+    pub progress: Option<String>,
+    /// Run when the step is cancelled: the launcher dies, what it started may not.
+    pub cleanup: Option<Cleanup>,
     format: Format,
     /// Folders created before the command runs (a compiler's output).
     mkdirs: Vec<PathBuf>,
@@ -101,6 +115,8 @@ impl BuildStep {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             cwd: cwd.to_path_buf(),
             env: BTreeMap::new(),
+            progress: None,
+            cleanup: None,
             format,
             mkdirs: Vec::new(),
             action: None,
@@ -114,7 +130,12 @@ impl BuildStep {
 
     /// A CMake configure/build invocation, parsed as compiler output in the Build view.
     pub fn cmake(program: &str, args: Vec<String>, cwd: PathBuf, env: BTreeMap<String, String>) -> Self {
-        Self { program: program.into(), args, cwd, env, format: Format::Gcc, mkdirs: Vec::new(), action: None }
+        Self { args, env, ..Self::new(program, &[], &cwd, Format::Gcc) }
+    }
+
+    /// What the status bar shows while the step runs.
+    pub fn progress_message(&self) -> String {
+        self.progress.clone().unwrap_or_else(|| self.display())
     }
 
     /// The command line as echoed in the console.
@@ -382,6 +403,7 @@ pub(super) fn maven_steps(
             &subdir(root, &p.dir),
             Format::Maven,
         );
+        s.args.extend(p.pom_args().into_iter().flatten().map(str::to_owned));
         s.args.extend(p.options.iter().cloned());
         if skip_jacoco {
             s.args.push("-Djacoco.skip=true".into());
@@ -536,16 +558,24 @@ fn cmake_steps(dir: &Path, kind: BuildKind, profile: Option<&CMakeProfile>) -> V
     };
     let build_type = profile.map_or("Debug", |p| p.build_type.as_str());
     let env = profile.map(|p| p.env.clone()).unwrap_or_default();
+    // CLion's build options accept cache variables, which only a configure takes.
+    let (build_defines, build_options) = profile.map(|p| split_build_args(&p.build_args)).unwrap_or_default();
     let mut steps = Vec::new();
     let preset = profile.and_then(|p| p.preset.as_ref());
     // The profile's toolchain may bring its own cmake.
     let cmake = profile.and_then(|p| p.cmake_program.as_ref()).map_or("cmake".into(), |c| c.to_string_lossy());
     let cmake = cmake.as_ref();
     let build_path = dir.join(&build_dir);
-    // Configured without the File API queries (by another tool, or before they were written):
-    // configure again so the targets, and their run configurations, become known.
+    let cache = std::fs::read_to_string(build_path.join("CMakeCache.txt")).unwrap_or_default();
     let fresh = !build_path.join("CMakeCache.txt").is_file();
-    if fresh || !build_path.join(ide_core::cmake_file_api::REPLY).is_dir() {
+    // Configured without the File API queries (by another tool, or before they were written):
+    // configure again so the targets, and their run configurations, become known. A cache that
+    // does not hold the profile's cache variables keeps the values it wrote, so configure for
+    // those too: skipping it would build with the old ones and say nothing.
+    if fresh
+        || !ide_core::settings::cache_holds(&cache, &build_defines)
+        || !build_path.join(ide_core::cmake_file_api::REPLY).is_dir()
+    {
         // Best effort: without the queries the build still runs. Ninja targets can already be
         // listed; the reply is what fills sources, cache variables and the other generators.
         let _ = ide_core::cmake_file_api::write_queries(&build_path);
@@ -567,6 +597,7 @@ fn cmake_steps(dir: &Path, kind: BuildKind, profile: Option<&CMakeProfile>) -> V
         };
         configure.args.push("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into());
         configure.args.extend(profile.map(|p| p.cmake_args.clone()).unwrap_or_default());
+        configure.args.extend(build_defines);
         configure.env = env.clone();
         steps.push(configure);
     }
@@ -584,7 +615,7 @@ fn cmake_steps(dir: &Path, kind: BuildKind, profile: Option<&CMakeProfile>) -> V
     if kind == BuildKind::Rebuild {
         build.args.push("--clean-first".into());
     }
-    build.args.extend(profile.map(|p| p.build_args.clone()).unwrap_or_default());
+    build.args.extend(build_options);
     append_default_jobs(&mut build.args);
     build.env = env;
     steps.push(build);
@@ -705,8 +736,21 @@ fn dotnet_target(dir: &Path) -> Option<PathBuf> {
         std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();
     let ext = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let solution = files.iter().find(|p| matches!(ext(p).as_str(), "sln" | "slnx"));
+    let solution = files.iter().find(|p| matches!(ext(p).as_str(), "sln" | "slnx") && !is_native_solution(p));
     solution.or_else(|| files.iter().find(|p| matches!(ext(p).as_str(), "csproj" | "fsproj" | "vbproj"))).cloned()
+}
+
+/// Whether a solution lists native C++ projects only, as CMake's Visual Studio generator writes; the `dotnet` CLI
+/// can't build those. One without projects stays: a new solution is empty until a project is added.
+fn is_native_solution(file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    let mut projects = text
+        .split('"')
+        .filter_map(|part| part.rsplit_once('.'))
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .filter(|ext| ext.ends_with("proj") && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .peekable();
+    projects.peek().is_some() && projects.all(|ext| ext == "vcxproj" || ext == "vcproj")
 }
 
 /// Whether the `dotnet` CLI can drive `file`: solutions and projects without legacy .NET
@@ -1101,7 +1145,7 @@ pub fn run(
             None => command.clone(),
         };
         on_event(BuildEvent::Step { command: step_command, cwd: step.cwd.clone().into() });
-        on_event(BuildEvent::Progress { message: command.clone(), fraction: None });
+        on_event(BuildEvent::Progress { message: step.progress_message(), fraction: None });
         if let Some((action, _)) = &step.action {
             match action.run(cancel) {
                 Ok(text) => {
@@ -1174,7 +1218,21 @@ pub fn run(
         });
         let out = match out {
             Ok(out) => out,
-            Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
+            Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => {
+                // The killed launcher left what it started running: a container, not a child.
+                // A token of its own: this one is cancelled, so it would stop the cleanup too.
+                if let Some(cleanup) = &step.cleanup {
+                    let _ = process::run_bounded(
+                        &cleanup.program,
+                        &cleanup.args,
+                        &step.cwd,
+                        &cleanup.env,
+                        &CancellationToken::new(),
+                        |_, _| {},
+                    );
+                }
+                return Err(e);
+            }
             Err(e) => {
                 let m = BuildMessage {
                     severity: Severity::Error,
@@ -1481,6 +1539,17 @@ fn launch_plan(
             if let Some(goal) = step.args.last_mut() {
                 *goal = if test { "process-test-classes" } else { "process-classes" }.into();
             }
+        }
+    }
+    // An application runs without the test classes, so tests that don't compile must not block it.
+    if plan.system == BuildSystem::Gradle && !test {
+        for step in &mut plan.steps {
+            step.args.retain(|arg| arg != "testClasses" && !arg.ends_with(":testClasses"));
+        }
+    }
+    if plan.system == BuildSystem::Sbt && !test {
+        for step in &mut plan.steps {
+            step.args.retain(|arg| arg != "Test/compile" && !arg.ends_with("/Test/compile"));
         }
     }
     Ok(plan)
@@ -2176,6 +2245,37 @@ mod tests {
     }
 
     #[test]
+    fn build_project_selects_each_linked_pom_in_the_same_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "pom.xml", "<project><artifactId>default</artifactId></project>");
+        write(root, "pom-xc.xml", "<project><artifactId>alternate</artifactId></project>");
+        let model = BuildModel {
+            maven: Some(maven::load_linked(
+                root,
+                &ide_core::settings::MavenSettings { linked_projects: vec!["pom-xc.xml".into()], ..Default::default() },
+            )),
+            ..Default::default()
+        };
+        let cache = root.join("cache");
+        let cancel = CancellationToken::new();
+        let steps = plan(root, &model, BuildKind::Build, None, None, Some(&cache), &cancel).unwrap().steps;
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].cwd, steps[1].cwd);
+        assert!(!steps[0].args.iter().any(|arg| arg == "-f"));
+        assert!(steps[1].args.windows(2).any(|args| args == ["-f", "pom-xc.xml"]));
+
+        modules::record_module_build(&cache, root, &model, &cancel);
+        let steps = plan(root, &model, BuildKind::Build, None, None, Some(&cache), &cancel).unwrap().steps;
+        assert!(steps.is_empty());
+
+        write(root, "pom-xc.xml", "<project><artifactId>changed</artifactId></project>");
+        let steps = plan(root, &model, BuildKind::Build, None, None, Some(&cache), &cancel).unwrap().steps;
+        assert_eq!(steps.len(), 1);
+        assert!(steps[0].args.windows(2).any(|args| args == ["-f", "pom-xc.xml"]));
+    }
+
+    #[test]
     fn plans_per_build_system() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("demo");
@@ -2280,6 +2380,14 @@ mod tests {
             (p.steps[0].program.as_str(), p.steps[0].args.as_slice()),
             ("pnpm", &["run".to_owned(), "build".to_owned()][..])
         );
+
+        // CMake's Visual Studio generator writes solutions that are no .NET projects.
+        let native = tmp.path().join("native");
+        let entry = |file: &str| format!("Project(\"{{8BC9CEB8}}\") = \"app\", \"{file}\", \"{{5D3B}}\"\nEndProject\n");
+        write(&native, "app.sln", &(entry("ALL_BUILD.vcxproj") + &entry("src\\app.VCXPROJ")));
+        assert_eq!(dotnet_target(&native), None);
+        write(&native, "app.sln", &(entry("src\\app.vcxproj") + &entry("Api\\Api.csproj")));
+        assert_eq!(dotnet_target(&native), Some(native.join("app.sln")));
 
         // .NET: the solution, else the project; a module build is the file's project. An ASP.NET
         // project's package.json (its front end) doesn't make it a TypeScript build.
@@ -2428,6 +2536,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args(&p), ["--build cmake-build-release --config Release -j 8"]);
+        // CLion accepts cache variables in Build options; `cmake --build` fails on them, so a
+        // build directory that is configured again gets them, and the build keeps the rest.
+        let clion = CMakeProfile {
+            build_type: "Release".into(),
+            build_dir: "cmake-build-clion".into(),
+            build_args: vec!["-DDEBUG=0".into(), "-j".into(), "3".into()],
+            ..CMakeProfile::default()
+        };
+        let p = plan(
+            &cm,
+            &BuildModel::default(),
+            BuildKind::Build,
+            None,
+            Some(std::slice::from_ref(&clion)),
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            args(&p),
+            [
+                "-S . -B cmake-build-clion -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DDEBUG=0"
+                    .to_owned(),
+                "--build cmake-build-clion --config Release -j 3".to_owned(),
+            ]
+        );
+        // A configured directory keeps the values its cache holds, so a changed cache variable
+        // must configure again: skipping it would build with the old value and say nothing.
+        std::fs::create_dir_all(cm.join("cmake-build-clion").join(ide_core::cmake_file_api::REPLY)).unwrap();
+        write(&cm, "cmake-build-clion/CMakeCache.txt", "DEBUG:BOOL=0\n");
+        let same = plan(
+            &cm,
+            &BuildModel::default(),
+            BuildKind::Build,
+            None,
+            Some(std::slice::from_ref(&clion)),
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            args(&same),
+            ["--build cmake-build-clion --config Release -j 3"],
+            "the cache already holds the value, so the build reuses the directory"
+        );
+        let changed = CMakeProfile { build_args: vec!["-DDEBUG=1".into(), "-j".into(), "3".into()], ..clion };
+        let p = plan(
+            &cm,
+            &BuildModel::default(),
+            BuildKind::Build,
+            None,
+            Some(&[changed]),
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            args(&p)[0],
+            "-S . -B cmake-build-clion -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DDEBUG=1",
+            "a cache variable the build directory does not hold configures again"
+        );
         let p = plan(
             &cm,
             &BuildModel::default(),
@@ -2600,6 +2769,32 @@ mod tests {
             steps: vec![BuildStep::new("sh", &["-c", "sleep 5"], &root, Format::Go)],
         };
         assert_eq!(run(&root, &slow, &cancel, &|_| {}).err().unwrap().kind, ide_core::error::ErrorKind::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_step_runs_its_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let marker = root.join("cleaned");
+        let mut step = BuildStep::new("sh", &["-c", "sleep 5"], &root, Format::Go);
+        // What a `docker run` step carries: `docker rm --force` of the container it started.
+        step.cleanup = Some(Cleanup {
+            program: "sh".into(),
+            args: vec!["-c".into(), format!("printf done > '{}'", marker.display())],
+            env: BTreeMap::new(),
+        });
+        let plan = BuildPlan { system: BuildSystem::Go, title: "p".into(), steps: vec![step] };
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        assert_eq!(run(&root, &plan, &token, &|_| {}).err().unwrap().kind, ide_core::error::ErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(4), "the step was killed, not waited for");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "done", "what the step started is ended too");
     }
 
     #[cfg(unix)]
@@ -2821,6 +3016,27 @@ mod tests {
     }
 
     #[test]
+    fn sbt_launch_compiles_tests_only_for_a_test_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "build.sbt", "lazy val root = project in file(\".\")\nlazy val core = project\n");
+        write(root, "core/src/main/scala/Main.scala", "object Main");
+        let model = BuildModel { sbt: crate::sbt::load(root), ..BuildModel::default() };
+        let cancel = CancellationToken::new();
+        for (module, test, kind, tasks) in [
+            ("core", false, BuildKind::Build, vec!["core/compile"]),
+            ("core", false, BuildKind::Rebuild, vec!["core/clean", "core/compile"]),
+            ("core", true, BuildKind::Build, vec!["core/compile", "core/Test/compile"]),
+            ("", false, BuildKind::Build, vec!["compile"]),
+            ("", true, BuildKind::Rebuild, vec!["clean", "compile", "Test/compile"]),
+        ] {
+            let plan = launch_plan(root, &model, &subdir(root, module), test, kind, &cancel).unwrap();
+            assert_eq!(plan.system, BuildSystem::Sbt);
+            assert_eq!(&plan.steps[0].args[2..], tasks);
+        }
+    }
+
+    #[test]
     fn launches_of_one_reactor_merge_into_one_module_selection() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -2861,6 +3077,25 @@ mod tests {
     }
 
     #[test]
+    fn gradle_launch_compiles_tests_only_for_a_test_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("g");
+        write(&root, "settings.gradle", "include 'app'");
+        write(&root, "build.gradle", "apply plugin: 'java'");
+        write(&root, "app/build.gradle", "apply plugin: 'java'");
+        let model = crate::load(&root, &tmp.path().join("cache"), None);
+        let args = |module: &Path, test, kind| {
+            launch_plan(&root, &model, module, test, kind, &CancellationToken::new()).unwrap().steps[0].args.clone()
+        };
+        let app = root.join("app");
+        assert_eq!(args(&app, false, BuildKind::Build), ["--console=plain", ":app:classes"]);
+        assert_eq!(args(&app, false, BuildKind::Rebuild), ["--console=plain", ":app:clean", ":app:classes"]);
+        assert_eq!(args(&app, true, BuildKind::Build), ["--console=plain", ":app:classes", ":app:testClasses"]);
+        assert_eq!(args(&root, false, BuildKind::Build), ["--console=plain", "classes"]);
+        assert_eq!(args(&root, true, BuildKind::Build), ["--console=plain", "classes", "testClasses"]);
+    }
+
+    #[test]
     fn sibling_reactor_launch_uses_relative_module_selector() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -2891,7 +3126,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn external_launch_returns_upstream_outputs_and_blocks_failure_or_cancellation() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(root, "app/pom.xml", "<project/>");
@@ -2901,7 +3135,7 @@ mod tests {
             "#!/bin/sh\nmkdir -p app/target/classes middle/target/classes lib/target/classes app/target/test-classes\n",
         );
         let wrapper = root.join("mvnw");
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&wrapper);
         let mut model = reactor_model();
         model.maven.as_mut().unwrap().projects[0].command = wrapper.to_string_lossy().into_owned();
         let dirs = build_for_launch(

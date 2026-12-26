@@ -1,6 +1,6 @@
 //! Export Test Results as run/testing/export.ts does: a self-contained HTML report or IDEA's `<testrun>` XML.
-//! The `<diff>` element the web derives from a failed comparison is not written.
 
+use crate::testcompare;
 use crate::testtree::{Results, Status, format_duration};
 use std::fmt::Write as _;
 
@@ -139,13 +139,20 @@ pub fn xml(r: &Results, info: &Info) -> String {
             ])
         );
         let output = r.get(i).map(|n| n.output.join("\n")).unwrap_or_default();
-        if kids.is_empty() && output.is_empty() {
+        // Labelled values (Rust's `left` and `right`) don't say which side is expected; the output shows them.
+        let failed = kids.is_empty() && r.status(i) == Some(Status::Failed);
+        let compared = r.get(i).filter(|_| failed).and_then(testcompare::of).filter(|c| c.labels.is_none());
+        if kids.is_empty() && output.is_empty() && compared.is_none() {
             out.push(format!("{head}/>"));
             return;
         }
         out.push(format!("{head}>"));
         if !output.is_empty() {
             out.push(format!("{pad}  <output type=\"stdout\">{}</output>", text(&output)));
+        }
+        if let Some(c) = compared {
+            let values = attrs(&[("actual", Some(c.actual)), ("expected", Some(c.expected))]);
+            out.push(format!("{pad}  <diff{values}/>"));
         }
         for k in kids {
             visit(r, k, depth + 1, info, out);

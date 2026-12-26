@@ -388,7 +388,7 @@ mod tests {
         let hook = work.join(".git/hooks/reference-transaction");
         std::fs::write(&hook, "#!/bin/sh\necho ran >> hook-ran\n").unwrap();
         #[cfg(unix)]
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&hook);
         let repo = Repo::discover(&work).unwrap().unwrap();
         repo.set_execution_allowed(true);
         let source = origin.to_string_lossy().into_owned();

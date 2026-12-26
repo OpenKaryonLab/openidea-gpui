@@ -31,6 +31,8 @@ Parameter info opens automatically after `(` and `,`; `⇥` / `⇧⇥` move betw
 
 Completion behaviour (case matching, auto-insert of a single suggestion, sorting, parentheses, when documentation shows) is in **Settings › Editor › General › Code Completion**. **Settings › Editor › General › Auto Import** controls imports on paste and adding unambiguous imports on the fly.
 
+Inside an ordinary Python string literal, typing a name after `{`, or invoking completion there, completes in-scope names as if the literal were an f-string. Accepting converts the literal to an f-string in one undo step, adding the `f` prefix (or `fr` / `fR` for raw strings) and the missing closing `}`; bytes literals (`b"..."`) and strings with a `.format()` call are left as they are.
+
 ### Inline completion
 
 Language servers that support LSP inline completion show a grey suggestion at the caret as you type. Turn it off, delay it until typing pauses, or limit it to some languages in **Settings › Editor › General › Inline Completion**.
@@ -61,9 +63,11 @@ Language servers that support LSP inline completion show a grey suggestion at th
 - Hold `⌘` / `Ctrl` and hover over a name to see it underlined as a link, with brief information about it.
 - Gutter icons mark types and methods that are implemented or overridden (↓) and methods that implement or override another (↑). Click one to go there.
   In Rust, a trait and its methods get ↓ for their impls, and an `impl Trait for Type` block and its methods get ↑ for the trait and the trait method.
-- **Navigate › Test** jumps between a class and its tests by naming convention and offers **Create New Test…** when there is none.
+- **Navigate › Test** jumps between a class and its tests by naming convention and offers **Create New Test…** when there is none. In Python, with the caret on a function or method, it goes to the matching test function, and back.
 - **Navigate › Related Symbol…** goes to the files tied to the current one by convention: a C, C++ or Objective-C header and its source file, and in Rails a controller action and its views, a view and its action, a controller and its helper and model, a model and its controller and migrations, and a JavaScript or TypeScript component and the files beside it with the same name (an Angular component's template, styles and spec, or its `templateUrl` / `styleUrls`; `Button.tsx` and `Button.module.css`, `Button.test.tsx`, `Button.stories.tsx`). With several targets it shows a chooser.
-- In Rails, **Go to Declaration** also follows method symbols in callbacks (`before_action :load_user`, `if: :admin?`) to their `def`, and controller actions in `config/routes.rb` (`to: "users#index"`, `resources :users`) to the controller.
+- In Rails, **Go to Declaration** also follows method symbols in callbacks (`before_action :load_user`) and in `if:` / `unless:` conditions (`validates :name, if: :admin?`) to their `def`, and controller actions in `config/routes.rb` (`to: "users#index"`, `resources :users`) to the controller.
+- In Cucumber projects, **Go to Declaration** on a `.feature` step opens its step definitions in JavaScript, TypeScript, Java, Kotlin, or Python (behave and pytest-bdd), and on a definition's pattern lists the steps it matches. Feature files in every Gherkin language work. A step no definition matches is marked **Undefined step**; `⌥⏎` / `Alt+Enter` creates its definition in the project's step file.
+- In GitHub workflows and `action.yml` files, **Go to Declaration** on a `uses:` value opens the action or reusable workflow in the repository (`./.github/actions/setup`), or the page of that version on GitHub (`actions/checkout@v4`).
 
 Going to files, classes and symbols by name is covered in [Search and navigation](/en/guide/search).
 
@@ -102,6 +106,8 @@ In the **Documentation** tool window, click the **Find in Documentation** toolba
 
 Inline hints for parameter names, inferred types and other details (such as chained call types) come from the language server. Turn them on or off per kind and per language in **Settings › Editor › Inlay Hints**, or right-click a hint to disable that kind. `⌘`-click / `Ctrl`-click a hint part that names a declaration to go there.
 
+Cron expressions in `@Scheduled(cron = "…")` (Spring and Quarkus, Java and Kotlin) are followed by a hint that puts them in words: `0 0 9 * * MON-FRI` is “At 09:00, Monday–Friday”.
+
 ## Structure and hierarchies
 
 | Action                    | macOS  | Windows / Linux |
@@ -129,6 +135,10 @@ These list what the language server can generate at the caret (constructors, get
 ## Semantic highlighting
 
 Besides syntax highlighting, colours from the language server's semantic tokens are applied. **Semantic Highlighting** (each local variable and parameter name gets its own colour throughout the file) and **Rainbow Brackets** are toggle actions you can run from Find Action; both are also in **Settings › Editor › Color Scheme**.
+
+## JSON schemas
+
+The language servers check JSON and YAML files, and complete their keys, against the schema for the file. The **Schema** widget in the status bar names it. Click it to give the file another one: a schema the server knows, a mapped one, or an address you type into the search field. **Automatic** drops the choice for this file, and **No JSON Schema** checks it against nothing.
 
 ## LSP Console
 

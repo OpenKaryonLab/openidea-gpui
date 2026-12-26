@@ -267,12 +267,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cargo_metadata_runs_prepared() {
-        use std::os::unix::fs::PermissionsExt;
         crate::test_overlay();
         let dir = tempfile::tempdir().unwrap();
         let cargo = dir.path().join("cargo");
         std::fs::write(&cargo, "#!/bin/sh\necho \"{\\\"prepared\\\": \\\"$OPENIDEA_TEST_PREPARED\\\"}\"\n").unwrap();
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&cargo);
         assert_eq!(run_metadata(&cargo, dir.path(), None).await.unwrap(), json!({"prepared": "yes"}));
     }
 

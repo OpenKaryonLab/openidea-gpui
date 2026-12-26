@@ -4,6 +4,88 @@ Each release's section here becomes its notes on the GitHub Releases page (`.git
 
 ## [Unreleased]
 
+### Languages
+
+- Context actions that work without a language server: numbers, JSON objects, tags and attributes, Markdown lists and tables, CSS colours and shorthands, `.properties`, Python, PHP, Go, Ruby, shell and `Cargo.toml`. More of them for JavaScript and TypeScript.
+- Postfix templates for Java, Go, C# and C/C++; the built-in ones can be edited. Surround With for PHP, Ruby and Swift, live templates for Django.
+- Java: Move for classes, members and methods, Generate Javadoc, a JShell Console with the project's classpath, Cucumber steps linked to their definitions, SQL in `@NativeQuery` and `@NamedQuery` highlighted. A changed constant recompiles only the classes that use it.
+- Maven, Gradle and sbt: an sbt tool window with projects, tasks and dependencies, `sbt Task` configurations, a fix for duplicate Maven dependencies, version catalog aliases in `findLibrary`.
+- Android: a build variant chooser, the SDK in Settings, Logcat filters by age, crashes and stack traces.
+- .NET and Unity: a Solution pane, Add New Project, unused types greyed out, Unity tests and the Unity Console.
+- Python: choose the file, class and framework in Create Test, requirements files read the way pip does, richer Quick Documentation. Go: Change Signature reorders and removes parameters, Go Playground, reads and writes in Find Usages, HTML in Go templates. PHP: generate constructors, accessors and magic methods.
+- C and C++: configure, build and run CMake projects in a Docker container; Generate handles arrays, move-only fields and operators.
+- XML: generate a DTD, and go to the class from the Java names in logging, JPA, Hibernate, JSF, Struts and TestNG files.
+- GitHub workflows: jobs, contexts and functions, and Go to Definition on an action. GitLab CI jobs and stages, Makefile targets, problems in `.editorconfig`, quick fixes for JSON Schema.
+
+### Editor
+
+- Smart keys for attribute quotes, JSON commas, YAML lists, `${` in strings, Javadoc tags and Markdown tables. Pasting keeps YAML nesting and escapes text in JavaScript strings.
+- Rename both tags of a pair, Export to HTML, Check RegExp, Find Usages in File, Bold, Italic and Code in Markdown.
+- Custom file types with keywords and comments. A background image for one project.
+- Vim mode in the commit message, more of `.ideavimrc`, and the input method is off outside Insert.
+- Notebooks: split and merge cells, run the cells above or below.
+- CSV and TSV files over 512 MB open read-only, page by page.
+
+### Search and project
+
+- Find in Files names the function of each result and can change case in a regex replacement with `\u`, `\l`, `\U`, `\L` and `\E`. Search Everywhere calculates and opens `file#L42`.
+- Reformat File asks for the scope, imports and rearranging. Flatten Packages lists packages by their full name. The Bookmarks window lists breakpoints too.
+- The symbol index takes less memory and loads faster.
+
+### Git and version control
+
+- Git Log filters by several branches. A single change can be committed from the gutter. Worktrees have a context menu, and Stash can group files by folder.
+- Diff: Find in the left side, and one menu for whitespace, highlighting, soft wrap and scrolling.
+- GitHub Issues: more filters and sorting. Subversion: incoming changes, working copies and a repository browser.
+
+### Run, debug and test
+
+- Set Next Statement, inline watches, Pin to Top in Variables, merged identical threads in a thread dump, Go core dumps.
+- Import Tests from File, Show Diff for failed assertions, and gutter runs for Minitest, testify, Vitest 5, Terraform and OpenTofu.
+- Coverage for Deno, Java, Spring and Go programs, an HTML report, and aggregated JaCoCo reports.
+
+### Remote development
+
+- Open a folder in WSL, or on an x86_64 Windows machine over SSH (#83).
+- The IDE offers to rebuild a dev container when its configuration changes.
+
+### HTTP client and databases
+
+- Requests: completion and highlighting in `.http` files, cookies kept between requests, timeout and redirect tags, Go to the endpoint of a URL, and Move to another request file.
+- Endpoints lists the routes of Django, Go (net/http, Gin, Chi, Gorilla mux) and Micronaut, and reads Laravel and Symfony routes the way the frameworks do.
+- Database: add, duplicate and paste rows, copy rows as SQL INSERT, and Stop ends the running statement.
+- Services: pull an image, Exec, Scale and Create Container.
+
+### AI agents and plugins
+
+- Agent Settings has a Providers tab. A conversation can be exported as Markdown, and Claude Code's suggested next prompt is accepted with Tab.
+- Plugin API 1.24 to 1.26: plugins can provide the merge editor, open links of their hosts, add gutter buttons and labels, and extend the menus of commits, changed files, Maven and Gradle.
+- Plugin pages show screenshots, and the marketplace sorts by downloads, name or date. The IDE asks before a plugin runs a tool that was installed after you allowed the plugin.
+
+### Changed
+
+- Enter in the "Other" answer to an agent starts a new line; Ctrl+Enter (Cmd+Enter on macOS) sends it.
+- Coverage follows the file in the editor. Child debug sessions are grouped under their parent.
+
+### Fixed
+
+- Enter runs the chosen item of the Alt+Enter list in Python, YAML and JSON.
+- Breakpoints and bookmarks keep their place when a file is reloaded. Resume waits until the debugger has the changed breakpoints.
+- Autosave stays off after Keep My Version until you save the file yourself.
+- A notebook cell no longer fails now and then with "Connection reset by peer" while the kernel starts.
+- Accepting a side of a conflict records only the resolved files. A commit across repositories that stops midway says what was committed.
+- Fields, buttons and dialogs have their proper colours in the light themes. Tooltips and menus show the shortcuts of your platform.
+- Git Log keeps commit messages readable in a small window. The debugger's toolbar and Logcat's buttons stay in reach there too.
+- Coverage and the profiler use the project's Python interpreter.
+- A file or test you open, or `@` you type to an agent, while the project is still being scanned waits for the file.
+- Java to Kotlin always says what it could not convert.
+- The gutter Run menu works from the keyboard, and Show Diff compares the full values of a failed pytest assertion.
+- The refactoring cards and Local History work from the keyboard, and a refactoring that does nothing says why.
+- C# solutions with many projects no longer flood the language server with requests.
+- A restricted project cannot reach folders outside it. Keyboard shortcuts are no longer read from project settings.
+- A failed reinstall of a tool keeps the version that was installed.
+- QuickJS, which runs HTTP client scripts and Check RegExp, is updated for RUSTSEC-2026-0709.
+
 ## [0.3.0] - 2026-12-23
 
 PHP, .NET and Unity support, remote development in a full window, the Agent window rebuilt around conversations, plugins that can extend most of the IDE, and a Russian interface.

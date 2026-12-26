@@ -116,3 +116,104 @@ fn the_highlighting_level_takes_problems_then_colours_out_of_the_editor(cx: &mut
     pick(&mut rig, "All");
     assert!(problems(&view, &rig.cx) > 0);
 }
+
+/// Opens `name`, types `keys` at the end of its text and returns the text with `|` at the caret.
+fn typed(rig: &mut Rig, name: &str, range: std::ops::Range<usize>, keys: &str) -> String {
+    let view = open(rig, name);
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    select(rig, &view, range);
+    rig.cx.run_until_parked();
+    for key in keys.chars() {
+        match key {
+            '\n' => rig.cx.simulate_keystrokes("enter"),
+            _ => rig.cx.simulate_input(&key.to_string()),
+        }
+        rig.cx.run_until_parked();
+    }
+    view.read_with(&rig.cx, |v, cx| {
+        let mut text = v.text(cx);
+        text.insert(v.state.read(cx).selected_range().end, '|');
+        text
+    })
+}
+
+#[gpui_kit::test]
+fn a_go_template_block_gets_its_end_while_typing(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.tmpl", b"\t"), ("b.tmpl", b""), ("c.txt", b"")]);
+    assert_eq!(typed(&mut rig, "a.tmpl", 1..1, "{{ range .A }}\nx"), "\t{{ range .A }}\n\tx|\n\t{{ end }}");
+    // The end typed by hand takes the place of the added one.
+    assert_eq!(typed(&mut rig, "b.tmpl", 0..0, "{{ if .A }}x{{ end }}"), "{{ if .A }}x{{ end }}|");
+    assert_eq!(typed(&mut rig, "c.txt", 0..0, "{{ if .A }}"), "{{ if .A }}|");
+}
+
+#[gpui_kit::test]
+fn a_quote_typed_over_a_quote_changes_the_string(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.ts", b"let a = 'it';\n")]);
+    assert_eq!(typed(&mut rig, "a.ts", 8..9, "\""), "let a = \"|it\";\n");
+}
+
+/// Show Context Actions with the caret at `at`, then the first of the list; the text afterwards.
+fn first_action(rig: &mut Rig, view: &Entity<DocView>, at: usize) -> String {
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+    select(rig, view, at..at);
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("alt-enter");
+    rig.until("the actions", |cx| state.read_with(cx, |s, _| s.code_action_menu_state().open));
+    let before = view.read_with(&rig.cx, |v, cx| v.text(cx));
+    rig.cx.simulate_keystrokes("enter");
+    rig.until_clocked("the edit", |cx| view.read_with(cx, |v, cx| v.text(cx)) != before);
+    view.read_with(&rig.cx, |v, cx| v.text(cx))
+}
+
+#[gpui_kit::test]
+fn context_actions_edit_css_editorconfig_and_json(cx: &mut TestAppContext) {
+    let css = b"a {\n  color: red;\n  top: 0;\n}\n";
+    let config = b"[*]\nindent_size = 2\nindent_size = 4\n";
+    let files: &[(&str, &[u8])] = &[("a.css", css), (".editorconfig", config), ("a.json", b"{ \"a\": 1 }")];
+    let mut rig = rig_with(cx, files);
+    rig.trust();
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let view = open(&mut rig, "a.css");
+    assert_eq!(first_action(&mut rig, &view, 22), "a {\n  color: red;\n}\n\na {\n  top: 0;\n}\n");
+
+    let intel = rig.ws.read_with(&rig.cx, |w, _| w.intel().clone());
+    let view = open(&mut rig, ".editorconfig");
+    let path = rig.project().join(".editorconfig");
+    rig.until_clocked("the problem", |cx| intel.read_with(cx, |i, _| i.diagnostics_for(&path).len() == 1));
+    assert_eq!(first_action(&mut rig, &view, 6), "[*]\nindent_size = 4\n");
+    rig.until_clocked("the problem to go", |cx| intel.read_with(cx, |i, _| i.diagnostics_for(&path).is_empty()));
+
+    let view = open(&mut rig, "a.json");
+    let path = rig.project().join("a.json");
+    let problem = ide_core::Diagnostic {
+        range: ide_core::Range::new(ide_core::Pos::new(0, 0), ide_core::Pos::new(0, 1)),
+        severity: ide_core::Severity::Warning,
+        message: "Missing property \"name\".".into(),
+        source: None,
+        code: None,
+        unnecessary: false,
+        deprecated: false,
+        server: None,
+    };
+    rig.cx.update(|_, cx| intel.update(cx, |i, cx| i.publish(path, "test", vec![problem], cx)));
+    // No server completes the name here: it is added alone.
+    assert_eq!(first_action(&mut rig, &view, 0), "{ \"a\": 1, \"name\": null }");
+}
+
+#[gpui_kit::test]
+fn lines_pasted_into_a_yaml_list_become_items(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.yaml", b"k:\n  - x\n  - "), ("a.txt", b"k:\n  - x\n  - ")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    for (name, want) in [("a.yaml", "k:\n  - x\n  - one\n  - two"), ("a.txt", "k:\n  - x\n  - one\n  two")] {
+        let view = open(&mut rig, name);
+        let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+        state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
+        select(&mut rig, &view, 13..13);
+        rig.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("one\ntwo".into())));
+        rig.cx.run_until_parked();
+        run(&mut rig, gpui_kit::component::input::Paste);
+        assert_eq!(view.read_with(&rig.cx, |v, cx| v.text(cx)), want);
+    }
+}

@@ -432,7 +432,6 @@ mod tests {
     /// A fake `dotnet-counters` that fails its first `failures` runs of `ps` with `message`.
     #[cfg(unix)]
     fn flaky_tool(dir: &Path, failures: u32, message: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let tool = dir.join("dotnet-counters");
         let count = dir.join("count");
         let script = format!(
@@ -440,7 +439,7 @@ mod tests {
             c = count.display()
         );
         std::fs::write(&tool, script).unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ide_core::script::make_executable(&tool);
         tool
     }
 

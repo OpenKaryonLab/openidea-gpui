@@ -131,6 +131,83 @@ fn two_picked_branches_are_compared_and_their_names_copied(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn the_menu_of_several_branches_shows_their_file_differences_and_deletes_them(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, _) = log(&mut rig, two_topics);
+    let toggle = rig.cx.update(|_, cx| Modifiers::secondary_key(cx));
+    let ws = rig.ws.clone();
+    let diff = |cx: &gpui_kit::App| ws.read(cx).editors().read(cx).diff_tab().is_some();
+    assert!(!rig.cx.read(diff));
+    click(&mut rig, "git-branch-one", toggle);
+    click(&mut rig, "git-branch-two", toggle);
+    right_click(&mut rig, "git-branch-two");
+    click(&mut rig, "git-branches-menu-12", Modifiers::none());
+    rig.until("the files that differ", |cx| cx.read(diff));
+    assert!(git.read_with(&rig.cx, |g, _| g.filter.is_empty()), "the log is not filtered by the comparison");
+
+    click(&mut rig, "git-branch-main", toggle);
+    right_click(&mut rig, "git-branch-two");
+    click(&mut rig, "git-branches-menu-5", Modifiers::none());
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    assert!(overlay.read_with(&rig.cx, |o, _| o.title().is_none()), "the checked out branch is not deleted");
+    rig.cx.simulate_keystrokes("escape");
+
+    click(&mut rig, "git-branch-main", toggle);
+    right_click(&mut rig, "git-branch-two");
+    click(&mut rig, "git-branches-menu-5", Modifiers::none());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Delete", window, cx)));
+    wait(&mut rig, &git, "the deletion", |g| g.branches.len() == 1);
+    assert_eq!(git_cli(&dir, &["branch", "--format=%(refname:short)"]).trim(), "main");
+}
+
+#[gpui_kit::test]
+fn update_selected_updates_every_picked_branch_with_an_upstream(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, _) = log(&mut rig, |dir| {
+        two_topics(dir);
+        let origin = dir.parent().unwrap().join("origin.git");
+        git_cli(dir, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git_cli(dir, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        for branch in ["one", "two"] {
+            git_cli(dir, &["push", "-q", "-u", "origin", branch]);
+            git_cli(dir, &["branch", "-f", branch, &format!("{branch}~1")]);
+        }
+    });
+    let toggle = rig.cx.update(|_, cx| Modifiers::secondary_key(cx));
+    click(&mut rig, "git-branch-one", toggle);
+    click(&mut rig, "git-branch-two", toggle);
+    right_click(&mut rig, "git-branch-two");
+    click(&mut rig, "git-branches-menu-7", Modifiers::none());
+    let tip = |name: &str| git_cli(&dir, &["log", "-1", "--format=%s", name]).trim().to_owned();
+    rig.until("both branches", |_| tip("one") == "only one" && tip("two") == "only two");
+    wait(&mut rig, &git, "the update to end", |g| g.output.is_empty());
+}
+
+#[gpui_kit::test]
+fn a_worktree_copies_its_name_branch_and_path(cx: &mut TestAppContext) {
+    let mut rig = rig(cx);
+    let (git, dir, _) = log(&mut rig, |dir| {
+        two_topics(dir);
+        let tree = dir.parent().unwrap().join("tree-one");
+        git_cli(dir, &["worktree", "add", "-q", tree.to_str().unwrap(), "one"]);
+    });
+    rig.cx.update(|_, cx| git.update(cx, |g, cx| g.show_worktrees(cx)));
+    wait(&mut rig, &git, "the worktrees", |g| g.worktrees.len() == 2);
+    let at = git.read_with(&rig.cx, |g, _| g.worktrees.iter().position(|w| w.branch.as_deref() == Some("one")));
+    assert_eq!(at, Some(1));
+    let path = dir.parent().unwrap().join("tree-one").canonicalize().unwrap();
+    for (item, text) in [
+        ("git-worktree-menu-0", "tree-one".to_owned()),
+        ("git-worktree-menu-1", "one".to_owned()),
+        ("git-worktree-menu-2", path.display().to_string()),
+    ] {
+        right_click(&mut rig, "git-worktree-1");
+        click(&mut rig, item, Modifiers::none());
+        assert_eq!(copied(&mut rig).unwrap(), text);
+    }
+}
+
+#[gpui_kit::test]
 fn the_details_name_the_branches_that_contain_the_commit(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, _, panel) = log(&mut rig, |dir| {

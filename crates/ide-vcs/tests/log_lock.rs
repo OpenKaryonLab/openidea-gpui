@@ -3,7 +3,6 @@
 #![cfg(unix)]
 
 use ide_vcs::{LogQuery, Repo};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -52,7 +51,7 @@ fn details_and_one_commit_queries_do_not_wait_for_a_file_history_walk() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     let repo = Repo::discover(&dir).unwrap().unwrap();
     repo.set_execution_allowed(true);
     repo.set_git_executable(Some(&wrapper));
@@ -93,7 +92,7 @@ fn paused_git(dir: &Path, started: &Path, release: &Path) -> std::path::PathBuf 
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ide_core::script::make_executable(&wrapper);
     wrapper
 }
 

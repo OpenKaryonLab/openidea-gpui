@@ -92,6 +92,25 @@ impl Workspace {
         .detach();
     }
 
+    /// Escape in the editor, once nothing else used it: runs the plugin commands bound to it whose `when` holds.
+    pub(crate) fn run_plugin_escape(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let editor = self.editors.read(cx).active().map(|v| v.read(cx).state.read(cx).focus_handle(cx));
+        if !editor.is_some_and(|f| f.is_focused(window)) {
+            return false;
+        }
+        let commands = ui::escape_commands(&self.backend, cx);
+        let any = !commands.is_empty();
+        commands.into_iter().for_each(|run| self.run_plugin(run, cx));
+        any
+    }
+
+    /// The plugins of the open project load, and those that run only in some projects start or stop.
+    pub(crate) fn sync_project_plugins(&mut self, cx: &mut Context<Self>) {
+        let (Some(plugins), Some(root)) = (self.backend.plugins(), self.backend.plugin_project()) else { return };
+        self.refresh_plugins(cx);
+        cx.background_spawn(async move { plugins.sync_project(&root) }).detach();
+    }
+
     /// Runs a plugin's command about the active editor for its answer; `chain` names the commands that led here.
     pub(super) fn plugin_call(
         &self,
@@ -154,26 +173,57 @@ impl Workspace {
         if let Some(project) = &self.project {
             facts.insert(super::when::PROJECT_ROOT.into(), project.root.to_string_lossy().into_owned().into());
         }
-        ui::set_window_facts(&self.backend.window, facts, cx);
+        if ui::set_window_facts(&self.backend, facts, cx) {
+            self.status_bar.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(crate) fn on_plugin_event(&mut self, event: &PluginEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // What a plugin does in another project's window is not for this one, unless it ends something shown here.
+        let ends = matches!(event, PluginEvent::DecorationsChanged { .. } | PluginEvent::TaskEnded { .. });
+        if let (Some(id), Some(plugins), false) = (event.plugin_id(), self.backend.plugins(), ends)
+            && !plugins.is_enabled_for_path(id, self.backend.plugin_project().as_deref())
+        {
+            return;
+        }
         match event {
             PluginEvent::CommandsChanged => self.refresh_plugins(cx),
             PluginEvent::ConsoleRulesChanged { .. } | PluginEvent::ConsoleLinksChanged { .. } => {
                 if let Some(plugins) = self.backend.plugins() {
-                    super::console::refresh(&plugins, cx);
+                    super::console::refresh(&self.backend.window, &plugins, cx);
                 }
             }
-            PluginEvent::DecorationsChanged { plugin_id, sets } => super::decorations::set(plugin_id, sets.clone(), cx),
+            PluginEvent::DecorationsChanged { plugin_id, sets } => {
+                if let Some(plugins) = self.backend.plugins() {
+                    super::decorations::set(&plugins, plugin_id, sets.clone(), cx);
+                }
+            }
+            PluginEvent::ConflictResolved { path, .. } => {
+                self.conflicts().clone().update(cx, |d, cx| d.resolved_by_plugin(path.0.clone(), cx))
+            }
+            PluginEvent::HttpEnvironmentChanged { environment, .. } => self.set_http_env(environment.clone(), cx),
             PluginEvent::ThemeChanged { theme } => {
                 crate::plugins::apply_theme(theme.as_ref(), cx);
                 cx.refresh_windows();
             }
-            PluginEvent::Notification { level, title, body, .. } => {
+            PluginEvent::Notification { plugin_id, level, title, body, actions } => {
                 let level = super::prompts::level(*level);
                 let text = if body.is_empty() { title.clone() } else { format!("{title}: {body}") };
-                self.notify(level, text, cx);
+                let buttons = actions.iter().map(|a| {
+                    let run = ui::RunCommand {
+                        plugin: plugin_id.clone(),
+                        command: a.command.clone(),
+                        arg: a.argument.clone(),
+                        ..ui::RunCommand::default()
+                    };
+                    let ws = cx.weak_entity();
+                    let press = move |_: &mut Window, cx: &mut App| {
+                        ws.update(cx, |w, cx| w.run_plugin(run.clone(), cx)).ok();
+                    };
+                    (ui::label(&a.label), std::rc::Rc::new(press) as crate::prompt::NoticeAction)
+                });
+                let buttons = buttons.collect();
+                self.overlay().update(cx, |o, cx| o.notify_with(level, text, buttons, cx));
             }
             PluginEvent::CopyToClipboard { text, .. } => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
             PluginEvent::OpenUrl { url, .. } if url.starts_with("https://") || url.starts_with("http://") => {
@@ -186,12 +236,30 @@ impl Workspace {
             PluginEvent::EditorOpen { path, selection, .. } => {
                 self.open_file(path.0.clone(), selection.map(|r| r.start), window, cx);
             }
-            PluginEvent::PromptRequested { prompt_id, prompt, .. } => {
-                self.ask_plugin_prompt(prompt_id.clone(), prompt.clone(), window, cx);
+            PluginEvent::PromptRequested { plugin_id, prompt_id, prompt } => {
+                self.ask_plugin_prompt(plugin_id.clone(), prompt_id.clone(), prompt.clone(), window, cx);
+            }
+            PluginEvent::CommitRequested { request_id, request, .. } => {
+                self.answer_plugin_commit(request_id, request, window, cx)
+            }
+            PluginEvent::RevealOutput { plugin_id, channel, text } => {
+                self.reveal_plugin_output(plugin_id, channel, text, window, cx)
+            }
+            PluginEvent::OutputChanged { plugin_id, channel, text: Some(text) } => {
+                self.plugin_output_changed(plugin_id, channel, text, window, cx)
             }
             PluginEvent::PromptClosed { prompt_id } => self.close_plugin_prompt(prompt_id, window, cx),
             PluginEvent::PromptWaiting { .. } => window.activate_window(),
-            PluginEvent::ContextChanged { .. } => cx.notify(),
+            PluginEvent::ContextChanged { .. } => {
+                ui::sync_tools_menu(&self.backend, false, cx);
+                self.status_bar.update(cx, |_, cx| cx.notify());
+                cx.notify()
+            }
+            PluginEvent::RunConfigurationsChanged { root, .. } => {
+                if self.backend.plugin_project().as_deref() == Some(&**root) {
+                    self.run_bar.read(cx).run().clone().update(cx, |r, cx| r.schedule_reload(cx));
+                }
+            }
             PluginEvent::StatusItemChanged { .. } | PluginEvent::WindowStatusItemChanged { .. } => {
                 self.status_bar.update(cx, |bar, cx| bar.refresh_plugin_items(cx));
             }
@@ -213,11 +281,13 @@ impl Workspace {
             PluginEvent::ContentTabReply { plugin_id, request_id, reply } => {
                 self.plugin_content_reply(plugin_id, request_id, reply, window, cx)
             }
-            PluginEvent::OpenDiff { plugin_id, diff, file_name } => {
+            PluginEvent::OpenDiff { plugin_id, diff, file_name, at } => {
                 let name =
                     file_name.clone().or_else(|| diff.title.clone()).unwrap_or_else(|| ui::plugin_name(plugin_id, cx));
-                let labels = (diff.left_label.clone(), diff.right_label.clone());
-                self.plugin_diff(name, (diff.left.clone(), diff.right.clone()), labels, cx);
+                self.plugin_diff(diff, &name, *at, cx);
+            }
+            PluginEvent::OpenReviewDiff { session, diff, path, review, at, .. } => {
+                self.plugin_discussion(session, diff, path, review, *at, cx);
             }
             PluginEvent::OpenDatabaseConsole { source_id, sql, .. } => {
                 self.plugin_database(source_id.clone(), DatabaseTarget::Console { sql: sql.clone() }, window, cx)
@@ -240,9 +310,9 @@ impl Workspace {
                 }
             }
             PluginEvent::OpenSettings { plugin_id, page, permissions } => {
-                match super::settings::page_id(plugin_id, page.as_deref(), *permissions, cx) {
-                    Some(page) => crate::settings::open(self.backend.clone(), Some(&page), window, cx),
-                    None => drop(self.open_plugins(window, cx)),
+                let page = page.as_deref();
+                if super::settings::open_page(&self.backend, plugin_id, page, *permissions, window, cx).is_none() {
+                    self.open_plugins(window, cx);
                 }
             }
             PluginEvent::ViewChanged { plugin_id, view } => {

@@ -168,6 +168,9 @@ struct WholeLine {
 }
 
 pub type LinkOpened = Rc<dyn Fn(Link, &mut App)>;
+pub type IsFile = Rc<dyn Fn(&str) -> bool>;
+/// The links of `loggerlinks::find` that lead somewhere.
+pub type KnownClasses = Rc<dyn Fn(Vec<Link>, &App) -> Task<Vec<Link>>>;
 
 /// Columns of a grid that does not wrap: longer lines are scrolled sideways.
 const UNWRAPPED_COLS: u16 = 512;
@@ -203,11 +206,17 @@ pub struct TermView {
     marked: Option<String>,
     task: Option<Task<()>>,
     opened: Option<LinkOpened>,
+    /// Whether a path in the output is a file (terminals): such output also links names without an extension and
+    /// results grouped under their file.
+    is_file: Option<IsFile>,
+    known_classes: Option<KnownClasses>,
+    /// The line under the pointer whose logger classes were looked up last, and those the project has.
+    classes: (String, Vec<Link>),
     /// The link under the pointer: the viewport row of its line, its column range, counted on over the rows the line
     /// wraps to, and what a plugin says about it.
     hover: Option<(i32, usize, usize, Option<String>)>,
-    /// Plugins may style this output and add links to it (Run consoles).
-    pub(crate) plugin_rules: bool,
+    /// The window whose plugins may style this output and add links to it (Run consoles).
+    pub(crate) plugin_rules: Option<Arc<str>>,
     down_at: Option<Point<Pixels>>,
     no_wrap: bool,
     hscroll: usize,
@@ -327,8 +336,11 @@ impl TermView {
             marked: None,
             task: None,
             opened: None,
+            is_file: None,
+            known_classes: None,
+            classes: Default::default(),
             hover: None,
-            plugin_rules: false,
+            plugin_rules: None,
             down_at: None,
             no_wrap: false,
             hscroll: 0,
@@ -700,6 +712,69 @@ impl TermView {
         self.opened = Some(opened);
     }
 
+    /// The output may name classes: `known` tells which of them the project has.
+    pub fn look_up_classes(&mut self, known: KnownClasses) {
+        self.known_classes = Some(known);
+    }
+
+    /// Looks the logger classes of the line at `position` up, once while the pointer stays on it.
+    fn hover_classes(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(known) = self.known_classes.clone() else { return };
+        let Some(line) = self.printed_line(self.cell_at(position).0.line) else { return };
+        if line.text == self.classes.0 {
+            return;
+        }
+        self.classes = (line.text.clone(), Vec::new());
+        let found = crate::loggerlinks::find(&line.text, &links::find_links(&line.text));
+        if found.is_empty() {
+            return;
+        }
+        let known = known(found, cx);
+        cx.spawn(async move |this, cx| {
+            let known = known.await;
+            this.update(cx, |this, cx| {
+                if this.classes.0 == line.text && !known.is_empty() {
+                    this.classes.1 = known;
+                    this.hover_link(position, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn hover_link(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let hover = self.link_at(position, cx).map(|(row, s, e, link)| {
+            let tooltip = if let Link::Plugin { tooltip, .. } = link { tooltip } else { None };
+            (row, s, e, tooltip)
+        });
+        if hover != self.hover {
+            self.hover = hover;
+            cx.notify();
+        }
+    }
+
+    pub fn check_files(&mut self, is_file: IsFile) {
+        self.is_file = Some(is_file);
+    }
+
+    /// The links of a terminal's line besides those its text alone tells.
+    fn terminal_links(&self, line: &WholeLine, found: &[Link]) -> Vec<Link> {
+        let Some(is_file) = &self.is_file else { return Vec::new() };
+        let mut next = line.first;
+        let mut above = || {
+            next = Some(next - 1).filter(|l| *l >= self.term.topmost_line().0)?;
+            let line = self.whole_line(Line(next));
+            next = line.first;
+            Some(line.text)
+        };
+        let grouped = crate::termlinks::grouped(&line.text, &mut above)
+            .filter(|g| found.iter().all(|l| l.range().0 >= g.range().1));
+        let located = crate::termlinks::located(&line.text, found).into_iter();
+        let located = located.filter(|l| matches!(l, Link::File { target, .. } if is_file(&target.path)));
+        grouped.into_iter().chain(located).collect()
+    }
+
     pub fn set_soft_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.no_wrap == !on {
             return;
@@ -797,13 +872,15 @@ impl TermView {
         (!own).then_some(line)
     }
 
+    fn rules(&self, cx: &App) -> Option<Arc<crate::plugins::console::Rules>> {
+        let window = self.plugin_rules.as_ref()?;
+        Some(crate::plugins::console::rules(window, cx)).filter(|r| !r.is_empty())
+    }
+
     /// How plugins want the cells on screen to look, by grid line and column.
     pub fn plugin_looks(&self, cx: &App) -> HashMap<(i32, usize), Look> {
         let mut out = HashMap::new();
-        let rules = crate::plugins::console::rules(cx);
-        if !self.plugin_rules || rules.is_empty() {
-            return out;
-        }
+        let Some(rules) = self.rules(cx) else { return out };
         let offset = self.display_offset() as i32;
         let mut line = -offset;
         while line < self.term.screen_lines() as i32 - offset {
@@ -826,13 +903,18 @@ impl TermView {
     fn link_at(&self, position: Point<Pixels>, cx: &App) -> Option<(i32, usize, usize, Link)> {
         self.opened.as_ref()?;
         let (point, _) = self.cell_at(position);
-        let rules = Some(crate::plugins::console::rules(cx)).filter(|r| self.plugin_rules && !r.is_empty());
+        let rules = self.rules(cx);
         let line = if rules.is_some() { self.printed_line(point.line)? } else { self.whole_line(point.line) };
         let columns = self.term.columns();
         let at = |(l, c): (i32, usize)| (l - line.first) as usize * columns + c;
         let col = at((point.line.0, point.column.0));
         let row = line.first + self.display_offset() as i32;
-        let found = rules.map_or_else(|| links::find_links(&line.text), |r| r.links(&line.text));
+        let mut found = rules.map_or_else(|| links::find_links(&line.text), |r| r.links(&line.text));
+        let more = self.terminal_links(&line, &found);
+        found.extend(more);
+        if line.text == self.classes.0 {
+            found.extend(self.classes.1.iter().cloned());
+        }
         found.into_iter().find_map(|l| {
             let (s, e) = l.range();
             let last = *line.cells.get(e.checked_sub(1)?)?;
@@ -841,6 +923,12 @@ impl TermView {
             let (s, e) = (at(*line.cells.get(s)?), at(last) + if wide { 2 } else { 1 });
             (s <= col && col < e).then_some((row, s, e, l))
         })
+    }
+
+    /// The link at a point of the window, for tests.
+    #[doc(hidden)]
+    pub fn link_shown_at(&self, position: Point<Pixels>, cx: &App) -> Option<Link> {
+        self.link_at(position, cx).map(|(.., link)| link)
     }
 
     /// Every match of `query` (case-insensitive) in the scrollback, as (line, column) in reading order.
@@ -1005,14 +1093,8 @@ impl TermView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.opened.is_some() && event.pressed_button.is_none() {
-            let hover = self.link_at(event.position, cx).map(|(row, s, e, link)| {
-                let tooltip = if let Link::Plugin { tooltip, .. } = link { tooltip } else { None };
-                (row, s, e, tooltip)
-            });
-            if hover != self.hover {
-                self.hover = hover;
-                cx.notify();
-            }
+            self.hover_classes(event.position, cx);
+            self.hover_link(event.position, cx);
         }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
@@ -2258,6 +2340,8 @@ impl TermPanel {
         let backend = self.backend.clone();
         let (workspace, link_backend, handle, cwd) =
             (self.workspace.clone(), self.backend.clone(), self.window.clone(), None::<PathBuf>);
+        let root = self.workspace.read_with(cx, |w, _| w.project().map(|p| p.root.clone())).ok().flatten();
+        let (files_backend, files_base) = (self.backend.clone(), root.unwrap_or_default());
         let view = cx.new(|cx| {
             let (send_id, resize_id) = (id.clone(), id.clone());
             let resize_backend = backend.clone();
@@ -2282,6 +2366,7 @@ impl TermPanel {
             );
             view.apply_prefs(prefs);
             view.attach(feed, cx);
+            view.check_files(Rc::new(move |path| files_backend.is_file(&links::join_path(&files_base, path))));
             view.on_link(Rc::new(move |link, cx| {
                 crate::run::open_link(link, &workspace, handle.get(), &link_backend, cwd.clone(), cx)
             }));

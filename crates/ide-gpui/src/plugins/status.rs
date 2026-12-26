@@ -1,6 +1,7 @@
 //! The plugins' items in the status bar: those their manifests declare, and what their running code puts in place of them.
 
 use super::ui::{self, RunCommand};
+use super::when;
 use crate::ctxpop::{self, Row};
 use crate::statusbar::StatusBar;
 use crate::theme::{self, metrics};
@@ -22,6 +23,8 @@ pub struct Item {
     pub icon: Option<String>,
     pub side: Side,
     pub priority: u32,
+    /// The item shows while this holds.
+    pub when: Option<String>,
 }
 
 /// The items of one window and the menu that is open.
@@ -40,7 +43,7 @@ impl Items {
 impl StatusBar {
     /// Reads the items again: the declared ones, with what running code set for them or added.
     pub(crate) fn refresh_plugin_items(&mut self, cx: &mut Context<Self>) {
-        let mut list: Vec<Item> = ui::declarations(ide_host::plugins::ui_points::STATUS_BAR, cx)
+        let mut list: Vec<Item> = ui::declarations(ide_host::plugins::ui_points::STATUS_BAR, &self.backend.window, cx)
             .into_iter()
             .map(|c| {
                 let text = |key: &str| c.decl[key].as_str().map(str::to_owned);
@@ -54,12 +57,14 @@ impl StatusBar {
                     icon: text("icon"),
                     side: if c.decl["align"] == "left" { Side::Left } else { Side::Right },
                     priority: c.decl["priority"].as_u64().unwrap_or(0) as u32,
+                    when: text("when"),
                     plugin: c.plugin_id,
                     id: c.key,
                 }
             })
             .collect();
         let mut running = self.backend.plugins().map(|h| h.status_snapshot(&self.backend.window)).unwrap_or_default();
+        running.retain(|s| ui::runs(&s.plugin_id, &self.backend.window, cx));
         running.sort_by_key(|s| s.window);
         for s in running {
             match list.iter_mut().find(|i| i.plugin == s.plugin_id && i.id == s.id) {
@@ -71,6 +76,7 @@ impl StatusBar {
                     icon: None,
                     side: Side::Right,
                     priority: 2,
+                    when: None,
                 }),
             }
         }
@@ -85,7 +91,10 @@ impl StatusBar {
         let p = *theme::palette(cx);
         let host = self.backend.plugins();
         let mut out = Vec::new();
-        for (n, i) in self.plugins.list.iter().enumerate().filter(|(_, i)| i.side == side) {
+        let conditional = self.plugins.list.iter().any(|i| i.side == side && i.when.is_some());
+        let facts = if conditional { ui::facts(&self.backend, cx) } else { Default::default() };
+        let shown = |i: &Item| i.side == side && when::holds(i.when.as_deref(), &facts);
+        for (n, i) in self.plugins.list.iter().enumerate().filter(|(_, i)| shown(i)) {
             let asset = |dark| ide_host::plugins::ui_points::status_bar_icon_asset(&i.id, dark);
             let icon =
                 i.icon.as_deref().and_then(|name| ui::icon(&i.plugin, name, asset, px(14.), host.as_deref(), cx));

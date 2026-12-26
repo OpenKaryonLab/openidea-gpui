@@ -52,8 +52,8 @@ pub(crate) struct ThreeWay {
 impl ThreeWay {
     pub(crate) fn new(names: [String; 3], text: [String; 3]) -> Self {
         let len = text[1].split_inclusive('\n').count();
-        let left = align(len, hunk_ranges(&text[1], &text[0], false));
-        let right = align(len, hunk_ranges(&text[1], &text[2], false));
+        let left = align(len, hunk_ranges(&text[1], &text[0], super::Ignore::None));
+        let right = align(len, hunk_ranges(&text[1], &text[2], super::Ignore::None));
         let mut rows = Vec::new();
         let mut changes = Vec::new();
         let mut push = |l: SideLine, number: Option<usize>, r: SideLine| {

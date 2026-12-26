@@ -8,7 +8,7 @@ use gpui_kit::*;
 use ide_core::RequestId;
 use ide_host::ops::Channel;
 use ide_host::ops::vcs::commands as vcs;
-use ide_plugin::{GitActionBranch, GitActionContext};
+use ide_plugin::{GitActionBranch, GitActionCommit, GitActionContext};
 use ide_vcs::{Branch, BranchUpdateStatus};
 
 pub const CHECKOUT: usize = 0;
@@ -23,6 +23,7 @@ pub const COMPARE: usize = 8;
 pub const FAVORITE: usize = 9;
 pub const NEW_WORKTREE: usize = 10;
 pub const COPY_NAME: usize = 11;
+pub const FILE_DIFF: usize = 12;
 
 /// The first of the plugins' entries.
 const PLUGIN: usize = 100;
@@ -73,7 +74,7 @@ impl Git {
     pub(super) fn branch_rows(&self, b: &Branch, cx: &App) -> Vec<Row> {
         let current = self.info.as_ref().and_then(|i| i.head.clone());
         let mut rows = rows(b, current.as_deref(), self.is_favorite(b));
-        let entries = ui::git_menu(true, &self.backend, cx);
+        let entries = ui::git_menu(ui::GIT_BRANCH, &self.backend, cx);
         if !entries.is_empty() {
             rows.push(Row::Sep);
             rows.extend(ui::rows(&entries, PLUGIN));
@@ -97,7 +98,22 @@ impl Git {
             remote: b.remote,
         });
         let repositories = repositories.iter().map(|r| r.to_string_lossy().into_owned()).collect();
-        let git = Some(GitActionContext { repositories, branch });
+        let git = Some(GitActionContext { repositories, branch, commits: Vec::new() });
+        window.dispatch_action(Box::new(ui::RunCommand { git, ..entry.action(None, &[]) }), cx);
+    }
+
+    /// Runs a plugin's entry of the menu of commits; `ids` are of the shown log.
+    pub(super) fn run_plugin_commits(&self, entry: &ui::MenuEntry, ids: &[String], window: &mut Window, cx: &mut App) {
+        let Some(repository) = self.key.as_ref().map(|k| k.to_string_lossy().into_owned()) else { return };
+        let picked = self.log.iter().filter(|c| ids.contains(&c.id));
+        let commits = picked
+            .map(|c| GitActionCommit {
+                repository: repository.clone(),
+                hash: c.id.to_lowercase(),
+                subject: c.summary.clone(),
+            })
+            .collect();
+        let git = Some(GitActionContext { repositories: vec![repository], branch: None, commits });
         window.dispatch_action(Box::new(ui::RunCommand { git, ..entry.action(None, &[]) }), cx);
     }
 
@@ -141,7 +157,7 @@ impl Git {
         if self.branch_name() == Some(name.as_str()) {
             return self.update_current(cx);
         }
-        self.after_saving(move |this, cx| this.run_update_branch(name, cx), cx);
+        self.update_branches(vec![name], cx);
     }
 
     /// Update Project: the options dialog, or an update with the configured method when the setting hides it.
@@ -175,37 +191,41 @@ impl Git {
         .detach();
     }
 
-    fn run_update_branch(&mut self, name: String, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+    /// Fast-forwards the local branches to their upstreams, each remote fetched once, and says what became of each.
+    pub fn update_branches(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.after_saving(move |this, cx| this.run_update_branches(names, cx), cx);
+    }
+
+    fn run_update_branches(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if self.busy.is_some() || names.is_empty() {
             return;
         }
-        let branch = name.clone();
+        let label = if names.len() == 1 { "Updating the branch\u{2026}" } else { "Updating the branches\u{2026}" };
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let sink = Channel::new(|_: String| {});
-            vcs::vcs_update_branches(&host, &w, None, RequestId::next(), vec![branch], sink, None).await
+            vcs::vcs_update_branches(&host, &w, None, RequestId::next(), names, sink, None).await
         });
-        self.exec("Updating the branch\u{2026}", task, cx, move |this, results, cx| {
-            let Some(r) = results.into_iter().next() else { return };
-            match r.status {
-                BranchUpdateStatus::Updated => this.done(crate::locale::message("Updated {name}", "name", &name), cx),
-                BranchUpdateStatus::UpToDate => {
-                    this.done(crate::locale::message("{name} is up to date", "name", &name), cx)
+        self.exec(label, task, cx, move |this, results, cx| {
+            let (mut done, mut failed) = (Vec::new(), Vec::new());
+            for r in results {
+                let say = |text: &str| crate::locale::message(text, "name", &r.branch);
+                match r.status {
+                    BranchUpdateStatus::Updated => done.push(say("Updated {name}")),
+                    BranchUpdateStatus::UpToDate => done.push(say("{name} is up to date")),
+                    BranchUpdateStatus::NotFastForward => {
+                        failed.push(say("{name} has diverged from its upstream and was left as it is."))
+                    }
+                    BranchUpdateStatus::NoUpstream => failed.push(say("{name} has no upstream.")),
+                    BranchUpdateStatus::Failed => {
+                        failed.push(r.message.clone().unwrap_or_else(|| say("Updating {name} failed")))
+                    }
                 }
-                BranchUpdateStatus::NotFastForward => this.fail(
-                    crate::locale::message(
-                        "{name} has diverged from its upstream and was left as it is.",
-                        "name",
-                        &name,
-                    ),
-                    cx,
-                ),
-                BranchUpdateStatus::NoUpstream => {
-                    this.fail(crate::locale::message("{name} has no upstream.", "name", &name), cx)
-                }
-                BranchUpdateStatus::Failed => this.fail(
-                    r.message.unwrap_or_else(|| crate::locale::message("Updating {name} failed", "name", &name)),
-                    cx,
-                ),
+            }
+            if !done.is_empty() {
+                this.done(done.join("\n"), cx);
+            }
+            if !failed.is_empty() {
+                this.fail(failed.join("\n"), cx);
             }
         });
     }
@@ -271,7 +291,14 @@ impl Git {
 
     /// Show Branch Diff: the files that differ between the two branches, as a diff tab that steps through them.
     pub fn show_branch_diff(&mut self, cx: &mut Context<Self>) {
-        let (Some((other, current)), Some(root)) = (self.compare.clone(), self.key.clone()) else { return };
+        if let Some((other, current)) = self.compare.clone() {
+            self.show_file_differences(other, current, cx);
+        }
+    }
+
+    /// The files that differ from `other` to `current`, without the comparison of their commits.
+    pub fn show_file_differences(&mut self, other: String, current: String, cx: &mut Context<Self>) {
+        let Some(root) = self.key.clone() else { return };
         let (from, to) = (other.clone(), current.clone());
         let task = self
             .backend
@@ -312,7 +339,7 @@ impl Git {
 
     pub fn branch_action(&mut self, b: Branch, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if id >= PLUGIN {
-            if let Some(entry) = ui::git_menu(true, &self.backend, cx).get(id - PLUGIN) {
+            if let Some(entry) = ui::git_menu(ui::GIT_BRANCH, &self.backend, cx).get(id - PLUGIN) {
                 self.run_plugin_entry(entry, Some(&b), window, cx);
             }
             return;
