@@ -76,6 +76,59 @@ regular executable. Completely quit the previous instance before switching.
 System settings are never changed. A denied request prints a warning and
 starts the client with the original policy.
 
+### Function layout for the Linux client
+
+The x86-64 Docker build below uses LLD to group functions reached during
+startup and editing. Rust libraries are compiled once. After a normal client
+link, `layout/layout.py` translates the checked-in function IDs back to
+symbols in that exact build. A second client link applies the order and
+checks the surviving functions. No instrumentation runs in packaged builds.
+The remote server uses its normal link. Pass `-e KARYOFORGE_LAYOUT=off`
+to the build container for a baseline or a toolchain change. Other
+architectures and builds without the LLD flag skip the extra link.
+
+Each ID is the first 16 hex digits of SHA-256 of a mangled Rust v0 name.
+The profile orders functions by earliest first entry across two runs
+opening a Python workspace and scrolling in the editor on Wayland.
+It contains no source text or paths. The build rejects ambiguous IDs and
+a match rate below 90%. Check the reported page counts and compare actual
+PSS on a second workspace when updating the compiler or the profile.
+
+To refresh the list, use a fresh, prepared snapshot from a baseline build
+in the same builder, with its normal target directory and link flags.
+Keep the unstripped baseline, the training executable and its traces together.
+The temporary target below must be separate from the release target.
+
+```bash
+set -euo pipefail
+layout=packaging/karyoforge/layout
+python3 -B "$layout/test_layout.py"
+training="$(mktemp -d /work/training.XXXXXX)"
+cp "$CARGO_TARGET_DIR/release/openidea-gpui" "$training/baseline"
+cc -std=c17 -D_GNU_SOURCE -fPIC -O3 -Wall -Wextra -Werror \
+  -c "$layout/trace.c" -o "$training/trace.o"
+(
+  export CARGO_TARGET_DIR="$training/target" OPENIDEA_BUILD=dev
+  export RUSTFLAGS="$RUSTFLAGS -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=1 -C llvm-args=-sanitizer-coverage-trace-pc-guard -C link-arg=$training/trace.o"
+  cargo rustc --frozen --release -p ide-gpui --bin openidea-gpui -- \
+    -C link-arg=-Wl,-z,pack-relative-relocs
+)
+strip -o "$training/karyoforge-gpui" "$training/target/release/openidea-gpui"
+echo "$training"
+```
+
+Run the stripped training client on a Linux desktop with a disposable
+profile and `KF_TRAIN_ORDER` set to a new absolute file name per run.
+Open a project, use the editor and exit normally. Use the same binary for
+every trace. Bring the resulting `*.pcs` files into the training directory.
+Generate a new list in the builder and replace the checked-in list only
+after comparing the resulting release with the baseline.
+
+```bash
+python3 "$layout/layout.py" train "$training/target/release/openidea-gpui" \
+  "$training/baseline" "$training/linux-x86_64.ids" "$training"/*.pcs
+```
+
 ## Build a release with Docker on x86-64 Linux
 
 Commit first. The release is built from an export of that commit, so local

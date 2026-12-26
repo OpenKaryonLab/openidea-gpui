@@ -29,5 +29,25 @@ rustc --version
 python3 packaging/karyoforge/prepare-linux.py
 # Keep remote server ABI unchanged. The Trixie desktop uses glibc >= 2.36.
 cargo rustc --frozen --release -p ide-gpui --bin openidea-gpui -- -C link-arg=-Wl,-z,pack-relative-relocs
+# Apply the order only to the client. Relink the binary crate, reusing all libraries.
+client="$CARGO_TARGET_DIR/release/openidea-gpui"
+layout=packaging/karyoforge/layout
+profile="$layout/linux-x86_64.ids"
+case "${KARYOFORGE_LAYOUT:-auto}" in
+  off) ;;
+  auto)
+    if [[ "$(uname -m)" == x86_64 && "${RUSTFLAGS:-}" == *-fuse-ld=lld* ]]; then
+      order="$snapshot/client.order"
+      python3 "$layout/layout.py" order "$client" "$profile" "$order"
+      # Rust emits some identical COMDATs in several objects. LLD warns about the
+      # discarded copies even when the surviving function was placed correctly.
+      cargo rustc --frozen --release -p ide-gpui --bin openidea-gpui -- \
+        -C link-arg=-Wl,-z,pack-relative-relocs \
+        -C link-arg="-Wl,--symbol-ordering-file=$order,--no-warn-symbol-ordering"
+      python3 "$layout/layout.py" verify "$client" "$profile" "$order"
+    fi
+    ;;
+  *) echo "Expected KARYOFORGE_LAYOUT=auto or off" >&2; exit 1 ;;
+esac
 cargo build --frozen --release -p ide-host --bin openidea-server
 bash packaging/karyoforge/package-linux.sh
