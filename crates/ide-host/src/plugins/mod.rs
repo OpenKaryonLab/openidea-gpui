@@ -3741,6 +3741,8 @@ impl PluginHost {
 
     /// Inactive and project-local packages also need event delivery and supervision.
     pub fn has_plugins(&self) -> bool {
+        // A reload briefly removes the last plugin. Keep pumping until the lifecycle operation finishes.
+        let Some(_guard) = self.lifecycle.try_lock() else { return true };
         !self.plugins.read().is_empty()
     }
 
@@ -3895,7 +3897,7 @@ impl PluginHost {
                 return (id, None);
             }
             plugins.insert(id.clone(), plugin.clone());
-            if plugins.len() == 1 {
+            if !reloaded && plugins.len() == 1 {
                 self.event_wake().notify();
             }
             if let Some(ref dev_root) = plugin.dev_root {
@@ -5051,6 +5053,12 @@ mod tests {
             PluginHost::new(tmp.path().join("plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default()).unwrap();
         host.load_all();
         assert!(!host.has_plugins());
+        {
+            let _changing = host.lifecycle.lock();
+            std::thread::scope(|scope| {
+                assert!(scope.spawn(|| host.has_plugins()).join().unwrap(), "do not park mid-reload");
+            });
+        }
         let wake = host.event_wake();
         assert!(!wake.wait(Duration::ZERO));
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/diagnostics");
