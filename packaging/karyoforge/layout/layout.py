@@ -88,10 +88,20 @@ def main():
     ids = args.profile.read_text(encoding="ascii").split()
     names, pages = resolve(symbols(args.binary), ids)
     print(f"{args.action}: {len(names)}/{len(ids)} matched functions span {pages} pages (4 KiB)")
+    # Keep the first link's count beside the order file. LLD reads only the names.
+    baseline = args.order.with_name(args.order.name + ".pages")
     if args.action == "order":
         args.order.write_bytes(b"\n".join(names) + b"\n")
-    elif names != args.order.read_bytes().splitlines():
+        baseline.write_text(f"{pages}\n", encoding="ascii")
+        return
+    if names != args.order.read_bytes().splitlines():
         raise SystemExit("Ordered functions changed between links")
+    try:
+        before = int(baseline.read_text(encoding="ascii"))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot read baseline page count from {baseline}") from error
+    if pages >= before:
+        raise SystemExit(f"Profiled page count did not decrease ({before} -> {pages}). Check the LLD order file.")
 
 
 if __name__ == "__main__":

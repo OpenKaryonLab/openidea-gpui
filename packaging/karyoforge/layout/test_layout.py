@@ -1,6 +1,9 @@
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from layout import fingerprint, resolve, train
+from layout import fingerprint, main, resolve, train
 
 
 class LayoutTest(unittest.TestCase):
@@ -26,6 +29,36 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(resolve(available, profile)[0], names[:-1])
         with self.assertRaises(ValueError):
             resolve(available[:-1], profile)
+
+    def test_verify_requires_fewer_pages_for_the_same_functions(self):
+        with tempfile.TemporaryDirectory() as work:
+            profile = Path(work) / "profile"
+            order = Path(work) / "client.order"
+            profile.write_text(f"{fingerprint(b'a')} {fingerprint(b'b')}", encoding="ascii")
+
+            def link(action, offset):
+                with (
+                    patch("sys.argv", ["layout.py", action, "client", str(profile), str(order)]),
+                    patch("layout.symbols", return_value=[(0, 8, b"a"), (offset, 8, b"b")]),
+                ):
+                    main()
+
+            link("order", 4096)
+            self.assertEqual(order.read_bytes(), b"a\nb\n")
+            for offset in (4096, 8188):
+                with self.subTest(offset=offset), self.assertRaisesRegex(SystemExit, "page count"):
+                    link("verify", offset)
+            link("verify", 8)
+            baseline = Path(work) / "client.order.pages"
+            baseline.unlink()
+            with self.assertRaisesRegex(SystemExit, "baseline page count"):
+                link("verify", 8)
+            baseline.write_text("invalid", encoding="ascii")
+            with self.assertRaisesRegex(SystemExit, "baseline page count"):
+                link("verify", 8)
+            order.write_bytes(b"b\na\n")
+            with self.assertRaisesRegex(SystemExit, "functions changed"):
+                link("verify", 8)
 
     def test_empty_malformed_or_repeated_ids(self):
         key = fingerprint(b"x")

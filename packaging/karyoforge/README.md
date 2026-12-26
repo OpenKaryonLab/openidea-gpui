@@ -95,7 +95,11 @@ The x86-64 Docker build below uses LLD to group functions reached during
 startup and editing. Rust libraries are compiled once. After a normal client
 link, `layout/layout.py` translates the checked-in function IDs back to
 symbols in that exact build. A second client link applies the order and
-checks the surviving functions. No instrumentation runs in packaged builds.
+compares the same functions against the page count saved in the temporary
+`client.order.pages` file. Verification fails if the matched names change
+or the functions occupy as many or more 4 KiB pages than in the first link.
+This checks static placement. Measure runtime PSS separately.
+No instrumentation runs in packaged builds.
 The remote server uses its normal link. Pass `-e KARYOFORGE_LAYOUT=off`
 to the build container for a baseline or a toolchain change. Other
 architectures and builds without the LLD flag skip the extra link.
