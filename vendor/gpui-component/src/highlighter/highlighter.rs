@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     ops::{ControlFlow, Range},
 };
 use sum_tree::Bias;
@@ -1408,13 +1408,10 @@ pub(crate) fn unique_styles(
     // This ensures we close ranges before opening new ones at the same position
     intervals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    // Track significant intervals (where style ranges end) for merging decisions
-    let mut significant_intervals: BTreeSet<usize> = BTreeSet::new();
-    for (range, _) in &styles {
-        significant_intervals.insert(range.end);
-    }
-
-    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    // The sorted events already identify every capture end. Remember the
+    // last such offset while walking them, including ties with new starts.
+    let mut last_end = None;
+    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(styles.len());
     let mut active_styles: Vec<usize> = Vec::new();
     let mut last_pos = total_range.start;
 
@@ -1433,13 +1430,21 @@ pub(crate) fn unique_styles(
                 }
                 combined
             };
-            result.push((interval, combined_style));
+            if last_end != Some(last_pos)
+                && let Some((previous, style)) = result.last_mut()
+                && *style == combined_style
+            {
+                previous.end = pos;
+            } else {
+                result.push((interval, combined_style));
+            }
         }
 
         if !is_boundary {
             if is_start {
                 active_styles.push(style_idx);
             } else {
+                last_end = Some(pos);
                 active_styles.retain(|&i| i != style_idx);
             }
         }
@@ -1447,20 +1452,7 @@ pub(crate) fn unique_styles(
         last_pos = pos;
     }
 
-    // Merge adjacent ranges with the same style, but not across significant boundaries
-    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(result.len());
-    for (range, style) in result {
-        if let Some((last_range, last_style)) = merged.last_mut() {
-            if last_range.end == range.start && *last_style == style && !significant_intervals.contains(&range.start) {
-                // Merge adjacent ranges with same style, but not across significant boundaries
-                last_range.end = range.end;
-                continue;
-            }
-        }
-        merged.push((range, style));
-    }
-
-    merged
+    result
 }
 
 /// Merge other style (Other on top)
@@ -2117,6 +2109,17 @@ $x = 1;
                     && item.range.end >= delimiter_end
             }),
             "overlap-enabled captures should not hide nested delimiter highlights"
+        );
+    }
+
+    #[test]
+    fn identical_styles_merge_at_starts_but_keep_shared_capture_ends() {
+        let red = color_style(gpui::red());
+        let clean = HighlightStyle::default();
+        assert_unique_styles(
+            0..12,
+            vec![(1..6, red), (2..6, red), (3..5, red), (6..9, red), (7..7, clean)],
+            vec![(0..1, clean), (1..5, red), (5..6, red), (6..9, red), (9..12, clean)],
         );
     }
 
