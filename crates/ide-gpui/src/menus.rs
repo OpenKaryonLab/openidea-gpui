@@ -338,7 +338,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         this.status_bar().clone().update(cx, |s, cx| s.show_interpreters(window.mouse_position(), cx))
     });
     on!(project.is_some(), crate::python::PythonInterpreterSettings, |this, window, cx| {
-        this.status_bar().clone().update(cx, |s, cx| s.interpreter_settings(window, cx))
+        // Opening the project settings file updates this workspace again.
+        let bar = this.status_bar().clone();
+        window.defer(cx, move |window, cx| bar.update(cx, |s, cx| s.interpreter_settings(window, cx)));
     });
     on!(project.is_some(), crate::pyconsole::ShowPythonConsole, |this, window, cx| {
         this.open_tool(ToolId::PythonConsole, window, cx)

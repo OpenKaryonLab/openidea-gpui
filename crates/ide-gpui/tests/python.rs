@@ -2476,6 +2476,19 @@ fn a_python_file_without_a_valid_interpreter_offers_to_choose_one(cx: &mut TestA
     assert_eq!(bar.read_with(&rig.cx, |b, _| b.open_item()), Some(ide_gpui::statusbar::Item::Interpreter));
 }
 
+#[gpui_kit::test]
+fn the_interpreter_settings_action_opens_the_project_file(cx: &mut TestAppContext) {
+    let settings = ".openidea/settings.toml";
+    let gone: &[u8] = b"[languages.python]\ninterpreter = \"/gone/bin/python\"\n";
+    let (mut rig, _) = python_file(cx, &[("app.py", b"x = 1\n"), (settings, gone)], "x");
+    let want = rig.project().join(settings);
+    let ws = rig.ws.clone();
+    rig.cx.dispatch_action(ide_gpui::python::PythonInterpreterSettings);
+    rig.until("the interpreter settings file", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == want))
+    });
+}
+
 /// A Python file open at `caret`, as F6 finds it.
 fn python_file(cx: &mut TestAppContext, files: &[(&str, &[u8])], caret: &str) -> (Rig, Entity<DocView>) {
     let mut rig = rig_prepared(cx, files, false, |_| {});
