@@ -1114,7 +1114,7 @@ impl DocView {
         self.diags = lsp::diags_in(self.state.read(cx).text(), &items);
         self.diags.extend(crate::depupdates::diags(&self.updates));
         self.inspections = deco_ui::inspection_counts(&self.diags);
-        let inset = deco_ui::corner_inset(self.inspections);
+        let inset = deco_ui::inspection_inset(self.inspections, !self.diags.is_empty());
         self.state.update(cx, |s, _| s.set_corner_inset(inset));
         self.push_diags(cx);
         decor::stripe(self, cx);

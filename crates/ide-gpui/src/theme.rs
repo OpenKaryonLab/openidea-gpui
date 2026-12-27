@@ -172,6 +172,8 @@ pub mod metrics {
     pub const TAB_CLOSE: Pixels = px(16.);
     pub const TREE_TOP: Pixels = px(4.);
     pub const GUTTER_GAP: Pixels = px(3.);
+    pub const INSPECTION_GAP: Pixels = px(6.);
+    pub const INSPECTION_ARROW: Pixels = px(18.);
     /// Corner radius of tabs; compact mode keeps it.
     pub const TAB_RADIUS: Pixels = px(6.);
     /// Corner radius of toolbar and title bar buttons.

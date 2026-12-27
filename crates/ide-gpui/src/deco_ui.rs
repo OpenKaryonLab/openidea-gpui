@@ -268,13 +268,25 @@ pub fn inspection_counts(diags: &[crate::lsp::Diag]) -> [usize; 4] {
 
 /// The room the widget takes at the end of a line: its padding, the counts (dot, gap, digits) and the two arrows, or the tick.
 pub fn corner_inset(counts: [usize; 4]) -> Pixels {
-    let shown: Vec<_> = counts.iter().filter(|n| **n > 0).collect();
-    let body = if shown.is_empty() {
-        14.
-    } else {
-        shown.iter().map(|n| 11. + 7. * n.to_string().len() as f32 + 6.).sum::<f32>() + 36.
-    };
-    px(12. + body + 4.)
+    inspection_inset(counts, counts.iter().any(|&count| count > 0))
+}
+
+pub(crate) fn inspection_inset(counts: [usize; 4], has_locations: bool) -> Pixels {
+    let mut body = px(0.);
+    for n in counts.into_iter().filter(|n| *n > 0) {
+        if body > px(0.) {
+            body += metrics::INSPECTION_GAP;
+        }
+        body += px(11. + 7. * n.to_string().len() as f32);
+    }
+    // A hint can be navigable without contributing to the severity counts.
+    if body == px(0.) {
+        body = px(14.);
+    }
+    if has_locations {
+        body += (metrics::INSPECTION_ARROW + metrics::INSPECTION_GAP) * 2.;
+    }
+    px(16.) + body
 }
 
 fn inspection(view: &DocView, cx: &mut Context<DocView>) -> AnyElement {
@@ -287,7 +299,7 @@ fn inspection(view: &DocView, cx: &mut Context<DocView>) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(18.))
+            .size(metrics::INSPECTION_ARROW)
             .rounded(metrics::control_radius())
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
@@ -310,7 +322,7 @@ fn inspection(view: &DocView, cx: &mut Context<DocView>) -> AnyElement {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.))
+        .gap(metrics::INSPECTION_GAP)
         .px(px(6.))
         .h(px(22.))
         .rounded(metrics::control_radius())
@@ -338,8 +350,9 @@ fn inspection(view: &DocView, cx: &mut Context<DocView>) -> AnyElement {
                 .child(div().size(px(8.)).rounded_full().bg(color))
                 .child(n.to_string())
         }))
-        .child(arrow("problem-up", "chevron-up", false, cx))
-        .child(arrow("problem-down", "chevron-down", true, cx))
+        .when(!view.diags.is_empty(), |d| {
+            d.child(arrow("problem-up", "chevron-up", false, cx)).child(arrow("problem-down", "chevron-down", true, cx))
+        })
         .into_any_element()
 }
 
@@ -758,6 +771,16 @@ mod tests {
 
     fn diag(severity: Severity, unnecessary: bool, typo: bool) -> Diag {
         Diag { range: 0..1, severity, message: String::new(), typo, unnecessary }
+    }
+
+    #[test]
+    fn only_navigable_diagnostics_need_space_for_arrows() {
+        let hints = [diag(Severity::Hint, false, false)];
+        let counts = inspection_counts(&hints);
+        assert_eq!(counts, [0; 4]);
+        assert_eq!(corner_inset([0; 4]), px(30.));
+        assert_eq!(inspection_inset(counts, true), px(78.));
+        assert_eq!(corner_inset([1, 0, 0, 0]), px(82.));
     }
 
     #[test]
