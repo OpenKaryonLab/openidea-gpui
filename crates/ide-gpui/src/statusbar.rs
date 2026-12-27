@@ -1698,6 +1698,7 @@ fn schema_label(schemas: &[YamlSchema]) -> String {
 
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = gpui_kit::frame_trace::stage("status_bar");
         self.follow_schema(cx);
         let p = *theme::palette(cx);
         let view = self.view(cx);

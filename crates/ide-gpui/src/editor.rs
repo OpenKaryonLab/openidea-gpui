@@ -4183,6 +4183,7 @@ impl DocView {
 
 impl Render for DocView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = gpui_kit::frame_trace::stage("doc_view");
         let (delimited_bar, delimited_grid) = self.delimited_views(window, cx);
         let show_text = delimited_grid.is_none();
         self.list_open = self.state.read(cx).completion_menu_state().open;
@@ -8304,6 +8305,7 @@ const HINT_FALLBACKS: [Option<&str>; 5] = [Some("Double \u{21E7}"), None, None, 
 
 impl Render for EditorArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = gpui_kit::frame_trace::stage("editor_area");
         self.hint_keys = if self.groups.iter().any(|g| g.tabs.is_empty()) {
             EMPTY_HINTS
                 .iter()

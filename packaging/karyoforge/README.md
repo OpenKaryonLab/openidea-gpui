@@ -37,6 +37,14 @@ and pixel bounds on stderr. Leave tracing unset for timed runs.
 
 ### Profiling a scroll
 
+For lower overhead, `KARYOFORGE_TRACE_FRAME=summary` skips per-view timers
+and emits one `kf-frame` line when platform drawing returns. Each field is
+`NAME=CALLS,WALL_NS,THREAD_CPU_NS`, summed across calls on the current thread
+since the last presentation, including any draws without a present.
+The workspace, editor area, document and status bar scopes time their render
+methods only. The action scope is included in workspace time. For a single
+window profile, close other windows in the same process before recording.
+
 Start with `KARYOFORGE_TRACE_FRAME=1` for diagnostic runs only. Stderr records
 `kf-stage NAME WALL_NS THREAD_CPU_NS` on scope exit. CPU time is -1 if
 unavailable. The scopes are inclusive. In particular, draw contains

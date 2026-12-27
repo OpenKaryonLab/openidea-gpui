@@ -6579,6 +6579,7 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _render = gpui_kit::frame_trace::stage("workspace");
         self.gfx.drawn(window, cx);
         let services_visible =
             self.tool_shown(ToolId::Services) && self.maximized.is_none_or(|tool| tool == ToolId::Services);
@@ -6606,6 +6607,7 @@ impl Render for Workspace {
             self.make_panel(tool, window, cx);
         }
         let p = *theme::palette(cx);
+        let _actions = gpui_kit::frame_trace::stage("workspace_actions");
         let root = div()
             .key_context("Workspace")
             .track_focus(&self.focus)
@@ -6841,6 +6843,7 @@ impl Render for Workspace {
                 this.manage_trusted_locations(window, cx)
             }));
         let root = crate::menus::attach(root, self, cx);
+        drop(_actions);
         let Some(project) = &self.project else {
             return root
                 .child(crate::titlebar::bar(window, None, cx))
