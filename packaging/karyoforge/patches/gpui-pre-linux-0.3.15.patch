@@ -99,6 +99,24 @@
                              let window = window.window.clone();
                              drop(state);
                              window.refresh(RequestFrameOptions {
+@@ -2083,6 +2114,16 @@
+                     client.process_x11_events(&xcb_connection).log_err();
+-
++
++                    // A software frame can overrun one refresh interval during a drag.
++                    // Rebase the next pending frame instead of skipping another tick.
++                    let dragging = client.0.borrow().windows.get(&x_window).is_some_and(|window| {
++                        window.drag_motion.replace(false) && window.frame_pending.get()
++                    });
++                    if dragging {
++                        let next = instant + refresh_rate;
++                        let yield_until = Instant::now() + Duration::from_millis(1);
++                        return calloop::timer::TimeoutAction::ToInstant(next.max(yield_until));
++                    }
+                     // Take into account that some frames have been skipped
+                     let now = Instant::now();
+                     while instant < now {
+                         instant += refresh_rate;
 --- a/src/linux/x11/window.rs
 +++ b/src/linux/x11/window.rs
 @@ -271,6 +271,9 @@
@@ -111,16 +129,17 @@
      renderer: Option<WgpuRenderer>,
      display: Rc<dyn PlatformDisplay>,
      input_handler: Option<PlatformInputHandler>,
-@@ -314,6 +317,8 @@
+@@ -314,6 +317,9 @@
  
  #[derive(Clone)]
  pub(crate) struct X11WindowStatePtr {
 +    pub(crate) frame_pending: Rc<std::cell::Cell<bool>>,
++    pub(crate) drag_motion: Rc<std::cell::Cell<bool>>,
 +    pub(crate) frame_waker: Option<Rc<dyn Fn()>>,
      pub state: Rc<RefCell<X11WindowState>>,
      pub(crate) callbacks: Rc<RefCell<Callbacks>>,
      xcb: Rc<XCBConnection>,
-@@ -841,6 +846,14 @@
+@@ -841,6 +847,14 @@
                  visual_id: visual.id,
                  bounds: bounds.to_pixels(scale_factor),
                  scale_factor,
@@ -135,7 +154,7 @@
                  renderer: Some(renderer),
                  atoms: *atoms,
                  input_handler: None,
-@@ -895,6 +908,9 @@
+@@ -895,6 +909,9 @@
          // The renderer's GPU objects use the X connection, and a display mode switch closes the
          // connection once no window is left in the client's window map, so both go now.
          state.renderer.take();
@@ -145,16 +164,17 @@
  
          maybe!({
              check_reply(
-@@ -942,6 +958,8 @@
+@@ -942,6 +959,9 @@
          is_bgr: bool,
      ) -> anyhow::Result<Self> {
          let ptr = X11WindowStatePtr {
 +            frame_pending: Default::default(),
++            drag_motion: Default::default(),
 +            frame_waker: None,
              state: Rc::new(RefCell::new(X11WindowState::new(
                  handle,
                  client,
-@@ -1204,6 +1222,9 @@
+@@ -1204,6 +1224,9 @@
      }
  
      pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
@@ -164,7 +184,19 @@
          let callback = self.callbacks.borrow_mut().request_frame.take();
          if let Some(mut fun) = callback {
              // Expose events can present a frame before the refresh timer runs,
-@@ -1728,6 +1749,16 @@
+@@ -1218,5 +1241,11 @@
+     pub fn handle_input(&self, input: PlatformInput) {
+         if self.is_blocked() {
+             return;
+         }
++        match &input {
++            PlatformInput::MouseMove(e) => self.drag_motion.set(e.pressed_button == Some(gpui::MouseButton::Left)
++                && self.state.borrow().direct_bgra),
++            PlatformInput::MouseUp(_) => self.drag_motion.set(false),
++            _ => {}
++        }
+         let callback = self.callbacks.borrow_mut().input.take();
+@@ -1728,6 +1757,16 @@
          self.0.state.borrow().fullscreen
      }
  
@@ -181,7 +213,7 @@
      fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
          self.0.callbacks.borrow_mut().request_frame = Some(callback);
      }
-@@ -1803,13 +1834,63 @@
+@@ -1803,13 +1842,63 @@
              }
  
              inner.force_render_after_recovery = true;
