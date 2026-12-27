@@ -2309,6 +2309,21 @@ pub fn language_servers(language: &str, defined: &[LanguageServerConfig], s: &Se
     if light && let Some(i) = out.iter().position(|c| c.name == "ty") {
         out[..=i].rotate_right(1);
         out[0].fallback = false;
+        #[cfg(target_os = "linux")]
+        {
+            // The Linux ty wheel uses prefixed jemalloc. Let it return transient
+            // indexing allocations while idle, without changing analysis or the IDE's environment.
+            const KEY: &str = "_RJEM_MALLOC_CONF";
+            if out[0].command == "ty"
+                && s.language_servers.get("ty").is_none_or(|ls| ls.command.trim().is_empty())
+                && std::env::var_os(KEY).is_none()
+            {
+                out[0]
+                    .env
+                    .entry(KEY.into())
+                    .or_insert_with(|| "narenas:1,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0".into());
+            }
+        }
         for server in &mut out[1..] {
             if matches!(server.name.as_str(), "basedpyright" | "pyright" | "pyrefly") {
                 server.fallback = true;

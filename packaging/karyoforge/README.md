@@ -303,6 +303,12 @@ describes the upstream project. There is no installer or update feed.
   as fallbacks. Explicit server settings take precedence. Disable
   “Prefer ty for lightweight analysis” and reopen for the original selection
   order, including BasedPyright and the optional Rope integration.
+  On Linux the lightweight profile asks the built-in ty server to use one
+  jemalloc arena and purge unused pages in the background after indexing.
+  This applies only to builds using prefixed jemalloc. The IDE leaves an
+  inherited or server-specific `_RJEM_MALLOC_CONF` intact. Set it to an
+  empty string for ty to use its allocator defaults. Custom server commands
+  and other tools do not receive this setting.
 * For completion and navigation with Jedi, merge `python-jedi.toml` into
   `.openidea/settings.toml` on a copy and reopen. Preserve existing settings
   and avoid duplicate tables. The command `pylsp` must resolve to a working

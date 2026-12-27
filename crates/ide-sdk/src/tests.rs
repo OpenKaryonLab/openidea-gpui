@@ -1510,6 +1510,37 @@ fn persisting_a_maven_goal_keeps_explicit_options_equal_to_the_defaults() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn lightweight_python_scopes_allocator_defaults_to_the_builtin_ty_server() {
+    use crate::apply::{language_servers, server_protocol_overrides};
+    use ide_core::settings::LanguageServerSettings;
+
+    const KEY: &str = "_RJEM_MALLOC_CONF";
+    let mut s = Settings::default();
+    let mut defs = [server("pyright"), server("ty")];
+    let mut servers = language_servers("python", &defs, &s);
+    assert_eq!(servers[0].name, "ty");
+    assert_eq!(servers[0].env.contains_key(KEY), std::env::var_os(KEY).is_none());
+    assert!(servers[1].env.is_empty());
+    assert!(defs[1].env.is_empty());
+    assert!(language_servers("other", &defs, &s).iter().all(|c| c.env.is_empty()));
+
+    let mut custom = LanguageServerSettings::default();
+    custom.env.insert(KEY.into(), "narenas:4".into());
+    s.language_servers.insert("ty".into(), custom);
+    server_protocol_overrides(&mut servers[0], &s);
+    assert_eq!(servers[0].env[KEY], "narenas:4");
+    s.language_servers.get_mut("ty").unwrap().command = "other-checker".into();
+    assert!(language_servers("python", &defs, &s)[0].env.is_empty());
+    s.language_servers.clear();
+    defs[1].env.insert(KEY.into(), "narenas:2".into());
+    assert_eq!(language_servers("python", &defs, &s)[0].env[KEY], "narenas:2");
+    defs[1].env.clear();
+    s.languages.python.lightweight_analysis = false;
+    assert!(language_servers("python", &defs, &s).iter().all(|c| c.env.is_empty()));
+}
+
 #[test]
 fn lightweight_python_keeps_fallbacks_and_explicit_overrides() {
     use crate::apply::language_servers;
