@@ -97,7 +97,18 @@ fn redraw(scene: &Scene, dirty: Area, width: u32, height: u32) -> Redraw {
     }
     // Load instead of clear only where the opaque depth prepass replaces
     // every retained pixel. Match is_opaque_rectangle in shaders.wgsl.
-    let covered = scene.quads.iter().any(|q| {
+    if cover(scene, x, y, right, bottom).is_some() {
+        Redraw::Clip(x, y, right - x, bottom - y)
+    } else {
+        Redraw::Full
+    }
+}
+
+// Opaque quads are drawn back to front in scene order, with the depth
+// prepass visiting the frontmost one first. No earlier quad can contribute
+// inside the scissor once a single such rectangle covers the entire region.
+fn cover(scene: &Scene, x: u32, y: u32, right: u32, bottom: u32) -> Option<usize> {
+    scene.quads.iter().rposition(|q| {
         let a = q.bounds.intersect(&q.content_mask.bounds);
         a.left().0 <= x as f32
             && a.top().0 <= y as f32
@@ -106,8 +117,7 @@ fn redraw(scene: &Scene, dirty: Area, width: u32, height: u32) -> Redraw {
             && q.corner_radii == Default::default()
             && q.border_widths == Default::default()
             && q.background.as_solid().is_some_and(|c| c.is_opaque())
-    });
-    if covered { Redraw::Clip(x, y, right - x, bottom - y) } else { Redraw::Full }
+    })
 }
 
 impl Redraw {
@@ -126,7 +136,8 @@ impl Redraw {
                 dst.$kind.extend(src.$kind.iter().filter(|s| area.intersects(&($bounds)(s))).cloned())
             };
         }
-        keep!(quads, |q: &gpui::Quad| q.bounds);
+        let first = cover(src, x, y, x + w, y + h).unwrap_or(0);
+        dst.quads.extend(src.quads[first..].iter().filter(|q| area.intersects(&q.bounds)).cloned());
         keep!(shadows, |s: &gpui::Shadow| s.bounds);
         keep!(paths, |p: &gpui::PaintedPath| p.painted_bounds());
         keep!(underlines, |u: &gpui::Underline| u.bounds);
@@ -265,6 +276,23 @@ mod tests {
         assert_eq!(changes(&mut previous, &scene, 100).left, a);
         scene.quads[0] = quad(b);
         assert_eq!(changes(&mut previous, &scene, 100).left, a.join(&b));
+    }
+
+    #[test]
+    fn filter_keeps_the_front_cover_and_all_overlays() {
+        let mut scene = Scene::default();
+        let mut clipped = Scene::default();
+        let bg = quad(rect(0., 0., 100., 80.));
+        let panel = quad(rect(5., 5., 80., 60.));
+        let overlay = Quad { background: Default::default(), ..panel };
+        let icon = quad(rect(30., 15., 4., 4.));
+        scene.quads.extend([bg, panel, overlay, icon]);
+        let clip = Redraw::Clip(10, 10, 30, 20);
+        clip.filter(&scene, &mut clipped);
+        assert_eq!(clipped.quads, [panel, overlay, icon]);
+        scene.quads[1].content_mask.bounds = rect(11., 10., 29., 20.);
+        clip.filter(&scene, &mut clipped);
+        assert_eq!(clipped.quads, scene.quads);
     }
 
     #[test]
