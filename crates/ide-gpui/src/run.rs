@@ -3379,18 +3379,13 @@ impl Render for Run {
         let rerun = active.map(|t| (t.config.clone(), t.cargo_rerun.clone()));
         let empty = self.message.clone().unwrap_or_else(|| "Pick a configuration and press Run.".into());
         let toolbar = div()
-            .flex_none()
-            .min_w(px(32.))
-            .h_full()
-            .py(px(4.))
+            .id("run-actions")
+            .min_w_0()
             .flex()
-            .flex_col()
-            .flex_wrap()
+            .flex_row()
             .items_center()
             .gap(px(1.))
-            .overflow_hidden()
-            .border_r_1()
-            .border_color(theme.border)
+            .overflow_x_scroll()
             .child(self.tool("run-rerun", "rerun", "Rerun", false, ran && !running, None, cx).when(
                 ran && !running,
                 |d| {
@@ -3440,7 +3435,7 @@ impl Render for Run {
                     ),
                 )
             })
-            .child(div().w(px(16.)).h(px(1.)).my(px(3.)).bg(p.border))
+            .child(div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(p.border))
             .child(
                 self.tool("run-trace-up", "arrow-up", "Up the Stack Trace", false, has, None, cx)
                     .when(has, |d| d.on_click(cx.listener(|this, _, _, cx| this.step_trace(-1, cx)))),
@@ -3531,7 +3526,8 @@ impl Render for Run {
                     .py(px(2.))
                     .border_b_1()
                     .border_color(theme.border)
-                    .children(tabs),
+                    .child(div().id("run-tabs").flex_1().min_w_0().flex().gap_1().overflow_x_scroll().children(tabs))
+                    .child(toolbar),
             )
             .child(
                 div()
@@ -3539,7 +3535,6 @@ impl Render for Run {
                     .min_h_0()
                     .flex()
                     .flex_row()
-                    .child(toolbar)
                     .when_some(panel, |d, panel| {
                         d.child(div().flex_none().w(px(320.)).border_r_1().border_color(theme.border).child(panel))
                     })

@@ -597,6 +597,19 @@ static JASMINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[\s/\\])jasmi
 
 /// The test framework of a run (`frameworkFor` of the web, for the parsers that exist here).
 pub fn framework_of(config: &RunConfig) -> Option<Framework> {
+    if config.kind == "python" {
+        if crate::python::reports_records(config) {
+            return Some(Framework::Records);
+        }
+        // A script can itself live under a pytest directory or accept a runner name.
+        let executable = config.command.rsplit(['/', '\\']).next().unwrap_or_default();
+        let pytest = matches!(executable, "pytest" | "pytest.exe")
+            || config.args.iter().take_while(|a| a.starts_with('-') && *a != "--" && *a != "-c")
+                .position(|a| a == "-m")
+                .is_some_and(|i| config.args.get(i + 1).is_some_and(|module| module == "pytest"));
+        let django = config.args.windows(2).any(|w| w[0].ends_with("manage.py") && w[1] == "test");
+        return (pytest || (config.is_test && !django)).then_some(Framework::Pytest);
+    }
     let cmd = std::iter::once(config.command.as_str())
         .chain(config.args.iter().map(String::as_str))
         .collect::<Vec<_>>()
@@ -642,13 +655,9 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         "gradle" | "maven" | "junit" => return Some(Framework::Jvm),
         "sbt" => return Some(Framework::Sbt),
         "unittest" | "doctest" => return Some(Framework::Records),
-        "python" if crate::python::reports_records(config) => return Some(Framework::Records),
         "ruby" | "rake" | "rspec" => return Some(Framework::Ruby),
         // Builds, installs and starts an app: Gradle runs no tests there.
         "android" => return None,
-        "python" if !cmd.contains("-m unittest") && !cmd.contains("-m doctest") && !cmd.contains("manage.py test") => {
-            return Some(Framework::Pytest);
-        }
         _ => {}
     }
     if cmd.contains("cargo") && cmd.split_whitespace().any(|a| matches!(a, "test" | "nextest" | "t")) {
@@ -4573,6 +4582,19 @@ test_a.py::test_skip PASSED                                              [100%]
         ]);
         assert_eq!(shared.results.counts(), Counts { passed: 1, failed: 1, skipped: 1, running: 0 });
         assert_eq!(shared.results.rows(true, true, &Default::default()).len(), 5);
+    }
+
+    #[test]
+    fn python_scripts_do_not_open_a_test_tree() {
+        let run = |args: &[&str]| RunConfig { is_test: false, ..cfg("python", "/usr/bin/python3", args) };
+        for args in [vec!["main.py"], vec!["/tmp/pytest/main.py", "pytest"], vec!["-m", "app", "-m", "pytest"]] {
+            let config = run(&args);
+            assert!(!recognised(&config));
+            assert_eq!(with_reporting(config.clone()).args, config.args);
+        }
+        assert_eq!(framework_of(&run(&["-u", "-m", "pytest", "test_main.py"])), Some(Framework::Pytest));
+        assert_eq!(framework_of(&run(&["-m", "unittest"])), Some(Framework::Records));
+        assert_eq!(framework_of(&run(&["-m", "doctest", "sample.py"])), Some(Framework::Records));
     }
 
     #[test]
