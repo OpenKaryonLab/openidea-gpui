@@ -1178,11 +1178,40 @@ fn apply_changes(
     vars
 }
 
+#[cfg(target_os = "linux")]
+static CLIENT_MESA_LIMIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Limit software rasterization in the desktop client without adding a limit to the host profile.
+///
+/// # Safety
+/// Call only at single-threaded startup, before any worker can read the process environment.
+#[cfg(target_os = "linux")]
+pub unsafe fn limit_client_raster_threads() {
+    if std::env::var_os("LP_NUM_THREADS").is_some() {
+        return;
+    }
+    // SAFETY: the caller guarantees single-threaded startup.
+    unsafe { std::env::set_var("LP_NUM_THREADS", "1") };
+    let _ = CLIENT_MESA_LIMIT.set(());
+}
+
+#[cfg(target_os = "linux")]
+fn restore_mesa_env(changes: &mut Vec<(OsString, Option<OsString>)>, login: Option<&[(OsString, OsString)]>) {
+    let name = "LP_NUM_THREADS";
+    let value = login.and_then(|vars| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()));
+    changes.push((name.into(), value));
+}
+
 /// The registry's changes (Windows), the AppImage fixes, the overlay, the manual proxy's,
 /// then those of the project holding `dir` (a later one wins); one entry per name.
 fn child_env_changes(dir: Option<&Path>) -> Vec<(OsString, Option<OsString>)> {
     let mut changes = registry_env_changes();
     changes.extend(appimage_fixes());
+    #[cfg(target_os = "linux")]
+    if CLIENT_MESA_LIMIT.get().is_some() {
+        let login = login_env();
+        restore_mesa_env(&mut changes, login.as_ref().map(|vars| vars.as_slice()));
+    }
     let overlay = env_overlay();
     changes.retain(|(k, _)| !overlay.iter().any(|(o, _)| same_key(o, k)));
     changes.extend(overlay.iter().cloned());
@@ -2256,6 +2285,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(host_var_os(&name), None, "a removed variable is gone again");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn client_raster_limit_is_removed_unless_the_shell_or_project_supplies_one() {
+        let mut fixes = Vec::new();
+        restore_mesa_env(&mut fixes, None);
+        let key = "LP_NUM_THREADS";
+        assert!(apply_changes(vec![(key.into(), "1".into())], &fixes).is_empty());
+        let mut cmd = Command::new("true");
+        cmd.env(key, "3");
+        add_unset(&mut cmd, fixes, vec![]);
+        assert_eq!(cmd.get_envs().next(), Some((OsStr::new(key), Some(OsStr::new("3")))));
+        let mut fixes = Vec::new();
+        restore_mesa_env(&mut fixes, Some(&[(key.into(), "2".into())]));
+        assert_eq!(fixes, vec![(key.into(), Some("2".into()))]);
     }
 
     #[test]

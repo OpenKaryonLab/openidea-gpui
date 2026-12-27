@@ -15,6 +15,8 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod allocator;
+#[cfg(target_os = "linux")]
+mod raster;
 
 fn main() {
     // Started by the app itself to send Ctrl+C to the console of a run it stops.
@@ -89,6 +91,11 @@ fn main() {
     ide_tools::drop_moved_venvs(&dirs.data.join("tools"));
     let refresh_shell_path = ide_host::shell_env::inherit_login_shell_path(IDENTITY);
     ide_tools::extend_process_path(&dirs.data);
+    #[cfg(target_os = "linux")]
+    if raster::limit_requested(rendering) {
+        // SAFETY: like the PATH setup above, this precedes shell refresh and instance workers.
+        unsafe { ide_core::process::limit_client_raster_threads() };
+    }
     if let Some(refresh) = refresh_shell_path {
         refresh();
     }
