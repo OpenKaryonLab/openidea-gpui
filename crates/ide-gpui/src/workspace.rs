@@ -6608,6 +6608,7 @@ impl Render for Workspace {
         }
         let p = *theme::palette(cx);
         let _actions = gpui_kit::frame_trace::stage("workspace_actions");
+        let corners = gpui_kit::component::window_corner_radii(window, cx);
         let root = div()
             .key_context("Workspace")
             .track_focus(&self.focus)
@@ -6616,6 +6617,10 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .bg(p.frame)
+            .rounded_tl(corners.top_left)
+            .rounded_tr(corners.top_right)
+            .rounded_bl(corners.bottom_left)
+            .rounded_br(corners.bottom_right)
             .text_color(p.fg)
             .text_size(metrics::fs_ui())
             .on_action(cx.listener(|this, _: &CloseNotifications, window, cx| {
@@ -7251,6 +7256,7 @@ impl Render for Workspace {
                 .rounded(metrics::island_radius())
                 .bg(p.island)
                 .child(self.editors.clone())
+                .child(crate::look::editor_corners(&p))
                 .relative()
                 .children(crate::look::island_outline(&p)),
         );
@@ -7332,6 +7338,7 @@ impl Render for Workspace {
                                 .rounded(metrics::island_radius())
                                 .bg(p.island)
                                 .child(self.editors.clone())
+                                .child(crate::look::editor_corners(&p))
                                 .relative()
                                 .children(crate::look::island_outline(&p)),
                         ),

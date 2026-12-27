@@ -1697,6 +1697,7 @@ fn config_with(
     value.insert("mono_font.size".into(), size.into());
     value.insert("radius".into(), 4.into());
     value.insert("radius.lg".into(), 10.into());
+    value.insert("window.radius".into(), 8.into());
     value.insert("shadow".into(), true.into());
     value.insert(
         "colors".into(),
@@ -2011,6 +2012,13 @@ mod tests {
         let (dark, light) = (popup_shadow(true), popup_shadow(false));
         assert_eq!((dark[0].offset.y, dark[0].blur_radius), (gpui_kit::px(6.), gpui_kit::px(20.)));
         assert!(dark[0].color.a > light[0].color.a);
+    }
+
+    #[test]
+    fn client_frames_keep_the_same_radius_across_themes() {
+        for (id, _, _) in BUILTIN_THEMES {
+            assert_eq!(config_of(id, false).window_radius, Some(8));
+        }
     }
 
     #[test]

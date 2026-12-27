@@ -123,6 +123,34 @@ pub fn project_color(name: &str) -> Hsla {
     crate::titlebar::project_colors(name).0
 }
 
+/// The editor paints to a rectangular clip. Cover only the two bottom corners,
+/// leaving the scrollable surface, hit targets and theme outline intact.
+pub(crate) fn editor_corners(p: &Palette) -> impl IntoElement {
+    let radius = theme::metrics::island_radius();
+    let frame = p.frame;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let outer = bounds.dilate(radius);
+            for x in [bounds.left(), bounds.right() - radius] {
+                let corner = Bounds::new(point(x, bounds.bottom() - radius), size(radius, radius));
+                window.with_content_mask(Some(ContentMask { bounds: corner }), |window| {
+                    window.paint_quad(quad(
+                        outer,
+                        radius * 2.,
+                        transparent_black(),
+                        radius,
+                        frame,
+                        BorderStyle::default(),
+                    ));
+                });
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 /// The outline a theme gives the editor and tool window islands, over their content so that it takes no space. `None` for
 /// a theme without one; the island it goes on is `relative`.
 pub fn island_outline(p: &Palette) -> Option<Div> {
