@@ -460,9 +460,9 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&A, &mut Window, &mut App) + 'static,
     ) {
-        self.action_listeners.push((
-            TypeId::of::<A>(),
-            Box::new(move |action, phase, window, cx| {
+        self.action_listeners.push(crate::key_dispatch::DispatchActionListener {
+            action_type: TypeId::of::<A>(),
+            listener: Rc::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
                 if phase == DispatchPhase::Capture {
                     (listener)(action, window, cx)
@@ -470,7 +470,7 @@ impl Interactivity {
                     cx.propagate();
                 }
             }),
-        ));
+        });
     }
 
     /// Bind the given callback to an action dispatch during the bubble phase.
@@ -480,15 +480,15 @@ impl Interactivity {
     #[track_caller]
     #[inline(always)]
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) {
-        self.action_listeners.push((
-            TypeId::of::<A>(),
-            Box::new(move |action, phase, window, cx| {
+        self.action_listeners.push(crate::key_dispatch::DispatchActionListener {
+            action_type: TypeId::of::<A>(),
+            listener: Rc::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
                 if phase == DispatchPhase::Bubble {
                     (listener)(action, window, cx)
                 }
             }),
-        ));
+        });
     }
 
     /// Bind the given callback to an action dispatch, based on a dynamic action parameter
@@ -503,14 +503,14 @@ impl Interactivity {
         listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
     ) {
         let action = action.boxed_clone();
-        self.action_listeners.push((
-            (*action).type_id(),
-            Box::new(move |_, phase, window, cx| {
+        self.action_listeners.push(crate::key_dispatch::DispatchActionListener {
+            action_type: (*action).type_id(),
+            listener: Rc::new(move |_, phase, window, cx| {
                 if phase == DispatchPhase::Bubble {
                     (listener)(&*action, window, cx)
                 }
             }),
-        ));
+        });
     }
 
     /// Bind the given callback to key down events during the bubble phase.
@@ -1836,9 +1836,6 @@ pub(crate) type KeyUpListener =
 pub(crate) type ModifiersChangedListener =
     Box<dyn Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static>;
 
-pub(crate) type ActionListener =
-    Box<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
-
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
@@ -2265,7 +2262,7 @@ pub struct Interactivity {
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
     pub(crate) key_up_listeners: Vec<KeyUpListener>,
     pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
-    pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
+    pub(crate) action_listeners: Vec<crate::key_dispatch::DispatchActionListener>,
     pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
     pub(crate) can_drop_predicate: Option<CanDropPredicate>,
     pub(crate) click_listeners: Vec<ClickListener>,
@@ -3407,8 +3404,9 @@ impl Interactivity {
             })
         }
 
-        for (action_type, listener) in action_listeners {
-            window.on_action(action_type, listener)
+        if !action_listeners.is_empty() {
+            window.invalidator.debug_assert_paint();
+            window.next_frame.dispatch_tree.append_actions(action_listeners);
         }
     }
 

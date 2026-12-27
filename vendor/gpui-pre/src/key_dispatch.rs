@@ -330,6 +330,17 @@ impl DispatchTree {
             .push(listener);
     }
 
+    pub(crate) fn append_actions(&mut self, listeners: Vec<DispatchActionListener>) {
+        // Most views install all of their handlers in one pass. Keep the
+        // backing allocation and the registration order in that common case.
+        let actions = &mut self.active_node().action_listeners;
+        if actions.is_empty() {
+            *actions = listeners;
+        } else {
+            actions.extend(listeners);
+        }
+    }
+
     pub fn on_action(
         &mut self,
         action_type: TypeId,
