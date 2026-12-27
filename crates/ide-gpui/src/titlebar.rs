@@ -30,6 +30,8 @@ pub fn window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: None,
         tabbing_identifier: crate::wintabs::tabbing_identifier(),
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(WindowDecorations::Client),
         // Wayland app id and X11 WM_CLASS: desktops match the window to the desktop entry of that name.
         app_id: cfg!(target_os = "linux").then(|| crate::backend::IDENTITY.to_string()),
         ..gpui_kit::component::TitleBar::window_options()

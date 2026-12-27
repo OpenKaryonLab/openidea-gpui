@@ -9,7 +9,22 @@
          refresh_rate: Duration,
      },
      PeriodicRefresh {
-@@ -1717,7 +1717,7 @@
+@@ -419,5 +419,13 @@
+         let compositor_present = check_compositor_present(&xcb_connection, root);
+         let gtk_frame_extents_supported =
+             check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
+-        let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
++        // Xwayland under wlroots can draw a client frame without advertising
++        // GTK shadow extents. Keep the existing fallback on plain X servers.
++        let client_side_decorations_supported = compositor_present
++            && (gtk_frame_extents_supported
++                || xcb_connection
++                    .query_extension(b"XWAYLAND")
++                    .ok()
++                    .and_then(|cookie| cookie.reply().ok())
++                    .is_some_and(|reply| reply.present));
+         log::info!(
+@@ -1717,7 +1725,7 @@
              .resource_database
              .get_string("Xft.rgba", "Xft.Rgba")
              .is_some_and(|v| v.eq_ignore_ascii_case("bgr"));
@@ -18,7 +33,7 @@
              handle,
              X11ClientStatePtr(Rc::downgrade(&self.0)),
              state.common.borrow().foreground_executor.clone(),
-@@ -1748,6 +1748,21 @@
+@@ -1748,6 +1756,21 @@
          .log_err();
          xcb_flush(&state.xcb_connection);
  
@@ -40,7 +55,7 @@
          let window_ref = WindowRef {
              window: window.0.clone(),
              refresh_state: None,
-@@ -1978,7 +1993,7 @@
+@@ -1978,7 +2001,7 @@
          };
          let is_visible = window_ref.visibility().is_visible();
          match (is_visible, window_ref.refresh_state.take()) {
@@ -49,7 +64,7 @@
              | (false, refresh_state @ None)
              | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
                  window_ref.refresh_state = refresh_state;
-@@ -1991,9 +2006,9 @@
+@@ -1991,9 +2014,9 @@
                  }),
              ) => {
                  self.loop_handle.remove(event_loop_token);
@@ -62,7 +77,7 @@
                  let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
                  let Some(window_ref) = self.windows.get_mut(&x_window) else {
                      return;
-@@ -2058,6 +2073,8 @@
+@@ -2058,6 +2081,8 @@
          x_window: xproto::Window,
          refresh_rate: Duration,
      ) -> RegistrationToken {
@@ -71,7 +86,7 @@
          self.loop_handle
              .insert_source(calloop::timer::Timer::immediate(), {
                  let this = self.this.clone();
-@@ -2069,6 +2086,12 @@
+@@ -2069,6 +2094,12 @@
                          let mut state = client.0.borrow_mut();
                          let xcb_connection = state.xcb_connection.clone();
                          if let Some(window) = state.windows.get_mut(&x_window) {
