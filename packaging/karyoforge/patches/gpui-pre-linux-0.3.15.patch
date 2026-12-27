@@ -105,7 +105,7 @@
      pub state: Rc<RefCell<X11WindowState>>,
      pub(crate) callbacks: Rc<RefCell<Callbacks>>,
      xcb: Rc<XCBConnection>,
-@@ -841,6 +846,13 @@
+@@ -841,6 +846,14 @@
                  visual_id: visual.id,
                  bounds: bounds.to_pixels(scale_factor),
                  scale_factor,
@@ -113,13 +113,14 @@
 +                    && visual.depth == 32
 +                    && visual_set.transparent.is_some()
 +                    && xcb.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST
-+                    && std::env::var_os("KARYOFORGE_X11_DIRTY").as_deref() == Some(std::ffi::OsStr::new("1")),
++                    && gpui::software_rendering::direct_x11()
++                    && renderer.gpu_specs().is_some_and(|gpu| gpu.is_software_emulated),
 +                bgra_gc: None,
 +                exposed: true,
                  renderer: Some(renderer),
                  atoms: *atoms,
                  input_handler: None,
-@@ -895,6 +907,9 @@
+@@ -895,6 +908,9 @@
          // The renderer's GPU objects use the X connection, and a display mode switch closes the
          // connection once no window is left in the client's window map, so both go now.
          state.renderer.take();
@@ -129,7 +130,7 @@
  
          maybe!({
              check_reply(
-@@ -942,6 +957,8 @@
+@@ -942,6 +958,8 @@
          is_bgr: bool,
      ) -> anyhow::Result<Self> {
          let ptr = X11WindowStatePtr {
@@ -138,7 +139,7 @@
              state: Rc::new(RefCell::new(X11WindowState::new(
                  handle,
                  client,
-@@ -1204,6 +1221,9 @@
+@@ -1204,6 +1222,9 @@
      }
  
      pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
@@ -148,7 +149,7 @@
          let callback = self.callbacks.borrow_mut().request_frame.take();
          if let Some(mut fun) = callback {
              // Expose events can present a frame before the refresh timer runs,
-@@ -1728,6 +1748,16 @@
+@@ -1728,6 +1749,16 @@
          self.0.state.borrow().fullscreen
      }
  
@@ -165,7 +166,7 @@
      fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
          self.0.callbacks.borrow_mut().request_frame = Some(callback);
      }
-@@ -1803,13 +1833,63 @@
+@@ -1803,13 +1834,63 @@
              }
  
              inner.force_render_after_recovery = true;

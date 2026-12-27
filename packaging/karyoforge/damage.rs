@@ -232,7 +232,7 @@ impl History {
                 shift: None,
                 previous_delta: None,
                 scratch: None,
-                scroll: std::env::var("KARYOFORGE_SCROLL_COPY").as_deref() == Ok("1"),
+                scroll: gpui::software_rendering::scroll_copy(),
                 atlas_revision: revision,
                 trace: std::env::var_os("KARYOFORGE_DAMAGE_TRACE").is_some(),
             });

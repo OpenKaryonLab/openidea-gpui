@@ -25,6 +25,9 @@ pub mod prelude;
 pub mod profiler;
 #[doc(hidden)]
 pub mod frame_trace;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod software_rendering;
 
 #[macro_use]
 mod action;
