@@ -35,10 +35,35 @@ Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
 to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions
 and pixel bounds on stderr. Leave tracing unset for timed runs.
 
-### Experimental text scrolling
+### Software rendering modes
 
-Set `KARYOFORGE_SCROLL_COPY=1` to reuse rasterized text on eligible retained
-frames. The renderer looks for an integer vertical shift. It compares all
+Choose **Settings → Appearance → Software rendering** in the global profile,
+then restart the IDE. The Linux client reads `appearance.renderingMode` from
+the user settings before opening any windows.
+
+| Mode | Scroll copies and direct X11 where supported | Mesa software workers |
+| --- | --- | --- |
+| Automatic (`auto`, default) | Enabled | One on small VMware guests, otherwise unchanged |
+| Standard (`standard`) | Disabled | Unchanged |
+| Economy (`economy`) | Enabled | One |
+
+Automatic requires 2–4 available CPUs and at least one DRM render node.
+All render nodes must identify as VMware SVGA (15ad:0405). Missing or
+ambiguous device information leaves the worker count alone. This is a
+startup heuristic. Hardware rendering does not use llvmpipe workers.
+An existing `LP_NUM_THREADS` takes precedence. The client sets its own
+limit before starting worker threads. The IDE process launcher restores
+the shell value for child programs and respects explicit project settings.
+
+For diagnosis, set `KARYOFORGE_SCROLL_COPY` or `KARYOFORGE_X11_DIRTY` to
+`0` to disable that optimization or `1` to request it independently of the
+mode. Device and surface checks still apply. The presence of
+`KARYOFORGE_FULL_REDRAW` disables both, retained drawing and automatic
+worker tuning even in Economy mode. Unset it to restore normal operation.
+
+### Text scrolling
+
+The renderer looks for an integer vertical shift. It compares all
 intersecting glyphs in paint order, their masks, colours and atlas tiles,
 and requires a matching vertically uniform background. A changed atlas
 revision, incompatible overlay or failed comparison leaves the affected
@@ -47,18 +72,38 @@ area on the ordinary redraw path.
 The renderer copies an accepted band through a temporary texture to handle
 overlap. The texture is allocated on demand and limited to 2,097,152 pixels
 per window. Exposed rows still render normally. The presentation region is
-unchanged. This option works independently of X11 presentation and is off
-by default. Check `shift=Some` in the damage trace to confirm reuse.
+unchanged. Scroll reuse works independently of X11 presentation.
+Fractional shifts can cause a normal repaint. Check `shift=Some` in the
+damage trace to confirm reuse.
 
-### Experimental X11 presentation
+### X11 presentation
 
-Set `KARYOFORGE_X11_DIRTY=1` before launch to try sending only the changed
-rectangles to X11. The experiment requires a CPU adapter, a retained BGRA
-texture and a compatible 32-bit X visual. Full redraw overrides it.
+Sending only changed rectangles to X11 or Xwayland requires a CPU adapter,
+a retained BGRA texture and a compatible little-endian 32-bit X visual.
+Native Wayland keeps the ordinary swapchain. Full redraw overrides it.
 Exposure resends the full retained image. Unsupported scenes and detected
 readback or transport failures switch that window back to the swapchain.
 The readback waits for the device. Separate rectangles and large transfers
-can become visible at different times. This path is off by default.
+can become visible at different times. Use Standard if you see tearing.
+
+### Checking a rendering change
+
+Compare the same window with and without `KARYOFORGE_FULL_REDRAW=1`.
+Restore the same tabs, panel visibility and window bounds between runs.
+Wait for the language server to settle and capture the entire client area
+after moving the caret, selecting multiple occurrences, showing completion,
+opening a notebook, scrolling in both directions and changing the theme.
+Include a resize and an unmap/map cycle. Repeat at 100%, 125%, 150%, 175%
+and 200% with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, 1.75 and 2.
+Compare settled pixels separately from the performance run. A matching
+capture does not rule out tearing during presentation.
+
+With `KARYOFORGE_DAMAGE_TRACE=1`, confirm the startup mode, CPU count and
+worker decision in `kf-render`. Check for scroll reuse at an integral
+scale. With `KARYOFORGE_TRACE_FRAME=summary`, a nonzero `readback` count
+indicates direct presentation. Check the terminal and a project launched
+from the IDE both with and without an explicit `LP_NUM_THREADS` value.
+Remove tracing before collecting timing and memory samples.
 
 ### Profiling a scroll
 
