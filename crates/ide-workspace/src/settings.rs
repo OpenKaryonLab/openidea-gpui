@@ -2308,6 +2308,23 @@ mod tests {
     }
 
     #[test]
+    fn software_rendering_policy_round_trips_in_the_global_profile() {
+        use ide_core::settings::RenderingMode;
+        let config = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(config.path(), None);
+        let key = "appearance.renderingMode";
+        assert_eq!(store.effective().appearance.rendering_mode, RenderingMode::Auto);
+        for (name, mode) in [
+            ("standard", RenderingMode::Standard),
+            ("economy", RenderingMode::Economy),
+            ("auto", RenderingMode::Auto),
+        ] {
+            store.set(SettingsScope::Global, key, json!(name)).unwrap();
+            assert_eq!(SettingsStore::load(config.path(), None).effective().appearance.rendering_mode, mode);
+        }
+    }
+
+    #[test]
     fn toolbar_and_status_bar_are_shown_until_hidden() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("settings.toml"), "[appearance]\ncompactMode = true\n").unwrap();

@@ -79,6 +79,13 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             .keywords(&["look and feel", "ui", "theme"])
             .section(Section::plain(vec![
                 Opt::select("appearance.theme", "Theme", THEMES),
+                #[cfg(target_os = "linux")]
+                Opt::select(
+                    "appearance.renderingMode",
+                    "Software rendering",
+                    &[("auto", "Automatic"), ("standard", "Standard"), ("economy", "Economy")],
+                )
+                .hint("Restart the IDE to apply. Automatic reduces CPU use on small virtual machines."),
                 Opt::toggle("appearance.syncWithOs", "Sync with OS")
                     .hint("Follow the light or dark mode of the system with the themes below."),
                 Opt::select("appearance.preferredLightTheme", "Preferred light theme", THEMES),

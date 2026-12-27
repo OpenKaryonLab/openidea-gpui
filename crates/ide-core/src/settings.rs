@@ -1362,9 +1362,20 @@ pub enum NavigationBarPosition {
     Hidden,
 }
 
+/// Startup policy for the Linux software renderer. Read only from the global profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum RenderingMode {
+    #[default]
+    Auto,
+    Standard,
+    Economy,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppearanceSettings {
+    pub rendering_mode: RenderingMode,
     /// A built-in theme id (`light`, `dark`, `dark-hc`, …), `system` (legacy
     /// "Sync with OS"), or a plugin's theme: `plugin:<plugin-id>/<theme-id>`.
     #[serde(deserialize_with = "theme_id")]
@@ -1571,6 +1582,7 @@ impl Default for AppearanceSettings {
             remember_tool_window_sizes: false,
             toggle_tool_windows_on_shortcut: false,
             show_main_toolbar: true,
+            rendering_mode: RenderingMode::default(),
             show_status_bar: true,
             navigation_bar: NavigationBarPosition::StatusBar,
             status_bar_widgets: BTreeMap::new(),
