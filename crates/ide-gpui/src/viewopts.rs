@@ -73,7 +73,7 @@ pub fn code_size() -> Pixels {
 const MIN_CODE_SIZE: f32 = 6.;
 
 fn zoomed_size(base: f32, zoom: i32) -> f32 {
-    (base + zoom as f32).round().max(MIN_CODE_SIZE)
+    (base + zoom as f32).max(MIN_CODE_SIZE)
 }
 
 fn line_height_for(size: f32, base: f32, height: f32) -> f32 {
@@ -91,7 +91,7 @@ pub fn set_editor_zoom(zoom: i32) {
 
 /// Rows grow with the font, rounded to whole pixels.
 pub fn code_line_height() -> Pixels {
-    let base = f32::from(metrics::fs_code()).round().max(MIN_CODE_SIZE);
+    let base = f32::from(metrics::fs_code()).max(MIN_CODE_SIZE);
     px(line_height_for(f32::from(code_size()), base, crate::theme::code_line_height()))
 }
 
@@ -345,6 +345,16 @@ mod tests {
         assert!(sets_bool("vcs.git.inlineBlame = true\n", "vcs.git.inlineBlame"));
         assert!(!sets_bool("[vcs.git]\ninlineBlameClickable = true\n", "vcs.git.inlineBlame"));
         assert!(!sets_bool("not toml [", "vcs.git.inlineBlame"));
+    }
+
+    #[test]
+    fn fractional_editor_sizes_survive_zoom_without_changing_the_base_row_height() {
+        let base = 13.333;
+        assert_eq!(zoomed_size(base, 0), base);
+        assert_eq!(zoomed_size(base, 1), base + 1.);
+        assert_eq!(zoomed_size(base, -1), base - 1.);
+        assert_eq!(line_height_for(zoomed_size(base, 0), base, 22.), 22.);
+        assert_eq!(line_height_for(zoomed_size(base, 1), base, 22.), 24.);
     }
 
     #[test]
