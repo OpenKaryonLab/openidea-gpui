@@ -15,6 +15,13 @@
 (string_literal) @string
 (multiline_string_literal) @string
 (escape_sequence) @string.escape
+(interpolation ["$" "${" "}"] @punctuation.special)
+;; This grammar can split $name into two adjacent string_content nodes.
+;; Only colour a dollar immediately followed by an identifier start.
+((string_content) @punctuation.special
+ . (string_content) @_after_dollar
+ (#eq? @punctuation.special "$")
+ (#match? @_after_dollar "^[\\p{L}_]"))
 
 [
 	(class_modifier)

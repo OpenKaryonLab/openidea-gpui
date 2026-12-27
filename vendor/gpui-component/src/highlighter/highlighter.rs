@@ -1694,6 +1694,21 @@ console.log(answer);
 
     #[test]
     #[cfg(feature = "tree-sitter-languages")]
+    fn kotlin_template_dollars_exclude_escapes_and_currency() {
+        let kotlin = r#"val s = "cost $5, \$escaped, $имя, $_user""#;
+        let mut highlighter = SyntaxHighlighter::new("kotlin");
+        highlighter.update(None, &Rope::from_str(kotlin), None);
+        let highlights = highlighter.match_styles(0..kotlin.len());
+        let positions: Vec<_> = highlights
+            .iter()
+            .filter(|item| item.name.as_ref() == "punctuation.special")
+            .map(|item| item.range.start)
+            .collect();
+        assert_eq!(positions, [kotlin.find("$имя").unwrap(), kotlin.find("$_user").unwrap()]);
+    }
+
+    #[test]
+    #[cfg(feature = "tree-sitter-languages")]
     fn test_markdown_fenced_code_injects_captured_language() {
         let markdown = "```rs\nfn first() {}\n```\n\n```rust\nfn second() {}\n```\n";
         let rope = Rope::from_str(markdown);
