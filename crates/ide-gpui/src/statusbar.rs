@@ -287,6 +287,7 @@ pub struct StatusBar {
     tasks: Vec<Task>,
     search: Entity<InputState>,
     open: Option<Item>,
+    interpreter_at: Option<Point<Pixels>>,
     more: bool,
     /// The MCP server: listening port while it runs, or the reason it is not running though on.
     mcp: Option<Result<u16, String>>,
@@ -419,6 +420,7 @@ impl StatusBar {
             backend,
             tasks: Vec::new(),
             open: None,
+            interpreter_at: None,
             more: false,
             venv: None,
             memory_shown: false,
@@ -678,6 +680,7 @@ impl StatusBar {
     }
 
     pub fn toggle(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.interpreter_at = None;
         self.open = if self.open == Some(item) { None } else { Some(item) };
         if self.open == Some(Item::Servers) {
             self.ask_typescript_version(cx);
@@ -686,7 +689,9 @@ impl StatusBar {
     }
 
     /// Opens the interpreter chooser.
-    pub(crate) fn show_interpreters(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn show_interpreters(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.more = false;
+        self.interpreter_at = Some(at);
         self.open = Some(Item::Interpreter);
         cx.notify();
     }
@@ -1303,7 +1308,8 @@ impl StatusBar {
                 let machine = if machine.is_empty() { machine } else { format!("{machine}\n") };
                 d.tooltip(theme::tooltip(format!("{machine}{}", m.tooltip())))
             })
-            .on_click(cx.listener(move |this, _, window, cx| match item {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| match item {
+                Item::Interpreter if this.open != Some(item) => this.show_interpreters(event.position(), cx),
                 Item::Caret => {
                     this.close(cx);
                     let ws = this.workspace.clone();
@@ -1336,7 +1342,12 @@ impl StatusBar {
         let view = self.view(cx);
         let v = view.as_ref().map(|v| v.read(cx));
         let frame = |width: f32, cx: &mut Context<Self>| {
-            popup_frame("status-popup", true, px(width), cx)
+            let surface = if item == Item::Interpreter && self.interpreter_at.is_some() {
+                crate::titlebar::popup_surface("status-popup", px(width), cx)
+            } else {
+                popup_frame("status-popup", true, px(width), cx)
+            };
+            surface
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| this.close(cx)))
         };
@@ -1779,11 +1790,21 @@ impl Render for StatusBar {
         let widths: Vec<(Item, f32)> = labelled.iter().map(|(i, l)| (*i, self.width(*i, l, window, cx))).collect();
         let available = f32::from(window.viewport_size().width) - crumb_width - 140.;
         let hidden = overflowing(&widths, available, 4., 30.);
+        let interpreter_popup = self.interpreter_at.filter(|_| self.open == Some(Item::Interpreter)).and_then(|at| {
+            let menu = self.popup(Item::Interpreter, cx)?;
+            Some(deferred(
+                anchored()
+                    .attach(Bounds::new(at, Size::default()), Anchor::BottomLeft)
+                    .offset(point(px(0.), px(8.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            ).with_priority(2))
+        });
         let mut shown = Vec::new();
         let mut overflow = Vec::new();
         for (item, label) in labelled {
             let button = self.button(item, label, cx);
-            let popup = (self.open == Some(item)).then(|| self.popup(item, cx)).flatten();
+            let popup = (self.open == Some(item) && interpreter_popup.is_none()).then(|| self.popup(item, cx)).flatten();
             let element = if item == Item::Branch {
                 self.branch.clone().into_any_element()
             } else {
@@ -1854,6 +1875,7 @@ impl Render for StatusBar {
                 cx.listener(|this, e: &MouseDownEvent, _, cx| this.open_menu(e.position, cx)),
             )
             .children(menu)
+            .children(interpreter_popup)
             .flex()
             .flex_row()
             .items_center()

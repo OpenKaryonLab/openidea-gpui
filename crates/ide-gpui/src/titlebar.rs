@@ -94,13 +94,17 @@ pub fn color_slot(name: &str) -> usize {
 
 /// A popup under (or above) its button.
 pub fn popup_frame(id: &'static str, up: bool, width: Pixels, cx: &App) -> Stateful<Div> {
+    popup_surface(id, width, cx)
+        .absolute()
+        .when(up, |d| d.bottom(metrics::statusbar()).right_0())
+        .when(!up, |d| d.top(metrics::toolbar_widget()).left_0())
+}
+
+pub(crate) fn popup_surface(id: &'static str, width: Pixels, cx: &App) -> Stateful<Div> {
     let p = theme::palette(cx);
     div()
         .id(id)
         .key_context("TitlePopup")
-        .absolute()
-        .when(up, |d| d.bottom(metrics::statusbar()).right_0())
-        .when(!up, |d| d.top(metrics::toolbar_widget()).left_0())
         .w(width)
         .max_h(px(360.))
         .overflow_y_scroll()
