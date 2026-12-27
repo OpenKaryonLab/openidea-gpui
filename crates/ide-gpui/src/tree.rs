@@ -4036,7 +4036,7 @@ impl Render for Tree {
                 .when(!selected, |d| d.hover(|d| d.bg(p.hover).rounded(metrics::control_radius())))
                 .child(icons::icon(if open { "chevron-down" } else { "chevron-right" }, metrics::ICON, cx))
                 .child(icons::folder_icon(icons::FolderKind::Plain, metrics::ICON, cx))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                .child(div().flex_none().child(name))
                 .children(self.root_branch("root", &root, cx))
                 .when(show_root_paths, |d| {
                     d.child(
@@ -4363,6 +4363,7 @@ impl Render for Tree {
             .size_full()
             .flex()
             .flex_col()
+            .pt(metrics::TREE_TOP)
             .children(root)
             .children(query)
             .child(div().relative().flex_1().min_h_0().flex().flex_col().child(list).children(sticky))

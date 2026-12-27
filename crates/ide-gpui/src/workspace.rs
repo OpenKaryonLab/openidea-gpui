@@ -6366,7 +6366,9 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap(px(4.))
-            .child(tool.title())
+            .min_w_0()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(div().min_w_0().truncate().child(tool.title()))
             .when(project, |d| {
                 let tree = tree.clone();
                 d.cursor_pointer()
@@ -6412,7 +6414,9 @@ impl Workspace {
                 button(format!("hide-{}", tool.name()).into(), "hide", "Hide", cx)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(tool, cx))),
             )
-            .when(project, |d| d.opacity(0.).group_hover("island", |s| s.opacity(1.)));
+            .when(project, |d| {
+                d.absolute().right(metrics::TAB_INSET).bg(p.island).opacity(0.).group_hover("island", |s| s.opacity(1.))
+            });
         div()
             .h(metrics::header())
             .flex_none()
@@ -6436,6 +6440,7 @@ impl Workspace {
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| this.toggle_tool(tool, cx)),
             )
+            .relative()
             .child(title)
             .child(actions)
     }

@@ -161,6 +161,11 @@ pub mod metrics {
     pub const POPUP_RADIUS: Pixels = px(8.);
     /// Corner radius of dialogs.
     pub const DIALOG_RADIUS: Pixels = px(10.);
+    pub const TAB_INSET: Pixels = px(6.);
+    pub const TAB_GAP: Pixels = px(4.);
+    pub const TAB_CLOSE: Pixels = px(16.);
+    pub const TREE_TOP: Pixels = px(4.);
+    pub const GUTTER_GAP: Pixels = px(3.);
     /// Corner radius of tabs; compact mode keeps it.
     pub const TAB_RADIUS: Pixels = px(6.);
     /// Corner radius of toolbar and title bar buttons.
