@@ -103,32 +103,48 @@ pub fn missing_interpreter(status: &Status, root: &Path, path: &Path) -> Option<
 }
 
 pub fn banner(text: &'static str, cx: &mut Context<crate::editor::DocView>) -> AnyElement {
-    use gpui_kit::component::Sizable as _;
-    use gpui_kit::component::button::Button;
+    use crate::locale::text as tr;
+    use crate::theme::metrics;
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
     let p = *crate::theme::palette(cx);
     div()
         .debug_selector(|| "python-interpreter-banner".into())
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
-        .gap_2()
-        .px_3()
-        .py_1()
+        .mx(metrics::BANNER_INSET)
+        .h(metrics::banner_height())
+        .gap(metrics::BANNER_GAP)
+        .px(metrics::BANNER_PADDING)
+        .rounded(metrics::TAB_RADIUS)
+        .border_1()
+        .border_color(p.feedback_warning_border)
         .bg(p.feedback_warning)
-        .child(crate::icons::icon("warning", px(16.), cx))
-        .child(div().flex_1().min_w_0().truncate().child(text))
+        .child(crate::icons::icon("warning", metrics::ICON, cx))
+        .child(
+            div()
+                .id("python-interpreter-warning")
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .tooltip(crate::theme::tooltip(tr(text).to_string()))
+                .child(tr(text)),
+        )
         .child(
             div().debug_selector(|| "python-interpreter-configure".into()).child(
                 Button::new("python-interpreter-configure")
-                    .small()
-                    .label("Configure Python Interpreter")
+                    .link()
+                    .label(tr("Configure"))
+                    .tooltip(tr("Configure Python Interpreter"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ConfigurePythonInterpreter), cx)),
             ),
         )
         .child(
             Button::new("python-interpreter-settings")
-                .small()
-                .label("Interpreter Settings")
+                .link()
+                .label(tr("Settings"))
+                .tooltip(tr("Interpreter Settings"))
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(PythonInterpreterSettings), cx)),
         )
         .into_any_element()

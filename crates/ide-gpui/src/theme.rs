@@ -161,6 +161,12 @@ pub mod metrics {
     pub const POPUP_RADIUS: Pixels = px(8.);
     /// Corner radius of dialogs.
     pub const DIALOG_RADIUS: Pixels = px(10.);
+    pub fn banner_height() -> Pixels {
+        dense(39., 32.)
+    }
+    pub const BANNER_INSET: Pixels = px(6.);
+    pub const BANNER_PADDING: Pixels = px(16.);
+    pub const BANNER_GAP: Pixels = px(10.);
     pub const TAB_INSET: Pixels = px(6.);
     pub const TAB_GAP: Pixels = px(4.);
     pub const TAB_CLOSE: Pixels = px(16.);
