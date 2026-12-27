@@ -86,7 +86,17 @@
                              window.refresh(RequestFrameOptions {
 --- a/src/linux/x11/window.rs
 +++ b/src/linux/x11/window.rs
-@@ -314,6 +314,8 @@
+@@ -271,6 +271,9 @@
+     scale_factor: f32,
+     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
+     /// outlive the window, which a display mode switch relies on.
++    direct_bgra: bool,
++    bgra_gc: Option<xproto::Gcontext>,
++    exposed: bool,
+     renderer: Option<WgpuRenderer>,
+     display: Rc<dyn PlatformDisplay>,
+     input_handler: Option<PlatformInputHandler>,
+@@ -314,6 +317,8 @@
  
  #[derive(Clone)]
  pub(crate) struct X11WindowStatePtr {
@@ -95,7 +105,31 @@
      pub state: Rc<RefCell<X11WindowState>>,
      pub(crate) callbacks: Rc<RefCell<Callbacks>>,
      xcb: Rc<XCBConnection>,
-@@ -942,6 +944,8 @@
+@@ -841,6 +846,13 @@
+                 visual_id: visual.id,
+                 bounds: bounds.to_pixels(scale_factor),
+                 scale_factor,
++                direct_bgra: cfg!(target_endian = "little")
++                    && visual.depth == 32
++                    && visual_set.transparent.is_some()
++                    && xcb.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST
++                    && std::env::var_os("KARYOFORGE_X11_DIRTY").as_deref() == Some(std::ffi::OsStr::new("1")),
++                bgra_gc: None,
++                exposed: true,
+                 renderer: Some(renderer),
+                 atoms: *atoms,
+                 input_handler: None,
+@@ -895,6 +907,9 @@
+         // The renderer's GPU objects use the X connection, and a display mode switch closes the
+         // connection once no window is left in the client's window map, so both go now.
+         state.renderer.take();
++        if let Some(gc) = state.bgra_gc.take() {
++            let _ = self.0.xcb.free_gc(gc);
++        }
+ 
+         maybe!({
+             check_reply(
+@@ -942,6 +957,8 @@
          is_bgr: bool,
      ) -> anyhow::Result<Self> {
          let ptr = X11WindowStatePtr {
@@ -104,7 +138,17 @@
              state: Rc::new(RefCell::new(X11WindowState::new(
                  handle,
                  client,
-@@ -1728,6 +1732,16 @@
+@@ -1204,6 +1221,9 @@
+     }
+ 
+     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
++        if request_frame_options.require_presentation {
++            self.state.borrow_mut().exposed = true;
++        }
+         let callback = self.callbacks.borrow_mut().request_frame.take();
+         if let Some(mut fun) = callback {
+             // Expose events can present a frame before the refresh timer runs,
+@@ -1728,6 +1748,16 @@
          self.0.state.borrow().fullscreen
      }
  
@@ -121,7 +165,7 @@
      fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
          self.0.callbacks.borrow_mut().request_frame = Some(callback);
      }
-@@ -1803,6 +1817,7 @@
+@@ -1803,13 +1833,63 @@
              }
  
              inner.force_render_after_recovery = true;
@@ -129,7 +173,55 @@
              return;
          }
  
-@@ -1810,6 +1825,7 @@
++    if inner.direct_bgra {
++        let expose = std::mem::take(&mut inner.exposed);
++        let xcb = &self.0.xcb;
++        let win = self.0.x_window;
++        let result = renderer
++            .draw_bgra(scene, expose, |x, y, w, h, data| {
++                let gc = match inner.bgra_gc {
++                    Some(gc) => gc,
++                    None => {
++                        let gc = xcb.generate_id()?;
++                        xcb.create_gc(gc, win, &Default::default())?.check()?;
++                        inner.bgra_gc = Some(gc);
++                        gc
++                    }
++                };
++                let stride = w as usize * 4;
++                // Split only at row boundaries, using the negotiated request limit.
++                let limit = xcb.maximum_request_bytes().saturating_sub(32);
++                let rows = limit / stride;
++                anyhow::ensure!(rows != 0 && data.len() == stride * h as usize);
++                let mut top = y;
++                for chunk in data.chunks(rows * stride) {
++                    let count = chunk.len() / stride;
++                    xcb.put_image(
++                        xproto::ImageFormat::Z_PIXMAP,
++                        win,
++                        gc,
++                        w.try_into()?,
++                        count.try_into()?,
++                        x.try_into()?,
++                        top.try_into()?,
++                        0,
++                        32,
++                        chunk,
++                    )?;
++                    top += count as u32;
++                }
++                Ok(())
++            })
++            .and_then(|_| Ok(xcb.flush()?));
++        match result {
++            Ok(()) => return,
++            Err(err) => {
++                inner.direct_bgra = false;
++                log::warn!("Software presentation unavailable: {err:#}");
++            }
++        }
++    }
+         renderer.draw(scene);
  
          if renderer.needs_redraw() {
              inner.force_render_after_recovery = true;

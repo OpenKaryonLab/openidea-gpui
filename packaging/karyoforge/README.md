@@ -35,6 +35,16 @@ Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
 to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions
 and pixel bounds on stderr. Leave tracing unset for timed runs.
 
+### Experimental X11 presentation
+
+Set `KARYOFORGE_X11_DIRTY=1` before launch to try sending only the changed
+rectangles to X11. The experiment requires a CPU adapter, a retained BGRA
+texture and a compatible 32-bit X visual. Full redraw overrides it.
+Exposure resends the full retained image. Unsupported scenes and detected
+readback or transport failures switch that window back to the swapchain.
+The readback waits for the device. Separate rectangles and large transfers
+can become visible at different times. This path is off by default.
+
 ### Profiling a scroll
 
 For lower overhead, `KARYOFORGE_TRACE_FRAME=summary` skips per-view timers
@@ -337,6 +347,7 @@ describes the upstream project. There is no installer or update feed.
   servers. Kotlin compilation in the pilot used an explicit kotlinc task.
   Notebook execution and Python debugging require ipykernel and debugpy.
   Run the tests on copies before using data from another IDE.
+
 ## Bounded local Linux builds
 
 Use a disposable build area for local profiling. Keep release archives and the

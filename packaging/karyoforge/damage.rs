@@ -152,16 +152,29 @@ impl History {
         scene: &Scene,
         revision: u64,
     ) -> [Redraw; 2] {
-        let size = frame.size();
-        if !frame.usage().contains(wgpu::TextureUsages::COPY_DST)
-            || !scene.surfaces.is_empty()
+        if !frame.usage().contains(wgpu::TextureUsages::COPY_DST) {
+            *slot = None;
+            return [Redraw::Full, Redraw::Reuse];
+        }
+        Self::plan(slot, device, frame.size(), frame.format(), scene, revision)
+    }
+
+    pub fn plan(
+        slot: &mut Option<Self>,
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        scene: &Scene,
+        revision: u64,
+    ) -> [Redraw; 2] {
+        if !scene.surfaces.is_empty()
             || !scene.native_views.is_empty()
             || u64::from(size.width) * u64::from(size.height) > 4096 * 2160
         {
             *slot = None;
             return [Redraw::Full, Redraw::Reuse];
         }
-        let reset = slot.as_ref().is_none_or(|h| h.texture.size() != size || h.texture.format() != frame.format());
+        let reset = slot.as_ref().is_none_or(|h| h.texture.size() != size || h.texture.format() != format);
         if reset {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("retained_frame"),
@@ -169,7 +182,7 @@ impl History {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: frame.format(),
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
