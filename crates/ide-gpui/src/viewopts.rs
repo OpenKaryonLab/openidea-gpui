@@ -71,14 +71,13 @@ pub fn code_size() -> Pixels {
 }
 
 const MIN_CODE_SIZE: f32 = 6.;
-const DEFAULT_CODE_SIZE: f32 = 13.;
 
 fn zoomed_size(base: f32, zoom: i32) -> f32 {
     (base + zoom as f32).round().max(MIN_CODE_SIZE)
 }
 
-fn line_height_for(size: f32) -> f32 {
-    (f32::from(metrics::LH_CODE) * size / DEFAULT_CODE_SIZE).round()
+fn line_height_for(size: f32, base: f32, height: f32) -> f32 {
+    (height * size / base).round().max((size * 1.2).ceil())
 }
 
 /// The editor zoom in points over the default size; UI thread only.
@@ -92,7 +91,8 @@ pub fn set_editor_zoom(zoom: i32) {
 
 /// Rows grow with the font, rounded to whole pixels.
 pub fn code_line_height() -> Pixels {
-    px(line_height_for(f32::from(code_size())))
+    let base = f32::from(metrics::fs_code()).round().max(MIN_CODE_SIZE);
+    px(line_height_for(f32::from(code_size()), base, crate::theme::code_line_height()))
 }
 
 /// Wrapped continuation lines keep the indent of the first line when `editor.general.softWrapIndent` is on.
@@ -349,10 +349,13 @@ mod tests {
 
     #[test]
     fn rows_follow_the_effective_font_size_and_never_collapse() {
-        assert_eq!(line_height_for(13.), 22.);
-        assert!(line_height_for(48.) > 48.);
+        assert_eq!(line_height_for(13., 13., 22.), 22.);
+        assert!(line_height_for(48., 48., 22.) > 48.);
+        assert_eq!(line_height_for(15., 15., 19.), 19.);
+        assert_eq!(line_height_for(13., 13., 19.), 19.);
+        assert_eq!(line_height_for(26., 13., 19.), 38.);
         assert_eq!(zoomed_size(6., -6), MIN_CODE_SIZE);
-        assert!(line_height_for(zoomed_size(6., -6)) >= 10.);
+        assert!(line_height_for(zoomed_size(6., -6), 13., 22.) >= 10.);
     }
 
     #[test]

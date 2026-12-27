@@ -36,6 +36,7 @@ pub fn gutter_style(p: &Palette) -> GutterStyle {
 }
 
 thread_local! {
+    static CODE_LINE_HEIGHT: std::cell::Cell<f32> = const { std::cell::Cell::new(22.) };
     static CODE_FONT_IN_USE: std::cell::RefCell<(gpui_kit::SharedString, f32)> =
         const { std::cell::RefCell::new((gpui_kit::SharedString::new_static(CODE_FONT), DEFAULT_CODE_FONT_SIZE)) };
     static UI_FONT_IN_USE: std::cell::RefCell<(gpui_kit::SharedString, f32)> =
@@ -58,6 +59,11 @@ pub const UI_FONT_SIZES: std::ops::RangeInclusive<f32> = 10.0..=18.0;
 
 /// The editor text size of the theme, and the range of `editor.fontSize`.
 pub const DEFAULT_CODE_FONT_SIZE: f32 = 13.;
+
+pub(crate) fn code_line_height() -> f32 {
+    CODE_LINE_HEIGHT.get()
+}
+
 pub const CODE_FONT_SIZES: std::ops::RangeInclusive<f32> = 6.0..=72.0;
 
 /// The editor font family and size in effect (`editor.fontFamily`, `editor.fontSize`); UI thread only.
@@ -908,6 +914,7 @@ pub struct Setting {
     pub ui_font: (String, f32),
     /// `editor.fontFamily` and `editor.fontSize`.
     pub code_font: (String, f32),
+    pub code_line_height: f32,
     /// `editor.colorScheme`: a built-in scheme id, or `theme-default` for the theme's own.
     pub color_scheme: String,
     /// `editor.colorOverrides`: scheme id → attribute id → its colour and font style.
@@ -957,6 +964,7 @@ impl From<&AppearanceSettings> for Setting {
                 (UI_FONT.to_owned(), DEFAULT_UI_FONT_SIZE)
             },
             code_font: (CODE_FONT.to_owned(), DEFAULT_CODE_FONT_SIZE),
+            code_line_height: f32::from(metrics::LH_CODE),
             color_scheme: THEME_SCHEME.to_owned(),
             color_overrides: ColorOverrides::new(),
         }
@@ -977,6 +985,10 @@ impl Setting {
                 DEFAULT_CODE_FONT_SIZE
             },
         );
+        let height = settings.editor.line_height;
+        if height.is_finite() && height > 0. {
+            setting.code_line_height = height.clamp(8., 144.);
+        }
         setting.color_scheme = settings.editor.color_scheme.clone();
         setting.color_overrides = settings.editor.color_overrides.clone();
         setting
@@ -1843,6 +1855,7 @@ fn set_ui_font(setting: &Setting) {
     let (family, size) = &setting.ui_font;
     UI_FONT_IN_USE.set((gpui_kit::SharedString::from(family.clone()), *size));
     let (family, size) = &setting.code_font;
+    CODE_LINE_HEIGHT.set(setting.code_line_height);
     CODE_FONT_IN_USE.set((gpui_kit::SharedString::from(family.clone()), *size));
 }
 
