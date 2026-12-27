@@ -329,3 +329,79 @@ describes the upstream project. There is no installer or update feed.
   servers. Kotlin compilation in the pilot used an explicit kotlinc task.
   Notebook execution and Python debugging require ipykernel and debugpy.
   Run the tests on copies before using data from another IDE.
+## Bounded local Linux builds
+
+Use a disposable build area for local profiling. Keep release archives and the
+source checkout outside it. Run one job at a time. The helpers in this directory
+are optional and do not change CI.
+
+### Storage
+
+Provision four independent size-limited filesystems, then mount them in the
+builder at the paths below. The limits are on total capacity, including metadata.
+Always verify that the underlying host has space for their combined growth.
+A Docker named volume by itself does not impose a quota.
+
+| Mount | Maximum GiB | Contents |
+| --- | ---: | --- |
+| /work | 8 | Source snapshot, Cargo registry and toolchain cache |
+| /work/release670 | 22 | Release target |
+| /work/check | 15 | Disposable test target |
+| /tmp | 5 | Linker scratch and temporary files |
+
+For example, on a Linux host these may be four separate loop-mounted ext4
+images or logical volumes. Use fixed sizes and never format existing data.
+Keep input snapshots and helper scripts read-only. Seed an empty target with
+a copy of a compatible cache only if it fits. Preserve hard links when copying.
+When reusing the area, remove obsolete disposable snapshots between jobs.
+If a mount is absent, shares a device with another target or exceeds its
+limit, the launcher refuses the build. An oversized link can still fail with
+ENOSPC inside the target. Leave the limits in place and reduce the job size.
+
+### Execution
+
+Run `watch-disk.py` on the host. Pass the actual Docker virtual disk path
+and the arguments to `docker create`. Check the Docker context first. This
+example assumes the four capped host mounts are already present and the
+prepared source snapshot, toolchains and dependencies are available offline.
+The working directory is the packaging directory containing these scripts.
+
+```sh
+python3 watch-disk.py "$DOCKER_DATA_DISK" \
+  --mount "type=bind,src=$INPUTS,dst=/work" \
+  --mount "type=bind,src=$RELEASE,dst=/work/release670" \
+  --mount "type=bind,src=$TESTS,dst=/work/check" \
+  --mount "type=bind,src=$SCRATCH,dst=/tmp" \
+  --mount "type=bind,src=$PWD,dst=/pkg,readonly" \
+  -w /work/snapshot.current -e CARGO_TARGET_DIR=/work/check \
+  "$TEST_IMAGE" python3 -B /pkg/bounded.py \
+  xvfb-run -a python3 -B /pkg/test-batches.py python statusbar
+```
+
+The watcher uses Docker's init process so Xvfb can notify its parent that
+the display is ready even when the test wrapper is the final command.
+The host watcher checks the virtual disk and working directory drives before
+starting and approximately every two seconds. If either drops below 40 GiB,
+it stops only the container it created. Keep the watcher alive. This is a
+secondary safeguard, subject to Docker API availability. The four filesystem
+limits remain in force without the watcher. Keep the root filesystem read-only,
+avoid other writable mounts, and export only the finished artifact afterwards.
+The stopped container retains the exit status and bounded logs for inspection.
+
+Use `cargo fmt -p ide-gpui -- --check` and
+`cargo clippy --frozen -p ide-gpui --all-targets -- -D warnings` for preflight
+checks. For a profiling client, use the release target and build only the client
+with the same layout verification as in `build-linux.sh`. Package the complete
+release separately.
+
+### Test selection
+
+Run `test-batches.py` without arguments for library tests, with target names
+for a focused run, or with `--full` for library, binary, integration and doc
+tests. The default batch size is one. The maximum is three. Each integration
+target retains its own process. Cargo supplies the executable paths. Only
+selected test executables inside the disposable debug target are unlinked
+after success. A failure stops the sequence and leaves that batch available
+for inspection. The tool does not retry failures, skip tests or purge existing
+caches. Review failures before rerunning. Use `python3 -B /pkg/test_guards.py`
+inside the bounded container to check the launcher and filtering rules.
