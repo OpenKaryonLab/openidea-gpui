@@ -35,6 +35,21 @@ Quit the process before switching modes. Set `KARYOFORGE_FULL_REDRAW=1`
 to bypass retention or `KARYOFORGE_DAMAGE_TRACE=1` to print redraw decisions
 and pixel bounds on stderr. Leave tracing unset for timed runs.
 
+### Experimental text scrolling
+
+Set `KARYOFORGE_SCROLL_COPY=1` to reuse rasterized text on eligible retained
+frames. The renderer looks for an integer vertical shift. It compares all
+intersecting glyphs in paint order, their masks, colours and atlas tiles,
+and requires a matching vertically uniform background. A changed atlas
+revision, incompatible overlay or failed comparison leaves the affected
+area on the ordinary redraw path.
+
+The renderer copies an accepted band through a temporary texture to handle
+overlap. The texture is allocated on demand and limited to 2,097,152 pixels
+per window. Exposed rows still render normally. The presentation region is
+unchanged. This option works independently of X11 presentation and is off
+by default. Check `shift=Some` in the damage trace to confirm reuse.
+
 ### Experimental X11 presentation
 
 Set `KARYOFORGE_X11_DIRTY=1` before launch to try sending only the changed

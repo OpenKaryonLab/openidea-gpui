@@ -3,12 +3,16 @@ use gpui::{Bounds, ScaledPixels, Scene};
 
 type Area = Bounds<ScaledPixels>;
 
+#[path = "scroll.rs"]
+mod scroll;
+use scroll::Shift;
+
 /// Keep ordering significant. A deletion exposes whatever was behind the old
 /// primitive, so both sides of each change contribute to the dirty area.
-fn compare<T: Clone + PartialEq>(old: &mut Vec<T>, new: &[T], bounds: impl Fn(&T) -> Area, dirty: &mut Damage) {
+fn compare<T: PartialEq>(old: &[T], new: &[T], bounds: impl Fn(&T) -> Area, dirty: &mut Damage) -> usize {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     if prefix == old.len() && prefix == new.len() {
-        return;
+        return prefix;
     }
     let before = &old[prefix..];
     let after = &new[prefix..];
@@ -25,8 +29,7 @@ fn compare<T: Clone + PartialEq>(old: &mut Vec<T>, new: &[T], bounds: impl Fn(&T
         before[..before.len() - suffix].iter().for_each(&mut add);
         after[..after.len() - suffix].iter().for_each(&mut add);
     }
-    old.truncate(prefix);
-    old.extend_from_slice(after);
+    prefix
 }
 
 // Group a distant moving scrollbar separately from the editor text.
@@ -56,21 +59,37 @@ impl Damage {
     }
 }
 
-fn changes(prev: &mut Scene, scene: &Scene, width: u32) -> Damage {
+fn changes(
+    prev: &mut Scene, scene: &Scene, width: u32, height: u32, allow_shift: bool, hint: Option<i32>,
+) -> (Damage, [Redraw; 2], Option<Shift>) {
     let mut dirty = Damage { split: width as f32 * 0.9, ..Default::default() };
+    // Finish all comparisons before overwriting the old scene. Keep the
+    // unchanged prefixes in place to avoid re-copying static window chrome.
     macro_rules! diff {
-        ($items:ident, $bounds:expr) => {
-            compare(&mut prev.$items, &scene.$items, $bounds, &mut dirty)
-        };
+        ($($items:ident => $bounds:expr),+ $(,)?) => {{
+            $(let $items = compare(&prev.$items, &scene.$items, $bounds, &mut dirty);)+
+            let plan = dirty.plan(scene, width, height);
+            let shift = if allow_shift {
+                Shift::detect(prev, scene, plan[0], hint)
+            } else {
+                None
+            };
+            $(
+                prev.$items.truncate($items);
+                prev.$items.extend_from_slice(&scene.$items[$items..]);
+            )+
+            (dirty, plan, shift)
+        }};
     }
-    diff!(quads, |q| q.bounds.intersect(&q.content_mask.bounds));
-    diff!(shadows, |s| s.bounds.intersect(&s.content_mask.bounds));
-    diff!(paths, |p| p.painted_bounds());
-    diff!(underlines, |u| u.bounds.intersect(&u.content_mask.bounds));
-    diff!(monochrome_sprites, |s| s.transformation.transform_bounds(s.bounds).intersect(&s.content_mask.bounds));
-    diff!(subpixel_sprites, |s| s.transformation.transform_bounds(s.bounds).intersect(&s.content_mask.bounds));
-    diff!(polychrome_sprites, |s| s.bounds.intersect(&s.content_mask.bounds));
-    dirty
+    diff! {
+        quads => |q| q.bounds.intersect(&q.content_mask.bounds),
+        shadows => |s| s.bounds.intersect(&s.content_mask.bounds),
+        paths => |p| p.painted_bounds(),
+        underlines => |u| u.bounds.intersect(&u.content_mask.bounds),
+        monochrome_sprites => |s| s.transformation.transform_bounds(s.bounds).intersect(&s.content_mask.bounds),
+        subpixel_sprites => |s| s.transformation.transform_bounds(s.bounds).intersect(&s.content_mask.bounds),
+        polychrome_sprites => |s| s.bounds.intersect(&s.content_mask.bounds),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,7 +142,7 @@ fn cover(scene: &Scene, x: u32, y: u32, right: u32, bottom: u32) -> Option<usize
 impl Redraw {
     /// Discard off-scissor primitives before upload. The original order of all
     /// survivors is preserved, including relative depth of the opaque quads.
-    pub fn filter(self, src: &Scene, dst: &mut Scene) {
+    pub fn filter(self, src: &Scene, dst: &mut Scene, shift: Option<Shift>) {
         let Self::Clip(x, y, w, h) = self else { return };
         use gpui::{point, size};
         let area = Area::new(
@@ -131,9 +150,13 @@ impl Redraw {
             size(ScaledPixels(w as f32 + 2.), ScaledPixels(h as f32 + 2.)),
         );
         dst.clear();
+        let copied = shift.map(Shift::target);
+        let visible = |b: Area| area.intersects(&b) && !copied.is_some_and(|r| {
+            b.left() >= r.left() && b.right() <= r.right() && b.top() >= r.top() && b.bottom() <= r.bottom()
+        });
         macro_rules! keep {
             ($kind:ident, $bounds:expr) => {
-                dst.$kind.extend(src.$kind.iter().filter(|s| area.intersects(&($bounds)(s))).cloned())
+                dst.$kind.extend(src.$kind.iter().filter(|s| visible(($bounds)(s))).cloned())
             };
         }
         let first = cover(src, x, y, x + w, y + h).unwrap_or(0);
@@ -148,6 +171,10 @@ impl Redraw {
 }
 
 pub(super) struct History {
+    pub(super) shift: Option<Shift>,
+    previous_delta: Option<i32>,
+    pub(super) scratch: Option<wgpu::Texture>,
+    pub(super) scroll: bool,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     previous: Scene,
@@ -194,26 +221,34 @@ impl History {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
             *slot = Some(Self {
                 view: texture.create_view(&Default::default()),
                 texture,
                 previous: Scene::default(),
+                shift: None,
+                previous_delta: None,
+                scratch: None,
+                scroll: std::env::var("KARYOFORGE_SCROLL_COPY").as_deref() == Ok("1"),
                 atlas_revision: revision,
                 trace: std::env::var_os("KARYOFORGE_DAMAGE_TRACE").is_some(),
             });
         }
         let h = slot.as_mut().unwrap();
-        let dirty = changes(&mut h.previous, scene, size.width);
+        let (dirty, plan, shift) = changes(&mut h.previous, scene, size.width, size.height,
+            h.scroll && !reset && revision == h.atlas_revision, h.previous_delta);
+        h.previous_delta = shift.map(Shift::delta);
+        h.shift = shift;
         let mode = if reset || revision != h.atlas_revision {
             [Redraw::Full, Redraw::Reuse]
         } else {
-            dirty.plan(scene, size.width, size.height)
+            plan
         };
         if h.trace {
-            eprintln!("damage {mode:?} revision={revision} dirty={dirty:?}");
+            eprintln!("damage {mode:?} revision={revision} dirty={dirty:?} shift={shift:?}");
         }
         h.atlas_revision = revision;
         mode
@@ -253,7 +288,9 @@ mod tests {
         let mut old = vec![a, c];
         let mut step = |new: &[Area]| {
             let mut dirty = Damage::default();
-            compare(&mut old, new, |q| *q, &mut dirty);
+            let prefix = compare(&old, new, |q| *q, &mut dirty);
+            old.truncate(prefix);
+            old.extend_from_slice(&new[prefix..]);
             dirty.left.join(&dirty.right)
         };
         assert_eq!(step(&[a, b, c]), b);
@@ -270,12 +307,12 @@ mod tests {
         let a = rect(5., 30., 18., 4.);
         let b = rect(6., 22., 18., 4.);
         scene.quads.push(quad(a));
-        assert_eq!(changes(&mut previous, &scene, 100).left, a);
-        assert!(changes(&mut previous, &scene, 100).left.is_empty());
+        assert_eq!(changes(&mut previous, &scene, 100, 100, false, None).0.left, a);
+        assert!(changes(&mut previous, &scene, 100, 100, false, None).0.left.is_empty());
         scene.quads[0].background = rgb(0xffffff).into();
-        assert_eq!(changes(&mut previous, &scene, 100).left, a);
+        assert_eq!(changes(&mut previous, &scene, 100, 100, false, None).0.left, a);
         scene.quads[0] = quad(b);
-        assert_eq!(changes(&mut previous, &scene, 100).left, a.join(&b));
+        assert_eq!(changes(&mut previous, &scene, 100, 100, false, None).0.left, a.join(&b));
     }
 
     #[test]
@@ -288,10 +325,10 @@ mod tests {
         let icon = quad(rect(30., 15., 4., 4.));
         scene.quads.extend([bg, panel, overlay, icon]);
         let clip = Redraw::Clip(10, 10, 30, 20);
-        clip.filter(&scene, &mut clipped);
+        clip.filter(&scene, &mut clipped, None);
         assert_eq!(clipped.quads, [panel, overlay, icon]);
         scene.quads[1].content_mask.bounds = rect(11., 10., 29., 20.);
-        clip.filter(&scene, &mut clipped);
+        clip.filter(&scene, &mut clipped, None);
         assert_eq!(clipped.quads, scene.quads);
     }
 

@@ -36,6 +36,7 @@ for patch in sorted(Path("packaging/karyoforge/patches").glob("*.patch")):
                     str(patch.resolve())], cwd=target, check=True)
     if name == "gpui-pre-wgpu":
         shutil.copyfile("packaging/karyoforge/damage.rs", target / "src/damage.rs")
+        shutil.copyfile("packaging/karyoforge/scroll.rs", target / "src/scroll.rs")
     toml += f'\n{name} = {{ path = "{target}" }}\n'
     # Only the patched package changes provenance. Keep the resolved graph frozen.
     blocks[index] = "".join(line for line in block.splitlines(True)

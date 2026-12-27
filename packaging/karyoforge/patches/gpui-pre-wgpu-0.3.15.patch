@@ -565,7 +565,7 @@
      }
  
      fn record_frame(
-@@ -1373,7 +1571,74 @@
+@@ -1373,7 +1571,75 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -601,7 +601,8 @@
 +            let _filter = gpui::frame_trace::stage("filter");
 +            let mut clipped = std::mem::take(&mut self.clipped);
 +            let visible = if matches!(redraw, Redraw::Clip(..)) {
-+                redraw.filter(scene, &mut clipped);
++                let shift = self.history.as_ref().and_then(|h| h.shift);
++                redraw.filter(scene, &mut clipped, shift);
 +                &clipped
 +            } else {
 +                scene
@@ -640,7 +641,7 @@
          let mut instance_offset = 0;
          let instance_bindings = self
              .write_instances(scene, &mut instance_offset)
-@@ -1405,6 +1670,8 @@
+@@ -1405,6 +1671,8 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -649,9 +650,18 @@
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1424,13 +1691,18 @@
+@@ -1423,14 +1691,27 @@
+                     label: Some("main_encoder"),
                  });
  
++        // Preserve the old pixels before any part of the window is repainted.
++        let shift = self.history.as_mut().and_then(|history| {
++            let shift = history.shift.take()?;
++            shift.capture(
++                &self.resources.device, &mut encoder, &history.texture, &mut history.scratch,
++            );
++            Some(shift)
++        });
          {
 +            let frame_view = self.history.as_ref().map_or(frame_view, |h| &h.view);
              let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -669,7 +679,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1717,9 @@
+@@ -1445,6 +1726,9 @@
                  }),
                  ..Default::default()
              });
@@ -679,10 +689,13 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,6 +1827,13 @@
+@@ -1552,6 +1836,16 @@
              }
          }
  
++        if let (Some(shift), Some(history)) = (shift, &self.history) {
++            shift.restore(&mut encoder, &history.texture, history.scratch.as_ref().unwrap());
++        }
 +        if let (Some(history), Some(output)) = (&self.history, output) {
 +            encoder.copy_texture_to_texture(
 +                history.texture.as_image_copy(), output.as_image_copy(), output.size(),
@@ -693,7 +706,7 @@
          let submission = self
              .resources()
              .queue
-@@ -2376,7 +2658,7 @@
+@@ -2376,7 +2670,7 @@
              .view
              .clone();
          self.core
@@ -702,7 +715,7 @@
          Ok(())
      }
  
-@@ -2575,6 +2857,7 @@
+@@ -2575,6 +2869,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -710,10 +723,80 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2635,6 +2918,52 @@
+@@ -2635,6 +2930,122 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn copied_rows_match_full_pixels_in_both_directions() -> anyhow::Result<()> {
++        use gpui::{AtlasKey, MonochromeSprite, PlatformAtlas, RenderSvgParams};
++        let mut reference = WgpuHeadlessRenderer::new()?;
++        let mut cached = WgpuHeadlessRenderer::new()?;
++        let size = device_size(128, 192);
++        let mut tiles = Vec::new();
++        for renderer in [&reference, &cached] {
++            let size = device_size(8, 10);
++            let key = AtlasKey::Svg(RenderSvgParams { path: "mask".into(), size });
++            let mask = (0..80).map(|p| (p * 19) as u8).collect::<Vec<_>>();
++            let tile = renderer.core.atlas.get_or_insert_with(key, &mut || {
++                Ok(Some((size, std::borrow::Cow::Borrowed(&mask))))
++            })?.unwrap();
++            tiles.push(tile);
++        }
++        assert_eq!(tiles[0], tiles[1]);
++        for (i, first) in [0, 3, 1, 0].into_iter().enumerate() {
++            let mut scene = Scene::default();
++            let bg = solid_quad(0., 0., 128., 192., gpui::blue());
++            scene.insert_primitive(bg);
++            for row in 0..12 {
++                for col in 0..10 {
++                    let x = (col * 10 + 3) as f32;
++                    let y = (row * 16 + 4) as f32;
++                    let mut color = gpui::red();
++                    color.a = (row + first + 1) as f32 / 16.;
++                    scene.insert_primitive(MonochromeSprite {
++                        order: 0,
++                        animation: Default::default(),
++                        bounds: solid_quad(x, y, 8., 10., color).bounds,
++                        content_mask: bg.content_mask,
++                        color,
++                        transformation: Default::default(),
++                        tile: tiles[0],
++                    });
++                }
++            }
++            scene.finish();
++            let expected = reference.render_scene_to_image(&scene, size)?;
++            let texture = cached.core.resources.device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("scroll_frame"),
++                size: wgpu::Extent3d { width: 128, height: 192, depth_or_array_layers: 1 },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: cached.core.target_format,
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
++                    | wgpu::TextureUsages::COPY_DST,
++                view_formats: &[],
++            });
++            let view = texture.create_view(&Default::default());
++            if let Some(history) = &mut cached.core.history {
++                history.scroll = true;
++                history.scratch = None;
++            }
++            cached.core.render_frame(&scene, &view, size, wgpu::Color::BLACK, Some(&texture))?;
++            let history = cached.core.history.as_ref().unwrap();
++            if i > 0 {
++                assert!(history.scratch.is_some(), "expected copied rows");
++            }
++            cached.render_target = Some(HeadlessRenderTarget { texture, view });
++            let actual = cached.read_image()?;
++            cached.check_gpu_errors()?;
++            assert!(actual == expected, "mismatched frame at row {first}");
++        }
++        Ok(())
++    }
 +
 +    #[cfg(target_os = "linux")]
 +    #[test]
