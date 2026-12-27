@@ -1766,19 +1766,23 @@ impl Render for StatusBar {
         let hidden = overflowing(&widths, available, 4., 30.);
         let interpreter_popup = self.interpreter_at.filter(|_| self.open == Some(Item::Interpreter)).and_then(|at| {
             let menu = self.popup(Item::Interpreter, cx)?;
-            Some(deferred(
-                anchored()
-                    .attach(Bounds::new(at, Size::default()), Anchor::BottomLeft)
-                    .offset(point(px(0.), px(8.)))
-                    .snap_to_window_with_margin(px(8.))
-                    .child(menu),
-            ).with_priority(2))
+            Some(
+                deferred(
+                    anchored()
+                        .attach(Bounds::new(at, Size::default()), Anchor::BottomLeft)
+                        .offset(point(px(0.), px(8.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )
+                .with_priority(2),
+            )
         });
         let mut shown = Vec::new();
         let mut overflow = Vec::new();
         for (item, label) in labelled {
             let button = self.button(item, label, cx);
-            let popup = (self.open == Some(item) && interpreter_popup.is_none()).then(|| self.popup(item, cx)).flatten();
+            let popup =
+                (self.open == Some(item) && interpreter_popup.is_none()).then(|| self.popup(item, cx)).flatten();
             let element = if item == Item::Branch {
                 self.branch.clone().into_any_element()
             } else {

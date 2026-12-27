@@ -135,7 +135,7 @@ pub fn banner(text: &'static str, cx: &mut Context<crate::editor::DocView>) -> A
             div().debug_selector(|| "python-interpreter-configure".into()).child(
                 Button::new("python-interpreter-configure")
                     .link()
-                    .label(tr("Configure"))
+                    .label(tr("Choose"))
                     .tooltip(tr("Configure Python Interpreter"))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ConfigurePythonInterpreter), cx)),
             ),
@@ -207,23 +207,31 @@ impl Status {
             return format!("Python ({target})");
         }
         if self.invalid() {
-            return "Invalid interpreter".into();
+            return crate::locale::text("Invalid interpreter").to_string();
         }
         self.choices(hidden)
             .into_iter()
             .find(|c| self.is_current(c))
-            .map_or_else(|| "No interpreter".into(), |c| c.name)
+            .map_or_else(|| crate::locale::text("No interpreter").to_string(), |c| c.name)
     }
 
     pub fn tooltip(&self) -> String {
         if let Some(target) = self.target() {
-            return format!("The Python of run target {target}");
+            return crate::locale::message("The Python of run target {target}", "target", target);
         }
         if self.invalid() {
-            let fallback = self.python.as_ref().map(|p| format!("; runs use {}", p.display())).unwrap_or_default();
-            return format!("The configured interpreter does not exist: {}{fallback}", self.configured.trim());
+            let path = self.configured.trim();
+            return match &self.python {
+                Some(p) => crate::locale::messages(
+                    "The configured interpreter does not exist: {path}. Runs use {fallback}",
+                    &[("path", path), ("fallback", &p.display().to_string())],
+                ),
+                None => crate::locale::message("The configured interpreter does not exist: {path}", "path", path),
+            };
         }
-        self.python.as_ref().map_or_else(|| "No interpreter".into(), |p| p.display().to_string())
+        self.python
+            .as_ref()
+            .map_or_else(|| crate::locale::text("No interpreter").to_string(), |p| p.display().to_string())
     }
 
     /// Whether the label carries a warning icon.
