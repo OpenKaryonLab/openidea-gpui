@@ -170,7 +170,10 @@ fn notifications_are_balloons_that_fade_and_a_log_behind_the_bell(cx: &mut TestA
     });
     rig.cx.run_until_parked();
     assert_eq!(overlay.read_with(&rig.cx, |o, _| o.balloons().len()), 2);
-    assert!(rig.cx.debug_bounds("notifications-bell").is_some());
+    let bell = rig.cx.debug_bounds("notifications-bell").unwrap();
+    let status = rig.cx.debug_bounds("status-bar").unwrap();
+    assert!(bell.bottom() < status.top());
+    assert!(bell.center().x > status.center().x);
     assert_eq!(overlay.read_with(&rig.cx, |o, _| o.unread()), 2);
     rig.cx.executor().advance_clock(std::time::Duration::from_millis(11_000));
     rig.cx.run_until_parked();

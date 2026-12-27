@@ -100,7 +100,7 @@ pub mod metrics {
 
     /// Title bar height.
     pub fn titlebar() -> Pixels {
-        dense(40., 32.)
+        dense(43., 32.)
     }
     /// Change lane beside the diff viewer (`cm.ts` overview, 12 px).
     pub const OVERVIEW_LANE: Pixels = px(12.);
@@ -117,7 +117,18 @@ pub mod metrics {
         dense(30., 24.)
     }
     /// Padding around the stripe buttons.
-    pub const STRIPE_PAD: Pixels = px(4.);
+    pub const STRIPE_PAD: Pixels = px(5.);
+    pub fn stripe_width() -> Pixels {
+        stripe_button() + STRIPE_PAD + island_gap()
+    }
+    pub const STRIPE_TOP: Pixels = px(3.);
+    pub const STRIPE_SPACING: Pixels = px(10.);
+    pub const STRIPE_BADGE_OFFSET: Pixels = px(-2.);
+    pub const COUNTER_HEIGHT: Pixels = px(14.);
+    pub const COUNTER_PADDING: Pixels = px(3.);
+    pub const COUNTER_FONT: Pixels = px(10.);
+    pub const LOG_WIDTH: Pixels = px(420.);
+    pub const LOG_HEIGHT: Pixels = px(360.);
     /// Tool window and editor tab strip header.
     pub fn header() -> Pixels {
         dense(40., 32.)
@@ -132,7 +143,7 @@ pub mod metrics {
     }
     /// Status bar.
     pub fn statusbar() -> Pixels {
-        dense(30., 24.)
+        dense(32., 24.)
     }
     /// Text fields and buttons.
     pub fn control() -> Pixels {
@@ -2025,7 +2036,8 @@ mod tests {
     fn compact_mode_shrinks_the_chrome_heights() {
         use gpui_kit::px;
         assert_eq!((metrics::header(), metrics::row(), metrics::tab()), (px(40.), px(24.), px(28.)));
-        assert_eq!((metrics::titlebar(), metrics::statusbar()), (px(40.), px(30.)));
+        assert_eq!((metrics::titlebar(), metrics::statusbar()), (px(43.), px(32.)));
+        assert_eq!(metrics::stripe_width(), px(41.));
         assert_eq!(metrics::titlebar_button(), px(30.));
         COMPACT.set(true);
         assert_eq!((metrics::header(), metrics::row(), metrics::tab()), (px(32.), px(22.), px(24.)));
@@ -2040,6 +2052,7 @@ mod tests {
             (px(26.), px(24.), px(24.))
         );
         assert_eq!(metrics::titlebar_button(), px(26.));
+        assert_eq!(metrics::stripe_width(), px(33.));
         COMPACT.set(false);
         assert!(!Setting::default().compact_mode);
     }

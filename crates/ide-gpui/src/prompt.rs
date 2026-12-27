@@ -556,10 +556,18 @@ impl Render for Overlay {
                     cx.listener(|_, _, window, cx| cx.defer_in(window, |this, _, cx| this.close_log(cx))),
                 )
                 .absolute()
-                .right(px(8.))
-                .bottom(metrics::statusbar())
-                .w(px(420.).min((window.viewport_size().width - px(24.)).max(px(150.))))
-                .max_h(px(360.))
+                .right(metrics::stripe_width())
+                .top(metrics::titlebar())
+                .w(metrics::LOG_WIDTH.min(
+                    (window.fully_visible_bounds().size.width - metrics::stripe_width() * 2.)
+                        .max(metrics::stripe_width()),
+                ))
+                .max_h(
+                    metrics::LOG_HEIGHT.min(
+                        (window.fully_visible_bounds().size.height - metrics::titlebar() - metrics::statusbar())
+                            .max(metrics::row()),
+                    ),
+                )
                 .overflow_y_scroll()
                 .rounded(px(6.))
                 .border_1()
@@ -589,7 +597,7 @@ impl Render for Overlay {
                 })
         });
         let Some(prompt) = &self.prompt else {
-            return div().child(stack).children(log).into_any_element();
+            return div().when(log.is_some(), |d| d.absolute().inset_0()).child(stack).children(log).into_any_element();
         };
         let buttons = prompt.choices.iter().enumerate().map(|(i, c)| {
             let label = c.label;

@@ -410,7 +410,7 @@ const GEAR_TRUST: usize = 1000;
 
 /// The tallest bottom panel: the title bar, the status bar and a few lines of editor always stay.
 pub fn bottom_max(window_height: Pixels) -> Pixels {
-    (window_height - metrics::titlebar() - px(28.) - px(160.)).clamp(px(80.), px(900.))
+    (window_height - metrics::titlebar() - metrics::statusbar() - px(160.)).clamp(px(80.), px(900.))
 }
 
 pub struct ProjectState {
@@ -6269,6 +6269,40 @@ impl Workspace {
         (n > 0).then(|| if n > 99 { "99+".into() } else { n.to_string() })
     }
 
+    fn counter(text: String, p: &theme::Palette) -> Div {
+        div()
+            .absolute()
+            .top(metrics::STRIPE_BADGE_OFFSET)
+            .right(metrics::STRIPE_BADGE_OFFSET)
+            .min_w(metrics::COUNTER_HEIGHT)
+            .h(metrics::COUNTER_HEIGHT)
+            .px(metrics::COUNTER_PADDING)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(metrics::COUNTER_HEIGHT / 2.)
+            .bg(p.counter_bg)
+            .text_color(p.counter_fg)
+            .text_size(metrics::COUNTER_FONT)
+            .child(text)
+    }
+
+    fn notification_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = *theme::palette(cx);
+        let log = self.overlay.read(cx);
+        let (open, unread) = (log.log_open(), log.unread());
+        self.title_button("notifications-bell", "bell", "Notifications", cx)
+            .debug_selector(|| "notifications-bell".into())
+            .size(metrics::stripe_button())
+            .relative()
+            .when(open, |d| d.bg(p.stripe_selected))
+            .when(unread > 0, |d| d.child(Self::counter(unread.to_string(), &p)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.overlay.update(cx, |o, cx| o.toggle_log(cx))),
+            )
+    }
+
     fn stripe_button(&self, tool: ToolId, cx: &mut Context<Self>) -> Stateful<Div> {
         let active = [self.left, self.left_low, self.right, self.bottom].contains(&Some(tool));
         let p = *theme::palette(cx);
@@ -6293,23 +6327,7 @@ impl Workspace {
                 ToolId::Plugin(t) => crate::plugins::view::icon(t, metrics::ICON_STRIPE, &self.backend, cx),
                 _ => icons::icon(tool.icon(), metrics::ICON_STRIPE, cx),
             })
-            .children(self.badge(tool, cx).map(|text| {
-                div()
-                    .absolute()
-                    .top(px(-2.))
-                    .right(px(-2.))
-                    .min_w(px(14.))
-                    .h(px(14.))
-                    .px(px(3.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .bg(p.counter_bg)
-                    .text_color(p.counter_fg)
-                    .text_size(px(10.))
-                    .child(text)
-            }))
+            .children(self.badge(tool, cx).map(|text| Self::counter(text, &p)))
             .tooltip(theme::tooltip(tip))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(tool, cx)))
             .on_mouse_down(
@@ -6945,7 +6963,7 @@ impl Render for Workspace {
         }
         let name = project.root.file_name().map(|n| n.to_string_lossy().into_owned());
         let title = crate::titlebar::bar(window, name.as_deref(), cx).child(row);
-        let strip = |buttons: Vec<_>| div().flex().flex_col().gap(px(10.)).children(buttons);
+        let strip = |buttons: Vec<_>| div().flex().flex_col().gap(metrics::STRIPE_SPACING).children(buttons);
         let shown = |t: &ToolId| {
             self.pinned.contains(t) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(*t))
         };
@@ -7222,45 +7240,51 @@ impl Render for Workspace {
             .filter(|t| !t.is_left() && !t.is_right() && shown(t))
             .map(|t| self.stripe_button(t, cx))
             .collect();
-        let right_buttons: Vec<_> =
-            tools.iter().copied().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
-        let right_strip = (!right_buttons.is_empty()).then(|| {
-            div()
-                .flex_none()
-                .w(metrics::stripe_button() + metrics::STRIPE_PAD + metrics::island_gap())
-                .flex()
-                .flex_col()
-                .pr(metrics::STRIPE_PAD)
-                .pl(metrics::island_gap())
-                .pt(px(5.))
-                .child(strip(right_buttons))
-        });
+        let mut right_buttons = vec![self.notification_button(cx)];
+        right_buttons
+            .extend(tools.iter().copied().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)));
+        let right_strip = div()
+            .flex_none()
+            .w(metrics::stripe_width())
+            .flex()
+            .flex_col()
+            .pr(metrics::STRIPE_PAD)
+            .pl(metrics::island_gap())
+            .pt(metrics::STRIPE_TOP)
+            .child(strip(right_buttons));
         let right = self.right.map(|t| div().size_full().pl(metrics::island_gap() / 2.).child(self.island(t, cx)));
         let left_strip = div()
             .flex_none()
-            .w(metrics::stripe_button() + metrics::STRIPE_PAD + metrics::island_gap())
+            .w(metrics::stripe_width())
             .flex()
             .flex_col()
             .justify_between()
             .pl(metrics::STRIPE_PAD)
             .pr(metrics::island_gap())
-            .pt(px(5.))
-            .pb(metrics::island_gap())
+            .pt(metrics::STRIPE_TOP)
+            .pb(metrics::STRIPE_TOP)
             .child(strip(top))
             .child(strip(low));
         let half = metrics::island_gap() / 2.;
-        let editors = div().size_full().pl(half).pb(half).child(
-            div()
-                .size_full()
-                .overflow_hidden()
-                .rounded(metrics::island_radius())
-                .bg(p.island)
-                .child(self.editors.clone())
-                .child(crate::look::editor_corners(&p))
-                .relative()
-                .children(crate::look::island_outline(&p)),
-        );
-        let bottom = self.bottom.map(|t| div().size_full().pl(half).pt(half).child(self.island(t, cx)));
+        let editors = div()
+            .size_full()
+            .pl(half)
+            .when(self.bottom.is_some(), |d| d.pb(half))
+            .when(self.right.is_some(), |d| d.pr(half))
+            .child(
+                div()
+                    .size_full()
+                    .overflow_hidden()
+                    .rounded(metrics::island_radius())
+                    .bg(p.island)
+                    .child(self.editors.clone())
+                    .child(crate::look::editor_corners(&p))
+                    .relative()
+                    .children(crate::look::island_outline(&p)),
+            );
+        let bottom = self.bottom.map(|t| {
+            div().size_full().pl(half).pt(half).when(self.right.is_some(), |d| d.pr(half)).child(self.island(t, cx))
+        });
         let center =
             v_resizable("bottom-split").with_state(&self.bottom_split).child(resizable_panel().child(editors)).child(
                 resizable_panel()
@@ -7364,33 +7388,30 @@ impl Render for Workspace {
                     .flex()
                     .flex_row()
                     .child(left_strip)
-                    .child(div().flex_1().min_w_0().pr(metrics::island_gap()).children(maximized).when(
-                        self.maximized.is_none(),
-                        |d| {
-                            d.child(
-                                h_resizable("side-split")
-                                    .with_state(&self.side_split)
-                                    .child(
-                                        resizable_panel()
-                                            .visible(side.is_some())
-                                            .size(px(260.))
-                                            .size_range(px(120.)..px(700.))
-                                            .fixed()
-                                            .children(side),
-                                    )
-                                    .child(resizable_panel().child(center))
-                                    .child(
-                                        resizable_panel()
-                                            .visible(right.is_some())
-                                            .size(px(280.))
-                                            .size_range(px(160.)..px(700.))
-                                            .fixed()
-                                            .children(right),
-                                    ),
-                            )
-                        },
-                    ))
-                    .children(right_strip),
+                    .child(div().flex_1().min_w_0().children(maximized).when(self.maximized.is_none(), |d| {
+                        d.child(
+                            h_resizable("side-split")
+                                .with_state(&self.side_split)
+                                .child(
+                                    resizable_panel()
+                                        .visible(side.is_some())
+                                        .size(px(260.))
+                                        .size_range(px(120.)..px(700.))
+                                        .fixed()
+                                        .children(side),
+                                )
+                                .child(resizable_panel().child(center))
+                                .child(
+                                    resizable_panel()
+                                        .visible(right.is_some())
+                                        .size(px(280.))
+                                        .size_range(px(160.)..px(700.))
+                                        .fixed()
+                                        .children(right),
+                                ),
+                        )
+                    }))
+                    .child(right_strip),
             )
             .when(setting.show_status_bar, |d| d.child(self.status_bar.clone()))
             .children(crate::look::background(&self.background_image(cx), window.viewport_size()))
@@ -7473,7 +7494,7 @@ mod bottom_tests {
     #[test]
     fn the_bottom_panel_leaves_room_for_the_title_status_bar_and_editor() {
         assert_eq!(bottom_max(px(1200.)), px(900.));
-        assert_eq!(bottom_max(px(500.)), px(500.) - metrics::titlebar() - px(188.));
+        assert_eq!(bottom_max(px(500.)), px(500.) - metrics::titlebar() - metrics::statusbar() - px(160.));
         assert_eq!(bottom_max(px(100.)), px(80.));
     }
 }

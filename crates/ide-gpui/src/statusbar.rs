@@ -1759,32 +1759,6 @@ impl Render for StatusBar {
                     .child(div().when(i == last, |d| d.text_color(p.fg)).child(c.label))
             }),
         );
-        let unread = self.overlay.read(cx).unread();
-        let bell = div()
-            .id("notifications-bell")
-            .debug_selector(|| "notifications-bell".into())
-            .relative()
-            .flex_none()
-            .cursor_pointer()
-            .child(icons::icon("bell", px(14.), cx))
-            .when(unread > 0, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(-4.))
-                        .right(px(-6.))
-                        .px(px(3.))
-                        .rounded(px(6.))
-                        .bg(p.accent)
-                        .text_color(p.on_accent)
-                        .text_size(px(9.))
-                        .child(unread.to_string()),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.overlay.update(cx, |o, cx| o.toggle_log(cx))),
-            );
         let labelled: Vec<(Item, String)> =
             Item::ALL.into_iter().filter_map(|i| Some((i, self.label(i, cx)?))).collect();
         let widths: Vec<(Item, f32)> = labelled.iter().map(|(i, l)| (*i, self.width(*i, l, window, cx))).collect();
@@ -1922,7 +1896,6 @@ impl Render for StatusBar {
             .children(self.plugin_item_menu(cx))
             .children(more)
             .children(shown)
-            .child(bell)
     }
 }
 
