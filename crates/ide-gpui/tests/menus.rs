@@ -15,8 +15,7 @@ fn available(rig: &mut common::Rig, action: &dyn gpui_kit::Action) -> bool {
 fn every_area_has_a_menu() {
     let menus = menus();
     let names: Vec<_> = menus.iter().map(|m| m.name.to_string()).collect();
-    let expected =
-        ["KaryoForge GPUI", "File", "Edit", "View", "Navigate", "Code", "Run", "Git", "Tools", "Window", "Help"];
+    let expected = ["KaryoForge", "File", "Edit", "View", "Navigate", "Code", "Run", "Git", "Tools", "Window", "Help"];
     assert_eq!(names, expected);
     let items = |name: &str| -> Vec<String> {
         let menu = menus.iter().find(|m| m.name == name).unwrap();

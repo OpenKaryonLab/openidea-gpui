@@ -255,7 +255,7 @@ fn imported(text: &str) -> Result<CustomInspectionProfile, String> {
     let json: Json = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| tr("The file is not valid JSON.").to_string())?;
     let file = serde_json::from_value::<ProfileFile>(json).ok().filter(|f| f.format == FORMAT);
-    let file = file.ok_or_else(|| tr("The file is not an OpenIDEA inspection profile.").to_string())?;
+    let file = file.ok_or_else(|| tr("The file is not a KaryoForge inspection profile.").to_string())?;
     if file.version != 1 {
         let version = file.version.to_string();
         return Err(message("Unsupported inspection profile version {version}.", "version", &version));
@@ -789,8 +789,8 @@ mod tests {
     fn a_file_that_is_no_profile_says_why() {
         for (text, why) in [
             ("{", "The file is not valid JSON."),
-            ("[]", "The file is not an OpenIDEA inspection profile."),
-            (r#"{"format":"x","version":1}"#, "The file is not an OpenIDEA inspection profile."),
+            ("[]", "The file is not a KaryoForge inspection profile."),
+            (r#"{"format":"x","version":1}"#, "The file is not a KaryoForge inspection profile."),
             (r#"{"format":"openidea.inspection-profile","version":2}"#, "Unsupported inspection profile version 2."),
             (r#"{"format":"openidea.inspection-profile","version":1,"name":" "}"#, "The profile has no name."),
             (

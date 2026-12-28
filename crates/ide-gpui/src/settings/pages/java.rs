@@ -79,7 +79,7 @@ pub(super) fn pages() -> Vec<PageSpec> {
                     Opt::select(
                         "languages.java.gradle.runUsing",
                         "Build and run using",
-                        &[("gradle", "Gradle"), ("ide", "OpenIDEA")],
+                        &[("gradle", "Gradle"), ("ide", "KaryoForge")],
                     ),
                     Opt::toggle("languages.java.gradle.offline", "Offline work").hint(
                         "Every Gradle run uses cached dependencies only (--offline). Also in the Gradle tool window.",

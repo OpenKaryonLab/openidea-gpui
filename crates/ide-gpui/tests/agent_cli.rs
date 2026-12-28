@@ -63,7 +63,7 @@ fn a_missing_cli_is_installed_updated_and_removed(cx: &mut TestAppContext) {
     assert_eq!(installs().lines().count(), 1);
     assert!(command.ends_with("'@augmentcode/auggie@latest'") || command.ends_with("@augmentcode/auggie@latest"));
     assert!(uses_managed_cli(&auggie(&a)));
-    assert_eq!(provider_status(&auggie(&a)), "Installed by OpenIDEA");
+    assert_eq!(provider_status(&auggie(&a)), "Installed by KaryoForge");
     assert!(!rig::shown(a.cx(), "agent-agents-cli-install-auggie"));
 
     // Executable offers the installs found with their versions; picking one stages its path.

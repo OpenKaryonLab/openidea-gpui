@@ -67,7 +67,7 @@ pub enum Update {
     /// The missing CLI is being installed; the request is for Cancel.
     Installing(RequestId),
     Installed,
-    /// The copy OpenIDEA installed is being removed.
+    /// The copy KaryoForge installed is being removed.
     Removing,
     Done(AgentCliUpdateResult),
     Failed(String),
@@ -178,7 +178,7 @@ pub fn runnable(agent: &AgentProvider) -> bool {
     agent.installed || agent.source != AgentSource::Builtin || agent.command_overridden
 }
 
-/// Whether the agent runs the copy of its CLI that OpenIDEA installed (`usesManagedCli`).
+/// Whether the agent runs the copy of its CLI that KaryoForge installed (`usesManagedCli`).
 pub fn uses_managed_cli(agent: &AgentProvider) -> bool {
     agent.source == AgentSource::Builtin
         && agent.installed
@@ -186,7 +186,7 @@ pub fn uses_managed_cli(agent: &AgentProvider) -> bool {
         && agent.default_program.as_ref().is_some_and(|p| *p != agent.program)
 }
 
-/// The version OpenIDEA can install after an update check, and whether it goes into OpenIDEA's own copy.
+/// The version KaryoForge can install after an update check, and whether it goes into KaryoForge's own copy.
 pub fn update_offer(update: &Update) -> Option<(&AgentCliOffer, bool)> {
     match update {
         Update::Done(AgentCliUpdateResult::Available(offer)) => Some((offer, false)),
@@ -243,7 +243,7 @@ pub fn provider_status(agent: &AgentProvider) -> String {
         AgentSource::Registry { version, .. } => format!("ACP Registry \u{b7} {version}"),
         AgentSource::Custom => "Agent file".into(),
         AgentSource::Builtin if agent.command_overridden => "Custom executable".into(),
-        AgentSource::Builtin if uses_managed_cli(agent) => crate::locale::text("Installed by OpenIDEA").to_string(),
+        AgentSource::Builtin if uses_managed_cli(agent) => crate::locale::text("Installed by KaryoForge").to_string(),
         AgentSource::Builtin if agent.installed => "Found on PATH".into(),
         AgentSource::Builtin => "Not found on PATH".into(),
     }
@@ -270,7 +270,7 @@ pub fn update_text(update: &Update) -> (String, bool) {
         Update::Updating => (crate::locale::text("Installing with npm\u{2026}").to_string(), false),
         Update::Installing(_) => (crate::locale::text("Installing the CLI\u{2026}").to_string(), false),
         Update::Installed => (crate::locale::text("Installed the CLI. New sessions will use it.").to_string(), false),
-        Update::Removing => (crate::locale::text("Removing the copy OpenIDEA installed\u{2026}").to_string(), false),
+        Update::Removing => (crate::locale::text("Removing the copy KaryoForge installed\u{2026}").to_string(), false),
         Update::Failed(e) => (e.clone(), true),
         Update::Done(result) => match result {
             AgentCliUpdateResult::Available(o) => (
@@ -279,7 +279,7 @@ pub fn update_text(update: &Update) -> (String, bool) {
             ),
             AgentCliUpdateResult::InstallManaged(o) => (
                 crate::locale::messages(
-                    "Installed: {current} \u{b7} npm latest: {latest}. OpenIDEA can install and manage {latest} at {path}.",
+                    "Installed: {current} \u{b7} npm latest: {latest}. KaryoForge can install and manage {latest} at {path}.",
                     &[("current", &o.current), ("latest", &o.latest), ("path", &o.prefix.display().to_string())],
                 ),
                 false,
@@ -310,7 +310,7 @@ pub fn update_text(update: &Update) -> (String, bool) {
                     _ => String::new(),
                 };
                 let text = crate::locale::text(
-                    "This is not a global npm install OpenIDEA can update. Use its original installer.",
+                    "This is not a global npm install KaryoForge can update. Use its original installer.",
                 );
                 (format!("{versions}{text}"), false)
             }
@@ -983,7 +983,7 @@ impl AgentPanel {
             .detach();
     }
 
-    /// Removes the copy of the CLI OpenIDEA installed: the agent runs the one on PATH again.
+    /// Removes the copy of the CLI KaryoForge installed: the agent runs the one on PATH again.
     pub fn agent_cli_remove(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(page) = self.agents_page() else { return };
         if update_busy(page.updates.get(id)) {
@@ -1283,7 +1283,7 @@ impl AgentPanel {
             if let Some((offer, managed)) = update.and_then(update_offer) {
                 let id = agent.id.clone();
                 let label = if managed {
-                    crate::locale::message("Install {version} in OpenIDEA", "version", &offer.latest)
+                    crate::locale::message("Install {version} in KaryoForge", "version", &offer.latest)
                 } else {
                     crate::locale::message("Update to {version}", "version", &offer.latest)
                 };
@@ -1301,7 +1301,7 @@ impl AgentPanel {
             if uses_managed_cli(agent) {
                 let id = agent.id.clone();
                 actions.push(
-                    button("cli-remove", "Remove OpenIDEA Copy", &agent.id)
+                    button("cli-remove", "Remove KaryoForge Copy", &agent.id)
                         .ghost()
                         .disabled(update_busy(update))
                         .tooltip(crate::locale::text("Run the CLI found on PATH again"))
@@ -1663,13 +1663,13 @@ fn installs_button(details: &Details) -> Option<AnyElement> {
     )
 }
 
-/// `2.1.312  /usr/bin/claude  Installed by OpenIDEA`.
+/// `2.1.312  /usr/bin/claude  Installed by KaryoForge`.
 fn install_label(install: &AgentExecutable) -> String {
     let mut label = match &install.version {
         Some(version) => format!("{version}  {}", install.path),
         None => install.path.clone(),
     };
-    for (applies, note) in [(install.managed, "Installed by OpenIDEA"), (install.auto, "Auto-detected")] {
+    for (applies, note) in [(install.managed, "Installed by KaryoForge"), (install.auto, "Auto-detected")] {
         if applies {
             label.push_str("  ");
             label.push_str(&crate::locale::text(note));

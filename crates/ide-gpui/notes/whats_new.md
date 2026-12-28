@@ -1,5 +1,13 @@
 ## 0.3.0
 
+### KaryoForge
+
+- A dedicated settings profile and launcher keep KaryoForge separate from OpenIDEA.
+- Linux builds reuse editor text and reduce background work during scrolling.
+- See Help > About KaryoForge for the build number and project credits.
+
+### Upstream highlights from Pecnikas/openidea-gpui
+
 ### More languages, remote windows and a new Agent window
 
 - PHP, .NET and Unity projects, with runs, tests and debugging. New: Odin, WGSL, Assembly, ArkTS, Gleam and CFML.
@@ -20,13 +28,13 @@
 - A Settings window with search and Global and This project scopes.
 - New themes, Vim mode, rainbow brackets, scratch files, the HTTP client, database, Docker and MCP tools.
 - Mobile: Logcat, Android emulators and the iOS Simulator log.
-- A Linux x86_64 build alongside the macOS one.
+- A Linux x86_64 build alongside the original desktop build.
 
 ## 0.1.1
 
 ### OpenIDEA GPUI has its own name
 
-- The Welcome screen, the window titles and the macOS app menu say OpenIDEA GPUI.
+- The Welcome screen, the window titles and the application menu say OpenIDEA GPUI.
 - Settings and data move to their own folder (`io.github.pecnikas.openidea-gpui`). On the first start the folder of 0.1.0 is renamed; the folder of the upstream desktop app is never touched.
 - Python tool environments that pointed at the old folder are set up again when needed.
 

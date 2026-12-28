@@ -1303,7 +1303,7 @@ pub fn menus() -> Vec<Menu> {
     }
     let mut menus = vec![
         menu(
-            "KaryoForge GPUI",
+            crate::commands::PRODUCT,
             vec![
                 MenuItem::action("Settings\u{2026}", crate::settings::OpenSettings),
                 MenuItem::separator(),
@@ -1582,7 +1582,13 @@ pub fn menus() -> Vec<Menu> {
         ),
         menu("Tools", tools_actions()),
         menu("Window", crate::wintabs::menu_items()),
-        menu("Help", vec![MenuItem::action("What's New", crate::whatsnew::WhatsNew)]),
+        menu(
+            "Help",
+            vec![
+                MenuItem::action("What's New", crate::whatsnew::WhatsNew),
+                MenuItem::action("About KaryoForge", crate::whatsnew::About),
+            ],
+        ),
     ];
     crate::locale::menus(&mut menus);
     menus

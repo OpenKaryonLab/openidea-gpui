@@ -1513,7 +1513,7 @@ impl AgentPanel {
                 .text_size(metrics::fs_small())
                 .text_color(p.fg_muted)
                 .child(
-                    "Schedules start agent tasks in this project while OpenIDEA runs, in an isolated Git worktree so \
+                    "Schedules start agent tasks in this project while KaryoForge runs, in an isolated Git worktree so \
                      your working tree stays clean.",
                 )
                 .into_any_element(),

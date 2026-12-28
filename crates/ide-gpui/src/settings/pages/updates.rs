@@ -2,15 +2,15 @@
 //! installer. The link to the releases page never comes from the response.
 use crate::locale::text;
 use crate::settings::{Draft, Opt, PageSpec, Section, groups};
+use crate::whatsnew::VERSION;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 use ide_core::{IdeError, IdeResult};
 use std::time::Duration;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const LATEST: &str = "https://api.github.com/repos/Pecnikas/openidea-gpui/releases/latest";
-const RELEASES: &str = "https://github.com/Pecnikas/openidea-gpui/releases";
+const LATEST: &str = "https://api.github.com/repos/OpenKaryon/karyoforge/releases/latest";
+const RELEASES: &str = "https://github.com/OpenKaryon/karyoforge/releases";
 
 pub(super) fn page() -> PageSpec {
     PageSpec::new("tools.updates", groups::TOOLS, "Updates")
@@ -64,7 +64,7 @@ async fn check() -> IdeResult<Release> {
     let unavailable = |_| IdeError::invalid("Cannot check for updates. Check the connection and HTTP proxy.");
     let mut response = ide_http::client::shared_without_redirects()?
         .get(LATEST)
-        .header("User-Agent", concat!("OpenIDEA-GPUI/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("KaryoForge/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(15))
         .send()
@@ -121,38 +121,32 @@ impl Updates {
 impl Render for Updates {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match &self.result {
-            Some(Ok(Release::Current)) => text("No newer upstream release found."),
+            Some(Ok(Release::Current)) => text("KaryoForge is up to date."),
             Some(Ok(Release::Unpublished)) => text("No public stable release was found."),
-            Some(Ok(Release::New(tag))) => format!("{} {tag}", text("New upstream version")).into(),
+            Some(Ok(Release::New(tag))) => format!("{} {tag}", text("New KaryoForge version")).into(),
             Some(Err(e)) => text(&e.message),
             None if self.checking => text("Checking for updates…"),
-            None => text("Checks upstream OpenIDEA releases only. KaryoForge GPUI is updated separately."),
+            None => text("Check for stable KaryoForge releases on GitHub. Updates are installed manually."),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(format!("KaryoForge GPUI · Experimental (OpenIDEA GPUI {VERSION})"))
-            .child(status)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("check-update")
-                            .small()
-                            .label(text("Check Now"))
-                            .disabled(self.checking)
-                            .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
-                    )
-                    .child(
-                        Button::new("open-releases")
-                            .small()
-                            .label(text("View Upstream Releases"))
-                            .on_click(|_, _, cx| cx.open_url(RELEASES)),
-                    ),
-            )
+        div().flex().flex_col().gap_2().child(format!("{} {VERSION}", crate::commands::PRODUCT)).child(status).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("check-update")
+                        .small()
+                        .label(text("Check Now"))
+                        .disabled(self.checking)
+                        .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
+                )
+                .child(
+                    Button::new("open-releases")
+                        .small()
+                        .label(text("View KaryoForge Releases"))
+                        .on_click(|_, _, cx| cx.open_url(RELEASES)),
+                ),
+        )
     }
 }
 
@@ -171,6 +165,6 @@ mod tests {
         assert!(parse_release(br#"{"tag_name":"v1.0.0","draft":false,"prerelease":true}"#, "0.1.0").is_err());
         assert!(parse_release(br#"{"tag_name":"not-a-version","draft":false,"prerelease":false}"#, "0.1.0").is_err());
         assert_eq!(version("0.02.0"), None);
-        assert!(LATEST.contains("/repos/Pecnikas/openidea-gpui/"));
+        assert!(LATEST.contains("/repos/OpenKaryon/karyoforge/"));
     }
 }

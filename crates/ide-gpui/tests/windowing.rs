@@ -164,11 +164,7 @@ fn the_title_of_a_linked_worktree_names_its_branch(cx: &mut TestAppContext) {
     };
     let main = rig.ws.read_with(&rig.cx, |w, _| w.project().unwrap().root.clone());
     follow(&mut rig, &main, "main");
-    assert_eq!(
-        rig.cx.window_title().unwrap(),
-        "project \u{2014} KaryoForge GPUI",
-        "a main checkout keeps the plain title"
-    );
+    assert_eq!(rig.cx.window_title().unwrap(), "project \u{2014} KaryoForge", "a main checkout keeps the plain title");
 
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.load_project(tree.clone(), None, window, cx)));
     let ws = rig.ws.clone();
@@ -176,11 +172,11 @@ fn the_title_of_a_linked_worktree_names_its_branch(cx: &mut TestAppContext) {
     let root = rig.ws.read_with(&rig.cx, |w, _| w.project().unwrap().root.clone());
     follow(&mut rig, &root, "fix-lexer");
     rig.cx.run_until_parked();
-    assert_eq!(rig.cx.window_title().unwrap(), "tree (fix-lexer) \u{2014} KaryoForge GPUI");
+    assert_eq!(rig.cx.window_title().unwrap(), "tree (fix-lexer) \u{2014} KaryoForge");
     git(&tree, &["checkout", "-q", "-b", "other"]);
     follow(&mut rig, &root, "other");
     rig.cx.run_until_parked();
-    assert_eq!(rig.cx.window_title().unwrap(), "tree (other) \u{2014} KaryoForge GPUI");
+    assert_eq!(rig.cx.window_title().unwrap(), "tree (other) \u{2014} KaryoForge");
 }
 
 #[gpui_kit::test]
@@ -196,7 +192,7 @@ fn rename_project_names_the_window_and_the_recent_entry(cx: &mut TestAppContext)
     rename(&mut rig, "Billing");
     let ws = rig.ws.clone();
     rig.until("the new name", |cx| ws.read_with(cx, |w, _| w.project().unwrap().name == "Billing"));
-    assert_eq!(rig.cx.window_title().unwrap(), "Billing \u{2014} KaryoForge GPUI");
+    assert_eq!(rig.cx.window_title().unwrap(), "Billing \u{2014} KaryoForge");
     let recent = rig.ws.read_with(&rig.cx, |w, _| w.backend().recent.list());
     assert!(recent.iter().any(|r| r.name == "Billing"), "{:?}", recent.iter().map(|r| &r.name).collect::<Vec<_>>());
     rename(&mut rig, "");

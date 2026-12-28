@@ -326,7 +326,7 @@ pub enum TreeEvent {
     CompareDirectories(PathBuf, PathBuf),
     CompareFiles(Vec<PathBuf>),
     Terminal(PathBuf),
-    /// Open In › OpenIDEA: the folder opens as a project of its own.
+    /// Open In › KaryoForge: the folder opens as a project of its own.
     OpenProject(PathBuf),
     Run(Box<ide_run::RunConfig>),
     Debug(Box<ide_run::RunConfig>),
@@ -3307,7 +3307,7 @@ impl Tree {
                 ]
                 .into_iter()
                 .chain(playground.then(|| MenuRow::data(GO_PLAYGROUND, "Go Playground")))
-                .chain(native.then(|| MenuRow::data(OPEN_PROJECT, "OpenIDEA")))
+                .chain(native.then(|| MenuRow::data(OPEN_PROJECT, "KaryoForge")))
                 .collect(),
             },
             MenuRow::Sub {

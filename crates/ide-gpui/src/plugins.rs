@@ -1173,7 +1173,12 @@ impl Render for PluginsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
         let tab_button = |id: &'static str, label: &'static str, tab: PageTab, current: PageTab| {
-            Button::new(id).debug_selector(move || id.into()).small().ghost().label(label).selected(tab == current)
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .small()
+                .ghost()
+                .label(crate::locale::text(label))
+                .selected(tab == current)
         };
         let header = div()
             .flex()
@@ -1190,7 +1195,7 @@ impl Render for PluginsPage {
                     .on_click(cx.listener(|this, _, _, cx| this.show(PageTab::Installed, cx))),
             )
             .child(
-                tab_button("plugins-marketplace", "Marketplace", PageTab::Marketplace, self.tab)
+                tab_button("plugins-marketplace", "OpenIDEA Marketplace", PageTab::Marketplace, self.tab)
                     .on_click(cx.listener(|this, _, _, cx| this.show(PageTab::Marketplace, cx))),
             )
             .child(div().flex_1())

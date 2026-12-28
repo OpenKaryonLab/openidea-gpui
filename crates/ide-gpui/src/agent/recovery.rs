@@ -29,11 +29,11 @@ pub fn banner_text(reason: InterruptionReason, waiting_for_input: bool) -> &'sta
     }
     match reason {
         InterruptionReason::WindowClose => "Interrupted when the project window closed.",
-        InterruptionReason::Quit => "Interrupted when OpenIDEA quit.",
-        InterruptionReason::Restart => "Interrupted when OpenIDEA restarted.",
-        InterruptionReason::BackendUpgrade => "Interrupted when the OpenIDEA backend upgraded.",
-        InterruptionReason::BackendStop => "Interrupted when the OpenIDEA backend stopped.",
-        InterruptionReason::UnexpectedExit => "Interrupted when OpenIDEA exited unexpectedly.",
+        InterruptionReason::Quit => "Interrupted when KaryoForge quit.",
+        InterruptionReason::Restart => "Interrupted when KaryoForge restarted.",
+        InterruptionReason::BackendUpgrade => "Interrupted when the KaryoForge backend upgraded.",
+        InterruptionReason::BackendStop => "Interrupted when the KaryoForge backend stopped.",
+        InterruptionReason::UnexpectedExit => "Interrupted when KaryoForge exited unexpectedly.",
         InterruptionReason::CursorCapacity => "Cursor is still at capacity. Automatic retries have stopped.",
         InterruptionReason::NetworkTimeout => "Paused after the network retry window expired.",
     }
@@ -43,8 +43,8 @@ pub fn banner_text(reason: InterruptionReason, waiting_for_input: bool) -> &'sta
 pub fn divider_label(reason: InterruptionReason) -> &'static str {
     match reason {
         InterruptionReason::WindowClose => "Resumed after window close",
-        InterruptionReason::Quit => "Resumed after OpenIDEA quit",
-        InterruptionReason::Restart => "Resumed after OpenIDEA restart",
+        InterruptionReason::Quit => "Resumed after KaryoForge quit",
+        InterruptionReason::Restart => "Resumed after KaryoForge restart",
         InterruptionReason::BackendUpgrade => "Resumed after backend upgrade",
         InterruptionReason::BackendStop => "Resumed after backend stop",
         InterruptionReason::UnexpectedExit => "Resumed after unexpected exit",

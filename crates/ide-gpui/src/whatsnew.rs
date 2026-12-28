@@ -7,10 +7,30 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::*;
 use ide_workspace::SettingsScope;
 
-actions!(help, [WhatsNew]);
+actions!(help, [WhatsNew, About]);
+
+pub fn about(window: &mut Window, cx: &mut App) {
+    use crate::locale::text;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::Button;
+
+    window.open_dialog(cx, |d, _, _| {
+        d.title(text("About KaryoForge"))
+            .w(px(450.))
+            .child(crate::look::product_icon(px(48.)))
+            .child(div().child(crate::commands::version()))
+            .child(div().child(text("Based on Pecnikas/openidea-gpui, derived from l0ng-ai/OpenIDEA.")))
+            .child(div().child("Apache License 2.0"))
+            .child(
+                Button::new("about-repository")
+                    .label(text("Source code and notices"))
+                    .on_click(|_, _, cx| cx.open_url("https://github.com/OpenKaryon/karyoforge")),
+            )
+    });
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const NOTES: &str = include_str!("../notes/whats-new.md");
+const NOTES: &str = include_str!("../notes/whats_new.md");
 
 /// The key of the editor tab: one per version.
 pub fn tab_key(version: &str) -> String {
@@ -141,7 +161,7 @@ impl Render for WhatsNewPage {
                         .text_color(p.fg_strong)
                         .child("What's New"),
                 )
-                .child(div().text_color(p.fg_secondary).child(format!("KaryoForge GPUI {}", self.version)))
+                .child(div().text_color(p.fg_secondary).child(format!("{} {}", crate::commands::PRODUCT, self.version)))
                 .child(
                     div().pt_2().child(
                         Checkbox::new("whats-new-show")

@@ -569,7 +569,7 @@ mod tests {
         "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
         "HotSwap", "IntelliJ IDEA", "Pixel 8", "Pixel 9 Pro XL", "Pixel Tablet",
         "Theme.DeviceDefault", "Theme.DeviceDefault.Light", "Theme.Material", "Theme.Material.Light",
-        "Theme.Material.Light.NoActionBar", "Theme.Material.NoActionBar", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
+        "Theme.Material.Light.NoActionBar", "Theme.Material.NoActionBar", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "KaryoForge",
         "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
         "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Unity", "Windows (\\r\\n)", "Wrapper", "Xcode",
         "amd64", "android", "arm", "arm64", "cProfile", "cgo", "darwin", "freebsd", "ios", "js", "linux",

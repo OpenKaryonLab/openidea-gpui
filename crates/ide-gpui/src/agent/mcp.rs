@@ -1,6 +1,6 @@
 //! MCP servers (`McpServersPage.tsx`, `McpPicker.tsx`, `mcpModel.ts`): the Agent Settings page that lists the
 //! built-in IDE server and the Global (`settings.toml`) and Project (`.openidea/settings.toml`) servers, adds and
-//! edits them as fields or JSON, tests them, approves Project servers written outside OpenIDEA, and imports the
+//! edits them as fields or JSON, tests them, approves Project servers written outside KaryoForge, and imports the
 //! servers other agents' configs declare; and the composer's picker that turns servers on or off for one session.
 //! Agent Settings' tabs and their switching live here too.
 
@@ -527,7 +527,7 @@ impl AgentPanel {
         }
     }
 
-    /// Turns a server on or off; turning on a Project server written outside OpenIDEA approves it.
+    /// Turns a server on or off; turning on a Project server written outside KaryoForge approves it.
     pub fn mcp_set_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
         let id = id.to_owned();
         let call = self
@@ -1090,7 +1090,7 @@ impl AgentPanel {
             "agent-mcp-ide".into(),
             IDE_SERVER.into(),
             vec!["Built-in IDE".into(), "All agents".into()],
-            "OpenIDEA's code intelligence, diagnostics, refactorings and run configurations.".into(),
+            "KaryoForge's code intelligence, diagnostics, refactorings and run configurations.".into(),
             if page.ide_enabled {
                 "Enabled"
             } else {
@@ -1123,7 +1123,7 @@ impl AgentPanel {
                             div()
                                 .text_size(metrics::fs_small())
                                 .text_color(p.fg_muted)
-                                .child("Servers added to the settings file outside OpenIDEA stay off until turned on here.")
+                                .child("Servers added to the settings file outside KaryoForge stay off until turned on here.")
                                 .into_any_element(),
                         );
                     }

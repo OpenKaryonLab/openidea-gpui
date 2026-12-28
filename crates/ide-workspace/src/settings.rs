@@ -988,9 +988,9 @@ impl SettingsStore {
     pub fn import_bundle(&self, path: &Path) -> IdeResult<(Settings, BTreeMap<String, String>)> {
         let bytes = std::fs::read(path)?;
         let bundle: SettingsBundle = serde_json::from_slice(&bytes)
-            .map_err(|e| IdeError::invalid(format!("not an OpenIDEA settings file: {e}")))?;
+            .map_err(|e| IdeError::invalid(format!("not a KaryoForge settings file: {e}")))?;
         if bundle.format != BUNDLE_FORMAT || bundle.version > BUNDLE_VERSION {
-            return Err(IdeError::invalid("not an OpenIDEA settings file, or one from a newer version"));
+            return Err(IdeError::invalid("not a KaryoForge settings file, or one from a newer version"));
         }
         let layer = parse_layer(&bundle.settings).map_err(|e| IdeError::invalid(format!("invalid settings: {e}")))?;
         try_merge(&mut defaults_json(), layer).map_err(|e| IdeError::invalid(format!("invalid settings: {e}")))?;
@@ -2314,11 +2314,9 @@ mod tests {
         let store = SettingsStore::load(config.path(), None);
         let key = "appearance.renderingMode";
         assert_eq!(store.effective().appearance.rendering_mode, RenderingMode::Auto);
-        for (name, mode) in [
-            ("standard", RenderingMode::Standard),
-            ("economy", RenderingMode::Economy),
-            ("auto", RenderingMode::Auto),
-        ] {
+        for (name, mode) in
+            [("standard", RenderingMode::Standard), ("economy", RenderingMode::Economy), ("auto", RenderingMode::Auto)]
+        {
             store.set(SettingsScope::Global, key, json!(name)).unwrap();
             assert_eq!(SettingsStore::load(config.path(), None).effective().appearance.rendering_mode, mode);
         }
@@ -2424,7 +2422,7 @@ mod tests {
         std::fs::write(
             project.join(".openidea/settings.toml"),
             "[mcpServer]\nenabled = true\nbackgroundProjects = \"trusted\"\n\
-             backgroundProjectPaths = [\"/projects/inventory\"]\nbackgroundIdleMinutes = 0\nbackgroundProjectLimit = 32\n",
+             backgroundProjectPaths = [\"/workspace/inventory\"]\nbackgroundIdleMinutes = 0\nbackgroundProjectLimit = 32\n",
         )
         .unwrap();
         let settings = SettingsStore::load(&config, Some(&project));
@@ -2434,7 +2432,7 @@ mod tests {
         for (key, value) in [
             ("disabledTools", serde_json::json!(["read_file"])),
             ("backgroundProjects", serde_json::json!("trusted")),
-            ("backgroundProjectPaths", serde_json::json!(["/projects/inventory"])),
+            ("backgroundProjectPaths", serde_json::json!(["/workspace/inventory"])),
             ("backgroundIdleMinutes", serde_json::json!(0)),
             ("backgroundProjectLimit", serde_json::json!(32)),
             ("toolProfile", serde_json::json!("ideOnly")),

@@ -1,4 +1,4 @@
-//! Local, portable OpenIDEA bundles. Validate the existing bundle format against a scratch
+//! Local, portable OpenIDEA-compatible bundles. Validate the existing bundle format against a scratch
 //! SettingsStore. Only an explicit confirmation writes selected global keys to the real store.
 use crate::locale::text;
 use crate::settings::{Draft, PageScope};
@@ -108,7 +108,7 @@ fn private_scratch() -> std::io::Result<tempfile::TempDir> {
 }
 
 fn read_profile(path: &Path) -> IdeResult<Json> {
-    let invalid = || IdeError::invalid("Choose a valid OpenIDEA settings file up to 8 MiB.");
+    let invalid = || IdeError::invalid("Choose a valid KaryoForge settings file up to 8 MiB.");
     if !path.symlink_metadata()?.is_file() {
         return Err(invalid());
     }
@@ -217,7 +217,8 @@ impl Profiles {
             });
             cx.spawn(async move |_, _| answer.await.ok()?.ok()??.into_iter().next())
         } else {
-            let answer = cx.prompt_for_new_path(&dirs::home_dir().unwrap_or_default(), Some("openidea-settings.json"));
+            let answer =
+                cx.prompt_for_new_path(&dirs::home_dir().unwrap_or_default(), Some("karyoforge-settings.json"));
             cx.spawn(async move |_, _| answer.await.ok()?.ok()?)
         };
         self.busy = true;

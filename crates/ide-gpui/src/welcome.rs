@@ -77,14 +77,15 @@ impl Render for Welcome {
                 div()
                     .flex()
                     .flex_row()
-                    .items_baseline()
+                    .items_center()
                     .gap(px(8.))
+                    .child(crate::look::product_icon(px(24.)))
                     .child(
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.fg_strong)
-                            .child("KaryoForge GPUI"),
+                            .child(crate::commands::PRODUCT),
                     )
                     .child(
                         div()

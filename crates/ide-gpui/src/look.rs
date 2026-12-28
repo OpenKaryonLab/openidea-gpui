@@ -241,6 +241,16 @@ impl Workspace {
     }
 }
 
+/// Cache one decoded asset across the welcome screen, splash and About dialog.
+pub fn product_icon(size: Pixels) -> impl IntoElement {
+    use std::sync::{Arc, OnceLock};
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    let icon = ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../branding/karyoforge.png").to_vec()))
+    });
+    img(icon.clone()).size(size)
+}
+
 /// The splash screen: shown while the app starts, closed once the first project window has painted.
 pub struct Splash;
 
@@ -259,14 +269,13 @@ impl Render for Splash {
             .border_color(p.border_strong)
             .rounded(metrics_radius())
             .text_color(p.fg_strong)
-            .child(crate::titlebar::avatar("KaryoForge", px(56.), cx).text_size(px(22.)))
-            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("KaryoForge GPUI"))
-            .child(
-                div()
-                    .text_size(theme::metrics::fs_small())
-                    .text_color(p.fg_muted)
-                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
-            )
+            .child(product_icon(px(64.)))
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(crate::commands::PRODUCT))
+            .child(div().text_size(theme::metrics::fs_small()).text_color(p.fg_muted).child(format!(
+                "{} {}",
+                crate::locale::text("Version"),
+                crate::whatsnew::VERSION
+            )))
     }
 }
 

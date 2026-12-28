@@ -365,7 +365,7 @@ impl AccountsDialog {
 
     fn token_page(&self, cx: &App) -> String {
         let server = ide_gitlab::normalize_server(&self.server.read(cx).value()).unwrap_or_else(|_| GITLAB_COM.into());
-        format!("{server}/-/user_settings/personal_access_tokens?name=OpenIDEA&scopes=api,read_user")
+        format!("{server}/-/user_settings/personal_access_tokens?name=KaryoForge&scopes=api,read_user")
     }
 
     fn account_row(&self, i: usize, account: &Account, default: bool, cx: &mut Context<Self>) -> impl IntoElement {

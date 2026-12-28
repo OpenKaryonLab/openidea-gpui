@@ -6891,6 +6891,7 @@ impl Render for Workspace {
                 })
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
+            .on_action(cx.listener(|_, _: &crate::whatsnew::About, window, cx| crate::whatsnew::about(window, cx)))
             .on_action(cx.listener(|this, _: &crate::whatsnew::WhatsNew, window, cx| this.open_whats_new(window, cx)))
             .on_action(cx.listener(|this, _: &crate::exttools::ExternalTools, _, cx| this.choose_external_tool(cx)))
             .on_action(cx.listener(|this, tool: &crate::exttools::RunExternalTool, _, cx| {

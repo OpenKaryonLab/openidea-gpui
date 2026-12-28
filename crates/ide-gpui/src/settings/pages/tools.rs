@@ -192,7 +192,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
             .section(Section::plain(vec![Opt::custom("Sync now", &["sync now", "push settings"], render_sync)]))
             .section(Section::plain(vec![Opt::custom(
                 "Import and Export Settings",
-                &["export settings", "import settings", "profile", "backup", "OpenIDEA"],
+                &["export settings", "import settings", "profile", "backup", "KaryoForge"],
                 super::profiles::render,
             )])),
     ]
