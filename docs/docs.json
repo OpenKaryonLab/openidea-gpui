@@ -1,8 +1,8 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
-  "name": "OpenIDEA",
-  "description": "The IDE you know, rebuilt in Rust.",
+  "name": "KaryoForge",
+  "description": "A local-first IDE for software development and data analysis.",
   "colors": {
     "primary": "#3871E1",
     "light": "#8FB3FF",
@@ -24,13 +24,13 @@
       },
       {
         "label": "GitHub",
-        "href": "https://github.com/l0ng-ai/openidea"
+        "href": "https://github.com/OpenKaryon/karyoforge"
       }
     ],
     "primary": {
       "type": "button",
-      "label": "Download",
-      "href": "https://github.com/l0ng-ai/openidea/releases/latest"
+      "label": "Releases",
+      "href": "https://github.com/OpenKaryon/karyoforge/releases"
     }
   },
   "navigation": {
@@ -253,13 +253,13 @@
             },
             {
               "label": "GitHub",
-              "href": "https://github.com/l0ng-ai/openidea"
+              "href": "https://github.com/OpenKaryon/karyoforge"
             }
           ],
           "primary": {
             "type": "button",
-            "label": "下载",
-            "href": "https://github.com/l0ng-ai/openidea/releases/latest"
+            "label": "发行版本",
+            "href": "https://github.com/OpenKaryon/karyoforge/releases"
           }
         },
         "tabs": [
@@ -475,8 +475,7 @@
   ],
   "footer": {
     "socials": {
-      "github": "https://github.com/l0ng-ai/openidea",
-      "discord": "https://discord.gg/AsZqMgxZm"
+      "github": "https://github.com/OpenKaryon/karyoforge"
     }
   }
 }

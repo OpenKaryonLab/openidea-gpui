@@ -1,9 +1,9 @@
 ---
 title: "Development setup"
-description: "Install the toolchain, build OpenIDEA from source, run it from a worktree and avoid the usual first-build pitfalls."
+description: "Install the toolchain, build KaryoForge from source, run it from a worktree and avoid the usual first-build pitfalls."
 ---
 
-OpenIDEA is a Rust workspace. The app is `crates/ide-gpui` (binary `openidea-gpui`), drawn with GPUI; the backend is the other `crates/ide-*`. You only need the Rust toolchain.
+KaryoForge is a Rust workspace. The app is `crates/ide-gpui` (binary `openidea-gpui`), drawn with GPUI; the backend is the other `crates/ide-*`. You only need the Rust toolchain.
 
 ## Prerequisites
 
@@ -30,19 +30,18 @@ You don't need a JDK to build: the Java extension bundles in `java/` are checked
 ## Clone and run
 
 ```sh
-git clone https://github.com/Pecnikas/openidea-gpui.git
-cd openidea-gpui
+git clone https://github.com/OpenKaryon/karyoforge.git
+cd karyoforge
 cargo run -p ide-gpui
 ```
 
-The first run is a full debug build and takes several minutes: gpui, gpui-component and the OpenIDEA crates are compiled from source. Later runs are incremental.
+The first run is a full debug build and takes several minutes: gpui, gpui-component and the KaryoForge crates are compiled from source. Later runs are incremental.
 
 Other everyday commands:
 
 | Command                                                  | What it does                                            |
 | -------------------------------------------------------- | ------------------------------------------------------- |
 | `cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server` | Builds the app and its companion server for packaging. |
-| `packaging/macos/bundle.sh [--dmg]`                      | Wraps the release build into `dist/OpenIDEA GPUI.app`.  |
 | `cargo build -p ide-host --bin openidea-server`          | The remote development server.                          |
 | `cargo nextest run --workspace` / `cargo test --workspace` | Tests. GPUI tests open windows: use `xvfb-run` on Linux without a display. |
 

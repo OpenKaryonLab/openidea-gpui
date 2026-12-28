@@ -1,9 +1,9 @@
 ---
 title: "开发环境"
-description: "安装工具链、从源码构建 OpenIDEA、在 worktree 里运行，以及首次构建时常见的坑。"
+description: "安装工具链、从源码构建 KaryoForge、在 worktree 里运行，以及首次构建时常见的坑。"
 ---
 
-OpenIDEA 是一个 Rust workspace。应用是 `crates/ide-gpui`（二进制 `openidea-gpui`），用 GPUI 绘制；后端是其余的 `crates/ide-*`。只需要 Rust 工具链。
+KaryoForge 是一个 Rust workspace。应用是 `crates/ide-gpui`（二进制 `openidea-gpui`），用 GPUI 绘制；后端是其余的 `crates/ide-*`。只需要 Rust 工具链。
 
 ## 前置条件
 
@@ -30,19 +30,18 @@ sudo apt-get install build-essential pkg-config libxkbcommon-dev libxkbcommon-x1
 ## 克隆并运行
 
 ```sh
-git clone https://github.com/Pecnikas/openidea-gpui.git
-cd openidea-gpui
+git clone https://github.com/OpenKaryon/karyoforge.git
+cd karyoforge
 cargo run -p ide-gpui
 ```
 
-第一次运行是完整的 debug 构建，要几分钟：gpui、gpui-component 和 OpenIDEA 的各个 crate 都从源码编译。之后是增量构建。
+第一次运行是完整的 debug 构建，要几分钟：gpui、gpui-component 和 KaryoForge 的各个 crate 都从源码编译。之后是增量构建。
 
 其他常用命令：
 
 | 命令                                                       | 作用                                              |
 | ---------------------------------------------------------- | ------------------------------------------------- |
 | `cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server` | 构建打包所需的应用和远程开发服务端。 |
-| `packaging/macos/bundle.sh [--dmg]`                        | 把 release 构建打包成 `dist/OpenIDEA GPUI.app`。  |
 | `cargo build -p ide-host --bin openidea-server`            | 远程开发服务端。                                  |
 | `cargo nextest run --workspace` / `cargo test --workspace` | 测试。GPUI 测试会打开窗口：没有显示器的 Linux 上用 `xvfb-run`。 |
 

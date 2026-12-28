@@ -1,6 +1,6 @@
 # The native app
 
-Reference for `openidea-gpui`: a few less obvious commands, where the app keeps its data, and its known limits.
+Reference for KaryoForge (`karyoforge` in packaged builds): a few less obvious commands, where the app keeps its data, and its known limits.
 
 ## Editor and project shortcuts
 
@@ -29,7 +29,7 @@ selection or, when nothing is selected, the complete in-memory document.
 
 ## Data locations
 
-The experimental KaryoForge GPUI client uses the profile name `org.openkaryon.karyoforge-gpui`.
+KaryoForge uses the profile name `org.openkaryon.karyoforge-gpui`.
 It keeps configuration and data under the platform's configuration and data directories.
 The client leaves existing OpenIDEA profiles in place. Override either location with an absolute path:
 
@@ -44,7 +44,7 @@ Things that live outside these folders are shared with any other tool, as usual:
 ## Known limits
 
 - Releases target macOS on Apple Silicon and Linux x86_64. The experimental Windows workflow still needs validation on a Windows desktop.
-- Releases so far are ad-hoc signed and not notarized; `packaging/macos/bundle.sh` can sign with a Developer ID and notarize (see [packaging](../../packaging/README.md)).
+- See [packaging](../../packaging/README.md) for signing and notarization options.
 - On Linux and Windows, use Ctrl+S to save, Ctrl+F to find, Ctrl+Shift+F to search the project, and Ctrl+Alt+Shift+O to open a folder. Some shortcuts still use Super or the Windows key and some menus show macOS symbols.
 - Some mouse, trackpad and input-source gestures are checked by hand only ([#99](https://github.com/Pecnikas/openidea-gpui/issues/99) to [#106](https://github.com/Pecnikas/openidea-gpui/issues/106)).
 - Without CodeLLDB, Rust is debugged with lldb-dap, which evaluates C: Rust conditions and watches are refused with a message, and CodeLLDB is offered for installation.

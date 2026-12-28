@@ -1,7 +1,7 @@
 ---
-title: "OpenIDEA"
+title: "KaryoForge"
 sidebarTitle: "首页"
-description: "熟悉的 IDE，用 Rust 重新打造。开源、原生，在 macOS、Windows 和 Linux 上都很快。"
+description: "基于 Rust 和 GPUI 构建的本地优先 IDE，面向软件开发与数据分析。"
 mode: "custom"
 ---
 
@@ -16,22 +16,16 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
   <div className="oi-hero-glow" aria-hidden="true" />
   <div className="oi-grid-bg" aria-hidden="true" />
   <div className="oi-wrap oi-hero-inner">
-    <a className="oi-pill" href="https://github.com/l0ng-ai/openidea">
+    <a className="oi-pill" href="https://github.com/OpenKaryon/karyoforge">
       <span className="oi-pill-dot" />
       开源 · Apache 2.0
       <span className="oi-pill-arrow">→</span>
     </a>
-    <h1 className="oi-title">
-      熟悉的 IDE，
-      <br />
-      <span className="oi-title-accent">用 Rust 重新打造。</span>
-    </h1>
-    <p className="oi-lead">
-      你熟悉的快捷键、工具窗口和随处搜索，装进一个原生桌面应用：不到一秒打开项目，内存只占一小部分。
-    </p>
+    <h1 className="oi-title">KaryoForge</h1>
+    <p className="oi-lead">基于 Rust 和 GPUI 构建的本地优先 IDE，面向软件开发与数据分析。</p>
     <div className="oi-actions">
-      <a className="oi-btn oi-btn-primary" href="https://github.com/l0ng-ai/openidea/releases/latest">
-        下载
+      <a className="oi-btn oi-btn-primary" href="https://github.com/OpenKaryon/karyoforge/releases">
+        发行版本
       </a>
       <a className="oi-btn oi-btn-ghost" href="/zh/introduction">
         阅读文档
@@ -40,73 +34,7 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
     <p className="oi-platforms">macOS · Windows · Linux</p>
   </div>
 
-  <div className="oi-wrap">
-    <img
-      className="oi-shot"
-      src="/images/ide-dark.webp"
-      alt="深色主题下的 OpenIDEA：一个 Java 项目，包含项目树和编辑器"
-      width="2880"
-      height="1800"
-      noZoom
-    />
-  </div>
-</section>
-
-<section className="oi-section">
-  <div className="oi-wrap">
-    <div className="oi-eyebrow">性能对比</div>
-    <h2 className="oi-h2">原生的速度，从外部实测。</h2>
-    <p className="oi-sub">
-      打开 freqtrade（Python，约 770 个文件），缓存已预热，取 5 次运行的中位数，对比默认设置的 IntelliJ IDEA 2026.2.3。
-    </p>
-    <div className="oi-stats">
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          0.9<small>s</small>
-        </div>
-        <div className="oi-stat-label">项目窗口出现</div>
-        <div className="oi-bar">
-          <span style={{ width: "29%" }} />
-        </div>
-        <div className="oi-stat-vs">IntelliJ IDEA：3.1 s</div>
-      </div>
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          1.1<small>s</small>
-        </div>
-        <div className="oi-stat-label">就绪（CPU 平稳）</div>
-        <div className="oi-bar">
-          <span style={{ width: "8%" }} />
-        </div>
-        <div className="oi-stat-vs">IntelliJ IDEA：13.2 s</div>
-      </div>
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          169<small>MB</small>
-        </div>
-        <div className="oi-stat-label">内存（全部进程）</div>
-        <div className="oi-bar">
-          <span style={{ width: "8%" }} />
-        </div>
-        <div className="oi-stat-vs">IntelliJ IDEA：2011 MB</div>
-      </div>
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          0.3<small>s</small>
-        </div>
-        <div className="oi-stat-label">退出</div>
-        <div className="oi-bar">
-          <span style={{ width: "5%" }} />
-        </div>
-        <div className="oi-stat-vs">IntelliJ IDEA：5.9 s</div>
-      </div>
-    </div>
-    <p className="oi-footnote">
-      Windows 11，32 核 AMD，62 GB 内存。IDEA 对 Python 的分析更深入，所以两边的“就绪”并不是同样的工作量。可以用{" "}
-      <a href="https://github.com/l0ng-ai/openidea/blob/main/perf/compare">perf/compare</a> 在自己的机器上复现。
-    </p>
-  </div>
-</section>
+  </section>
 
 <section className="oi-section">
   <div className="oi-wrap">
@@ -163,7 +91,7 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
   <div className="oi-wrap">
     <div className="oi-plug-head">
       <div>
-        <div className="oi-eyebrow">插件市场</div>
+        <div className="oi-eyebrow">OpenIDEA 插件市场</div>
         <h2 className="oi-h2">{pluginCatalog.plugins.length} 个插件，还在增加。</h2>
         <p className="oi-sub">
           Spring、Laravel、Symfony、Kubernetes、AI 提交信息、主题等等，来自 {pluginCatalog.publishers}{" "}
@@ -235,17 +163,17 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
 <section className="oi-cta">
   <div className="oi-hero-glow oi-cta-glow" aria-hidden="true" />
   <div className="oi-wrap oi-cta-inner">
-    <h2 className="oi-h2">不到一秒，打开项目。</h2>
+    <h2 className="oi-h2">打开第一个项目。</h2>
     <p className="oi-sub">免费开源，支持 macOS、Windows 和 Linux。</p>
     <div className="oi-actions">
-      <a className="oi-btn oi-btn-primary" href="https://github.com/l0ng-ai/openidea/releases/latest">
-        下载
+      <a className="oi-btn oi-btn-primary" href="https://github.com/OpenKaryon/karyoforge/releases">
+        发行版本
       </a>
       <a className="oi-btn oi-btn-ghost" href="/zh/guide/quickstart">
         快速开始
       </a>
     </div>
-    <p className="oi-disclaimer">OpenIDEA 与 JetBrains 无关联。IntelliJ IDEA 是 JetBrains s.r.o. 的商标。</p>
+    <p className="oi-disclaimer">KaryoForge 与 JetBrains 无关联。IntelliJ IDEA 是 JetBrains s.r.o. 的商标。</p>
   </div>
 </section>
 

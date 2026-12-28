@@ -4,15 +4,14 @@ How to build the macOS, Linux and Windows packages, sign them and publish a rele
 
 ## Building
 
-You need the Rust toolchain pinned in `mise.toml` (currently 1.100.0 with rustfmt and clippy; `mise install rust` sets it up). A clean build takes a long time: gpui, gpui-component and the OpenIDEA crates are compiled from source. Later builds are incremental.
+You need the Rust toolchain pinned in `mise.toml` (currently 1.100.0 with rustfmt and clippy; `mise install rust` sets it up). A clean build takes a long time: gpui, gpui-component and the KaryoForge crates are compiled from source. Later builds are incremental.
 
-The Linux and macOS packages include `openidea-server` beside the desktop executable for remote hosts with the same operating system and CPU architecture. Build both binaries from the same checkout before packaging.
+Desktop packages include `openidea-server` beside the desktop executable for remote hosts with the same operating system and CPU architecture. Build both binaries from the same checkout before packaging.
 
 On macOS you also need the Xcode command line tools (`xcode-select --install`). GPUI's shaders are compiled at run time.
 
 ```sh
 cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
-packaging/macos/bundle.sh          # dist/OpenIDEA GPUI.app
 packaging/macos/bundle.sh --dmg    # also writes a .dmg and its .sha256
 ```
 
@@ -26,18 +25,17 @@ DEVELOPER_ID="Developer ID Application: <Name> (<TEAMID>)" NOTARY_PROFILE=openid
 
 The script signs with the hardened runtime, notarizes the app and the .dmg, staples both tickets and checks them with `stapler validate` and `spctl --assess`. Without these variables it signs ad hoc as before.
 
-On Linux you need a C toolchain, `pkg-config` and the development files of the libraries GPUI links against. On Debian or Ubuntu:
-
-```sh
-sudo apt-get install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
-cargo build --release -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
-packaging/linux/package.sh         # dist/OpenIDEA-GPUI-<version>-linux-<arch>.tar.gz and its .sha256
-```
+For the optimized Linux tarball, use the [bounded Linux build](karyoforge/README.md).
+The release workflow verifies the archive checksum, installs twice into a prefix
+containing spaces and checks that existing OpenIDEA launchers are unchanged.
+The download assets for remote hosts are `karyoforge-server-<os>-<arch>.gz`
+and the matching `.sha256` files. The wire protocol and bundled executable
+retain the compatible `openidea-server` name.
 
 The experimental Windows x86_64 build uses the MSVC toolchain and PowerShell 7. The manual **Windows package and smoke test** workflow unpacks the ZIP, runs a Rust project with Ctrl+R, opens and cancels the folder dialog, and checks a command in the integrated terminal. It saves screenshots as a workflow artifact. To build the ZIP locally, run
 
 ```powershell
-cargo build --release --locked -p ide-gpui
+./packaging/windows/build.ps1
 ./packaging/windows/package.ps1
 ```
 
@@ -49,7 +47,7 @@ CI (`.github/workflows/ci.yml`) builds and tests every push and pull request to 
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`), not on a local machine:
 
-1. Set the version in `crates/ide-gpui/Cargo.toml` (and `Cargo.lock`, which `cargo build` updates), rename the `Unreleased` section of `CHANGELOG.md` to that version with the date, and merge to `main`.
+1. Set the version in `crates/ide-gpui/Cargo.toml` (and `Cargo.lock`, which `cargo build` updates), add the corresponding version heading in `crates/ide-gpui/notes/whats_new.md`, and merge to `main`.
 2. Tag the merge commit and push the tag:
 
 ```sh

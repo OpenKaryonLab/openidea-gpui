@@ -55,7 +55,10 @@ cargo run --locked --release -p ide-gpui --bin openidea-gpui
 The Cargo binary retains the upstream name `openidea-gpui`. The
 [KaryoForge Linux build](packaging/karyoforge/README.md#build-a-release-with-docker-on-x86-64-linux)
 applies additional rendering patches and packages the desktop launcher as
-`karyoforge-gpui` alongside `openidea-server`. For local builds and tests with
+`karyoforge`. Run `./install.sh` from the extracted directory for a desktop entry
+and a compatibility alias named `karyoforge-gpui`. The private application
+directory also contains `openidea-server`. See [packages](packaging/README.md)
+and [KaryoForge releases](https://github.com/OpenKaryon/karyoforge/releases). For local builds and tests with
 limited disk space, see [build storage limits](packaging/karyoforge/README.md#bounded-local-linux-builds).
 
 For Python projects, select an interpreter in **Settings → Python**. Install

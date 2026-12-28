@@ -6,7 +6,7 @@
 
 web
 
-The IDE is a native desktop app (Rust, drawn with GPUI; macOS and Linux builds today) with its own design language rather than each operating system's native one. Scope: this record covers the IDE application only. The openidea.sh docs site and home page (`docs/`) are out of scope.
+The IDE is a native desktop app (Rust and GPUI) with its own design language rather than each operating system's native one. Scope: this record covers the IDE application only. The documentation site and home page (`docs/`) are out of scope.
 
 ## Users
 
@@ -16,7 +16,7 @@ The IDE is a native desktop app (Rust, drawn with GPUI; macOS and Linux builds t
 
 ## Product Purpose
 
-OpenIDEA brings the IntelliJ IDEA way of working to a native app with a Rust core: editor, code insight, debugger, Git, terminal, database and HTTP clients for 60+ languages. Success means people who know the IDEA way of working can switch without relearning anything, and it opens, responds and quits much faster while using a fraction of the memory.
+KaryoForge brings the IntelliJ IDEA way of working to a native app with a Rust core: editor, code insight, debugger, Git, terminal, database and HTTP clients for 60+ languages. Success means people who know the IDEA way of working can switch without relearning anything, and it opens, responds and quits much faster while using a fraction of the memory.
 
 ## Positioning
 
@@ -47,7 +47,7 @@ Other facts:
 
 ## Brand Commitments
 
-- Name: OpenIDEA. The app icon is `packaging/macos/AppIcon.png`.
+- Name: KaryoForge. The app icon is `crates/ide-gpui/branding/karyoforge.svg`.
 - Not affiliated with JetBrains. IntelliJ IDEA is a trademark of JetBrains s.r.o.
 - Voice is plain, short and factual. It states measurements with their conditions rather than superlatives.
 

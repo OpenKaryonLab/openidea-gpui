@@ -1,7 +1,7 @@
 ---
-title: "OpenIDEA"
+title: "KaryoForge"
 sidebarTitle: "Home"
-description: "The IDE you know, rebuilt in Rust. Open source, native, and fast on macOS, Windows and Linux."
+description: "A local-first IDE for software development and data analysis, built in Rust with GPUI."
 mode: "custom"
 ---
 
@@ -16,23 +16,16 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
   <div className="oi-hero-glow" aria-hidden="true" />
   <div className="oi-grid-bg" aria-hidden="true" />
   <div className="oi-wrap oi-hero-inner">
-    <a className="oi-pill" href="https://github.com/l0ng-ai/openidea">
+    <a className="oi-pill" href="https://github.com/OpenKaryon/karyoforge">
       <span className="oi-pill-dot" />
       Open source · Apache 2.0
       <span className="oi-pill-arrow">→</span>
     </a>
-    <h1 className="oi-title">
-      The IDE you know,
-      <br />
-      <span className="oi-title-accent">rebuilt in Rust.</span>
-    </h1>
-    <p className="oi-lead">
-      Keymap, tool windows and search-everything habits you already have, in a native desktop app that opens in
-      under a second and idles at a fraction of the memory.
-    </p>
+    <h1 className="oi-title">KaryoForge</h1>
+    <p className="oi-lead">A local-first IDE for software development and data analysis, built in Rust with GPUI.</p>
     <div className="oi-actions">
-      <a className="oi-btn oi-btn-primary" href="https://github.com/l0ng-ai/openidea/releases/latest">
-        Download
+      <a className="oi-btn oi-btn-primary" href="https://github.com/OpenKaryon/karyoforge/releases">
+        Releases
       </a>
       <a className="oi-btn oi-btn-ghost" href="/en/introduction">
         Read the docs
@@ -41,74 +34,7 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
     <p className="oi-platforms">macOS · Windows · Linux</p>
   </div>
 
-  <div className="oi-wrap">
-    <img
-      className="oi-shot"
-      src="/images/ide-dark.webp"
-      alt="OpenIDEA in the dark theme: a Java project with the project tree and the editor"
-      width="2880"
-      height="1800"
-      noZoom
-    />
-  </div>
-</section>
-
-<section className="oi-section">
-  <div className="oi-wrap">
-    <div className="oi-eyebrow">Benchmark</div>
-    <h2 className="oi-h2">Native speed, measured from the outside.</h2>
-    <p className="oi-sub">
-      Opening freqtrade (Python, ~770 files) with warm caches, median of 5 runs, against IntelliJ IDEA 2026.2.3 with
-      default settings.
-    </p>
-    <div className="oi-stats">
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          0.9<small>s</small>
-        </div>
-        <div className="oi-stat-label">Window with the project</div>
-        <div className="oi-bar">
-          <span style={{ width: "29%" }} />
-        </div>
-        <div className="oi-stat-vs">3.1 s in IntelliJ IDEA</div>
-      </div>
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          1.1<small>s</small>
-        </div>
-        <div className="oi-stat-label">Ready, CPU settled</div>
-        <div className="oi-bar">
-          <span style={{ width: "8%" }} />
-        </div>
-        <div className="oi-stat-vs">13.2 s in IntelliJ IDEA</div>
-      </div>
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          169<small>MB</small>
-        </div>
-        <div className="oi-stat-label">Memory, all processes</div>
-        <div className="oi-bar">
-          <span style={{ width: "8%" }} />
-        </div>
-        <div className="oi-stat-vs">2011 MB in IntelliJ IDEA</div>
-      </div>
-      <div className="oi-stat">
-        <div className="oi-stat-num">
-          0.3<small>s</small>
-        </div>
-        <div className="oi-stat-label">Quit</div>
-        <div className="oi-bar">
-          <span style={{ width: "5%" }} />
-        </div>
-        <div className="oi-stat-vs">5.9 s in IntelliJ IDEA</div>
-      </div>
-    </div>
-    <p className="oi-footnote">
-      Windows 11, 32-core AMD, 62 GB RAM. IDEA analyses Python more deeply, so "ready" isn't the same work on both
-      sides. Reproduce it with <a href="https://github.com/l0ng-ai/openidea/blob/main/perf/compare">perf/compare</a>.
-    </p>
-  </div>
-</section>
+  </section>
 
 <section className="oi-section">
   <div className="oi-wrap">
@@ -167,7 +93,7 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
   <div className="oi-wrap">
     <div className="oi-plug-head">
       <div>
-        <div className="oi-eyebrow">Plugin Marketplace</div>
+        <div className="oi-eyebrow">OpenIDEA Plugin Marketplace</div>
         <h2 className="oi-h2">{pluginCatalog.plugins.length} plugins and counting.</h2>
         <p className="oi-sub">
           Spring, Laravel, Symfony, Kubernetes, AI commit messages, themes and more, from {pluginCatalog.publishers}{" "}
@@ -240,18 +166,18 @@ export const Kbd = ({ children }) => <span className="oi-kbd">{children}</span>;
 <section className="oi-cta">
   <div className="oi-hero-glow oi-cta-glow" aria-hidden="true" />
   <div className="oi-wrap oi-cta-inner">
-    <h2 className="oi-h2">Open a project in under a second.</h2>
+    <h2 className="oi-h2">Open your first project.</h2>
     <p className="oi-sub">Free and open source, for macOS, Windows and Linux.</p>
     <div className="oi-actions">
-      <a className="oi-btn oi-btn-primary" href="https://github.com/l0ng-ai/openidea/releases/latest">
-        Download
+      <a className="oi-btn oi-btn-primary" href="https://github.com/OpenKaryon/karyoforge/releases">
+        Releases
       </a>
       <a className="oi-btn oi-btn-ghost" href="/en/guide/quickstart">
         Quickstart
       </a>
     </div>
     <p className="oi-disclaimer">
-      OpenIDEA is not affiliated with JetBrains. IntelliJ IDEA is a trademark of JetBrains s.r.o.
+      KaryoForge is not affiliated with JetBrains. IntelliJ IDEA is a trademark of JetBrains s.r.o.
     </p>
   </div>
 </section>

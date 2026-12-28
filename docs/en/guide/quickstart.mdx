@@ -7,18 +7,18 @@ This page takes you from a fresh install to running and debugging a project. Sho
 
 ## Open a project
 
-OpenIDEA opens a folder as a project. Any of these works:
+KaryoForge opens a folder as a project. Any of these works:
 
 - On the Welcome screen, click **Open** and choose the folder, or drop the folder onto the window.
 - Use **File › Open…** (`⌥⇧⌘O` on macOS).
-- From a terminal, run `openidea-gpui .` in the folder. See [Command line](/en/reference/cli).
+- From a terminal, run `karyoforge .` in the folder. See [Command line](/en/reference/cli).
 - Clone a repository with **Clone Repository** on the Welcome screen or **Git › Clone…**.
 
 A single file opened outside any project opens on its own, without a project. Use **Open as Project** in its window to open the containing folder as a project.
 
 ## Trust the project
 
-The first time you open a folder, OpenIDEA asks **Trust and Open Project?** Opening, building or running a project can execute code from its build scripts, so only trust sources you know.
+The first time you open a folder, KaryoForge asks **Trust and Open Project?** Opening, building or running a project can execute code from its build scripts, so only trust sources you know.
 
 - **Trust Project** opens it with everything enabled. Check **Trust projects in** to trust every project in the parent folder too.
 - **Preview in Restricted Mode** opens it read-only for tools: you can browse, edit and search files, but language servers, builds, run configurations and other project commands don't start. A banner shows **Restricted Mode**; click **Trust Project** there when you're ready.
@@ -52,7 +52,7 @@ In the Project tool window, **Options › Appearance › File Details** shows ea
 
 ## Run
 
-OpenIDEA detects what can run in your project and shows a run icon in the gutter next to entry points and tests.
+KaryoForge detects what can run in your project and shows a run icon in the gutter next to entry points and tests.
 
 - Click the gutter icon and choose **Run '…'**, or put the caret in the code and press `⌃⇧R` / `Ctrl+Shift+F10` (**Run Context Configuration**).
 - Choose a configuration in the toolbar and press `⌃R` / `Shift+F10` to run it again.
@@ -68,7 +68,7 @@ Output appears in the **Run** tool window (`⌘4` / `Alt+4`); `⌘F2` / `Ctrl+F2
 3. When the breakpoint hits, the **Debug** tool window shows frames and variables. Step with `F8` (Step Over), `F7` (Step Into) and `⇧F8` / `Shift+F8` (Step Out); resume with `F9` (on macOS also `⌥⌘R`).
 4. Evaluate an expression with `⌥F8` / `Alt+F8`.
 
-If the language's debugger isn't installed yet, OpenIDEA offers to install it and then starts the session. See [Debugging](/en/guide/debugging).
+If the language's debugger isn't installed yet, KaryoForge offers to install it and then starts the session. See [Debugging](/en/guide/debugging).
 
 ## Next steps
 
