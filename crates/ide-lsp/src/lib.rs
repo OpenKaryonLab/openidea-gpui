@@ -468,6 +468,7 @@ pub struct LspManager {
     notebooks: Mutex<HashMap<PathBuf, notebook::NotebookState>>,
     /// The HTML of open Razor documents, for Roslyn's HTML requests.
     razor: razor::State,
+    java_classpath_revision: std::sync::atomic::AtomicU64,
 }
 
 /// Fetched virtual documents kept before the cache is reset.
@@ -871,6 +872,7 @@ impl LspManager {
             injections: injections::State::default(),
             notebooks: Mutex::new(HashMap::new()),
             razor: razor::State::default(),
+            java_classpath_revision: Default::default(),
         })
     }
 

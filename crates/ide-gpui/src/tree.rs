@@ -11,6 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ide_core::IdeEvent;
+use ide_core::event::LspRefreshKind;
 use ide_core::ignored::{DEFAULT_IGNORED_NAMES, IgnoredNames};
 use ide_host::ops;
 use ide_sdk::libraries::LibraryGroup;
@@ -779,6 +780,13 @@ pub struct Tree {
     sdks_request: usize,
     swift_packages: Vec<PathBuf>,
     libs_request: usize,
+    /// Stops the last [`Self::load_classpaths`].
+    classpaths_cancel: ide_core::CancellationToken,
+    /// Counts the files looked for with [`Self::select_opened`], so a late answer for an earlier one is dropped.
+    locate_request: usize,
+    /// The file to select once the SDKs are read.
+    locate_later: Option<PathBuf>,
+    sdks_loading: bool,
     caches: crate::modules::Caches,
     focus: FocusHandle,
     overlay: Entity<Overlay>,
@@ -839,7 +847,11 @@ impl Tree {
                 )
             ) && (this.sdks.is_some() || this.expanded.contains(libraries_node()))
             {
-                this.load_sdks(cx);
+                this.load_sdks(window, cx);
+            }
+            // The Java server resolved the build: versions a BOM sets are known now.
+            if matches!(event, BackendEvent::Ide(IdeEvent::LspRefresh { kind: LspRefreshKind::JavaClasspath, .. })) {
+                this.load_classpaths(cx);
             }
             // The build model, which names the jars, is read in a trusted project only.
             if matches!(event, BackendEvent::Ide(IdeEvent::ProjectTrustChanged { trusted: true, .. })) {
@@ -942,6 +954,10 @@ impl Tree {
             sdks_request: 0,
             swift_packages: Vec::new(),
             libs_request: 0,
+            classpaths_cancel: Default::default(),
+            locate_request: 0,
+            locate_later: None,
+            sdks_loading: false,
             caches: crate::modules::Caches::from_env(),
             focus: cx.focus_handle(),
             overlay,
@@ -974,8 +990,12 @@ impl Tree {
         self.library_roots = LibraryRoots::default();
         self.lib_names.clear();
         self.sdks = None;
+        self.sdks_loading = false;
         self.sdks_request += 1;
         self.swift_packages.clear();
+        self.classpaths_cancel.cancel();
+        self.caches.classpaths.clear();
+        self.locate_request += 1;
         self.libs_request += 1;
         if let Some(root) = root {
             self.expanded.insert(root.clone());
@@ -1661,6 +1681,36 @@ impl Tree {
         }
     }
 
+    /// Asks the running Java server for the jars of the Gradle modules. The jars the build files and
+    /// reports name are listed meanwhile; the resolved ones replace them when the server answers.
+    fn load_classpaths(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let started = root.clone();
+        // A newer request cancels this one, and so does closing the project.
+        let cancel = ide_core::CancellationToken::new();
+        std::mem::replace(&mut self.classpaths_cancel, cancel.clone()).cancel();
+        let token = cancel.clone();
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let build = ops::build::build_model(&host, &w).await?;
+            let modules = build.gradle.iter().flat_map(|g| &g.projects).map(|p| root.join(&p.dir)).collect();
+            Ok(host.project(&w)?.lsp.imported_java_libraries(modules, &token).await)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(classpaths) = task.await else { return };
+            this.update(cx, |this, cx| {
+                if cancel.is_cancelled() || this.root.as_ref() != Some(&started) || classpaths.is_empty() {
+                    return;
+                }
+                if this.caches.classpaths != classpaths {
+                    this.caches.classpaths = classpaths;
+                    this.load_libs(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The library roots of the project, read off the UI thread. The project's documents learn them
     /// too: a tab of a library file opened before they were known turns read-only.
     fn load_libs(&mut self, cx: &mut Context<Self>) {
@@ -1669,6 +1719,8 @@ impl Tree {
         let request = self.libs_request;
         let packages = self.swift_packages.clone();
         let known = self.libs.is_some();
+        let sdks: Vec<PathBuf> =
+            self.sdks.iter().flatten().flat_map(|g| &g.roots).map(|r| r.path.to_path_buf()).collect();
         let mut caches = self.caches.clone();
         let task = self.backend.call(cx, move |host, w| async move {
             let build = ops::build::build_model(&host, &w).await.ok();
@@ -1684,7 +1736,7 @@ impl Tree {
                     .chain(project.iter().flat_map(|p| p.content_roots()))
                     .chain(local)
                     .collect();
-                let roots = LibraryRoots::new(&own, libs.iter().cloned());
+                let roots = LibraryRoots::new(&own, libs.iter().cloned().chain(sdks));
                 let locked =
                     project.map(|p| p.documents.set_libraries(request as u64, roots.clone())).unwrap_or_default();
                 let libs = libs
@@ -1719,6 +1771,7 @@ impl Tree {
                 this.libs = Some(libs);
                 this.library_roots = roots;
                 this.lib_names = names;
+                this.publish_library_roots();
                 this.rebuild();
                 cx.notify();
             })
@@ -1728,17 +1781,30 @@ impl Tree {
     }
 
     /// The project's SDKs. A project that is not trusted runs none of its tools and shows none.
-    fn load_sdks(&mut self, cx: &mut Context<Self>) {
+    fn load_sdks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sdks_request += 1;
+        self.sdks_loading = true;
         let request = self.sdks_request;
         let task = self.backend.call_trusted(cx, |host, w| async move {
             ops::sdk::sdk_groups(&host, &w, ide_core::RequestId::next()).await
         });
-        cx.spawn(async move |this, cx| {
-            let Ok(sdks) = task.await else { return };
-            this.update(cx, |this, cx| {
-                if this.sdks_request == request {
+        cx.spawn_in(window, async move |this, cx| {
+            let sdks = task.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.sdks_request != request {
+                    return;
+                }
+                this.sdks_loading = false;
+                if let Ok(sdks) = sdks {
                     this.sdks = Some(sdks);
+                    this.publish_library_roots();
+                    // Their files open read-only, as those of the other libraries.
+                    this.load_libs(cx);
+                    if let Some(path) = this.locate_later.take()
+                        && this.library_of(&path).is_some()
+                    {
+                        this.select_library_file(&path, window, cx);
+                    }
                     this.rebuild();
                     cx.notify();
                 }
@@ -1771,7 +1837,7 @@ impl Tree {
                     self.load_libs(cx);
                 }
                 if self.sdks.is_none() {
-                    self.load_sdks(cx);
+                    self.load_sdks(window, cx);
                 }
             } else if path.starts_with(libraries_node()) {
                 // An SDK, whose folders came with it.
@@ -2076,7 +2142,11 @@ impl Tree {
 
     /// Shows `path` in the tree: its folders open (and load), then it is selected and scrolled to.
     pub fn select_opened(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.root.clone().filter(|r| path.starts_with(r)) else { return };
+        self.locate_request += 1;
+        self.locate_later = None;
+        let Some(root) = self.root.clone().filter(|r| path.starts_with(r)) else {
+            return self.select_library_file(path, window, cx);
+        };
         for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&root)) {
             self.expanded.insert(dir.to_path_buf());
             if !self.children.contains_key(dir) {
@@ -2086,6 +2156,119 @@ impl Tree {
         self.reveal = Some(path.to_path_buf());
         self.rebuild();
         cx.notify();
+    }
+
+    /// Shows a file outside the project under External Libraries, when they hold it: an entry of an
+    /// archive, a class a language server opened, or a file of java-analyzer's cache, whose place the
+    /// server knows. Archives are read and the server is asked off the UI thread.
+    fn select_library_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self.locate_request;
+        let name = path.to_string_lossy().into_owned();
+        let known = if ide_core::is_virtual_uri(&name) {
+            crate::librarypath::entry_paths(&name, &self.library_archives())
+        } else {
+            vec![name.clone()]
+        };
+        let known: Vec<PathBuf> =
+            known.into_iter().map(PathBuf::from).filter(|p| self.library_of(p).is_some()).collect();
+        let cached = known.is_empty() && !ide_core::is_virtual_uri(&name) && name.ends_with(".java");
+        if known.is_empty() && self.sdks.is_none() {
+            // An SDK may hold it: they are read once one is needed.
+            self.locate_later = Some(path.to_path_buf());
+            if !self.sdks_loading {
+                self.load_sdks(window, cx);
+            }
+        }
+        if known.is_empty() && !cached {
+            return;
+        }
+        let path = path.to_path_buf();
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            let paths = if cached {
+                let origin = ops::lsp::lsp_library_source_origin(&host, &w, path).await?;
+                origin.iter().flat_map(crate::librarypath::origin_paths).map(PathBuf::from).collect()
+            } else {
+                known
+            };
+            host.blocking(move || Ok(paths.into_iter().filter(|p| crate::librarypath::exists(p)).collect::<Vec<_>>()))
+                .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(paths) = task.await else { return };
+            this.update_in(cx, |this, window, cx| {
+                // Another file was looked for, or the project changed meanwhile.
+                if this.locate_request != request {
+                    return;
+                }
+                let Some((path, above)) = paths.into_iter().find_map(|p| this.library_of(&p).map(|above| (p, above)))
+                else {
+                    return;
+                };
+                for dir in above {
+                    if dir != libraries_node() && !this.is_sdk_node(&dir) && !this.children.contains_key(&dir) {
+                        this.load(dir.clone(), window, cx);
+                    }
+                    this.expanded.insert(dir);
+                }
+                this.reveal = Some(path);
+                this.rebuild();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether External Libraries lists `path` or a folder above it.
+    pub fn in_library(&self, path: &Path) -> bool {
+        self.library_of(path).is_some()
+    }
+
+    /// Tells the editors which folders and archives hold library packages: the JDK's sources first.
+    fn publish_library_roots(&self) {
+        let sdks = || self.sdks.iter().flatten();
+        let jdk = sdks().filter(|g| g.kind == "jdk").flat_map(|g| &g.roots).map(|r| r.path.to_path_buf());
+        // A JDK's home folder holds no packages.
+        let jdk = jdk.filter(|p| ide_vfs::is_archive_path(p));
+        let own = sdks().filter(|g| matches!(g.kind.as_str(), "classpath" | "library")).flat_map(|g| &g.roots);
+        let archives = self.libs.iter().flatten().filter(|(path, dir)| !dir && ide_vfs::is_archive_file(path));
+        let archives = archives.map(|(path, _)| ide_vfs::archive_root(path));
+        let roots = jdk.chain(archives).chain(own.map(|r| r.path.to_path_buf())).collect();
+        *self.backend.library_roots.lock().unwrap() = roots;
+    }
+
+    fn is_sdk_node(&self, path: &Path) -> bool {
+        self.sdks.iter().flatten().any(|g| sdk_node(g) == path)
+    }
+
+    /// The rows above `path` under External Libraries, from the outermost; `None` when no library or SDK holds it.
+    fn library_of(&self, path: &Path) -> Option<Vec<PathBuf>> {
+        let below = |root: &Path| -> Vec<PathBuf> {
+            let mut dirs: Vec<PathBuf> = path
+                .ancestors()
+                .skip(1)
+                .take_while(|d| *d != root && d.starts_with(root))
+                .map(Path::to_path_buf)
+                .collect();
+            dirs.reverse();
+            dirs
+        };
+        let node = libraries_node().to_path_buf();
+        for (lib, dir) in self.libs.iter().flatten() {
+            // An archive's row is the archive; its entries lie below `<archive>!`.
+            let inside = if *dir { lib.clone() } else { ide_vfs::archive_root(lib) };
+            if path != inside && path.starts_with(&inside) {
+                return Some([node, lib.clone()].into_iter().chain(below(&inside)).collect());
+            }
+        }
+        for group in self.sdks.iter().flatten() {
+            if let Some(root) = group.roots.iter().find(|r| path != &*r.path && path.starts_with(&*r.path)) {
+                return Some(
+                    [node, sdk_node(group), root.path.to_path_buf()].into_iter().chain(below(&root.path)).collect(),
+                );
+            }
+        }
+        None
     }
 
     /// Shows the folder `dir` selected and open.
@@ -2105,6 +2288,16 @@ impl Tree {
             && let Some(path) = path.as_deref()
         {
             self.select_opened(path, window, cx);
+        }
+        // A file of an SDK is read-only: they are read when a file outside the project may be one of theirs.
+        if self.sdks.is_none()
+            && !self.sdks_loading
+            && path != self.followed
+            && path.as_ref().is_some_and(|p| {
+                p.is_absolute() && !self.root.as_ref().is_some_and(|r| p.starts_with(r)) && !ide_vfs::is_archive_path(p)
+            })
+        {
+            self.load_sdks(window, cx);
         }
         self.followed = path;
     }

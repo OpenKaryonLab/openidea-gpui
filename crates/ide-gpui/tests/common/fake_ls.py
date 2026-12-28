@@ -127,6 +127,8 @@ def handle(req):
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "definitionProvider": True,
             "referencesProvider": True,
+            # Only for a project that asks: other tests count on a server without it.
+            "workspaceSymbolProvider": os.path.exists("store.fk"),
             "documentSymbolProvider": True,
             "implementationProvider": True,
             "typeHierarchyProvider": True,
@@ -142,7 +144,8 @@ def handle(req):
                 {"scheme": "file", "pattern": {"glob": "**/rename-retry.fk", "matches": "file"}}
             ]}}},
             # gopls' protocol for commands that ask before they run; the host uses it for a server named gopls.
-            "experimental": {"interactiveResolveProvider": {"kinds": ["command"]}},
+            "experimental": {"interactiveResolveProvider": {"kinds": ["command"]},
+                             "java-analyzer/classFile": "FAKE_LS_CLASS" in os.environ},
             "executeCommandProvider": {"commands": ["fake.apply", "fake.form"] + (["typescript.tsserverRequest"] if os.environ.get("FAKE_LS_TSSERVER") else [])},
         }})
     elif method == "textDocument/documentColor":
@@ -155,9 +158,16 @@ def handle(req):
             main = params["files"][0]["oldUri"].rsplit("/", 1)[0] + "/main.fk"
             reply(req, {"changes": {main: [{"newText": "price", "range": {
                 "start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 16}}}]}})
+    elif method == "java-analyzer/classFile":
+        reply(req, {"uri": "file://" + os.environ["FAKE_LS_CLASS"]})
+    elif method == "java-analyzer/projectClasspath":
+        reply(req, {"classPaths": [os.environ["FAKE_LS_CLASSPATH"]], "modulePaths": []})
     elif method == "textDocument/didOpen":
         d = params["textDocument"]
         docs[d["uri"]] = d["text"]
+        if "FAKE_LS_CLASSPATH" in os.environ:
+            send({"jsonrpc": "2.0", "method": "$/progress",
+                  "params": {"token": "java-analyzer/load", "value": {"kind": "end"}}})
         publish(d["uri"])
         # `show: <file>` asks the client to show that file of the folder, its second line's word selected,
         # as sourcekit-lsp's Expand Macro does with the expansion.
@@ -327,13 +337,22 @@ def handle(req):
     elif method == "textDocument/hover":
         line = lines_of(params["textDocument"]["uri"])[params["position"]["line"]]
         m = re.match(r"fn (\w+)", line)
-        if line.startswith("total("):
+        if line.startswith("Print"):
+            value = ("```go\nfunc shop.Print(n store.Note) error\n```\n\nPrints it.\n\n"
+                     "[`shop.Print` on pkg.go.dev](https://pkg.go.dev/example.com/store#Note)")
+        elif line.startswith("total("):
             value = "```python\ndef total(x)\n```\n\nAdds up.\n\n:param x: the :class:`int`"
         elif line.startswith("data class "):
             value = "```kotlin\n" + line.rstrip() + "\n```\n\n```kotlin\n" + line.rstrip() + "\n```"
         else:
             value = "```rust\nfn " + m.group(1) + "()\n```\n\ndocs of " + m.group(1) if m else "hover text"
         reply(req, {"contents": {"kind": "markdown", "value": value}})
+    elif method == "workspace/symbol":
+        # As gopls: a name qualified as the query is.
+        at = {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 7}}
+        loc = {"uri": "file://" + os.path.join(os.getcwd(), "store.fk"), "range": at}
+        found = [{"name": "store.Note", "kind": 23, "containerName": "example.com/store", "location": loc}]
+        reply(req, found if params["query"] == "store.Note" else [])
     elif method in ("textDocument/definition", "textDocument/references"):
         uri = params["textDocument"]["uri"]
         loc = {"uri": uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}

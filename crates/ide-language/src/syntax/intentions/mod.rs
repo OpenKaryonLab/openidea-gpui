@@ -10,6 +10,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Tree};
 
 mod elements;
+mod javascript;
 mod json;
 mod jsx;
 mod markdown;
@@ -104,6 +105,8 @@ pub(crate) struct Ask<'a> {
     pub text: &'a str,
     pub selection: Range<usize>,
     pub style: &'a IntentionStyle,
+    /// For a finder that parses a part of the text on its own, like the script of a component.
+    pub syntax: &'a Syntax,
     /// `None` for a language without a bundled grammar.
     pub tree: Option<&'a Tree>,
 }
@@ -162,14 +165,17 @@ type Finder = fn(&Ask, &mut Vec<Intention>);
 fn finders(lang: &str) -> &'static [Finder] {
     match lang {
         "java" => &[numbers::find],
-        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" => &[numbers::find, tags::find, jsx::find],
+        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" => {
+            &[numbers::find, javascript::find, tags::find, jsx::find]
+        }
         "json" | "jsonc" => &[json::find],
         "markdown" => &[markdown::find, tables::find],
         "mdx" => &[tables::find],
         "properties" => &[properties::find],
         "python" => &[python::find],
         "php" | "go" | "ruby" => &[super::rewrites::find],
-        "html" | "xml" | "axaml" | "uxml" | "vue" | "svelte" | "astro" => &[tags::find, elements::find],
+        "html" | "vue" | "svelte" => &[javascript::find, tags::find, elements::find],
+        "xml" | "axaml" | "uxml" | "astro" => &[tags::find, elements::find],
         _ => &[],
     }
 }
@@ -198,7 +204,7 @@ impl Syntax {
         let grammar_of = if lang.as_str() == "astro" { &html } else { lang };
         let grammar = self.grammar(grammar_of).or_else(|| self.web_grammar(grammar_of));
         let tree = grammar.and_then(|g| parse(&g.language, text, None));
-        let ask = Ask { lang: lang.as_str(), text, selection, style, tree: tree.as_ref() };
+        let ask = Ask { lang: lang.as_str(), text, selection, style, syntax: self, tree: tree.as_ref() };
         for find in finders {
             find(&ask, &mut found);
         }

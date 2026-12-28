@@ -2,7 +2,9 @@
 //! conflict dialog).
 
 use crate::theme;
-use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry, SyntaxHighlighter};
+use gpui_kit::component::highlighter::{
+    GrammarConfig, HighlightTheme, InjectionFinder, LanguageRegistry, SyntaxHighlighter, set_injection_finder,
+};
 use gpui_kit::component::input::Rope;
 use gpui_kit::{App, HighlightStyle};
 use std::ops::Range;
@@ -28,6 +30,14 @@ pub fn register_grammars() {
             php.highlights = format!("{PHP_ROLES}\n{}", php.highlights).into();
             registry.register("php", &php);
         }
+        // The strings after `language=` comments.
+        set_injection_finder(InjectionFinder {
+            applies: ide_language::takes_language_comments,
+            find: |language, root, text| {
+                let found = ide_language::comment_injections(language, root, text).into_iter();
+                found.map(|(name, ranges)| (name.into(), ranges)).collect()
+            },
+        });
     });
 }
 
@@ -80,11 +90,16 @@ const PHP_ROLES: &str = r##"
 
 /// The colours of every line, as byte ranges inside that line; `lang` is a language id or a file extension.
 pub fn line_styles(lang: &str, lines: &[String], cx: &App) -> Vec<LineStyles> {
+    line_styles_in(lang, lines, &theme::highlight(cx))
+}
+
+/// [`line_styles`] in the colours of `theme`, off the UI thread too.
+pub(crate) fn line_styles_in(lang: &str, lines: &[String], theme: &HighlightTheme) -> Vec<LineStyles> {
     register_grammars();
     let text = lines.join("\n");
     let mut highlighter = SyntaxHighlighter::new(lang);
     highlighter.update(None, &Rope::from_str(&text), None);
-    let styles = highlighter.styles(&(0..text.len()), &*theme::highlight(cx));
+    let styles = highlighter.styles(&(0..text.len()), theme);
     let mut start = 0;
     lines
         .iter()
@@ -212,6 +227,47 @@ mod tests {
                 "# c\nresource \"a\" \"b\" {\n  size = 2\n}\n",
                 &[("# c", "comment"), ("size", "property"), ("2", "number")],
             ),
+            (
+                "dockerfile",
+                "# c\nFROM rust:1 AS build\nENV KEY=\"b\"\n",
+                &[("# c\n", "comment"), ("FROM", "keyword"), ("KEY", "property"), ("\"b\"", "string")],
+            ),
+            (
+                "powershell",
+                "# c\nfunction Get-It($x) { Write-Host \"a\"; return 1 }\n",
+                &[
+                    ("# c", "comment"),
+                    ("function", "keyword"),
+                    ("Get-It", "function"),
+                    ("$x", "variable"),
+                    ("\"a\"", "string"),
+                    ("1", "number"),
+                ],
+            ),
+            (
+                "r",
+                "# c\ngo <- function(x) { if (x) 1 else \"a\" }\n",
+                &[
+                    ("# c", "comment"),
+                    ("go", "function"),
+                    ("function", "keyword"),
+                    ("if", "keyword"),
+                    ("1", "number"),
+                    ("\"a\"", "string"),
+                ],
+            ),
+            (
+                "perl",
+                "package A;\n# c\nsub go { my $q = 2; return 1 }\n",
+                &[
+                    ("package", "keyword"),
+                    ("A", "type"),
+                    ("# c", "comment"),
+                    ("go", "function"),
+                    ("$q", "variable"),
+                    ("1", "number"),
+                ],
+            ),
             ("nix", "{ a = 1; } # c\n", &[("a", "property"), ("1", "number"), ("# c", "comment")]),
             ("objc", "@interface Foo\n- (int)size;\n@end\nint x = 3;\n", &[("@interface", "keyword"), ("3", "number")]),
             ("ocaml", "let add x = x + 1 (* c *)\n", &[("let", "keyword"), ("add", "function"), ("1", "number")]),
@@ -256,6 +312,79 @@ mod tests {
                 assert_eq!(name_of(lang, text, word).as_deref(), Some(*expected), "{word} in {lang}");
             }
         }
+    }
+
+    /// The commands of a Dockerfile are Bash; the label of a Perl here-document names its language, in capitals.
+    #[test]
+    fn languages_inside_a_dockerfile_and_perl_are_coloured() {
+        let theme = HighlightTheme::default_light();
+        for (lang, text, word) in [
+            ("dockerfile", "FROM a\nRUN if true; then echo 1; fi\n", "then"),
+            ("dockerfile", "FROM a\nRUN <<EOF\nexport X=2\nEOF\n", "export"),
+            ("perl", "my $q = <<SQL;\nSELECT id\nSQL\n", "SELECT"),
+            ("markdown", "```SQL\nSELECT id\n```\n", "SELECT"),
+        ] {
+            let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+            let row = lines.iter().position(|l| l.contains(word)).unwrap();
+            let at = lines[row].find(word).unwrap();
+            let styles = line_styles_in(lang, &lines, &theme);
+            let style = styles[row].iter().find(|(r, _)| *r == (at..at + word.len())).map(|(_, s)| *s);
+            assert_eq!(style.and_then(|s| s.color), theme.style("keyword").and_then(|s| s.color), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_string_after_a_language_comment_is_coloured_as_that_language() {
+        let sql = "SELECT id FROM t";
+        for (lang, before, after) in [
+            ("java", "class A {\n  // language=SQL\n  String q = \"", "\";\n}"),
+            ("kotlin", "// language=SQL\nval q = \"", "\"\n"),
+            ("typescript", "// language=SQL\nconst q = `", "`;"),
+            ("tsx", "const q = run(/* language=SQL */ '", "');"),
+            ("python", "# language=SQL\nq = \"", "\"\n"),
+            ("go", "package a\n\n// language=SQL\nvar q = `", "`\n"),
+            ("rust", "// language=SQL\nconst A: &str = \"", "\";\n"),
+            ("c", "// language=SQL\nchar *q = \"", "\";\n"),
+            ("cpp", "// language=SQL\nauto q = R\"(", ")\";\n"),
+            ("php", "<?php\n// language=SQL\n$q = '", "';\n"),
+            // The comment wins over the language the label names.
+            ("php", "<?php\n// language=SQL\n$q = <<<HTML\n", "\nHTML;\n"),
+            ("yaml", "# language=SQL\nq: |\n  ", "\n"),
+        ] {
+            let text = format!("{before}{sql}{after}");
+            assert_eq!(name_of(lang, &text, "SELECT").as_deref(), Some("keyword"), "{text}");
+            let plain = text.replacen("language=SQL", "language:SQL", 1);
+            assert_ne!(name_of(lang, &plain, "SELECT").as_deref(), Some("keyword"), "{plain}");
+        }
+    }
+
+    #[test]
+    fn an_injected_language_follows_the_edits() {
+        register_grammars();
+        let before = "# language=SQL\nq = \"SELECT 1\"\n";
+        let after = before.replace("=SQL", "=XQL");
+        let mut highlighter = SyntaxHighlighter::new("python");
+        let keyword = |h: &SyntaxHighlighter| {
+            let at = before.find("SELECT").unwrap();
+            let styles = h.styles(&(at..at + 6), &Names);
+            styles.iter().any(|(_, s)| s.font_weight == Some(gpui_kit::FontWeight(100.)))
+        };
+        highlighter.update(None, &Rope::from_str(before), None);
+        assert!(keyword(&highlighter));
+        let at = before.find("SQL").unwrap();
+        let point = |c| tree_sitter::Point::new(0, c);
+        let edit = tree_sitter::InputEdit {
+            start_byte: at,
+            old_end_byte: at + 1,
+            new_end_byte: at + 1,
+            start_position: point(at),
+            old_end_position: point(at + 1),
+            new_end_position: point(at + 1),
+        };
+        highlighter.update(Some(edit), &Rope::from_str(&after), None);
+        assert!(!keyword(&highlighter));
+        highlighter.update(Some(edit), &Rope::from_str(before), None);
+        assert!(keyword(&highlighter));
     }
 
     #[test]

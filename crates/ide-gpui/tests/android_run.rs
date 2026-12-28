@@ -112,8 +112,11 @@ fn force_stop(serial: &str) -> String {
     format!("[{serial}] shell am force-stop {package}")
 }
 
+/// The calls to adb, without those of the title bar's device chooser, which lists the devices at any moment.
 fn calls() -> Vec<String> {
-    std::fs::read_to_string(fake().join("calls")).unwrap_or_default().lines().map(str::to_owned).collect()
+    let calls = std::fs::read_to_string(fake().join("calls")).unwrap_or_default();
+    let listing = |c: &str| c == "devices -l" || c.ends_with(" emu avd name");
+    calls.lines().filter(|c| !listing(c)).map(str::to_owned).collect()
 }
 
 #[gpui_kit::test]
@@ -468,4 +471,117 @@ fn dropping_a_jdwp_forward_does_not_wait_for_adb() {
         assert!(std::time::Instant::now() < deadline, "the forward was never removed: {:#?}", calls());
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// An SDK with one virtual device, `Small`: its adb lists `emulator-5554` once the emulator was started.
+#[cfg(unix)]
+fn sdk_with_an_avd() -> tempfile::TempDir {
+    let sdk = tempfile::tempdir().unwrap();
+    let program = |path: &str, script: &str| {
+        let file = sdk.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("#!/bin/sh\nup='{}/up'\n{script}", sdk.path().display())).unwrap();
+        common::make_executable(&file);
+    };
+    program(
+        "platform-tools/adb",
+        "case \"$*\" in\n\
+         'devices -l') echo 'List of devices attached'; [ -f \"$up\" ] && echo 'emulator-5554 device model:sdk'; exit 0;;\n\
+         *'emu avd name') printf 'Small\\r\\nOK\\r\\n';;\n\
+         *'emu kill') rm \"$up\";;\n\
+         'pair 10.0.0.2:37123 123456') echo 'Successfully paired to 10.0.0.2:37123';;\n\
+         pair*) echo 'Failed: Wrong password or connection was dropped.';;\n\
+         esac\n",
+    );
+    program(
+        "emulator/emulator",
+        "case \"$1\" in -list-avds) echo Small;; *) touch \"$up\"; while [ -f \"$up\" ]; do sleep 0.1; done;; esac\n",
+    );
+    sdk
+}
+
+#[cfg(unix)]
+fn with_sdk(cx: &mut TestAppContext, sdk: &Path) -> (Rig, Entity<Run>) {
+    let properties = format!("sdk.dir={}\n", sdk.display());
+    let mut rig = rig_with(
+        cx,
+        &[
+            ("settings.gradle.kts", b"include(\":app\")\n"),
+            ("local.properties", properties.as_bytes()),
+            ("gradlew", GRADLEW),
+            (
+                "app/build.gradle.kts",
+                b"plugins { id(\"com.android.application\") }\nandroid { namespace = \"com.example.app\" }\n",
+            ),
+        ],
+    );
+    rig.trust();
+    detected(&mut rig);
+    let run = run(&rig);
+    (rig, run)
+}
+
+#[cfg(unix)]
+fn click(rig: &mut Rig, selector: &'static str) {
+    rig.until(selector, |cx| cx.debug_bounds(selector).is_some());
+    let at = rig.cx.debug_bounds(selector).unwrap().center();
+    rig.cx.simulate_click(at, Default::default());
+    rig.cx.run_until_parked();
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_run_on_a_stopped_virtual_device_starts_its_emulator_first(cx: &mut TestAppContext) {
+    let _guard = lock();
+    let sdk = sdk_with_an_avd();
+    let (mut rig, run) = with_sdk(cx, sdk.path());
+    let config = detected(&mut rig);
+    click(&mut rig, "run-devices");
+    click(&mut rig, "run-device-avd:Small");
+    assert_eq!(
+        run.read_with(&rig.cx, |r, _| r.chosen_emulator().map(|(d, on)| (d.name.clone(), on))).unwrap().0,
+        "Small"
+    );
+    run.update(&mut rig.cx, |r, cx| r.start(config, cx));
+    rig.until_clocked("the app on the emulator", |_| {
+        calls().iter().any(|c| c.starts_with("[emulator-5554] shell am start"))
+    });
+    assert!(sdk.path().join("up").exists(), "the emulator was started");
+    assert!(calls().iter().any(|c| c.starts_with("[emulator-5554] install")), "{:#?}", calls());
+    // The run lasts while the app does.
+    run.update(&mut rig.cx, |r, cx| r.stop(0, cx));
+    wait_exit(&mut rig, &run);
+
+    run.update(&mut rig.cx, |r, cx| r.list_devices(cx));
+    rig.until("the running emulator", |cx| run.read_with(cx, |r, _| r.chosen_emulator().is_some_and(|e| e.1.1)));
+    click(&mut rig, "run-devices");
+    click(&mut rig, "android::StopEmulator");
+    rig.until("the stopped emulator", |cx| run.read_with(cx, |r, _| r.chosen_emulator().is_some_and(|e| e.1.0)));
+    assert!(!sdk.path().join("up").exists());
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_wrong_pairing_code_keeps_the_dialog_open_and_the_right_one_closes_it(cx: &mut TestAppContext) {
+    use ide_gpui::android::devices::{PairDevices, PairDialog};
+    let _guard = lock();
+    let sdk = sdk_with_an_avd();
+    let (mut rig, _) = with_sdk(cx, sdk.path());
+    rig.cx.dispatch_action(PairDevices);
+    rig.cx.run_until_parked();
+    let dialog = rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog::<PairDialog>()).expect("the dialog");
+    let (pairing, code) = dialog.read_with(&rig.cx, |d, _| (d.pairing.clone(), d.code.clone()));
+    let set = |rig: &mut Rig, code_text: &'static str| {
+        pairing.update_in(&mut rig.cx, |i, window, cx| i.set_value("10.0.0.2:37123", window, cx));
+        code.update_in(&mut rig.cx, |i, window, cx| i.set_value(code_text, window, cx));
+        rig.cx.run_until_parked();
+        click(rig, "pair-ok");
+    };
+    set(&mut rig, "000000");
+    rig.until("adb's answer", |cx| {
+        dialog.read_with(cx, |d, _| d.error().is_some_and(|e| e.contains("Wrong password")))
+    });
+    set(&mut rig, "123456");
+    let ws = rig.ws.clone();
+    rig.until("the closed dialog", |cx| ws.read_with(cx, |w, _| w.deploy_dialog::<PairDialog>().is_none()));
 }

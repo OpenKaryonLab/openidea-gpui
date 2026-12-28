@@ -516,6 +516,12 @@ pub fn set_settings(
     } else {
         Vec::new()
     };
+    // The layer that is written: what it holds reaches the other projects too.
+    let inspections = || match &current {
+        Some(p) if project_scope => p.settings.effective().inspections,
+        _ => host.global_settings.effective().inspections,
+    };
+    let inspections_before = is_inspections(key).then(inspections);
     let settings = match &current {
         Some(p) if project_scope => p.settings.set(scope, key, value)?,
         Some(p) => {
@@ -527,7 +533,8 @@ pub fn set_settings(
     if let Some(p) = &current {
         p.documents.set_settings_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
     }
-    let roots_changed = apply_written(host, current, project_scope, key, variants_before);
+    let labels = inspections_before.is_some_and(|before| before.same_server_settings(&inspections()));
+    let roots_changed = apply_written(host, current, project_scope, key, variants_before, labels);
     Ok(SettingsApplied { settings: host.with_proxy_password(settings), project_scope, roots_changed })
 }
 
@@ -565,10 +572,15 @@ pub fn apply_file_edit(host: &Host, window: &str, before: &Settings, after: &Set
             }
             _ => Vec::new(),
         };
-        if let Some(root) = apply_written(host, current.clone(), current.is_some(), &key, variants_before) {
+        let labels = is_inspections(&key) && before.inspections.same_server_settings(&after.inspections);
+        if let Some(root) = apply_written(host, current.clone(), current.is_some(), &key, variants_before, labels) {
             host.window_sink(window).emit(IdeEvent::ProjectRootsChanged { root });
         }
     }
+}
+
+fn is_inspections(key: &str) -> bool {
+    key == "inspections" || key.starts_with("inspections.")
 }
 
 /// Whether the setting `key` reaches the language servers as code style or another setting of theirs.
@@ -581,8 +593,7 @@ fn styles_servers(key: &str) -> bool {
         // The project encoding is java-analyzer's `encoding`.
         || key == "editor.encodings"
         || key == "editor.encodings.project"
-        || key == "inspections"
-        || key.starts_with("inspections.")
+        || is_inspections(key)
         || key == "files"
         || key == "files.composeFileOverrides"
         || key.starts_with("files.composeFileOverrides.")
@@ -606,6 +617,7 @@ pub fn reaches_servers(key: &str) -> bool {
 }
 
 /// Applies `key`, just written to `current`'s project file (`project_scope`) or the user file, to the open projects.
+/// `labels`: only names and descriptions of inspection profiles changed, which no server reads.
 /// The root whose content roots changed, if it did.
 fn apply_written(
     host: &Host,
@@ -613,6 +625,7 @@ fn apply_written(
     project_scope: bool,
     key: &str,
     variants_before: VariantsBefore,
+    labels: bool,
 ) -> Option<ide_core::IpcPath> {
     let is_proxy = key == "proxy" || key.starts_with("proxy.");
     // A global value reaches every other open project too.
@@ -735,7 +748,7 @@ fn apply_written(
     }
     // A new interpreter / toolchain / server executable restarts the language servers it affects.
     // So do inspections that are compiler options (`ide-sdk` `configure_java_compiler`).
-    let (code_style, toolchain) = (styles_servers(key), sets_toolchain(key));
+    let (code_style, toolchain) = (styles_servers(key) && !labels, sets_toolchain(key));
     // Changing the UI language restarts running language servers so they re-initialize with the new locale.
     let appearance_locale = key == "appearance" || key == "appearance.locale";
     // A run target chosen as the Python interpreter (or changed) needs a snapshot of its libraries.
@@ -762,18 +775,21 @@ fn apply_written(
         || "languages.java.maven.linkedProjects".starts_with(key)
         || "languages.java.gradle.linkedProjects".starts_with(key)
         // The selected Android build variants decide which source sets are roots.
-        || crate::android_env::affects_setting(key, "languages.android.buildVariants");
+        || crate::android_env::affects_setting(key, "languages.android.buildVariants")
+        // The linked sbt builds decide the index scope and the watchers.
+        || "languages.sbt.linkedProjects".starts_with(key);
     // Content roots and excludes (files.exclude, ignored names, excluded folders) reach the
     // index and the watchers without reopening the project (the rescan runs in the background).
     if roots_changed || key == "files" || key.starts_with("files.") {
-        let mut affected = affected();
-        // A workspace open in another window may hold this project: its excluded folders apply there.
-        if roots_changed
-            && project_scope
-            && let Some(own) = &current
-        {
-            affected.extend(host.projects().into_iter().filter(|p| p.member_excludes.read().contains_key(&own.root)));
-        }
+        let affected = affected();
+        // A workspace open in another window may hold this project: its excluded folders apply there,
+        // and that window hears of it only through this event (as when a member is attached).
+        let holders: Vec<_> = match &current {
+            Some(own) if roots_changed && project_scope => {
+                host.projects().into_iter().filter(|p| p.member_excludes.read().contains_key(&own.root)).collect()
+            }
+            _ => Vec::new(),
+        };
         // A global value reaches every project, and no project's settings_set answer reports it.
         let notify = roots_changed && !project_scope;
         host.runtime.spawn_blocking(move || {
@@ -786,6 +802,11 @@ fn apply_written(
                 if notify {
                     project.sink.emit(IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
                 }
+            }
+            for project in holders {
+                project.invalidate_scans();
+                project.refresh_index_scope();
+                project.sink.emit(IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
             }
         });
     }

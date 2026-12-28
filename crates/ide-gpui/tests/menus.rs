@@ -29,8 +29,9 @@ fn every_area_has_a_menu() {
         ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"].iter().all(|n| items("Edit").contains(&n.to_string()))
     );
     let view = items("View");
-    assert_eq!(view.len(), 54);
+    assert_eq!(view.len(), 56);
     for name in [
+        "Android Preview",
         "Project",
         "Problems",
         "Ports",

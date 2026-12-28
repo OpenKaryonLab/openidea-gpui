@@ -60,6 +60,7 @@ macro_rules! cjk_punctuation {
         r"\u{2018}-\u{201f}\u{3000}-\u{3003}\u{3008}-\u{301f}\u{ff01}-\u{ff0f}\u{ff1a}-\u{ff20}\u{ff3b}-\u{ff40}\u{ff5b}-\u{ff65}"
     };
 }
+pub(crate) use cjk_punctuation;
 static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(concat!(r#"(?-u:\b)https?://[^\s<>"'`"#, cjk_punctuation!(), "]+")).unwrap());
 /// Node prints ES modules this way, spaces and other characters percent-encoded. A bare `?` or `#` starts a query or a

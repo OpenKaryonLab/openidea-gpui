@@ -4,6 +4,7 @@ extensions = ["dockerfile", "containerfile"]
 filenames = ["Dockerfile", "Containerfile", "Dockerfile.*", "Containerfile.*", "*.Dockerfile"]
 first-line = "^#\\s*syntax\\s*=\\s*docker/dockerfile"
 line-comment = "#"
+tree-sitter = "dockerfile"
 indent = { tab-size = 4, insert-spaces = true }
 ui-mode = "Dockerfile"
 

@@ -2,7 +2,8 @@
 //! back, splitting and joining `if` statements, flipping a comparison, and 'switch' to 'if' and back. The code
 //! does the same after each; where that can't be told, the intention isn't offered.
 
-use super::Syntax;
+use super::{Ask, Intention};
+use crate::syntax::sfc::script_regions;
 use ide_core::LanguageId;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -10,78 +11,67 @@ use tree_sitter::Node;
 
 type Edit = (Range<usize>, String);
 
-/// One intention: its title with the names that go into it, the edits (byte ranges of the text as given,
-/// in order, not touching) and the caret after them, in the edited text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JavaScriptIntention {
-    pub title: &'static str,
-    pub names: Vec<(&'static str, &'static str)>,
-    pub edits: Vec<Edit>,
-    pub caret: usize,
-}
-
-impl Syntax {
-    /// The intentions at `caret` (an empty selection) of a script, or of a `<script>` in a Vue or Svelte
-    /// component. `unit` is the text of one indent level.
-    pub fn javascript_intentions(
-        &self,
-        lang: &LanguageId,
-        text: &str,
-        caret: usize,
-        unit: &str,
-    ) -> Vec<JavaScriptIntention> {
-        if matches!(lang.as_str(), "vue" | "svelte" | "html") {
-            let regions = self
-                .analyze(&LanguageId::new("html"), text, |_, tree, text| Some(super::sfc::script_regions(tree, text)));
-            let region = regions.into_iter().flatten().find(|r| r.base <= caret && caret <= r.base + r.text.len());
-            let Some(region) = region else { return Vec::new() };
-            let mut found = self.javascript_intentions(&region.language, &region.text, caret - region.base, unit);
-            for intention in &mut found {
-                intention.caret += region.base;
-                for (range, _) in &mut intention.edits {
-                    *range = range.start + region.base..range.end + region.base;
-                }
-            }
-            return found;
+/// The actions at the caret of a script, or of a `<script>` in a page or a Vue or Svelte component.
+pub(super) fn find(ask: &Ask, out: &mut Vec<Intention>) {
+    let Some(caret) = ask.caret() else { return };
+    let unit = &ask.style.unit;
+    if !matches!(ask.lang, "vue" | "svelte" | "html") {
+        out.extend(ask.tree.into_iter().flat_map(|tree| intentions(tree.root_node(), ask.text, caret, unit)));
+        return;
+    }
+    let html = LanguageId::new("html");
+    let regions = ask.syntax.analyze(&html, ask.text, |_, tree, text| Some(script_regions(tree, text)));
+    let region = regions.into_iter().flatten().find(|r| r.base <= caret && caret <= r.base + r.text.len());
+    let Some(region) = region else { return };
+    let base = region.base;
+    let found = ask.syntax.analyze(&region.language, &region.text, |_, tree, text| {
+        Some(intentions(tree.root_node(), text, caret - base, unit))
+    });
+    out.extend(found.into_iter().flatten().map(|mut intention| {
+        intention.select = intention.select.start + base..intention.select.end + base;
+        for (range, _) in &mut intention.edits {
+            *range = range.start + base..range.end + base;
         }
-        self.analyze(lang, text, |g, tree, text| {
-            matches!(g.spec.name, "javascript" | "typescript" | "tsx")
-                .then(|| intentions(tree.root_node(), text, caret, unit))
-        })
-        .unwrap_or_default()
-    }
+        intention
+    }));
 }
 
-fn intentions(root: Node, text: &str, caret: usize, unit: &str) -> Vec<JavaScriptIntention> {
-    if !text.is_char_boundary(caret) {
-        return Vec::new();
-    }
+fn intentions(root: Node, text: &str, caret: usize, unit: &str) -> Vec<Intention> {
     let s = Script { root, text, unit };
     let mut out = Vec::new();
-    let mut add = |title, names: &[(&'static str, &'static str)], change: Option<Change>| {
+    let mut add = |title: String, change: Option<Change>| {
         if let Some(Change { edits, caret: at }) = change {
             let edits = joined(edits);
-            let caret = at.place(caret, text, &edits);
-            out.push(JavaScriptIntention { title, names: names.to_vec(), edits, caret });
+            let at = at.place(caret, text, &edits);
+            out.push(Intention {
+                title: title.into(),
+                values: Vec::new(),
+                edits,
+                select: at..at,
+                also: None,
+                copy: None,
+            });
         }
     };
-    add("Flip 'if-else'", &[], s.flip_if(caret));
+    let replace = |from: &str, to: &str| format!("Replace '{from}' with '{to}'");
+    add("Flip 'if-else'".into(), s.flip_if(caret));
     if let Some((change, symbol)) = s.de_morgan(caret) {
-        add("Replace '{from}' with '{to}'", &[("from", symbol), ("to", opposite(symbol).unwrap())], Some(change));
+        add(replace(symbol, opposite(symbol).unwrap()), Some(change));
     }
-    add("Replace '{from}' with '{to}'", &[("from", "if else"), ("to", "?:")], s.if_to_conditional(caret));
-    add("Replace '{from}' with '{to}'", &[("from", "?:"), ("to", "if else")], s.conditional_to_if(caret));
-    add("Split into 2 'if' statements", &[], s.split_if(caret));
-    add("Join two 'if' statements", &[], s.join_if(caret));
+    add(replace("if else", "?:"), s.if_to_conditional(caret));
+    add(replace("?:", "if else"), s.conditional_to_if(caret));
+    add("Split into 2 'if' statements".into(), s.split_if(caret));
+    add("Join two 'if' statements".into(), s.join_if(caret));
     if let Some((change, operator, flipped)) = s.flip_comparison(caret) {
-        if operator == flipped {
-            add("Flip '{operator}'", &[("operator", operator)], Some(change));
+        let title = if operator == flipped {
+            format!("Flip '{operator}'")
         } else {
-            add("Flip '{operator}' to '{flipped}'", &[("operator", operator), ("flipped", flipped)], Some(change));
-        }
+            format!("Flip '{operator}' to '{flipped}'")
+        };
+        add(title, Some(change));
     }
-    add("Replace '{from}' with '{to}'", &[("from", "switch"), ("to", "if")], s.switch_to_if(caret));
-    add("Replace '{from}' with '{to}'", &[("from", "if"), ("to", "switch")], s.if_to_switch(caret));
+    add(replace("switch", "if"), s.switch_to_if(caret));
+    add(replace("if", "switch"), s.if_to_switch(caret));
     out
 }
 

@@ -5928,6 +5928,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ide-android-preview"
+version = "0.1.56"
+dependencies = [
+ "dunce",
+ "hex",
+ "ide-build",
+ "ide-core",
+ "ide-sdk",
+ "ide-tools",
+ "parking_lot 0.12.5",
+ "roxmltree 0.21.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "specta",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
 name = "ide-build"
 version = "0.1.56"
 dependencies = [
@@ -6163,6 +6185,7 @@ dependencies = [
  "ide-ai",
  "ide-analysis",
  "ide-android",
+ "ide-android-preview",
  "ide-build",
  "ide-core",
  "ide-coverage",
@@ -6203,6 +6226,7 @@ dependencies = [
  "jiff 0.2.38",
  "libc",
  "lsp-types",
+ "markdown",
  "num",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -6274,6 +6298,7 @@ dependencies = [
  "ide-ai",
  "ide-analysis",
  "ide-android",
+ "ide-android-preview",
  "ide-build",
  "ide-command",
  "ide-core",
@@ -6477,6 +6502,7 @@ dependencies = [
  "tree-sitter-c-sharp",
  "tree-sitter-cfml",
  "tree-sitter-cmake",
+ "tree-sitter-containerfile",
  "tree-sitter-cpp",
  "tree-sitter-css 0.25.0",
  "tree-sitter-dart",
@@ -6502,9 +6528,11 @@ dependencies = [
  "tree-sitter-ocaml",
  "tree-sitter-odin",
  "tree-sitter-php 0.25.1",
+ "tree-sitter-powershell",
  "tree-sitter-prisma-io",
  "tree-sitter-proto 0.6.0",
  "tree-sitter-python 0.25.0",
+ "tree-sitter-r",
  "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-scala",
@@ -6515,6 +6543,7 @@ dependencies = [
  "tree-sitter-xml",
  "tree-sitter-yaml",
  "tree-sitter-zig",
+ "ts-parser-perl",
  "unicode-width",
 ]
 
@@ -12805,6 +12834,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-containerfile"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4811d55a5a2c32bb024b441c32b7417c3ec1af1a080a25fa20d321627b65a2b"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-cpp"
 version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13141,6 +13180,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree-sitter-powershell"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa49d15e5b291030a548447445e0547992eff1438e7cd9133bfec99a9ba962a9"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-prisma-io"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13185,6 +13234,16 @@ name = "tree-sitter-python"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bf85fd39652e740bf60f46f4cda9492c3a9ad75880575bf14960f775cb74a1c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-r"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffc9954ec870dcad6cffdd302b405306c68cf031ed79a78cd9746f6740d9fe20"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -13326,6 +13385,16 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "ts-parser-perl"
+version = "2.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84646e613a1fceede83453728d4ee3aa7339b816951e8f81a1ab4fa53a088197"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
 
 [[package]]
 name = "ttf-parser"

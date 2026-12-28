@@ -259,6 +259,17 @@ fn docs_a_server_sends_inline_show_when_the_setting_is_on(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn complete_current_statement_inserts_the_selected_item_first(cx: &mut TestAppContext) {
+    let (mut rig, state) = typing_rig(cx);
+    rig.cx.simulate_keystrokes(". a l");
+    menu_for(&mut rig, &state, ".al");
+    rig.cx.dispatch_action(ide_gpui::actions::CompleteStatement);
+    rig.cx.run_until_parked();
+    let text = state.read_with(&rig.cx, |s, _| s.text().to_string());
+    assert!(text.ends_with(".alpha\n"), "{text:?}");
+}
+
+#[gpui_kit::test]
 fn a_name_accepted_in_a_plain_python_string_makes_it_an_f_string(cx: &mut TestAppContext) {
     let mut rig = common::rig_prepared(cx, &[("a.py", b"alpha = 1\ns = \"hi \"\n")], true, |project| {
         let quoted = |path: std::path::PathBuf| format!("{:?}", path.to_string_lossy());

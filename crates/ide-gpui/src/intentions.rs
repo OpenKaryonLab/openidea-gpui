@@ -87,7 +87,7 @@ impl CodeActionProvider for Intentions {
                 backend.call(cx, move |host, w| async move {
                     if generate {
                         let found = if read_only { Vec::new() } else { table_of_contents(&host, &text, range.start) };
-                        return Ok((found, stamp(&text), None, None));
+                        return Ok((found, stamp(&text), None, Vec::new()));
                     }
                     let level = host.project(&w)?.settings.effective().languages.php.language_level;
                     let style = ide_language::IntentionStyle { unit, php_level: Some(level).filter(|l| !l.is_empty()) };
@@ -95,6 +95,10 @@ impl CodeActionProvider for Intentions {
                     let mut found = host.syntax().intentions(&language, &text, range.clone(), &style);
                     if language.0 == crate::langactions::CARGO && range.is_empty() {
                         found.extend(ide_language::cargo_specification(&text, at).map(Into::into));
+                    }
+                    if range.is_empty() {
+                        let removed = host.syntax().uninject_language(&language, &text, at);
+                        found.extend(removed.map(|change| ("Uninject language", change).into()));
                     }
                     if crate::cssactions::supported(language.as_str()) {
                         found.extend(crate::cssactions::find(language.as_str(), &text, range));

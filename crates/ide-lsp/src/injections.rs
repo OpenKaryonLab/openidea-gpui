@@ -121,33 +121,38 @@ impl LspManager {
     /// Refresh on demand as well as after edits: point requests need not wait for the debounce.
     pub async fn refresh_injections(&self, doc: DocId) -> IdeResult<()> {
         let _refresh = self.injections.refresh.lock().await;
-        let generation = self.injections.generation.load(Ordering::Acquire);
-        let Ok(snap) = self.snapshot(doc) else { return Ok(()) };
-        if self.is_injected_doc(doc) || self.injections.refreshed.lock().get(&doc) == Some(&(snap.version as u32)) {
-            return Ok(());
-        }
-        let provider = self.injections.provider.read().clone();
-        let ranges = if snap.text.as_str().len() <= MAX_INJECTED_DOCUMENT_BYTES && !uri_is_virtual(&snap.path) {
-            if let Some(provider) = provider {
-                let (path, language, text, version) = (snap.path, snap.language, snap.text, snap.version);
-                tokio::task::spawn_blocking(move || provider(&path, &language, version as u32, text.as_str()))
-                    .await
-                    .map_err(|e| IdeError::unavailable(e.to_string()))?
+        loop {
+            let generation = self.injections.generation.load(Ordering::Acquire);
+            let Ok(snap) = self.snapshot(doc) else { return Ok(()) };
+            if self.is_injected_doc(doc) || self.injections.refreshed.lock().get(&doc) == Some(&(snap.version as u32)) {
+                return Ok(());
+            }
+            let provider = self.injections.provider.read().clone();
+            let ranges = if snap.text.as_str().len() <= MAX_INJECTED_DOCUMENT_BYTES && !uri_is_virtual(&snap.path) {
+                if let Some(provider) = provider {
+                    let (path, language, text, version) = (snap.path, snap.language, snap.text, snap.version);
+                    tokio::task::spawn_blocking(move || provider(&path, &language, version as u32, text.as_str()))
+                        .await
+                        .map_err(|e| IdeError::unavailable(e.to_string()))?
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
+            };
+            if let Some(me) = self.me.upgrade() {
+                tokio::task::spawn_blocking(move || me.set_injections_at(doc, snap.version as u32, ranges, generation))
+                    .await
+                    .map_err(|e| IdeError::unavailable(e.to_string()))?;
             }
-        } else {
-            Vec::new()
-        };
-        if let Some(me) = self.me.upgrade() {
-            tokio::task::spawn_blocking(move || me.set_injections_at(doc, snap.version as u32, ranges, generation))
-                .await
-                .map_err(|e| IdeError::unavailable(e.to_string()))?;
+            if !self.snapshot(doc).is_ok_and(|s| s.version == snap.version) {
+                return Err(IdeError::cancelled());
+            }
+            // The plugins changed meanwhile, which says nothing against the request that waits for this: ask them again.
+            if self.injection_generation() == generation {
+                return Ok(());
+            }
         }
-        if self.injection_generation() != generation || !self.snapshot(doc).is_ok_and(|s| s.version == snap.version) {
-            return Err(IdeError::cancelled());
-        }
-        Ok(())
     }
 
     /// Revision of plugin providers used to reject an obsolete refresh.

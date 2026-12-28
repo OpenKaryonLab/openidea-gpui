@@ -49,6 +49,7 @@ actions!(
         GotoRelated,
         SwitchHeaderSource,
         ShowMacroExpansion,
+        ExpressionTypeInfo,
         NextProblem,
         PrevProblem,
         ApplyQuickFix,
@@ -333,8 +334,8 @@ pub struct Provider {
     /// Formatting as the user types `;` or `}`: its own slot, so a newer keystroke is the only thing that replaces it.
     pub typing: Slot,
     definitions: Rc<RefCell<Vec<Location>>>,
-    /// `definitions` were found by their name, not by the server.
-    by_name: Rc<Cell<bool>>,
+    /// What to say about `definitions` the server did not find.
+    note: Rc<Cell<Option<&'static str>>>,
     listed: Rc<RefCell<Listed>>,
     shown: Cell<bool>,
     resolving: Slot,
@@ -507,7 +508,7 @@ impl Provider {
             action: Slot::default(),
             typing: Slot::default(),
             definitions: Rc::default(),
-            by_name: Rc::default(),
+            note: Rc::default(),
             listed: Rc::default(),
             shown: Cell::new(false),
             resolving: Slot::default(),
@@ -536,9 +537,24 @@ impl Provider {
         lsp.hover_provider = Some(self.clone());
         lsp.definition_provider = Some(self.clone());
         let me = self.clone();
-        lsp.show_document = Some(Rc::new(move |params, _, cx| {
+        lsp.show_document = Some(Rc::new(move |params, window, cx| {
+            use crate::doclinks::Target;
+            match crate::doclinks::followed(params.uri.as_str()) {
+                Some(Target::Url(url)) => {
+                    gpui_kit::component::open_link(&url, window, cx);
+                    return true;
+                }
+                Some(Target::Missing(name)) => {
+                    let text = crate::locale::message("Cannot find file '{file}'", "file", &name);
+                    me.view.update(cx, |v, cx| v.say(crate::prompt::Level::Error, text, cx)).ok();
+                    return true;
+                }
+                _ => {}
+            }
             let several: Vec<Location> = me.definitions.borrow().clone();
             let at = params.selection.map(|r| Pos::new(r.start.line, r.start.character));
+            // A link to a file without a place in it leaves the caret of an open editor alone.
+            let at = at.filter(|at| !several.is_empty() || *at != Pos::new(0, 0));
             // A library target is no file: its URI travels as the path and opens as a virtual document.
             let (target, at) = match several.as_slice() {
                 [one] if one.uri.is_some() => (one.path.to_path_buf(), Some(one.range.start)),
@@ -554,14 +570,13 @@ impl Provider {
                     (label, l.path.to_path_buf(), l.range.start)
                 })
                 .collect();
-            const BY_NAME: &str = "Matched by name only";
-            let by_name = me.by_name.get();
+            let note = me.note.get();
             me.intel.update(cx, |intel, cx| match (items.len() > 1, at) {
-                (true, _) => intel.pick(if by_name { BY_NAME } else { "Definitions" }, items, cx),
+                (true, _) => intel.pick(note.unwrap_or("Definitions"), items, cx),
                 (false, at) => intel.open(target, at, cx),
             });
-            if by_name && several.len() == 1 {
-                let text = crate::locale::text(BY_NAME).to_string();
+            if let Some(note) = note.filter(|_| several.len() == 1) {
+                let text = crate::locale::text(note).to_string();
                 me.view.update(cx, |v, cx| v.say(crate::prompt::Level::Info, text, cx)).ok();
             }
             true
@@ -855,7 +870,7 @@ fn expression_item(item: crate::workflowexpr::Item, text: &Rope, range: Range<us
     }
 }
 
-fn line_before(text: &Rope, offset: usize) -> String {
+pub(crate) fn line_before(text: &Rope, offset: usize) -> String {
     text.slice(text.line_start_offset(text.offset_to_point(offset).row)..offset).to_string()
 }
 
@@ -1248,6 +1263,14 @@ impl CompletionProvider for Provider {
                 }
                 crate::compose::is_compose(&p, &whole).then(|| crate::compose::complete(&whole, offset)).flatten()
             });
+        // The id of a `language=` comment.
+        let ids = self.view.upgrade().filter(|_| !only_templates).and_then(|v| {
+            let v = v.read(cx);
+            crate::langcomments::complete(&v.backend.host, &v.language, &text, offset)
+        });
+        // A server has nothing to say there.
+        let in_id = ids.is_some();
+        let own_rows = ids.or(own_rows);
         // A name typed after `{` in a plain Python string: accepting it makes the literal an f-string.
         let fstring = (self.python && !only_templates && text_before(&text, offset).contains('{'))
             .then(|| crate::fstring::request(&text.to_string(), offset))
@@ -1296,7 +1319,7 @@ impl CompletionProvider for Provider {
                 },
             );
         let pom = self.pom.get();
-        let ask = (!only_templates && arrived.is_none()).then(|| {
+        let ask = (!only_templates && !in_id && arrived.is_none()).then(|| {
             self.ask(&self.completion, text.len(), cx, move |host, w, id, doc| async move {
                 if let Some((path, rope)) = makefile {
                     let whole = rope.to_string();
@@ -1800,7 +1823,7 @@ impl Provider {
         }
         let (decl, origin) = crate::compose::resolve(&whole, offset)?;
         let range = ide_core::Range::new(pos_at(text, decl.from), pos_at(text, decl.to));
-        self.by_name.set(false);
+        self.note.set(None);
         *self.definitions.borrow_mut() = vec![Location { path: path.clone().into(), range, uri: None }];
         let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
         let target = lsp_types::Range::new(to_lsp(range.start), to_lsp(range.end));
@@ -1897,7 +1920,7 @@ impl Provider {
         let (catalog, entry, origin) = self.catalog_entry(text, offset, cx)?;
         let alias_end = entry.col + entry.alias.encode_utf16().count() as u32;
         let range = ide_core::Range::new(Pos::new(entry.line, entry.col), Pos::new(entry.line, alias_end));
-        self.by_name.set(false);
+        self.note.set(None);
         *self.definitions.borrow_mut() = vec![Location { path: catalog.path.clone().into(), range, uri: None }];
         let to_lsp = |p: Pos| lsp_types::Position::new(p.line, p.col);
         let target = lsp_types::Range::new(to_lsp(range.start), to_lsp(range.end));
@@ -1924,7 +1947,7 @@ impl Provider {
         };
         let dir = crate::golang::go_mod_target(&full, row, col, &path, &cache?)?;
         let zero = ide_core::Range::new(Pos::new(0, 0), Pos::new(0, 0));
-        self.by_name.set(false);
+        self.note.set(None);
         *self.definitions.borrow_mut() = vec![Location { path: dir.clone().into(), range: zero, uri: None }];
         let word = text
             .word_range(offset)
@@ -2010,7 +2033,7 @@ impl DefinitionProvider for Provider {
                         text.offset_to_position(origin.start),
                         text.offset_to_position(origin.end),
                     );
-                    provider.by_name.set(false);
+                    provider.note.set(None);
                     let links = locations
                         .iter()
                         .filter_map(|location| {
@@ -2070,6 +2093,7 @@ impl Provider {
             .or_else(|| request.as_ref().map(|r| r.range.clone()));
         let jvm = self.view.upgrade().map(|v| v.read(cx).path.clone()).filter(|p| crate::javanav::applies(p));
         let jvm = jvm.map(|path| (path, text.to_string()));
+        let libraries = self.backend.library_roots.lock().unwrap().clone();
         let makefile = self.view.upgrade().filter(|v| v.read(cx).language == "makefile");
         let makefile = makefile.map(|v| (v.read(cx).path.clone(), text.to_string()));
         let strings = self
@@ -2122,7 +2146,7 @@ impl Provider {
             let found = ide_host::ops::lsp::lsp_goto(&host, &w, doc, pos, GotoKind::Definition).await;
             // A package or a property key, which a JVM server has no declaration for.
             if let Some((path, text)) = jvm.filter(|_| !found.as_ref().is_ok_and(|f| !f.is_empty())) {
-                let own = crate::javanav::definitions(&host, &w, &path, &text, offset).await;
+                let own = crate::javanav::definitions(&host, &w, &path, &text, offset, libraries).await;
                 if !own.is_empty() {
                     return Ok(own);
                 }
@@ -2138,11 +2162,40 @@ impl Provider {
             }
             found
         });
-        let (cell, by_name_cell) = (self.definitions.clone(), self.by_name.clone());
+        let (cell, note) = (self.definitions.clone(), self.note.clone());
         let view = self.view.clone();
         let c_family = self.is_c_family(cx);
         cx.spawn(async move |cx| {
-            let found = match ask.await {
+            let (mut found, mut remark) = (ask.await, None);
+            let nothing = match &found {
+                Ok(found) => found.is_empty(),
+                Err(e) => crate::hints::failure(e.as_ref()).kind != ide_core::error::ErrorKind::Cancelled,
+            };
+            if nothing {
+                let provider = view.read_with(cx, |v, _| v.provider()).ok().flatten();
+                let link = provider.map(|p| cx.update(|cx| p.link_at(&text, offset, cx)));
+                if let Some(link) = link
+                    && let Some(link) = link.await
+                {
+                    cell.borrow_mut().clear();
+                    note.set(None);
+                    return Ok(vec![link]);
+                }
+                let provider = view.read_with(cx, |v, _| v.provider()).ok().flatten();
+                let answered = found.is_ok();
+                let guess = provider.map(|p| cx.update(|cx| p.syntax_definitions(&text, offset, answered, cx)));
+                if let Some(guess) = guess {
+                    let guessed = guess.await;
+                    if !guessed.is_empty() {
+                        remark = match answered {
+                            false => Some(crate::syntaxnav::NOTE),
+                            true => c_family.then_some(crate::syntaxnav::INDEX_NOTE),
+                        };
+                        found = Ok(guessed);
+                    }
+                }
+            }
+            let found = match found {
                 Ok(found) => found,
                 Err(e) => {
                     let unavailable = e
@@ -2181,9 +2234,65 @@ impl Provider {
                 })
                 .collect();
             *cell.borrow_mut() = found;
-            by_name_cell.set(by_name.load(std::sync::atomic::Ordering::Relaxed));
+            let named = by_name.load(std::sync::atomic::Ordering::Relaxed);
+            note.set(if named { Some("Matched by name only") } else { remark });
             Ok(links)
         })
+    }
+}
+
+impl Provider {
+    pub(crate) fn open_place(&self, (path, at): crate::godoc::Place, cx: &mut App) {
+        self.intel.update(cx, |intel, cx| intel.open(path, Some(at), cx));
+    }
+
+    /// The document link, address or path at `offset`, for a place without a definition.
+    fn link_at(&self, text: &Rope, offset: usize, cx: &mut App) -> Task<Option<lsp_types::LocationLink>> {
+        let Some(view) = self.view.upgrade() else { return Task::ready(None) };
+        let (path, doc, text) = (view.read(cx).path.clone(), self.doc, text.clone());
+        let source = text.clone();
+        let found = self.backend.call(cx, move |host, w| async move {
+            Ok(crate::doclinks::at(&host, &w, doc, &path, &source, offset).await)
+        });
+        cx.background_spawn(async move {
+            let (origin, target) = found.await.ok()??;
+            let at = match &target {
+                crate::doclinks::Target::Path(_, Some(at)) => lsp_types::Position::new(at.line, at.col),
+                _ => lsp_types::Position::new(0, 0),
+            };
+            let origin =
+                lsp_types::Range::new(text.offset_to_position(origin.start), text.offset_to_position(origin.end));
+            Some(lsp_types::LocationLink {
+                origin_selection_range: Some(origin),
+                target_uri: crate::doclinks::uri(&target)?,
+                target_range: lsp_types::Range::new(at, at),
+                target_selection_range: lsp_types::Range::new(at, at),
+            })
+        })
+    }
+}
+
+impl Provider {
+    /// The declarations the syntax tree and the project index have for the name at `offset`: of any name when no server
+    /// answers, else (`answered`) of what a running one is known to miss, C and C++ without a compilation database and
+    /// Java classes in Groovy code.
+    fn syntax_definitions(&self, text: &Rope, offset: usize, answered: bool, cx: &mut App) -> Task<Vec<Location>> {
+        let Some(view) = self.view.upgrade() else { return Task::ready(Vec::new()) };
+        let (path, language) = (view.read(cx).path.clone(), view.read(cx).language.to_string());
+        let groovy = answered && language == "groovy";
+        if (answered && !groovy && !is_c_family(&path)) || ide_core::is_virtual_uri(&path.to_string_lossy()) {
+            return Task::ready(Vec::new());
+        }
+        let (doc, pos, text) = (self.doc, pos_at(text, offset), text.clone());
+        let found = self.backend.call(cx, move |host, w| async move {
+            let text = text.to_string();
+            if groovy {
+                return Ok(crate::syntaxnav::imported_class(&host, &w, &path, &text, offset).await);
+            }
+            let asked = crate::syntaxnav::Asked { doc, path: &path, language: &language, text: &text, offset, pos };
+            Ok(crate::syntaxnav::declarations(&host, &w, asked, !answered).await)
+        });
+        cx.background_spawn(async move { found.await.unwrap_or_default() })
     }
 }
 

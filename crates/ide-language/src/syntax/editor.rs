@@ -41,6 +41,8 @@ pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
         };
         let injections = match spec.name {
             "cfml" => include_str!("../../queries/cfml/injections.scm"),
+            "dockerfile" => tree_sitter_containerfile::INJECTIONS_QUERY,
+            "perl" => ts_parser_perl::INJECTIONS_QUERY,
             _ => "",
         };
         Some(EditorGrammar { name: spec.name, language: Language::new(spec.language), highlights, injections })

@@ -242,6 +242,9 @@ pub struct ThemeStyle {
     /// OpenIDEA: a 1 px line under the text, in its colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     underline: Option<bool>,
+    /// OpenIDEA: a fill behind the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<Hsla>,
 }
 
 impl ThemeStyle {
@@ -252,6 +255,7 @@ impl ThemeStyle {
             font_style: self.font_style.or(parent.font_style),
             font_weight: self.font_weight.or(parent.font_weight),
             underline: self.underline.or(parent.underline),
+            background: self.background.or(parent.background),
         }
     }
 }
@@ -260,6 +264,7 @@ impl From<ThemeStyle> for HighlightStyle {
     fn from(style: ThemeStyle) -> Self {
         HighlightStyle {
             color: style.color,
+            background_color: style.background,
             font_weight: style.font_weight.map(Into::into),
             font_style: style.font_style.map(Into::into),
             underline: style

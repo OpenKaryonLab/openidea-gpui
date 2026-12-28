@@ -4,6 +4,9 @@
 
 pub mod apk;
 pub mod attach;
+pub mod devices;
+pub mod preview;
+pub mod unittests;
 
 use crate::chooser::{Item, Picked};
 use crate::prompt::Level;

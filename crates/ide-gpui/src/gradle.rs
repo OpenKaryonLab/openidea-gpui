@@ -401,7 +401,7 @@ pub fn task_config(
     let is_test = !options.skip_tests
         && names.iter().any(|t| {
             let last = t.rsplit(':').next().unwrap_or(t);
-            matches!(last, "test" | "check" | "build" | "integrationTest")
+            matches!(last, "test" | "check" | "build" | "integrationTest") || crate::android::unittests::is_task(last)
         });
     let id = serde_json::to_string(&[&model.dir, &project.path]).unwrap_or_default();
     RunConfig {
@@ -871,22 +871,16 @@ impl GradlePanel {
         ws.update(cx, |w, cx| w.show_tool(crate::workspace::ToolId::Run, cx));
     }
 
-    /// Runs `line` (`build --info`) in the selected project, as Execute Gradle Task does.
-    pub fn run_line(&mut self, line: &str, cx: &mut Context<Self>) {
+    /// The configuration of `line` (`build --info`) in the selected project, as Execute Gradle Task runs it.
+    pub fn line_config(&self, line: &str, cx: &App) -> Option<RunConfig> {
         let tasks = crate::run::split_args(line);
         if tasks.is_empty() {
-            return;
+            return None;
         }
         let (b, p) = self.selected_project(cx).unwrap_or((0, 0));
-        let Some(model) = self.models.get(b) else { return };
-        let Some(project) = model.projects.get(p) else { return };
-        let root = self.root.clone().unwrap_or_default();
-        let config =
-            task_config(&root, model, project, &tasks, self.options(), has_test_task(std::slice::from_ref(model)));
-        let Some(ws) = self.workspace.upgrade() else { return };
-        let run = ws.read(cx).run_bar().read(cx).run().clone();
-        run.update(cx, |r, cx| r.start(config, cx));
-        ws.update(cx, |w, cx| w.show_tool(crate::workspace::ToolId::Run, cx));
+        let (model, root) = (self.models.get(b)?, self.root.clone().unwrap_or_default());
+        let has_test = has_test_task(std::slice::from_ref(model));
+        Some(task_config(&root, model, model.projects.get(p)?, &tasks, self.options(), has_test))
     }
 
     fn selected_project(&self, cx: &App) -> Option<(usize, usize)> {
@@ -1398,6 +1392,7 @@ mod tests {
             build: build.map(Into::into),
             kotlin: None,
             test_tasks: None,
+            android: false,
         }
     }
 

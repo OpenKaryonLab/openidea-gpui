@@ -133,6 +133,10 @@ IDE 内置 `javac` 编译服务的 JVM 选项填在 **设置 › 构建、执行
 
 对于有基线的 detekt 1.x 项目，在 **问题** 中右键某条发现并选择 **Add to Detekt Baseline…**。预览会显示将添加到 `CurrentIssues` 的那一行 `<ID>`；点击 **添加** 后它作为可撤销的编辑写入，并重新检查该文件。如果文件或基线在检查之后发生变化，或基线不是 detekt 1.x 格式，则不会写入任何内容。
 
+## 文档注释
+
+在方法、构造函数、record 或泛型类型上方输入 `/**`（或用于 Java 23 Markdown 文档注释的 `///`）后按回车，会按声明列出 `@param`、`@return` 和 `@throws`，光标停在摘要行。可用 **Settings › Editor › General › Smart Keys** 中的 **Insert documentation comment stub** 关闭。在注释中按回车会以 `*` 或 `///` 续行。标签、`@param` 的参数名、HTML 以及 Markdown 注释中的 `[链接]` 会高亮显示。
+
 ## 运行与测试
 
 | 对象                          | 运行方式                                                                                                             |

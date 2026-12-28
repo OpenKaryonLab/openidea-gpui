@@ -1820,6 +1820,8 @@ pub struct TermPanel {
     group_seq: u32,
     /// The group the next new tab opens in, set by a split.
     next_group: Option<u32>,
+    /// What the next tab types into its shell once it runs.
+    next_input: Option<String>,
     root: Option<PathBuf>,
     count: usize,
     early: Vec<(TerminalId, Option<i32>)>,
@@ -1853,6 +1855,7 @@ impl TermPanel {
             selected: HashMap::new(),
             group_seq: 0,
             next_group: None,
+            next_input: None,
             root: None,
             count: 0,
             early: Vec::new(),
@@ -2265,6 +2268,14 @@ impl TermPanel {
         self.open_tab(None, spawn, window, cx);
     }
 
+    /// A tab whose shell starts in `dir` and gets `lines` typed, each with Return.
+    pub fn run_lines(&mut self, lines: &[String], dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_project(cx);
+        self.next_input = Some(lines.iter().map(|l| format!("{l}\r")).collect());
+        self.new_tab_in(None, Some(dir), window, cx);
+        self.next_input = None;
+    }
+
     /// A tab running `program` with `args` instead of a shell, titled `title`.
     pub fn command_tab(
         &mut self,
@@ -2332,6 +2343,7 @@ impl TermPanel {
     /// good, otherwise it is "Terminal n" until the process names it.
     fn open_tab(&mut self, title: Option<String>, spawn: Spawn, window: &mut Window, cx: &mut Context<Self>) {
         let group = self.next_group.take().unwrap_or_else(|| self.active_group());
+        let typed = self.next_input.take();
         self.count += 1;
         let default_title = format!("Terminal {}", self.count);
         let prefs = self.prefs();
@@ -2393,6 +2405,9 @@ impl TermPanel {
             this.update(cx, |this, cx| match result {
                 Ok(info) => {
                     id.set(Some(info.id));
+                    if let Some(text) = typed {
+                        view.update(cx, |v, cx| v.write(text, cx));
+                    }
                     if let Some(i) = this.early.iter().position(|(t, _)| *t == info.id) {
                         let (terminal, code) = this.early.remove(i);
                         this.exited(terminal, code, cx);

@@ -158,6 +158,7 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                 vec![
                     Opt::toggle("editor.smartKeys.smartHome", "Home moves caret to first non-whitespace character"),
                     Opt::toggle("editor.smartKeys.endOnBlankLine", "End on blank line moves caret to indent position"),
+                    Opt::toggle("editor.smartKeys.camelHumps", "Use \"CamelHumps\" words"),
                     Opt::toggle(
                         "editor.smartKeys.copyLineWhenNoSelection",
                         "Copy or cut the whole line when nothing is selected",
@@ -167,6 +168,16 @@ pub(super) fn pages(cx: &App) -> Vec<PageSpec> {
                         "editor.smartKeys.rubyInterpolationOnHash",
                         "Start Ruby interpolation in strings on '#'",
                     ),
+                ],
+            ))
+            .section(Section::new(
+                "Cycle Identifier Case",
+                vec![
+                    Opt::toggle("editor.smartKeys.cycleCase.snake", "snake_case"),
+                    Opt::toggle("editor.smartKeys.cycleCase.screaming", "SCREAMING_SNAKE_CASE"),
+                    Opt::toggle("editor.smartKeys.cycleCase.kebab", "kebab-case"),
+                    Opt::toggle("editor.smartKeys.cycleCase.camel", "camelCase"),
+                    Opt::toggle("editor.smartKeys.cycleCase.pascal", "PascalCase"),
                 ],
             ))
             .section(Section::new(

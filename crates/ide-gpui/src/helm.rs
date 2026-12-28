@@ -132,8 +132,12 @@ impl InputHighlighter for LayeredHighlighter {
         overlay(self.tree.styles(range, resolver), &self.actions, &tokens, range)
     }
 
-    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
-        Vec::new()
+    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        match self.language {
+            "textproto" => crate::linehl::textproto_folds(&text.to_string(), &self.tokens),
+            "gherkin" => crate::linehl::gherkin_folds(&text.to_string()),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -315,6 +319,24 @@ mod tests {
             start_position: at,
             old_end_position: at,
             new_end_position: at,
+        }
+    }
+
+    #[test]
+    fn the_runs_of_line_formats_cover_the_text() {
+        let formats: [(Split, &str); 4] = [
+            (crate::linehl::go_mod, "module a.b/c\n\nrequire (\n\ta.b/d v1.2.3 // indirect\n)\n"),
+            (crate::linehl::textproto, "# c\npet {\n  name: \"é\" kind: DOG\n}\n"),
+            (crate::linehl::asciidoc, "= Title\n\n* a *b* `c` é\n\n----\nx\n----\n"),
+            (crate::linehl::gherkin, "@a\nFeature: b\n  Scenario: c\n    Given \"d\" is <e>\n      | f | g |\n"),
+        ];
+        for (split, text) in formats {
+            let (masked, actions, tokens) = split(text);
+            assert_eq!(masked.len(), text.len());
+            assert!(tokens.iter().any(|(_, name)| !name.is_empty()));
+            let runs = overlay(vec![(0..text.len(), "")], &actions, &tokens, &(0..text.len()));
+            assert_eq!((runs[0].0.start, runs.last().unwrap().0.end), (0, text.len()));
+            assert!(runs.windows(2).all(|w| w[0].0.end == w[1].0.start), "{text:?}: {runs:?}");
         }
     }
 

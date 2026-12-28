@@ -1982,7 +1982,7 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
     let section = if codex(&a).installed { "agent-agents-section-installed" } else { "agent-agents-section-available" };
     assert!(rig::shown(a.cx(), section));
     assert!(!rig::shown(a.cx(), "agent-agents-agent-scripted"));
-    click(a.cx(), "agent-agents-configure-codex");
+    configure(&mut a, "codex");
     a.wait("the launch settings", |p| p.agents.as_ref().is_some_and(|g| g.details.is_some()));
     click(a.cx(), "agent-agents-details-command");
     a.cx().simulate_input("/nonexistent/codex");
@@ -1996,7 +1996,7 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
     let status =
         a.read(|p, _| ide_gpui::agent::agents::provider_status(p.providers.iter().find(|q| q.id == "codex").unwrap()));
     assert_eq!(status, "Custom executable");
-    click(a.cx(), "agent-agents-configure-codex");
+    configure(&mut a, "codex");
     click(a.cx(), "agent-agents-details-reset");
     click(a.cx(), "agent-agents-details-apply");
     a.wait("the reset", |p| p.providers.iter().any(|q| q.id == "codex" && !q.command_overridden));
@@ -2008,7 +2008,7 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
         let fake = a.rig.dir.path().join("fake-codex");
         std::fs::write(&fake, "#!/bin/sh\necho \"signing in with $*\"\n").unwrap();
         common::make_executable(&fake);
-        click(a.cx(), "agent-agents-configure-codex");
+        configure(&mut a, "codex");
         click(a.cx(), "agent-agents-details-command");
         a.cx().simulate_input(&fake.display().to_string());
         click(a.cx(), "agent-agents-details-apply");
@@ -2025,6 +2025,17 @@ fn agents_are_tested_added_configured_removed_and_signed_in(cx: &mut TestAppCont
         let title = term.read_with(&a.rig.cx, |t, _| t.tab_title(t.active_tab()).map(str::to_owned));
         assert_eq!(title.as_deref(), Some("Sign In: Codex"));
     }
+}
+
+/// Opens Configure of agent `id`. The providers and the installs come in on their own and move the page's buttons, so a
+/// click before that can miss.
+fn configure(a: &mut AgentRig, id: &str) {
+    click(a.cx(), &format!("agent-agents-configure-{id}"));
+    a.wait("the agent's settings", |p| {
+        let Some(details) = p.agents.as_ref().and_then(|g| g.details.as_ref()) else { return false };
+        let editable = p.providers.iter().any(|q| q.id == details.id && q.command_editable);
+        (!editable || details.executables.is_some()) && p.model_providers.as_ref().is_some_and(|m| m.catalog.is_some())
+    });
 }
 
 /// A signed-in Claude Code names its account on its card, whose Sign In then switches it; the account is read again
@@ -2048,7 +2059,7 @@ fn a_claude_card_shows_the_account_its_sessions_use(cx: &mut TestAppContext) {
     click(a.cx(), "agent-agents-search");
     a.cx().simulate_input("claude");
     rig::refresh(a.cx());
-    click(a.cx(), "agent-agents-configure-claude");
+    configure(&mut a, "claude");
     click(a.cx(), "agent-agents-details-reset");
     click(a.cx(), "agent-agents-details-command");
     a.cx().simulate_input(&fake.display().to_string());
@@ -2087,7 +2098,7 @@ fn a_built_in_agent_is_duplicated_with_its_own_environment(cx: &mut TestAppConte
     assert!(base.env.is_empty(), "the built-in agent keeps its own environment");
 
     rig::refresh(a.cx());
-    click(a.cx(), "agent-agents-configure-claude-code-2");
+    configure(&mut a, "claude-code-2");
     click(a.cx(), "agent-agents-details-reset");
     click(a.cx(), "agent-agents-details-apply");
     a.wait("the cleared environment", |p| p.providers.iter().any(|q| q.id == "claude-code-2" && q.env.is_empty()));
@@ -2167,7 +2178,7 @@ fn a_provider_is_added_tested_chosen_by_an_agent_and_removed(cx: &mut TestAppCon
     click(a.cx(), "agent-agents-search");
     a.cx().simulate_input("claude");
     rig::refresh(a.cx());
-    click(a.cx(), "agent-agents-configure-claude");
+    configure(&mut a, "claude");
     a.wait("the providers for Configure", |p| catalog(p) == Some(1));
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), "agent-agents-details-provider"));

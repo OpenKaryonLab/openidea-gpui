@@ -188,6 +188,13 @@ impl ClientHandler {
 
     fn progress(&self, mgr: &LspManager, params: Value) {
         if let Some(token) = params["token"].as_str() {
+            if token == "java-analyzer/load"
+                && params["value"]["kind"] == "end"
+                && self.server.initialized_gen(self.generation).is_some()
+            {
+                self.server.set_java_ready();
+                mgr.refresh_java_libraries(&self.server);
+            }
             if let Some(id) = token.strip_prefix(crate::server::REQUEST_PROGRESS_PREFIX) {
                 if let (Ok(id), Ok(update)) = (id.parse::<u32>(), serde_json::from_value(params["value"].clone())) {
                     self.server.request_progress(mgr.sink(), TaskId(id), update);
@@ -1052,6 +1059,7 @@ impl Handler for ClientHandler {
             "language/status" if self.server.name == "jdtls" && params["type"] == "ServiceReady" => {
                 if self.server.initialized_gen(self.generation).is_some() {
                     self.server.with_live_generation(self.generation, |_| self.server.set_java_ready());
+                    mgr.refresh_java_libraries(&self.server);
                 }
                 mgr.java_import_ready(self.server.clone(), self.generation);
             }

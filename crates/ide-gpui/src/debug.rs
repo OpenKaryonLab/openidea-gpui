@@ -3692,6 +3692,7 @@ impl LineDecorationProvider for Gutter {
                 crate::decor::MarkKind::Overrides(_) => (crate::icons::GUTTER_OVERRIDING, theme::palette(cx).fg_icon),
                 crate::decor::MarkKind::Endpoint(_) => (crate::icons::GUTTER_ENDPOINT, theme::palette(cx).accent),
                 crate::decor::MarkKind::Recursive => (crate::icons::GUTTER_RECURSIVE, theme::palette(cx).fg_icon),
+                crate::decor::MarkKind::Command(_) => (crate::icons::GUTTER_RUN, theme::palette(cx).success),
                 crate::decor::MarkKind::Plugin(_) => return,
                 crate::decor::MarkKind::Stub { .. } => (crate::icons::GUTTER_STUB, theme::palette(cx).fg_icon),
             };

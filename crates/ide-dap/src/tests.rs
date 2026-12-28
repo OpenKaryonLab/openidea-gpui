@@ -146,6 +146,7 @@ struct Script {
     output_after_terminate: bool,
     /// Send `terminated` when the program whose pid was reported is gone, without `exited`
     /// (java-debug after the IDE signals the JVM).
+    #[cfg(unix)]
     terminated_when_debuggee_exits: bool,
     /// Advertise `supportsTerminateRequest` (java-debug does not, so Stop signals the program).
     supports_terminate: bool,
@@ -253,6 +254,7 @@ impl Default for Script {
             debuggee_pid: None,
             java_process_id: false,
             output_after_terminate: false,
+            #[cfg(unix)]
             terminated_when_debuggee_exits: false,
             supports_terminate: true,
             hold_set_breakpoints: 0,

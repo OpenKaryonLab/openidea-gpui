@@ -88,6 +88,14 @@ pub(super) fn pages() -> Vec<PageSpec> {
                         .hint("Decoupled projects build at the same time (--parallel)."),
                 ],
             )),
+        PageSpec::new("build.sbt", groups::BUILD, "Build Tools › sbt")
+            .order(21)
+            .keywords(&["sbt home", "sbt launcher", "scala", "build.sbt"])
+            .project_scope()
+            .section(Section::plain(vec![Opt::text("languages.sbt.home", "sbt home").hint(
+                "The sbt installation, or its sbt script, used for Reload, builds and run configurations. \
+                 Empty: the build's own sbt script, else sbt on PATH.",
+            )])),
         PageSpec::new("build.javaCompiler", groups::BUILD, "Compiler › Java Compiler")
             .order(24)
             .keywords(&["javac", "jvm", "xmx", "jvm.config", "heap", "lint", "parameters"])
@@ -267,6 +275,8 @@ mod tests {
             assert!(detekt.keys().iter().any(|k| *k == format!("languages.detekt.{key}")), "{key}");
             assert!(!keys.iter().any(|k| *k == format!("languages.detekt.{key}")), "{key} is not a compiler key");
         }
+        let sbt = pages().into_iter().find(|p| p.id == "build.sbt").unwrap();
+        assert_eq!(sbt.keys(), ["languages.sbt.home"]);
         let gradle = pages().into_iter().find(|p| p.id == "build.gradle").unwrap();
         assert!(gradle.keys().iter().any(|k| k == "languages.java.gradle.parallel"));
         assert!(gradle.search_texts().iter().any(|t| t == "No JDK found"));

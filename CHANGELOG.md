@@ -9,8 +9,10 @@ Each release's section here becomes its notes on the GitHub Releases page (`.git
 - Context actions that work without a language server: numbers, JSON objects, tags and attributes, Markdown lists and tables, CSS colours and shorthands, `.properties`, Python, PHP, Go, Ruby, shell and `Cargo.toml`. More of them for JavaScript and TypeScript.
 - Postfix templates for Java, Go, C# and C/C++; the built-in ones can be edited. Surround With for PHP, Ruby and Swift, live templates for Django.
 - Java: Move for classes, members and methods, Generate Javadoc, a JShell Console with the project's classpath, Cucumber steps linked to their definitions, SQL in `@NativeQuery` and `@NamedQuery` highlighted. A changed constant recompiles only the classes that use it.
-- Maven, Gradle and sbt: an sbt tool window with projects, tasks and dependencies, `sbt Task` configurations, a fix for duplicate Maven dependencies, version catalog aliases in `findLibrary`.
+- Maven, Gradle and sbt: linked sbt projects, an sbt tool window with projects, tasks and dependencies, `sbt Task` configurations, a fix for duplicate Maven dependencies, version catalog aliases in `findLibrary`.
 - Android: a build variant chooser, the SDK in Settings, Logcat filters by age, crashes and stack traces.
+- Android: previews of XML layouts and Compose functions, phones and emulators in the run device chooser, local unit tests, and build errors of resources, manifests, KSP and R8 in Problems.
+- Dockerfile, PowerShell, R and Perl files are highlighted without a language server, and so are `go.mod`, AsciiDoc, Gherkin and Protocol Buffers text.
 - .NET and Unity: a Solution pane, Add New Project, unused types greyed out, Unity tests and the Unity Console.
 - Python: choose the file, class and framework in Create Test, requirements files read the way pip does, richer Quick Documentation. Go: Change Signature reorders and removes parameters, Go Playground, reads and writes in Find Usages, HTML in Go templates. PHP: generate constructors, accessors and magic methods.
 - C and C++: configure, build and run CMake projects in a Docker container; Generate handles arrays, move-only fields and operators.
@@ -21,6 +23,10 @@ Each release's section here becomes its notes on the GitHub Releases page (`.git
 
 - Smart keys for attribute quotes, JSON commas, YAML lists, `${` in strings, Javadoc tags and Markdown tables. Pasting keeps YAML nesting and escapes text in JavaScript strings.
 - Rename both tags of a pair, Export to HTML, Check RegExp, Find Usages in File, Bold, Italic and Code in Markdown.
+- CamelHumps caret movement, Move Element Left/Right, Fill Paragraph, Unwrap/Remove, Complete Current Statement and Expression Type Info.
+- Go to Declaration follows links and URLs, and finds declarations without a language server. A `language=` comment highlights the string below it in another language.
+- Markdown: run code blocks and command lines from the gutter, Create Link, export to HTML.
+- Inspection profiles can be copied, filtered, imported and exported.
 - Custom file types with keywords and comments. A background image for one project.
 - Vim mode in the commit message, more of `.ideavimrc`, and the input method is off outside Insert.
 - Notebooks: split and merge cells, run the cells above or below.
@@ -69,12 +75,14 @@ Each release's section here becomes its notes on the GitHub Releases page (`.git
 
 ### Fixed
 
+- The completion list opens when a plugin finishes loading while you type.
 - Enter runs the chosen item of the Alt+Enter list in Python, YAML and JSON.
 - Breakpoints and bookmarks keep their place when a file is reloaded. Resume waits until the debugger has the changed breakpoints.
 - Autosave stays off after Keep My Version until you save the file yourself.
 - A notebook cell no longer fails now and then with "Connection reset by peer" while the kernel starts.
 - Accepting a side of a conflict records only the resolved files. A commit across repositories that stops midway says what was committed.
 - Fields, buttons and dialogs have their proper colours in the light themes. Tooltips and menus show the shortcuts of your platform.
+- External Libraries lists dependencies from imported BOMs and leaves out excluded folders.
 - Git Log keeps commit messages readable in a small window. The debugger's toolbar and Logcat's buttons stay in reach there too.
 - Coverage and the profiler use the project's Python interpreter.
 - A file or test you open, or `@` you type to an agent, while the project is still being scanned waits for the file.

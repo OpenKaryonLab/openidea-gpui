@@ -827,6 +827,13 @@ impl MavenPanel {
         Ok(goal_config(root, project, &goals, &model.profiles, &self.options))
     }
 
+    /// The configuration of `line` (`clean install -DskipTests`) in the first module, the project's own.
+    pub fn line_config(&self, line: &str) -> Option<RunConfig> {
+        let goals = crate::run::split_args(line);
+        let project = self.model.as_ref()?.projects.first().filter(|_| !goals.is_empty())?;
+        self.goals_of(&project.pom.to_string(), &goals).ok()
+    }
+
     pub fn run_row(&mut self, key: &str, cx: &mut Context<Self>) {
         let (Some(config), Some(ws)) = (self.config(key, cx), self.workspace.upgrade()) else { return };
         let run = ws.read(cx).run_bar().read(cx).run().clone();

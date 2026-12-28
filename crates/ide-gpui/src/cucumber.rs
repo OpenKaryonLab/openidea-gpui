@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use steps::{Definition, Step};
+pub(crate) use steps::{Section, words_of};
 
 /// The producer of the problems, as the inspection profile names it.
 pub const PRODUCER: &str = "cucumber-undefined-step";

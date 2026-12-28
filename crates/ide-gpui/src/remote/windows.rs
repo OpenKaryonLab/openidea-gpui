@@ -312,10 +312,13 @@ mod tests {
     fn installs_a_server_and_finds_it_again() {
         use std::os::windows::process::CommandExt;
         let home = tempfile::Builder::new().prefix("it's ü ").tempdir().unwrap();
+        // As sshd starts them: with the machine's `PATH`, not the one `cargo test` puts its own folders on.
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let path = std::env::join_paths([system.clone(), system.join(r"WindowsPowerShell\v1.0")]).unwrap();
         let run = |shell: &[&str], script: &str| {
             let command = powershell_command(script);
             let mut cmd = std::process::Command::new(shell[0]);
-            cmd.arg(shell[1]).raw_arg(&command).env("USERPROFILE", home.path());
+            cmd.arg(shell[1]).raw_arg(&command).env("USERPROFILE", home.path()).env("PATH", &path);
             cmd.stdin(std::process::Stdio::null()).output().unwrap()
         };
         let probe = |shell: &[&str]| {

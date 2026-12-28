@@ -6,12 +6,12 @@ use ide_syntax::{Snapshot, StructureService, SyntaxNode};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-static SERVICE: LazyLock<StructureService> = LazyLock::new(|| {
+pub(crate) static SERVICE: LazyLock<StructureService> = LazyLock::new(|| {
     let syntax = Arc::new(ide_language::Syntax::new());
     StructureService::new(Arc::new(ide_language::SyntaxCache::new(syntax)))
 });
 
-fn offset(text: &str, pos: Pos) -> usize {
+pub(crate) fn offset(text: &str, pos: Pos) -> usize {
     let start = text.split_inclusive('\n').take(pos.line as usize).map(str::len).sum::<usize>();
     let mut col = 0;
     let line = &text[start..];

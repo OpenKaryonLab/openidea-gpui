@@ -73,6 +73,10 @@ The editor follows IntelliJ IDEA's behaviour and default keymap. Shortcuts below
 
 In a Markdown file, **Bold** (`⌘B` / `Ctrl+B`), **Italic** (`⌘I` / `Ctrl+I`), **Strikethrough** (`⇧⌘S` / `Ctrl+Shift+S`) and **Code Span** (`⇧⌘C` / `Ctrl+Shift+C`) put the markers around the selected text, or remove them when all of it already has the style. Each selected line and table cell gets its own markers. Without a selection they insert an empty pair of markers to type into. With the caret on a link the shortcuts keep their usual meaning.
 
+**Create Link** (`⇧⌘U` / `Ctrl+Shift+U`) makes the selected text in a Markdown file the text of a link. A URL in the clipboard becomes the address and stays selected; otherwise the caret goes between the parentheses. A selected URL becomes the address of a link without text. Run the action again with the caret in a link to leave only its text. The shortcut takes the place of **Toggle Case** in a Markdown editor, except where a link cannot go, such as in code.
+
+Text pasted between the quotes of a plain JavaScript, TypeScript, C# or Swift string is escaped, and text copied from inside one is unescaped: `C:\new` pasted into a C# string becomes `C:\\new`. Raw, multi-line and interpolated strings are left as they are.
+
 `Tab` moves the caret to the next cell of a Markdown table and `⇧Tab` / `Shift+Tab` to the previous one.
 
 **Fill Paragraph** re-wraps the paragraph at the caret to the hard wrap column (**Settings › Editor › Code Style**): a run of line comments, the `*` lines of a documentation comment up to the next blank line or `@` tag, or the lines between blank lines of a plain text file. In code it does nothing. It has no default shortcut.
@@ -87,12 +91,15 @@ Brackets and quotes are paired as you type, and typing a quote or bracket over a
 
 - In Java, JavaScript and TypeScript, an integer is converted between decimal, hexadecimal, binary and octal.
 - In JSON, the properties of an object are sorted.
-- In Markdown, **Fix list item numbering** and **Reformat table**. In a table cell, columns are inserted, moved, removed and aligned, and **Remove row** deletes the row. **Code › Generate…** adds or updates a **Table of Contents**.
+- In Markdown, **Fix list item numbering** and **Reformat table**. In a table cell, columns are inserted, moved, removed and aligned, and **Remove row** deletes the row. **Code › Generate…** adds or updates a **Table of Contents**. **Omit heading from table of contents** on a heading adds `<!-- omit from toc -->` above it; the comment also works at the end of the heading itself, and `<!-- omit in toc -->` means the same.
+- With the caret in a string, **Inject language…** writes a `language=` comment for the language you pick, and **Uninject language** removes it. They work in Java, Kotlin, JavaScript, TypeScript, Python, Go, Rust, C, C++, PHP and YAML, except where the string already has a language.
 - In HTML, XML, JSX and component files, attributes are put on separate lines or on one line, and **Collapse empty tag** turns `<a></a>` into `<a/>` where that is valid; **Expand tag** does the reverse.
 - In HTML, XML, Vue and Svelte, **Split current tag** closes the element at the caret and opens another one with the same attributes, except the id. In XML, **Convert text to CDATA** and **Convert CDATA to text** change the text of an element, and an attribute and a child tag replace each other.
 - In a `.properties` file, the key or the value of the entry at the caret is copied as the application reads it.
 - In CSS, Sass and Less, a color is converted between hex, `rgb()` and `hsl()`, and **Replace with shorthand** combines a full set such as the four `padding-…` properties.
 - In Python, **Invert if statement** negates the condition and swaps the branches.
+
+A `// language=<id>` or `/* language=<id> */` comment (`# language=<id>` in Python and YAML) right before a declaration, assignment, `return` or argument highlights the string after it as that language. Literals joined with `+`, or written next to each other in Python, count as one string. The id is IntelliJ IDEA's (`SQL`, `PostgreSQL`, `JSON`, `HTML`…) or any language name the editor knows; it is completed after `language=`.
 
 On a Java string literal with `\n` in the middle, **Show Context Actions** (`⌥↵` / `Alt+Enter`) › **Break string on '\n'** splits it after each `\n` into literals joined with `+`, one per line.
 
@@ -219,6 +226,8 @@ As in IntelliJ IDEA, there is no per-file save: files are saved when you switch 
 If you keep typing during a save, edits not included in that write stay marked as unsaved.
 
 **File › Export to HTML…** saves the current file or the selected text as an HTML page in the editor's colors, optionally with line numbers, which are not copied when you select text on the page. The page needs no other files. It is written to the chosen output directory (`exportToHTML` in the project by default); when the file exists already, the button says **Overwrite**.
+
+**Tools › Export Markdown File to HTML…** saves the Markdown file in the editor as a rendered page in the colors of the current theme, with highlighted code. Local images are embedded in the page. Images from the web keep their address, so a browser loads them when it opens the page. Links to other files are adjusted to the folder you save the page in. Math and Mermaid diagrams stay as their source, and audio and video are left out. It has no default shortcut and is not offered for MDX.
 
 Changes made outside the IDE are picked up when you switch back to its window. **Reload from Disk** (`⌥⌘Y` / `Ctrl+Alt+Y`) reloads the current file now.
 

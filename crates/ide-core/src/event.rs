@@ -663,6 +663,8 @@ pub enum LspRefreshKind {
     CodeLens,
     /// An import or classpath update may have changed inheritance search results.
     Inheritance,
+    /// A Java import completed. The resolved libraries may have changed.
+    JavaClasspath,
     /// The Dart server published a document's Flutter outline.
     FlutterOutline,
 }

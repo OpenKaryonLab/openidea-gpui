@@ -1,7 +1,8 @@
 //! Smart Keys › Enter in `/* */` comments (web `editor/core/cm/docComment.ts`): Enter right after a `/**`
 //! that opens a new comment closes it with the tags of the declaration below, the caret on the summary
 //! line; Enter inside a block comment continues its leading asterisks. The comment handling takes the
-//! declaration's tags from the caller, so each language brings its own reader (`c_doc_tags` for C / C++).
+//! declaration's tags from the caller, so each language brings its own reader (`c_doc_tags` for C / C++, `java_doc_tags`
+//! for Java, which also has a stub for the `///` of a Markdown comment, JEP 467).
 
 use crate::actions::{Out, Sel};
 use crate::editor::DocView;
@@ -232,9 +233,145 @@ pub fn c_doc_tags(text: &str) -> Vec<String> {
     tags
 }
 
-/// The doc tags of the declaration at the start of `code` in a file of `path`'s language.
-fn tags_for(path: &std::path::Path, code: &str) -> Vec<String> {
-    if crate::lsp::is_c_family(path) { c_doc_tags(code) } else { vec![] }
+regex!(JAVA_LITERAL, r#"//[^\n]*|(?s:/\*.*?\*/)|(?s:"""(?:\\.|[^\\])*?""")|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"#);
+regex!(JAVA_ANNOTATION, r"^@[\w.]+\s*");
+regex!(
+    JAVA_MODIFIER,
+    r"^(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp|sealed|non-sealed|transient|volatile)\s+"
+);
+regex!(JAVA_TYPE, r"^(class|interface|record|enum|@interface)\s+\w+\s*");
+// `Type name` for a method, a lone `Name` for a constructor.
+regex!(JAVA_HEAD, r"^(?:([\w$.]+(?:\s*<.*>)?(?:\s*\[\s*\])*)\s+)?([\w$]+)$");
+regex!(JAVA_STATEMENT, r"^(?:return|throw|new|else|case|yield|assert)$");
+regex!(JAVA_THROWS, r"^\s*throws\s+([\w$.,\s<>]+?)\s*(?:\{|;|$)");
+
+/// Java code with its strings emptied and its comments blanked. A comment `code` starts with stays, as what follows it
+/// already has its comment.
+fn without_java_literals(code: &str) -> String {
+    let start = code.len() - code.trim_start().len();
+    let replaced = JAVA_LITERAL.replace_all(code, |m: &regex::Captures| match &m[0] {
+        comment if comment.starts_with('/') && m.get(0).is_some_and(|g| g.start() == start) => comment.to_owned(),
+        comment if comment.starts_with('/') => " ".to_owned(),
+        _ => "\"\"".to_owned(),
+    });
+    replaced.into_owned()
+}
+
+/// Whether what stands at `at` in Java's `text` is code: not inside a string, a character or a comment.
+fn is_java_code(text: &str, at: usize) -> bool {
+    !JAVA_LITERAL.find_iter(text).take_while(|m| m.start() < at).any(|m| at < m.end())
+}
+
+/// `@param` / `@return` / `@throws` for the Java declaration at the start of `text`, in the order IDEA lists them.
+pub fn java_doc_tags(text: &str) -> Vec<String> {
+    read_java_tags(&without_java_literals(text)).unwrap_or_default()
+}
+
+fn read_java_tags(code: &str) -> Option<Vec<String>> {
+    let mut s = code.trim_start();
+    loop {
+        if let Some(m) = JAVA_ANNOTATION.find(s).filter(|m| !m.as_str().starts_with("@interface")) {
+            s = &s[m.end()..];
+            if s.starts_with('(') {
+                s = s[closing(s, 0)?..].trim_start();
+            }
+        } else if let Some(m) = JAVA_MODIFIER.find(s) {
+            s = &s[m.end()..];
+        } else {
+            break;
+        }
+    }
+    let inner = |list: &str| list[1..list.len() - 1].to_owned();
+    // The names of `<T extends A, U>`.
+    let generics = |rest: &mut &str| -> Option<Vec<String>> {
+        if !rest.starts_with('<') {
+            return Some(Vec::new());
+        }
+        let end = closing(rest, 0)?;
+        let list = inner(&rest[..end]);
+        *rest = rest[end..].trim_start();
+        let name = |p: &str| p.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().map(str::to_owned);
+        let names = split_top_level(&list, true).into_iter().filter_map(name).filter(|n| !n.is_empty());
+        Some(names.map(|n| format!("@param <{n}>")).collect())
+    };
+    let params = |list: &str| -> Vec<String> {
+        let list = inner(list);
+        let names =
+            split_top_level(&list, true).into_iter().filter_map(|p| Some(PARAM_NAME.captures(p.trim())?[1].to_owned()));
+        names.map(|n| format!("@param {n}")).collect()
+    };
+    if let Some(kind) = JAVA_TYPE.captures(s) {
+        let mut rest = &s[kind[0].len()..];
+        let generics = generics(&mut rest)?;
+        // A record's components come first.
+        let list = (&kind[1] == "record" && rest.starts_with('(')).then(|| closing(rest, 0)).flatten();
+        let mut tags = list.map_or_else(Vec::new, |end| params(&rest[..end]));
+        tags.extend(generics);
+        return Some(tags);
+    }
+    let mut rest = s;
+    let generics = generics(&mut rest)?;
+    let open = rest.find('(')?;
+    let head = JAVA_HEAD.captures(rest[..open].trim())?;
+    let returned = head.get(1).map(|m| m.as_str());
+    if returned.is_some_and(|word| JAVA_STATEMENT.is_match(word)) {
+        return None;
+    }
+    let end = closing(rest, open)?;
+    let mut tags = params(&rest[open..end]);
+    tags.extend(generics);
+    if returned.is_some_and(|ty| ty != "void") {
+        tags.push("@return".into());
+    }
+    if let Some(thrown) = JAVA_THROWS.captures(&rest[end..]) {
+        let list = thrown.get(1).map_or("", |m| m.as_str());
+        tags.extend(split_top_level(list, true).into_iter().map(|t| format!("@throws {}", t.trim())));
+    }
+    Some(tags)
+}
+
+/// Whether the line comment at `at` stands right above a Java declaration that can have tags.
+fn above_java_declaration(text: &str, at: usize) -> bool {
+    const KINDS: &[&str] = &[
+        "method_declaration",
+        "constructor_declaration",
+        "class_declaration",
+        "interface_declaration",
+        "record_declaration",
+    ];
+    let above = |root: tree_sitter::Node<'_>| {
+        let comment = root.descendant_for_byte_range(at, at + 3).filter(|n| n.kind() == "line_comment")?;
+        comment.next_sibling().filter(|next| KINDS.contains(&next.kind())).map(|_| ())
+    };
+    crate::smartkeys::parsed("java", text, above).is_some()
+}
+
+/// Enter after a `///` alone above a Java declaration: its tags go on `///` lines below, the caret stays on the summary
+/// line. `None` without tags to add.
+fn after_markdown_opener(text: &str, caret: usize) -> Option<Enter> {
+    let (start, end) = (line_start(text, caret), line_end(text, caret));
+    let line = &text[start..end];
+    let slashes = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let opener = start + slashes + 3;
+    if line[slashes..].trim_end() != "///" || caret < opener {
+        return None;
+    }
+    // A line of a comment that goes on above or below is not the start of one.
+    let is_doc = |line: &str| line.trim_start().starts_with("///");
+    let below = text.get(end + 1..).unwrap_or("");
+    let above = text[..start].strip_suffix('\n').unwrap_or("");
+    if is_doc(&above[line_start(above, above.len())..]) || is_doc(&below[..line_end(below, 0)]) {
+        return None;
+    }
+    if !above_java_declaration(text, opener - 3) {
+        return None;
+    }
+    let tags = java_doc_tags(&below[..floor(below, DECLARATION)]);
+    if tags.is_empty() {
+        return None;
+    }
+    let lines = tags.iter().map(|tag| format!("\n{}/// {tag}", &line[..slashes]));
+    Some(Enter { range: opener..end, insert: format!(" {}", lines.collect::<String>()), caret: opener + 1 })
 }
 
 /// Whether `caret` is right after a `///` alone on its line.
@@ -305,17 +442,19 @@ pub(crate) fn enter(view: &mut DocView, window: &mut Window, cx: &mut Context<Do
         }
         (s.text().to_string(), sels[0].head)
     };
-    let path = view.path.clone();
     let edit = if csharp {
         in_xml_doc(&text, caret)
     } else if java {
-        in_xml_doc(&text, caret).filter(|_| in_java_comment(&text, caret))
+        let stub = || after_markdown_opener(&text, caret).or_else(|| after_opener(&text, caret, java_doc_tags));
+        let stub = stubs_on(view).then(stub).flatten();
+        stub.or_else(|| in_xml_doc(&text, caret).filter(|_| in_java_comment(&text, caret)))
+            .or_else(|| in_block_comment(&text, caret, opener(&text, caret, |open| is_java_code(&text, open))?))
     } else if yaml {
         crate::yamlenter::enter(&text, caret, &view.indent.unit())
     } else if script {
         crate::jschain::enter(&view.language, &text, caret, &view.indent.unit())
     } else {
-        stubs_on(view).then(|| after_opener(&text, caret, |code| tags_for(&path, code))).flatten().or_else(|| {
+        stubs_on(view).then(|| after_opener(&text, caret, c_doc_tags)).flatten().or_else(|| {
             let is_code = |open: usize| crate::cppgen::mask_code(&format!("{}x", &text[..open])).ends_with('x');
             in_block_comment(&text, caret, opener(&text, caret, is_code)?)
         })
@@ -380,6 +519,73 @@ mod tests {
         for (text, at) in [("////", 4), ("x ///", 5), ("///a", 3), ("//", 2)] {
             assert!(!opens_xml_doc(text, at), "{text}");
         }
+    }
+
+    #[test]
+    fn a_java_declaration_gets_its_tags() {
+        for (code, tags) in [
+            ("public String greet(String name, int times) {", "@param name|@param times|@return"),
+            (
+                "@Override\n@SuppressWarnings({\"a\", \")\"})\npublic static <K, V extends Comparable<V>> Map<K, List<V>> \
+                 group(final Map<K, V> in, String... rest) throws IOException, java.sql.SQLException {",
+                "@param in|@param rest|@param <K>|@param <V>|@return|@throws IOException|@throws java.sql.SQLException",
+            ),
+            ("void run() {", ""),
+            ("public App(int port, String[] args) {", "@param port|@param args"),
+            ("int f(int a /* the (first) */, int b);", "@param a|@param b|@return"),
+            ("public final class Box<T extends Number> {", "@param <T>"),
+            ("public record Point<T>(int x, T y) {", "@param x|@param y|@param <T>"),
+            ("class Plain {", ""),
+            ("private int count = 0;", ""),
+            ("return foo(x);", ""),
+            ("/** done */ int f(int a);", ""),
+        ] {
+            assert_eq!(java_doc_tags(code).join("|"), tags, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_java_markdown_comment_gets_the_tags_of_the_declaration() {
+        let enter = |text: &str| {
+            let at = text.find('|').unwrap();
+            let mut text = text.replacen('|', "", 1);
+            let e = after_markdown_opener(&text, at)?;
+            text.replace_range(e.range, &e.insert);
+            text.insert(e.caret, '|');
+            Some(text)
+        };
+        let method = "    int f(String a, int b) throws IOException;\n}";
+        for typed in ["///|", "/// |", "///|  "] {
+            let expected = format!(
+                "interface A {{\n    /// |\n    /// @param a\n    /// @param b\n    /// @return\n    /// @throws \
+                 IOException\n{method}"
+            );
+            assert_eq!(enter(&format!("interface A {{\n    {typed}\n{method}")), Some(expected), "{typed}");
+        }
+        assert_eq!(
+            enter("///|\nrecord P<T>(int x) {}").as_deref(),
+            Some("/// |\n/// @param x\n/// @param <T>\nrecord P<T>(int x) {}")
+        );
+        let class = |line: &str| format!("class A {{\n{line}\n@X public A(int a) {{}}\n}}");
+        assert!(enter(&class("///|")).is_some());
+        for text in [
+            "///|\nclass A {}".to_owned(),
+            "///|".to_owned(),
+            class("/// Summary|"),
+            class("//|/"),
+            class("////|"),
+            class("/// Summary\n///|"),
+            class("///|\n/// @param a the a"),
+            // Code that only looks like a declaration, and a text block.
+            "enum Color {\n    ///|\n    RED(255, 0, 0);\n}".to_owned(),
+            "class A { void f() {\n    ///|\n    if (ready) {}\n} }".to_owned(),
+            "class A { void f() {\n    ///|\n    work(a, b);\n} }".to_owned(),
+            "class A { String s = \"\"\"\n    ///|\n    int f(int a);\n    \"\"\"; }".to_owned(),
+        ] {
+            assert_eq!(enter(&text), None, "{text}");
+        }
+        assert!(is_java_code("String s = \"a\"; /*", 16));
+        assert!(!is_java_code("String s = \"\"\"\n \" /* \"\"\";", 18));
     }
 
     #[test]

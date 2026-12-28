@@ -4,6 +4,7 @@ extensions = ["r", "rprofile"]
 filenames = [".Rprofile"]
 first-line = "^#!.*\\bRscript\\b"
 line-comment = "#"
+tree-sitter = "r"
 indent = { tab-size = 2, insert-spaces = true }
 ui-mode = "R"
 

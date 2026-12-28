@@ -30,6 +30,12 @@ fn rig_sbt(cx: &mut TestAppContext) -> (common::Rig, Entity<SbtPanel>) {
     (rig, panel)
 }
 
+fn click(rig: &mut common::Rig, selector: &'static str) {
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).expect(selector).center();
+    rig.cx.simulate_click(at, Default::default());
+}
+
 fn reload(rig: &mut common::Rig, panel: &Entity<SbtPanel>) {
     rig.cx.run_until_parked();
     let button = rig.cx.debug_bounds("sbt-reload").expect("Reload").center();
@@ -84,4 +90,38 @@ fn a_changed_build_file_offers_the_reload_and_a_failure_is_shown(cx: &mut TestAp
     rig.cx.simulate_click(button, Default::default());
     rig.cx.run_until_parked();
     assert!(changes.read_with(&rig.cx, |c, _| c.of(&file).is_none()), "Load sbt Changes reloads");
+}
+
+#[gpui_kit::test]
+fn a_build_elsewhere_is_linked_and_unlinked_after_a_question(cx: &mut TestAppContext) {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = dunce::canonicalize(elsewhere.path()).unwrap();
+    std::fs::create_dir_all(elsewhere.join("tools")).unwrap();
+    std::fs::write(elsewhere.join("tools/build.sbt"), "").unwrap();
+    let (mut rig, panel) = rig_sbt(cx);
+    let count = |cx: &gpui_kit::VisualTestContext| panel.read_with(cx, |p, _| p.builds().map_or(0, <[_]>::len));
+
+    rig.cx.run_until_parked();
+    let button = rig.cx.debug_bounds("sbt-link").expect("Link sbt Projects").center();
+    rig.cx.simulate_click(button, Default::default());
+    let picked = elsewhere.join("tools/build.sbt");
+    rig.cx.simulate_path_prompt_response(move |_| Some(vec![picked]));
+    rig.until("the linked build", |cx| count(cx) == 2);
+
+    let ask = |rig: &mut common::Rig| {
+        rig.cx.run_until_parked();
+        let row = rig.cx.debug_bounds("sbt-row-tools").expect("the linked build's row").center();
+        rig.cx.simulate_mouse_down(row, gpui_kit::MouseButton::Right, Default::default());
+        rig.cx.run_until_parked();
+        click(rig, "sbt-menu-5");
+        rig.cx.run_until_parked();
+    };
+    ask(&mut rig);
+    click(&mut rig, "prompt-choice-1");
+    rig.cx.run_until_parked();
+    assert_eq!(count(&rig.cx), 2, "Cancel keeps the link");
+    ask(&mut rig);
+    click(&mut rig, "prompt-choice-0");
+    rig.until("the unlinked build", |cx| count(cx) == 1);
+    assert!(elsewhere.join("tools/build.sbt").is_file(), "the files stay");
 }

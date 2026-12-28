@@ -1,5 +1,6 @@
 //! The sbt tool window: each build's root project with its tasks, dependencies, sbt run configurations and the build's
-//! other projects. A task runs in the Run window; Reload asks sbt for the projects, their folders and their libraries.
+//! other projects. A task runs in the Run window; Reload asks sbt for the projects, their folders and their libraries;
+//! builds in other folders can be linked and unlinked.
 
 use crate::backend::{Backend, BackendEvent};
 use crate::icons;
@@ -198,6 +199,7 @@ const MENU_EDIT: usize = 1;
 const MENU_OPEN: usize = 2;
 const MENU_RELOAD: usize = 3;
 const MENU_COPY: usize = 4;
+const MENU_UNLINK: usize = 5;
 
 impl SbtPanel {
     pub fn new(
@@ -208,6 +210,9 @@ impl SbtPanel {
     ) -> Self {
         let events = cx.subscribe(&backend.events.clone(), |this, _, event: &BackendEvent, cx| match event {
             BackendEvent::Ide(IdeEvent::ProjectRootsChanged { .. }) => this.load(cx),
+            BackendEvent::Ide(IdeEvent::SettingsChanged { key }) if "languages.sbt.home".starts_with(key.as_str()) => {
+                this.load(cx)
+            }
             BackendEvent::Ide(IdeEvent::FsChanged { created, modified, removed, .. })
                 if created.iter().chain(modified).chain(removed).any(|p| is_build_file(p)) =>
             {
@@ -318,6 +323,83 @@ impl SbtPanel {
             }
         }
         self.load_changes.update(cx, |c, cx| c.set(LoadTool::Sbt, files, cx));
+    }
+
+    /// Link sbt Projects: the builds of `files` (`build.sbt`, or their folders) are imported next to the others.
+    pub fn link(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let paths = files.iter().map(|f| f.display().to_string()).collect();
+        let task = self
+            .backend
+            .call_trusted(cx, move |host, w| async move { ops::build::sbt_link_projects(&host, &w, paths).await });
+        self.apply_model(task, cx);
+    }
+
+    /// Unlink sbt Project: the build in `dir` is no longer imported; its files and saved configurations stay.
+    pub fn unlink(&mut self, dir: String, cx: &mut Context<Self>) {
+        let task = self.backend.call_trusted(cx, move |host, w| async move {
+            ops::build::sbt_unlink_projects(&host, &w, vec![dir]).await
+        });
+        self.apply_model(task, cx);
+    }
+
+    fn apply_model(&mut self, task: Task<ide_core::IdeResult<BuildModel>>, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.root != root {
+                    return;
+                }
+                match result {
+                    Ok(model) => {
+                        this.error = None;
+                        this.set_model(model, cx)
+                    }
+                    Err(e) => this.error = Some(e.message),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn pick_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Link".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await {
+                this.update(cx, |this, cx| this.link(paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn ask_unlink(&mut self, build: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Choice, Prompt};
+        let Some(ws) = self.workspace.upgrade() else { return };
+        let Some(dir) = self.builds.as_ref().and_then(|b| b.get(build)).map(|b| b.dir.clone()) else { return };
+        // A build outside the project isn't in the Project view.
+        let body = if Path::new(&dir).is_absolute() {
+            "Remove this build from sbt? Its files stay on disk; link its build.sbt again to restore it."
+        } else {
+            "Remove this build from sbt? Files will remain in the Project view; link its build.sbt again to restore it."
+        };
+        let this = cx.entity();
+        let prompt = Prompt {
+            title: "Unlink sbt project?".into(),
+            body: body.into(),
+            input: None,
+            choices: vec![
+                Choice::new("Unlink", move |_, _, cx| this.update(cx, |t, cx| t.unlink(dir.clone(), cx))).primary(),
+                Choice::cancel(),
+            ],
+        };
+        ws.read(cx).overlay().clone().update(cx, |o, cx| o.ask(prompt, window, cx));
     }
 
     /// Reload All sbt Projects: sbt evaluates every build again.
@@ -468,6 +550,7 @@ impl SbtPanel {
             (MENU_EDIT, _) => self.edit_row(&key, window, cx),
             (MENU_OPEN, Some(Node::Project { build, .. })) => self.open_build(build, window, cx),
             (MENU_RELOAD, _) => self.reload(cx),
+            (MENU_UNLINK, Some(Node::Project { build, .. })) => self.ask_unlink(build, window, cx),
             (MENU_COPY, Some(Node::Dependency(name))) => cx.write_to_clipboard(ClipboardItem::new_string(name)),
             _ => {}
         }
@@ -480,8 +563,14 @@ impl SbtPanel {
             Some(Node::Task { .. } | Node::Run(_)) => {
                 vec![R::item(MENU_RUN, "Run"), R::item(MENU_EDIT, "Edit Run Configuration\u{2026}")]
             }
-            Some(Node::Project { .. }) => {
-                vec![R::item(MENU_OPEN, "Open build.sbt"), R::Sep, R::item(MENU_RELOAD, "Reload All sbt Projects")]
+            Some(Node::Project { build, project }) => {
+                let mut rows =
+                    vec![R::item(MENU_OPEN, "Open build.sbt"), R::Sep, R::item(MENU_RELOAD, "Reload All sbt Projects")];
+                let builds = self.builds.as_deref().unwrap_or_default();
+                if builds.get(build).and_then(|b| b.projects.get(project)).is_some_and(|p| p.root) {
+                    rows.push(R::item(MENU_UNLINK, "Unlink sbt Project"));
+                }
+                rows
             }
             Some(Node::Dependency(_)) => vec![R::item(MENU_COPY, "Copy Coordinates")],
             _ => Vec::new(),
@@ -637,6 +726,10 @@ impl Render for SbtPanel {
                 button("sbt-reload", "refresh", "Reload All sbt Projects", false, found)
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
             })
+            .child(
+                button("sbt-link", "plus", "Link sbt Projects\u{2026}", false, true)
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_link(window, cx))),
+            )
             .child(sep())
             .child(button("sbt-run", "run", "Run sbt Task", false, has_run).when(has_run, |d| {
                 d.on_click(cx.listener(|this, _, _, cx| {
@@ -658,6 +751,12 @@ impl Render for SbtPanel {
                 |this, _, _, cx| {
                     this.output.update(cx, |o, cx| o.toggle(cx));
                     cx.notify();
+                },
+            )))
+            .child(button("sbt-settings", "settings", "sbt Settings\u{2026}", false, true).on_click(cx.listener(
+                |this, _, window, cx| {
+                    let backend = this.backend.clone();
+                    window.defer(cx, move |window, cx| crate::settings::open(backend, Some("build.sbt"), window, cx));
                 },
             )));
         let banner = match &self.sync {

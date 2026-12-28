@@ -38,6 +38,8 @@ struct Sshd {
 }
 
 struct Connection {
+    /// Names the backend.
+    instance: String,
     peer: Peer,
     job: Job,
     relay: tokio::process::Child,
@@ -89,7 +91,8 @@ impl Sshd {
         let info: ServerInfo = request(&peer, "initialize", init).await;
         assert_eq!(info.os, "windows");
         assert!(info.idle_policy.is_some(), "the backend outlives the connection");
-        Connection { peer, job, relay }
+        assert!(!info.instance.is_empty());
+        Connection { instance: info.instance, peer, job, relay }
     }
 }
 
@@ -127,11 +130,11 @@ async fn keeps_working_after_a_lost_connection(shell: [&'static str; 2]) {
         "onOutput": { "$channel": 1 }
     });
     let terminal = invoke(&first.peer, "term_spawn", terminal).await;
-    let instance = invoke(&first.peer, "host_instance", json!({})).await;
+    let instance = first.instance.clone();
     first.drop_by_network().await;
 
     let again = sshd.connect(PROGRAM, &attach).await;
-    assert_eq!(invoke(&again.peer, "host_instance", json!({})).await, instance, "the same backend");
+    assert_eq!(again.instance, instance, "the same backend");
     invoke(&again.peer, "open_project", json!({ "path": project })).await;
     let reopened = invoke(&again.peer, "doc_open", json!({ "path": format!("{root}/b.py") })).await;
     assert!(reopened["text"].as_str().unwrap().starts_with("# unsaved\n"));
@@ -147,7 +150,7 @@ async fn keeps_working_after_a_lost_connection(shell: [&'static str; 2]) {
     assert!(output.contains(rpc::OTHER_BUILD_BUSY), "{refused:?}");
 
     let replacing = sshd.connect(OTHER_BUILD, &format!("{attach} --replace")).await;
-    assert_ne!(invoke(&replacing.peer, "host_instance", json!({})).await, instance);
+    assert_ne!(replacing.instance, instance);
     assert!(invoke(&replacing.peer, "term_list", json!({})).await.as_array().unwrap().is_empty());
     stop(replacing).await;
     let run = sshd.server_home().join("run");
@@ -206,8 +209,8 @@ async fn a_backend_outlives_its_real_ssh_connection() {
         let (reader, writer) = tokio::io::split(session.exec_stream_raw(&command).await.unwrap());
         let peer = Peer::connect_with_output(reader, writer, Arc::new(NoopHandler), |line| eprintln!("server: {line}"));
         let init = json!({ "version": rpc::PROTOCOL_VERSION, "client": "test.main" });
-        let _: ServerInfo = request(&peer, "initialize", init).await;
-        instances.push(invoke(&peer, "host_instance", json!({})).await);
+        let info: ServerInfo = request(&peer, "initialize", init).await;
+        instances.push(info.instance);
         if instances.len() == 2 {
             let _: Value = request(&peer, "shutdown", Value::Null).await;
             tokio::time::timeout(Duration::from_secs(60), peer.closed()).await.expect("the backend stops");

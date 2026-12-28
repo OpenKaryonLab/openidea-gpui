@@ -117,6 +117,82 @@ fn collect_modules(dir: &Path, modules: &mut HashSet<PathBuf>) {
 }
 
 impl LspManager {
+    pub fn java_classpath_revision(&self) -> u64 {
+        self.java_classpath_revision.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn refresh_java_libraries(&self, server: &Server) {
+        self.java_classpath_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.sink().emit(ide_core::IdeEvent::LspRefresh {
+            server: server.id,
+            kind: ide_core::event::LspRefreshKind::JavaClasspath,
+        });
+    }
+
+    /// Takes the test classpaths (including main) of modules already imported by a running
+    /// Java server. External Libraries must never start a server or wait for an import.
+    pub async fn imported_java_libraries(
+        &self,
+        modules: Vec<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> HashMap<PathBuf, Vec<PathBuf>> {
+        use futures::StreamExt;
+        if modules.is_empty() || cancel.is_cancelled() {
+            return HashMap::new();
+        }
+        let servers = self.servers.lock().clone();
+        let ready: Vec<_> = servers
+            .into_iter()
+            .filter_map(|server| {
+                let run = server.running()?;
+                if !server.java_ready(run.generation) {
+                    return None;
+                }
+                let jdt = reports_import(&server);
+                if !(jdt || server.name == "java-analyzer" || is_java_analyzer(&binary(&server))) {
+                    return None;
+                }
+                Some((self.server_workspace_roots(&server), run, jdt))
+            })
+            .collect();
+        let mut result = HashMap::new();
+        let requests = modules.into_iter().filter_map(|module| {
+            let (_, run, jdt) = ready
+                .iter()
+                .filter_map(|(roots, run, jdt)| {
+                    let depth =
+                        roots.iter().filter(|root| module.starts_with(root)).map(|p| p.components().count()).max()?;
+                    Some((depth, run, *jdt))
+                })
+                .max_by_key(|(depth, _, _)| *depth)?;
+            let run = run.clone();
+            let cancel = cancel.clone();
+            Some(async move {
+                let (method, args) = if jdt {
+                    (
+                        "workspace/executeCommand",
+                        json!({"command": "java.project.getClasspaths", "arguments": crate::jdtls::classpath_arguments(&module, true)}),
+                    )
+                } else {
+                    (CLASSPATH, classpath_params(&module, true))
+                };
+                let reply = run.peer.request::<_, Value>(method, args, Some(cancel)).await.ok()?;
+                let cp = if jdt { crate::jdtls::parse_classpaths(&reply) } else { parse(&reply)?.classpath };
+                let jars = cp.class_paths.into_iter().chain(cp.module_paths).map(PathBuf::from).collect();
+                Some((module, jars))
+            })
+        });
+        let mut pending = futures::stream::iter(requests).buffer_unordered(4);
+        // The first JDT LS classpath can wait on build jobs even after ServiceReady.
+        // Share the regular classpath timeout across all modules.
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        while !cancel.is_cancelled() {
+            let Ok(Some(answer)) = tokio::time::timeout_at(deadline, pending.next()).await else { break };
+            result.extend(answer);
+        }
+        result
+    }
+
     /// Whether jdtls serves the Java files of `path`. Without it, launches build with the
     /// build tool and take the classpath from [`Self::java_server_classpath`] or the build model.
     pub fn java_served_by_jdtls(&self, path: &Path) -> bool {
@@ -252,6 +328,72 @@ impl LspManager {
         Err(crate::unsupported(&servers, "Java class-file resolution"))
     }
 
+    /// The document the project's Java server shows for source `entry` of the library archive
+    /// `sources` (a JDK's `src.zip`, a `-sources.jar`): the entry itself is a file no server knows.
+    /// With it, the `src.zip` it is from when the server uses another JDK than the one asked for.
+    /// Not found for a source without a class of its name, when the server takes that class from
+    /// another library, which may be another version, and when its text is not the entry's: the
+    /// class of another JDK version, or one decompiled for want of its source, would show other
+    /// code than the file opened, which then opens as itself, read-only and without navigation.
+    pub async fn java_library_source(&self, sources: &Path, entry: &str) -> IdeResult<(String, Option<PathBuf>)> {
+        let found = self.server_library_source(sources, entry).await?;
+        if self.shows_library_source(&found.0, sources, entry).await {
+            Ok(found)
+        } else {
+            let path = ide_vfs::archive_entry_path(sources, entry);
+            Err(IdeError::not_found(format!("the Java server shows other text for {}", path.display())))
+        }
+    }
+
+    /// Whether the server's document `doc` (a path or a `jdt://` URI) has the text of `entry` in
+    /// `sources`, whatever the line ends and byte order mark.
+    async fn shows_library_source(&self, doc: &str, sources: &Path, entry: &str) -> bool {
+        let Some(source) = crate::library_source::read_entry(sources, entry, None) else { return false };
+        let shown = if Path::new(doc).is_absolute() {
+            ide_vfs::load_text(Path::new(doc)).ok().filter(|t| !t.binary).map(|t| t.text)
+        } else {
+            self.virtual_document(doc).await.ok().map(|d| d.text)
+        };
+        let normal = |text: &str| text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+        shown.is_some_and(|shown| normal(&shown) == normal(&source.text))
+    }
+
+    /// [`Self::java_library_source`] whatever the text of the server's document.
+    async fn server_library_source(&self, sources: &Path, entry: &str) -> IdeResult<(String, Option<PathBuf>)> {
+        let path = ide_vfs::archive_entry_path(sources, entry);
+        let not_found = || IdeError::not_found(format!("no Java server document for {}", path.display()));
+        let class = source_class_entry(entry).ok_or_else(not_found)?;
+        let unused_name = || async { Err(IdeError::internal("an archive class has no file to read")) };
+        let is_jdk = |archive: &Path| archive.ends_with("src.zip");
+        let archives = crate::library_source::binary_archives(sources);
+        for archive in &archives {
+            let found = self.java_class_file(&path, Some((archive.clone(), class.clone())), unused_name()).await;
+            let Ok(doc) = found else { continue };
+            // jdtls matched the archive; java-analyzer looks classes up by name only.
+            if !Path::new(&doc).is_absolute() {
+                return Ok((doc, None));
+            }
+            let origin = self.java_source_origin(Path::new(&doc)).await?.ok_or_else(not_found)?;
+            let origin = PathBuf::from(origin.archive);
+            return if origin == dunce::canonicalize(sources).unwrap_or_else(|_| sources.to_owned()) {
+                Ok((doc, None))
+            } else if is_jdk(sources) && is_jdk(&origin) {
+                Ok((doc, Some(origin)))
+            } else {
+                Err(not_found())
+            };
+        }
+        if is_jdk(sources) && self.java_served_by_jdtls(&self.project_root) {
+            for archive in archives {
+                if let Ok(uri) = self.archive_class(archive, class.clone(), true).await {
+                    let jdk = crate::virtual_doc::jdt_archive(&uri);
+                    return Ok((uri, jdk.map(|jar| Path::new(&jar).with_file_name("src.zip"))));
+                }
+            }
+        }
+        Err(not_found())
+    }
+
     /// The archive entry behind a library file that a running java-analyzer materialized in its
     /// cache. `None` when no running server advertises the request or the file isn't in its cache.
     pub async fn java_source_origin(&self, path: &Path) -> IdeResult<Option<LibrarySourceOrigin>> {
@@ -368,10 +510,7 @@ impl LspManager {
                 return Ok(None);
             }
         };
-        let params = json!({
-            "uri": crate::uri::path_to_uri_string(path),
-            "scope": if test { "test" } else { "runtime" },
-        });
+        let params = classpath_params(path, test);
         let request = run.peer.request::<Value, Value>(CLASSPATH, params, Some(cancel.clone()));
         match run.trace.timed_if(!cancel.is_cancelled(), CLASSPATH, REQUEST_TIMEOUT, request).await {
             Ok(Ok(v)) => Ok(parse(&v)),
@@ -403,6 +542,15 @@ struct ClassFileDocument {
     uri: String,
 }
 
+/// The class file compiled from source `entry` of an archive, without the module folder a JDK 9+
+/// `src.zip` starts with. `None` for `package-info.java` and `module-info.java`.
+fn source_class_entry(entry: &str) -> Option<String> {
+    let stem = entry.strip_suffix(".java")?;
+    // Unlike a module, a package folder can't have a dot in its name.
+    let class = stem.split_once('/').filter(|(module, _)| module.contains('.')).map_or(stem, |(_, class)| class);
+    (!class.ends_with("-info")).then(|| format!("{class}.class"))
+}
+
 fn disk_class_params(path: &Path, name: &str) -> Value {
     let entry = format!("{name}.class");
     // Supplying the output directory disambiguates classes with the same name in different modules.
@@ -414,6 +562,10 @@ fn disk_class_params(path: &Path, name: &str) -> Value {
     } else {
         json!({ "binaryName": name.replace('/', ".") })
     }
+}
+
+fn classpath_params(path: &Path, test: bool) -> Value {
+    json!({"uri": uri::path_to_uri_string(path), "scope": if test { "test" } else { "runtime" }})
 }
 
 /// `None` for a `null` answer (the server has no module for the path).
@@ -450,8 +602,8 @@ fn resolved_class_file_path(uri: &str) -> IdeResult<String> {
         .ok_or_else(|| IdeError::new(ErrorKind::Protocol, format!("{CLASS_FILE}: expected a file URI")))
 }
 
-/// Whether the server tells when it imported the project. java-analyzer, which a user may
-/// configure under jdtls' name, does not.
+/// Whether the server reports import via JDT LS status events. java-analyzer, which a
+/// user may configure under jdtls' name, uses a progress token instead.
 pub(crate) fn reports_import(server: &Server) -> bool {
     server.name == JDTLS && !is_java_analyzer(&binary(server))
 }
