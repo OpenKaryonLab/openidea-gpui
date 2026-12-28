@@ -1,11 +1,12 @@
-# KaryoForge GPUI for Linux
+# KaryoForge for Linux
 
-This checkout contains local changes on Pecnikas/openidea-gpui at
-`8f7e1abf9ed1841d78830b057bb12883dc19d7ef`. Use the modified tree, including
-`packaging/karyoforge`. The binaries keep their Rust target names during compilation.
-The launcher in the archive is `karyoforge-gpui`. Keep `openidea-server` beside it.
-The archive includes upstream attribution and an optional Jedi profile. Its
-`BUILD.txt` names the version, the revision and the upstream base.
+Build from the KaryoForge checkout, including `packaging/karyoforge`.
+The launcher is `karyoforge`. Keep `openidea-server` beside the executable.
+Run `./install.sh` from the extracted directory to add a user menu entry,
+a launcher in `~/.local/bin` and the `karyoforge-gpui` compatibility alias.
+Set `PREFIX` to an absolute directory for a separate installation.
+The archive includes attribution, an optional Jedi profile and `BUILD.txt`
+with the application version and source revision.
 
 The packaged desktop needs at least glibc 2.36 (DT_RELR). It is compiled on
 Debian 13, whose symbol versions can raise that minimum. The server
@@ -158,7 +159,7 @@ This option is independent of the compact launcher's page policy.
 ### Optional compact launcher
 
 On Linux hosts using transparent huge pages in always mode, launch
-`karyoforge-compact` beside `karyoforge-gpui` to request ordinary pages
+`karyoforge-compact` beside `karyoforge` to request ordinary pages
 before starting the same client. Arguments and working directory pass
 through. The launcher replaces itself and needs no administrator privileges.
 This policy also affects child processes such as language servers, terminals
@@ -185,6 +186,12 @@ architectures and builds without the LLD flag skip the extra link.
 Each ID is the first 16 hex digits of SHA-256 of a mangled Rust v0 name.
 The profile orders functions by earliest first entry across two runs
 opening a Python workspace and scrolling in the editor on Wayland.
+When updating the desktop baseline, we retained 37,036 of 38,636 entries
+in their original order. Each symbol either matched exactly or matched after
+mapping a changed Rust crate disambiguator to its unique counterpart in the
+new executable. The full current symbol must exist. No fuzzy matches or
+runtime instrumentation are involved in applying the profile.
+
 It contains no source text or paths. The build rejects ambiguous IDs and
 a match rate below 90%. Check the reported page counts and compare actual
 PSS on a second workspace when updating the compiler or the profile.
@@ -269,15 +276,15 @@ two lines after it are the newest glibc each program needs. The search at the
 end must find no folder of this host.
 
 ```bash
-archive="karyoforge-gpui-$version-linux-x86_64.tar.gz"
+archive="KaryoForge-$version-linux-x86_64.tar.gz"
 (cd dist && sha256sum -c "$archive.sha256")
 check="$(mktemp -d)"
 tar -xzf "dist/$archive" -C "$check"
-cat "$check/karyoforge-gpui/BUILD.txt"
+cat "$check/KaryoForge-$version/BUILD.txt"
 docker run --rm --network none --mount "type=bind,source=$check,target=/check,readonly" "$image" bash -ec '
-  cd /check/karyoforge-gpui
-  ./karyoforge-gpui --version
-  for file in karyoforge-gpui openidea-server; do
+  cd /check/KaryoForge-*
+  ./karyoforge --version
+  for file in karyoforge openidea-server; do
     echo "$file $(objdump -T "$file" | grep -o "GLIBC_[0-9.]*" | sort -Vu | tail -n 1)"
   done
 '
@@ -287,12 +294,17 @@ rm -rf "$check"
 
 ### Focused checks
 
+The release script cleans up its snapshot on exit. Each check below prepares a fresh copy.
 Run the interaction tests with the default test profile. The release
 profile omits the element bounds that GPUI uses to simulate clicks.
 
 ```bash
 docker run --rm --network none "${flags[@]}" "$image" bash -ec '
-  cd "$(ls -td /work/snapshot.* | head -1)"
+  snapshot=$(mktemp -d /work/snapshot.XXXXXX)
+  trap "rm -rf -- $snapshot" EXIT
+  cd "$snapshot"
+  tar -C /input --exclude=./.git --exclude=./target --exclude=./dist -cf - . | tar -xf -
+  python3 packaging/karyoforge/prepare-linux.py
   cargo test --frozen --release -p ide-run --test import_jetbrains
   cargo test --frozen --release -p ide-core --lib -- settings::tests private_temp::tests
   cargo test --frozen --release -p ide-ssh --lib secrets::tests
@@ -306,15 +318,20 @@ docker run --rm --network none "${flags[@]}" "$image" bash -ec '
 '
 ```
 
-The ide-sdk tests need an image of their own. In the build image
+The SDK and server archive tests need the test image, which also includes curl. In the build image
 `a_virtualenv_inherits_the_base_packages_only_when_asked` lacks `python3-venv` and
 `project_sdk_then_managed_sdk_with_explicit_settings_winning` lacks `nodejs`.
-Neither belongs in the build image or in the archive.
+These tools stay out of the release archive.
 
 ```bash
 docker build --target test -t karyoforge-gpui-test:rust100 -f "$context/Dockerfile" "$context"
 docker run --rm --network none "${flags[@]}" karyoforge-gpui-test:rust100 bash -ec '
-  cd "$(ls -td /work/snapshot.* | head -1)"
+  snapshot=$(mktemp -d /work/snapshot.XXXXXX)
+  trap "rm -rf -- $snapshot" EXIT
+  cd "$snapshot"
+  tar -C /input --exclude=./.git --exclude=./target --exclude=./dist -cf - . | tar -xf -
+  python3 packaging/karyoforge/prepare-linux.py
+  cargo test --frozen -p ide-tools --lib server::tests
   cargo test --frozen --release -p ide-sdk --lib
 '
 rm -rf "$tree"
@@ -345,16 +362,17 @@ project copy without credentials. Trust only reviewed projects. Opening
 a trusted build can execute its code. No system installation is needed.
 
 ```bash
-tar -xzf karyoforge-gpui-*-linux-x86_64.tar.gz
-./karyoforge-gpui/karyoforge-gpui "/absolute/path/to/copy"
+tar -xzf KaryoForge-*-linux-x86_64.tar.gz
+./KaryoForge-*/karyoforge "/absolute/path/to/copy"
 ```
 
 The profile is `org.openkaryon.karyoforge-gpui` under the XDG config and
 data roots. Absolute `KARYOFORGE_GPUI_CONFIG_DIR` and
 `KARYOFORGE_GPUI_DATA_DIR` override these roots individually.
 Upstream profile migration is off. In a project copy, local configuration
-still uses `.openidea/`. The upstream release checker is manual and only
-describes the upstream project. There is no installer or update feed.
+still uses `.openidea/`. Settings → Tools → Updates checks stable KaryoForge releases only on request.
+Install updates manually. Remote servers use `~/.karyoforge` by default.
+An explicit `OPENIDEA_SERVER_HOME` still takes precedence.
 
 ### After an earlier pilot
 
@@ -374,7 +392,7 @@ describes the upstream project. There is no installer or update feed.
   ty 1.5.0, BasedPyright 1.40.2 and python-lsp-server 1.15.0. None of these
   interpreters or servers is bundled. Make their commands available in the
   login shell. In a controlled terminal with a prepared PATH, use
-  `OPENIDEA_SKIP_SHELL_ENV=1 ./karyoforge-gpui/karyoforge-gpui /path/to/copy`
+  `OPENIDEA_SKIP_SHELL_ENV=1 ./KaryoForge-*/karyoforge /path/to/copy`
   to keep the launcher's environment for this run.
 * Choose the Python interpreter explicitly in Settings → Python. The default
   lightweight profile prefers ty and leaves the other type checkers available
