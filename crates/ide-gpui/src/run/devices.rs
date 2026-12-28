@@ -195,8 +195,7 @@ impl Run {
                         list.error = None;
                         // Nothing chosen yet: the device Logcat watches, else the one that is already running.
                         let watched = || {
-                            let logcat = this.workspace.upgrade().filter(|_| builtin)?.read(cx).logcat();
-                            let serial = logcat.read(cx).android_serial()?.to_owned();
+                            let serial = this.workspace.upgrade().filter(|_| builtin)?.read(cx).android_serial(cx)?;
                             devices.iter().find(|d| this.devices.targets.serials.get(&d.id) == Some(&serial)).cloned()
                         };
                         let chosen = match this.devices.selected.get(&key(&provider)) {
