@@ -7,8 +7,6 @@ name: Real-server e2e
 # Not run here: ide-gpui's gradle_*_e2e and ide-host's gradle_toolchain_e2e, which need the gshop
 # project and a prepared app data folder (GPUI_CHECK_DATA) that are not in the repository.
 on:
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -28,7 +26,6 @@ jobs:
   # Compiles the test binaries once for every language below.
   build:
     name: Build
-    if: github.event_name != 'schedule' || github.repository == 'Pecnikas/openidea-gpui'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

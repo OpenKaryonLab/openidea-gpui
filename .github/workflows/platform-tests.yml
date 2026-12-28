@@ -4,8 +4,6 @@ name: Windows and macOS tests
 # hide the others. On macOS ide-gpui skips the Linux exclusions, which ci.yml's macOS job runs.
 # Started by hand with `targets`, only those test targets run, on one runner of `os`.
 on:
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       targets:
@@ -34,7 +32,6 @@ env:
 jobs:
   tests:
     name: ${{ matrix.name }}
-    if: github.event_name != 'schedule' || github.repository == 'Pecnikas/openidea-gpui'
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +66,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ${{ runner.os == 'macOS' && 'ci-macos' || 'platform-windows' }}
-          save-cache: ${{ github.event_name == 'schedule' && matrix.save == true }}
+          save-cache: false
       # In this checkout's config and not in the environment, which the programs the debug tests build would
       # inherit: lldb needs their debug info.
       - name: Dev profile

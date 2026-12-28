@@ -1,26 +1,13 @@
-# Security policy
+# KaryoForge security policy
 
-## Reporting a vulnerability
+Keep sensitive reports out of issues, pull requests, logs and screenshots.
 
-Please do not report security problems in public issues, pull requests or discussions.
+Check the [KaryoForge security page](https://github.com/OpenKaryon/karyoforge/security).
+If **Report a vulnerability** is available, use it for private disclosure.
+Otherwise ask an [OpenKaryon maintainer](https://github.com/OpenKaryon) for a
+private contact before sharing details. Do not send KaryoForge reports or
+private data to the upstream projects.
 
-Report them privately through GitHub:
-[Report a vulnerability](https://github.com/l0ng-ai/openidea/security/advisories/new)
-(repository **Security** tab → **Report a vulnerability**). Only the maintainers can see
-the report.
-
-Include what you can of:
-
-- the affected version, platform, and whether remote development (`openidea-server`)
-  or plugins are involved;
-- steps to reproduce, or a proof of concept;
-- the impact you expect, and any fix you suggest.
-
-We will acknowledge the report, keep you updated in the advisory, and agree on a
-disclosure date with you. Fixes are released as a new version, and the advisory is
-published once users can update.
-
-## Supported versions
-
-Security fixes go into the latest release. Please check that the problem still occurs
-there before reporting.
+Include the version and build from **Help → About KaryoForge**, the operating
+system, the affected component, the impact and minimal steps to reproduce.
+Mention any remote host or plugin involved. Remove credentials and personal data.

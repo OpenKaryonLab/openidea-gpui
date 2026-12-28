@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in OpenIDEA doesn't work as expected
+description: Something in KaryoForge doesn't work as expected
 labels: [bug]
 body:
   - type: markdown
@@ -13,29 +13,29 @@ body:
     attributes:
       label: Before you start
       options:
-        - label: I searched [existing issues](https://github.com/l0ng-ai/openidea/issues?q=is%3Aissue) and this hasn't been reported yet.
+        - label: I checked for existing reports of this problem.
           required: true
-        - label: I'm on the [latest release](https://github.com/l0ng-ai/openidea/releases/latest), or I noted below that I can't update.
+        - label: I checked the [release list](https://github.com/OpenKaryon/karyoforge/releases) and included my build number.
           required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
       description: |
-        Open **About OpenIDEA** (macOS: OpenIDEA menu; Windows/Linux: Help menu), click **Copy Info**, and paste it here. Also mention the project type if it matters (e.g. Gradle multi-module, Spring Boot, Go workspace) and whether you use remote development.
+        Open **Help → About KaryoForge** and include the version, build, operating system and project type. Mention any remote connection.
       render: text
       placeholder: |
-        About OpenIDEA
-        Version: 0.1.33
+        About KaryoForge
+        Version: 0.3.0
         Build: ...
-        Platform: macOS aarch64
+        Platform: Linux x86_64
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Start from opening OpenIDEA or a project. A small sample project or snippet helps a lot.
+      description: Start from opening KaryoForge or a project. A small sample project or snippet helps a lot.
       placeholder: |
         1. Open a Gradle project whose settings.gradle includes modules in a loop
         2. Open the Gradle tool window
@@ -66,7 +66,7 @@ body:
     attributes:
       label: Logs
       description: |
-        Use **Help → Show Log in Finder / Explorer / Files** to find `openidea.log` and paste the lines around the problem, or attach the file. Include console output or error messages too. Check for tokens or passwords before posting.
+        Include only relevant, redacted console output. Remove credentials, tokens and personal paths.
       render: text
   - type: textarea
     id: extra

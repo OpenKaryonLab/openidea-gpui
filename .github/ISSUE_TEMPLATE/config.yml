@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Download the latest release
-    url: https://github.com/l0ng-ai/openidea/releases/latest
+  - name: KaryoForge releases
+    url: https://github.com/OpenKaryon/karyoforge/releases
     about: Many problems are already fixed. Please check the latest version before reporting.
-  - name: Report a security vulnerability
-    url: https://github.com/l0ng-ai/openidea/security/advisories/new
+  - name: Security reporting policy
+    url: https://github.com/OpenKaryon/karyoforge/blob/main/SECURITY.md
     about: Please report security problems privately, not in a public issue.
