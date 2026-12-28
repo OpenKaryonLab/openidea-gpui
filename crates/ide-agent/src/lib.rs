@@ -9349,11 +9349,11 @@ fn retry_prompt(prompt: AgentPrompt, quiet: bool, reason: InterruptionReason) ->
 fn continuation_prompt_for(reason: InterruptionReason) -> AgentPrompt {
     let cause = match reason {
         InterruptionReason::WindowClose => "the project window was closed",
-        InterruptionReason::Quit => "OpenIDEA quit",
-        InterruptionReason::Restart => "OpenIDEA restarted",
-        InterruptionReason::BackendUpgrade => "the OpenIDEA backend upgraded",
-        InterruptionReason::BackendStop => "the OpenIDEA backend stopped",
-        InterruptionReason::UnexpectedExit => "OpenIDEA exited unexpectedly",
+        InterruptionReason::Quit => "KaryoForge quit",
+        InterruptionReason::Restart => "KaryoForge restarted",
+        InterruptionReason::BackendUpgrade => "the KaryoForge backend upgraded",
+        InterruptionReason::BackendStop => "the KaryoForge backend stopped",
+        InterruptionReason::UnexpectedExit => "KaryoForge exited unexpectedly",
         InterruptionReason::NetworkTimeout => "the network connection dropped",
         InterruptionReason::CursorCapacity => "Cursor reported a capacity limit",
     };
@@ -9401,7 +9401,7 @@ pub(crate) fn with_details(message: String, data: Option<&Value>) -> String {
 }
 
 pub(crate) fn client_info() -> Value {
-    json!({ "name": "OpenIDEA", "version": env!("CARGO_PKG_VERSION") })
+    json!({ "name": "KaryoForge", "version": env!("CARGO_PKG_VERSION") })
 }
 
 /// What the agent said it can do, and whether it takes embedded files.

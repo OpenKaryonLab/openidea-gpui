@@ -112,7 +112,7 @@ fn get_repositories() -> Tool {
         "get_repositories",
         "Retrieves the list of VCS roots in the project.
 This is useful to detect all repositories in a multi-repository project.
-In OpenIDEA each root also tells its current `branch` (absent when HEAD is detached or the repository is unavailable), \
+In KaryoForge each root also tells its current `branch` (absent when HEAD is detached or the repository is unavailable), \
 `headCommit`, a merge, rebase or cherry-pick in progress (`operationInProgress`), and `unavailable` (`true` when the repository directory cannot be reached).",
         |call| async move {
             let mut roots = crate::ops::vcs::vcs_roots(&call.host(), &call.window).await?;

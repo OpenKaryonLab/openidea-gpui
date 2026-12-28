@@ -630,7 +630,7 @@ fn exec() -> Tool {
         &format!(
             "Runs a shell command line in the project's running dev container (`devcontainer exec`: as the \
 configuration's `remoteUser`, with its `remoteEnv`, in the project folder of the container), in a new or reused \
-tab of OpenIDEA's Run tool window, as `run_command` does in the shell of this machine: the user is asked first \
+tab of KaryoForge's Run tool window, as `run_command` does in the shell of this machine: the user is asked first \
 (unless the IDE runs tools without confirmation), and the call returns when the command finishes, its output \
 matches `pattern` or `timeout` milliseconds (default {EXEC_TIMEOUT_MS}) pass, with the same result (`state`, \
 `exitCode`, `output`, `waitEnded`…) plus `containerId`; `wait_for_run`, `read_run_output`, `get_run_status`, \
@@ -806,12 +806,12 @@ mod tests {
 
     #[test]
     fn a_windows_drive_letter_is_matched_in_lower_case() {
-        let root = r"C:\Users\me\app";
-        let config = r"C:\Users\me\app\.devcontainer\devcontainer.json";
+        let root = r"C:\Profiles\me\app";
+        let config = r"C:\Profiles\me\app\.devcontainer\devcontainer.json";
         let t = Target::new(root, Some(PathBuf::from(config)));
-        let written = container("a", &[(FOLDER_LABEL, r"c:\Users\me\app"), (CONFIG_LABEL, config)]);
+        let written = container("a", &[(FOLDER_LABEL, r"c:\Profiles\me\app"), (CONFIG_LABEL, config)]);
         assert_eq!(project_containers(vec![written], &t).len(), 1);
-        assert_eq!(t.folder_label(), r"c:\Users\me\app");
+        assert_eq!(t.folder_label(), r"c:\Profiles\me\app");
     }
 
     #[test]

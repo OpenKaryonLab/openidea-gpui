@@ -858,7 +858,7 @@ pub(super) fn run_schedule_next_run_sync(
 ) -> IdeResult<Output> {
     let Some(caller) = caller_session else {
         return Err(IdeError::invalid(
-            "schedule_next_run can only be called from an active Agent Automation run inside OpenIDEA; use save_automation to create a new automation",
+            "schedule_next_run can only be called from an active Agent Automation run inside KaryoForge; use save_automation to create a new automation",
         ));
     };
 

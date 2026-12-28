@@ -88,7 +88,7 @@ pub trait ToolRegistry: Send + Sync + 'static {
     }
     /// Why no project serves the existing folder `path`, and what the client can do about it.
     fn refusal(&self, _path: &Path) -> String {
-        "Ask the user to open it in OpenIDEA.".to_owned()
+        "Ask the user to open it in KaryoForge.".to_owned()
     }
     /// The tools callable for `project` (one of [`Self::projects`] or a root
     /// [`Self::resolve`] gave). `Err` says why there are none (an unsupported project).

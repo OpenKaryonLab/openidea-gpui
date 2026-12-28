@@ -69,19 +69,19 @@ pub(crate) fn resolve(
 pub(crate) fn refusal(mode: McpBackgroundProjects, decisions: &TrustDecisions, path: &Path) -> &'static str {
     match mode {
         McpBackgroundProjects::Off => {
-            "Only projects open in a window are served: ask the user to open this folder in OpenIDEA."
+            "Only projects open in a window are served: ask the user to open this folder in KaryoForge."
         }
         McpBackgroundProjects::Listed => {
-            "Without a window only the folders listed there are served: ask the user to open this one in OpenIDEA or \
+            "Without a window only the folders listed there are served: ask the user to open this one in KaryoForge or \
              to list it."
         }
         McpBackgroundProjects::Trusted => {
             let path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             if trusted_here(decisions, &path) {
-                "It is trusted but no project (it has no .git, .jj or .openidea): ask the user to open it in OpenIDEA \
+                "It is trusted but no project (it has no .git, .jj or .openidea): ask the user to open it in KaryoForge \
                  or to list it there."
             } else {
-                "It is not trusted: ask the user to open it in OpenIDEA and trust it."
+                "It is not trusted: ask the user to open it in KaryoForge and trust it."
             }
         }
     }

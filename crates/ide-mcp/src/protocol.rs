@@ -41,12 +41,12 @@ const INVALID_PARAMS: i64 = -32602;
 pub(crate) const NOT_OPEN: i64 = -32001;
 /// What a project served in the background lacks, included in `initialize.instructions`.
 const WINDOW_GUIDANCE: &str = " Tools that run commands, debug, or use editors or the Problems view need the project \
-open in a window: if it isn't, ask the user to open it in OpenIDEA. Language-server tools need no window, but a \
+open in a window: if it isn't, ask the user to open it in KaryoForge. Language-server tools need no window, but a \
 trusted project.";
 /// Concise guidance included in `initialize.instructions` steering agents toward IDE-exclusive
 /// LSP, refactoring, and diagnostic tools rather than plain-text search/replace fallbacks.
 const CODE_INSIGHT_GUIDANCE: &str = " For code navigation, refactoring, and diagnostics, prefer \
-OpenIDEA's language-server tools over text search or plain-text replacement: use `search_symbol`, \
+KaryoForge's language-server tools over text search or plain-text replacement: use `search_symbol`, \
 `get_symbol_info`, `find_references`, `find_implementations`, `get_call_hierarchy`, and \
 `get_type_hierarchy` to inspect code semantically; `rename_refactoring`, `reformat_file`, and \
 `optimize_imports` for type-safe edits; and `check_files` for fast incremental diagnostics after edits. \
@@ -206,7 +206,7 @@ impl Session<'_> {
         let version = if SUPPORTED.contains(&asked) { asked } else { LATEST };
         let (about, workspace_guidance, without_project) = match self.project() {
             Ok(root) if self.registry.has_attached_projects(&root) => (
-                format!("the project OpenIDEA serves at {}", root.display()),
+                format!("the project KaryoForge serves at {}", root.display()),
                 " This workspace has other projects attached to it, which a session's working directory \
                  doesn't show. Before the first project-related operation in a session, call \
                  `get_workspace_roots`: its `projectRoot` is the project this connection serves and the \
@@ -217,26 +217,26 @@ impl Session<'_> {
                 "",
             ),
             Ok(root) => (
-                format!("the project OpenIDEA serves at {}", root.display()),
+                format!("the project KaryoForge serves at {}", root.display()),
                 " Call `get_workspace_roots` when checking for attached projects in a multi-root \
                  workspace, when asked about workspace roots, or after the user switches or attaches a \
                  project; pass another root as `projectPath` to reach an attached project.",
                 "",
             ),
             Err(_) => (
-                "a project open in OpenIDEA or served in the background".to_owned(),
+                "a project open in KaryoForge or served in the background".to_owned(),
                 " Call `get_workspace_roots` when working across attached projects or when asked about \
                  workspace roots.",
                 " This connection has no project of its own: pass `projectPath`, a folder inside a project \
-                 OpenIDEA serves, in every call, `get_workspace_roots` included.",
+                 KaryoForge serves, in every call, `get_workspace_roots` included.",
             ),
         };
         json!({
             "protocolVersion": version,
             "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "OpenIDEA", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "KaryoForge", "version": env!("CARGO_PKG_VERSION") },
             "instructions": format!(
-                "Built-in OpenIDEA tools for {about}: they see the files as the IDE has them and, \
+                "Built-in KaryoForge tools for {about}: they see the files as the IDE has them and, \
                  for a project open in a window, its editors.{workspace_guidance}{CODE_INSIGHT_GUIDANCE}\
                  {WINDOW_GUIDANCE}{without_project}"
             ),
@@ -305,7 +305,7 @@ impl Session<'_> {
                 RpcError::new(
                     NOT_OPEN,
                     format!(
-                        "this folder isn't open in OpenIDEA and isn't served in the background \
+                        "this folder isn't open in KaryoForge and isn't served in the background \
                          (Settings › Agents › IDE MCP Server): {requested}. {why} Open projects: {}",
                         roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
                     ),

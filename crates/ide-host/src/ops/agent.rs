@@ -1688,7 +1688,7 @@ async fn probe_http_mcp_server(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "OpenIDEA", "version": env!("CARGO_PKG_VERSION") },
+            "clientInfo": { "name": "KaryoForge", "version": env!("CARGO_PKG_VERSION") },
         }
     });
 
@@ -2311,7 +2311,7 @@ pub async fn agent_memory_promote(
     current_memory_catalog(host, Some(&project)).await
 }
 
-/// Deletes a writable memory entry (learned auto-memory note or OpenIDEA shared memory file).
+/// Deletes a writable memory entry (learned auto-memory note or KaryoForge shared memory file).
 #[command(trust = always)]
 pub async fn agent_memory_delete(host: &Host, window: &str, id: String) -> IdeResult<AgentMemoryCatalog> {
     let project = host.project(window).ok().filter(|p| !p.light);

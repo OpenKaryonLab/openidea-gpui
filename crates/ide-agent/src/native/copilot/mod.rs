@@ -530,7 +530,7 @@ async fn handshake(peer: &Peer) -> Result<Option<String>, ResponseError> {
     let params = json!({
         "supportedTaskKinds": ["agent", "client", "shell"],
         "clientInfo": {
-            "editorName": "OpenIDEA",
+            "editorName": "KaryoForge",
             "editorVersion": env!("CARGO_PKG_VERSION"),
         },
     });

@@ -121,13 +121,13 @@ async fn relay(
 ) -> Option<Value> {
     let failure = match post(discovery, project, message, scope, sent, state).await {
         Ok(Answer::Streamed { answered: true }) => return None,
-        Ok(Answer::Streamed { answered: false }) => "OpenIDEA's answer ended early".to_owned(),
+        Ok(Answer::Streamed { answered: false }) => "KaryoForge's answer ended early".to_owned(),
         Ok(Answer::Body(StatusCode::ACCEPTED, _)) => return None,
         Ok(Answer::Body(_, body)) if !body.is_empty() => match serde_json::from_slice::<Value>(&body) {
             Ok(reply) => return Some(reply),
             Err(_) => String::from_utf8_lossy(&body).trim().to_owned(),
         },
-        Ok(Answer::Body(status, _)) => format!("OpenIDEA answered {status}"),
+        Ok(Answer::Body(status, _)) => format!("KaryoForge answered {status}"),
         Err(e) => e,
     };
     let errors: Vec<Value> = requests(message).into_iter().map(|id| error_response(id, NOT_OPEN, &failure)).collect();
@@ -167,7 +167,7 @@ async fn post(
 ) -> Result<Answer, String> {
     let not_running = || {
         format!(
-            "OpenIDEA's MCP server is not running. Start OpenIDEA, open {} in it, and turn on Settings › Agents › MCP Server",
+            "KaryoForge's MCP server is not running. Start KaryoForge, open {} in it, and turn on Settings › Agents › MCP Server",
             project.display()
         )
     };
@@ -349,7 +349,7 @@ async fn post_one(
 ) -> Result<Answer, String> {
     let not_running = || {
         format!(
-            "OpenIDEA's MCP server is not running. Start OpenIDEA, open {} in it, and turn on Settings › Agents › MCP Server",
+            "KaryoForge's MCP server is not running. Start KaryoForge, open {} in it, and turn on Settings › Agents › MCP Server",
             project.display()
         )
     };
@@ -357,7 +357,7 @@ async fn post_one(
     let stream = tokio::net::TcpStream::connect(at).await.map_err(|_| not_running())?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
         .await
-        .map_err(|e| format!("cannot reach OpenIDEA: {e}"))?;
+        .map_err(|e| format!("cannot reach KaryoForge: {e}"))?;
     tokio::spawn(conn);
     let mut builder = Request::post(format!("/mcp?project={}", crate::encode_query(&project.to_string_lossy())))
         .header(header::HOST, at.to_string())
@@ -372,7 +372,7 @@ async fn post_one(
         builder = builder.header(crate::SESSION_NONCE_HEADER, val);
     }
     let request = builder.body(Full::new(Bytes::from(message.to_string()))).map_err(|e| e.to_string())?;
-    let response = sender.send_request(request).await.map_err(|e| format!("cannot reach OpenIDEA: {e}"))?;
+    let response = sender.send_request(request).await.map_err(|e| format!("cannot reach KaryoForge: {e}"))?;
     let status = response.status();
     let streamed = response
         .headers()
@@ -380,12 +380,12 @@ async fn post_one(
         .is_some_and(|v| v.to_str().is_ok_and(|v| v.starts_with("text/event-stream")));
     let mut body = response.into_body();
     if !streamed {
-        let body = body.collect().await.map_err(|e| format!("OpenIDEA's answer: {e}"))?.to_bytes();
+        let body = body.collect().await.map_err(|e| format!("KaryoForge's answer: {e}"))?.to_bytes();
         return Ok(Answer::Body(status, body));
     }
     let (mut sse, mut answered) = (SseEventScanner::new(), false);
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| format!("OpenIDEA's answer: {e}"))?;
+        let frame = frame.map_err(|e| format!("KaryoForge's answer: {e}"))?;
         let Ok(data) = frame.into_data() else { continue };
         sse.extend_from_slice(&data);
         for data in sse.take_events() {

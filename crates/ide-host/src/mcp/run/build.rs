@@ -85,7 +85,7 @@ pub fn build_project() -> Tool {
         "Triggers building of the project or specified files, waits for completion, and returns build errors.
 For fast per-file diagnostics after edits without a confirmation prompt, prefer `check_files`; use `build_project`
 when you need a full module or project compilation and detailed compiler errors and warnings.
-In OpenIDEA the project's build system builds it (Maven, Gradle, Cargo, Go or TypeScript); with `filesToRebuild`, the \
+In KaryoForge the project's build system builds it (Maven, Gradle, Cargo, Go or TypeScript); with `filesToRebuild`, the \
 modules containing those files. Asks the user first for every call. Problems have the project-relative \
 `file` and 1-based `line` / `column`; at most 300 problems are listed, and `isSuccess` is false whenever one of them \
 is an ERROR. On timeout (0 times out at once) the build is stopped.",

@@ -90,7 +90,7 @@ pub(crate) fn configure(service: &ResolvedModel, spec: &mut ProviderSpec) -> Ide
         }
         "codex" => {
             let mut provider = toml::Table::new();
-            provider.insert("name".into(), "OpenIDEA".into());
+            provider.insert("name".into(), "KaryoForge".into());
             provider.insert("base_url".into(), url.into());
             provider.insert("wire_api".into(), "responses".into());
             if !key.is_empty() {
@@ -128,7 +128,7 @@ pub(crate) fn configure(service: &ResolvedModel, spec: &mut ProviderSpec) -> Ide
             let config = json!({
                 "model": format!("openidea/{model}"),
                 "provider": {"openidea": {
-                    "npm": npm, "name": "OpenIDEA",
+                    "npm": npm, "name": "KaryoForge",
                     "options": {"baseURL": endpoint, "apiKey": "{env:OPENIDEA_OPENCODE_API_KEY}"},
                     "models": models
                 }}

@@ -247,7 +247,7 @@ impl ProviderSpec {
     /// sign-in flow directly in an IDE PTY without shell quoting.
     pub(crate) fn login_launch(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> IdeResult<LoginLaunch> {
         let mut launch = self.resolve_login(cwd, terminal_auth_args, true).ok_or_else(|| {
-            IdeError::unavailable(format!("{} cannot be signed in directly from OpenIDEA", self.name))
+            IdeError::unavailable(format!("{} cannot be signed in directly from KaryoForge", self.name))
         })?;
         let mut env = launch.env.into_iter().collect();
         crate::node_runtime::prepare(&self.name, &mut launch.program, &mut launch.args, &mut env, cwd)?;

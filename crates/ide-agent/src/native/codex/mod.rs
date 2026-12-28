@@ -159,7 +159,7 @@ pub(crate) async fn discover(
 
 fn initialize_params() -> Value {
     json!({
-        "clientInfo": { "name": "openidea", "title": "OpenIDEA", "version": env!("CARGO_PKG_VERSION") },
+        "clientInfo": { "name": "openidea", "title": "KaryoForge", "version": env!("CARGO_PKG_VERSION") },
         "capabilities": { "experimentalApi": true, "optOutNotificationMethods": OPT_OUT },
     })
 }

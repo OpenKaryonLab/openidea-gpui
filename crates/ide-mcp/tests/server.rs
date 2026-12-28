@@ -148,7 +148,7 @@ async fn initialize_list_and_call_tools() {
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(init["result"]["serverInfo"]["name"], "OpenIDEA");
+    assert_eq!(init["result"]["serverInfo"]["name"], "KaryoForge");
     assert!(init["result"]["capabilities"]["tools"].is_object());
     let newer = rpc(&s, "initialize", json!({ "protocolVersion": "2099-01-01" })).await;
     assert_eq!(newer["result"]["protocolVersion"], "2025-06-18");
@@ -238,7 +238,7 @@ async fn folders_that_are_not_open_are_named_in_the_error() {
     let call = rpc_for(&s, &elsewhere, "tools/call", json!({ "name": "echo" })).await;
     assert_eq!(call["error"]["code"], -32001, "{call}");
     let message = call["error"]["message"].as_str().unwrap();
-    assert!(message.contains("isn't open in OpenIDEA") && message.contains(elsewhere.to_str().unwrap()), "{message}");
+    assert!(message.contains("isn't open in KaryoForge") && message.contains(elsewhere.to_str().unwrap()), "{message}");
     assert!(message.contains("no such folder"), "{message}");
     // No folder named and one window: that window's project lists its tools.
     let (_, body) = post(&s, "/mcp", &[&bearer(&s)], &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
@@ -328,7 +328,7 @@ async fn a_folder_served_in_the_background_answers_initialize_list_and_call() {
     assert!(instructions.contains("Call `get_workspace_roots` when checking for attached projects"), "{instructions}");
     assert!(instructions.contains("find_references") && instructions.contains("rename_refactoring"));
     assert!(instructions.contains("check_files"), "{instructions}");
-    assert!(instructions.contains("ask the user to open it in OpenIDEA"), "{instructions}");
+    assert!(instructions.contains("ask the user to open it in KaryoForge"), "{instructions}");
     assert!(!instructions.contains("no project of its own"), "{instructions}");
     let list = rpc_for(&s, &inside, "tools/list", json!({})).await;
     assert_eq!(list["result"]["tools"][0]["description"], format!("Names {}", inventory.display()), "{list}");
@@ -378,14 +378,14 @@ async fn a_folder_that_is_neither_open_nor_served_in_the_background_says_where_t
     let reply = rpc_for(&s, &inventory, "tools/call", json!({ "name": "where" })).await;
     assert_eq!(reply["error"]["code"], -32001, "{reply}");
     let message = reply["error"]["message"].as_str().unwrap();
-    assert!(message.contains("isn't open in OpenIDEA and isn't served in the background"), "{message}");
+    assert!(message.contains("isn't open in KaryoForge and isn't served in the background"), "{message}");
     assert!(message.contains("Settings › Agents › IDE MCP Server"), "{message}");
-    assert!(message.contains("Ask the user to open it in OpenIDEA."), "{message}");
+    assert!(message.contains("Ask the user to open it in KaryoForge."), "{message}");
     assert!(message.contains(inventory.to_str().unwrap()) && message.contains(s.project.to_str().unwrap()));
     let init = rpc_for(&s, &inventory, "initialize", json!({})).await;
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(
-        instructions.contains("pass `projectPath`, a folder inside a project OpenIDEA serves, in every call"),
+        instructions.contains("pass `projectPath`, a folder inside a project KaryoForge serves, in every call"),
         "{instructions}"
     );
 }
