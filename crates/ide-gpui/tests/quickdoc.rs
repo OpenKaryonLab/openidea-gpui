@@ -109,3 +109,55 @@ fn the_signature_below_a_diagnostic_is_wrapped_too(cx: &mut TestAppContext) {
     assert!(text.starts_with("cannot find value"), "{text:?}");
     assert!(text.contains(&format!("---\n{wrapped}\n{declaration}")), "{text:?}");
 }
+
+#[gpui_kit::test]
+fn go_documentation_links_lead_to_the_documentation_of_what_they_name(cx: &mut TestAppContext) {
+    let source = b"import \"example.com/store\"\nPrint(note)\n";
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", source), ("store.fk", b"one\nfn Note\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let file = dunce::canonicalize(rig.project()).unwrap().join("a.fk");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", move |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let at = source.windows(5).position(|w| w == b"Print").unwrap() + 2;
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_selected_range(at..at, cx);
+        s.focus(window, cx);
+    });
+    rig.cx.run_until_parked();
+    rig.cx.simulate_keystrokes("f1");
+    shown(&mut rig, &view);
+    let text = |rig: &mut Rig| view.read_with(&rig.cx, |v, _| v.quick_doc().unwrap().1);
+    assert!(text(&mut rig).starts_with("func shop.Print(n store.Note) error"), "{}", text(&mut rig));
+
+    for link in ["quick-doc-signature", "quick-doc-prose"] {
+        let bounds = rig.cx.debug_bounds(link).unwrap();
+        // `Note` in the signature, and the start of the last line of the text.
+        let to = if link == "quick-doc-signature" {
+            let char = bounds.size.width / "func shop.Print(n store.Note) error".len() as f32;
+            gpui_kit::point(bounds.left() + char * 26., bounds.center().y)
+        } else {
+            gpui_kit::point(bounds.left() + gpui_kit::px(20.), bounds.bottom() - gpui_kit::px(14.))
+        };
+        rig.cx.simulate_click(to, Default::default());
+        let v = view.clone();
+        rig.until_clocked("the documentation of Note", |cx| {
+            v.read_with(cx, |v, _| v.quick_doc().is_some_and(|(_, t)| t.contains("docs of Note")))
+        });
+        let back = rig.cx.debug_bounds("quick-doc-back").unwrap();
+        rig.cx.simulate_click(back.center(), Default::default());
+        rig.cx.run_until_parked();
+        assert!(text(&mut rig).starts_with("func shop.Print"), "Back returns");
+        assert!(rig.cx.debug_bounds("quick-doc-back").is_none());
+    }
+}
+
+#[gpui_kit::test]
+fn expression_type_info_shows_the_signature_without_the_documentation(cx: &mut TestAppContext) {
+    let (mut rig, view) = open_source(cx, b"let value = 1;\nfn helper() {}\n", 19);
+    rig.cx.simulate_keystrokes("ctrl-shift-p");
+    shown(&mut rig, &view);
+    assert_eq!(view.read_with(&rig.cx, |v, _| v.quick_doc()), Some((false, "fn helper()".to_owned())));
+}

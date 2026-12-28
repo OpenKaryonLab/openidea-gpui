@@ -241,6 +241,39 @@ fn end_on_a_blank_line_and_word_moves_follow_their_settings(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn humps_are_words_when_the_setting_or_the_action_says_so(cx: &mut TestAppContext) {
+    use gpui_kit::base::input::{DeleteToNextWordEnd, DeleteToPreviousWordStart};
+    use gpui_kit::component::input::MoveToNextWord;
+    use ide_gpui::actions::{
+        CycleCase, DeleteToWordEndInDifferentHumpsMode, NextWordInDifferentHumpsMode,
+        PreviousWordInDifferentHumpsModeWithSelection,
+    };
+    let mut open = Open::new(cx, "a.txt", "|fooBar baz\n");
+    assert_eq!(open.act_on(NextWordInDifferentHumpsMode), "foo|Bar baz\n");
+    assert_eq!(open.act_on(MoveToNextWord), "fooBar| baz\n", "whole words by default");
+    open.act_on(PreviousWordInDifferentHumpsModeWithSelection);
+    assert_eq!(open.selected(), (3, "Bar".into()));
+    open.set("|fooBar baz\n");
+    assert_eq!(open.act_on(DeleteToNextWordEnd), "| baz\n");
+    open.setting("editor.smartKeys.camelHumps", true.into());
+    open.set("|fooBar baz\n");
+    assert_eq!(open.act_on(MoveToNextWord), "foo|Bar baz\n");
+    assert_eq!(open.act_on(DeleteToNextWordEnd), "foo| baz\n");
+    open.set("fooBar| baz\n");
+    assert_eq!(open.act_on(DeleteToPreviousWordStart), "foo| baz\n");
+    open.set("|fooBar baz\n");
+    assert_eq!(open.act_on(NextWordInDifferentHumpsMode), "fooBar| baz\n");
+    open.set("|fooBar baz\n");
+    assert_eq!(open.act_on(DeleteToWordEndInDifferentHumpsMode), "| baz\n");
+    open.set("foo|Bar baz\n");
+    open.keys("alt-shift-u");
+    assert_eq!(open.selected(), (0, "FooBar".into()));
+    open.setting("editor.smartKeys.cycleCase.snake", false.into());
+    open.act_on(CycleCase);
+    assert_eq!(open.selected(), (0, "FOO_BAR".into()));
+}
+
+#[gpui_kit::test]
 fn markdown_styles_go_on_and_off(cx: &mut TestAppContext) {
     let mut open = Open::new(cx, "a.md", "one tw|o\n");
     let state = open.state.clone();
@@ -258,6 +291,34 @@ fn markdown_styles_go_on_and_off(cx: &mut TestAppContext) {
 fn a_split_java_documentation_line_stays_documentation(cx: &mut TestAppContext) {
     let mut open = Open::new(cx, "A.java", "/// one| two\nclass A {}\n");
     assert_eq!(open.keys("enter"), "/// one\n/// |two\nclass A {}\n");
+}
+
+#[gpui_kit::test]
+fn enter_starts_java_documentation_with_the_tags_of_the_declaration(cx: &mut TestAppContext) {
+    let method = "    int total(int price, int tax);\n}\n";
+    let mut open = Open::new(cx, "Prices.java", &format!("interface Prices {{\n    ///|\n{method}"));
+    open.keys("enter");
+    open.typed("Adds the tax.");
+    assert_eq!(
+        open.keys("enter"),
+        format!(
+            "interface Prices {{\n    /// Adds the tax.\n    /// |\n    /// @param price\n    /// @param tax\n    /// \
+             @return\n{method}"
+        )
+    );
+    open.set(&format!("interface Prices {{\n    /**|\n{method}"));
+    assert_eq!(
+        open.keys("enter"),
+        format!(
+            "interface Prices {{\n    /**\n     * |\n     * @param price\n     * @param tax\n     * @return\n     \
+             */\n{method}"
+        )
+    );
+    open.typed("Adds.");
+    assert!(open.keys("enter").contains("     * Adds.\n     * |\n     * @param price"));
+    open.setting("editor.smartKeys.insertDocStub", false.into());
+    open.set(&format!("interface Prices {{\n    ///|\n{method}"));
+    assert_eq!(open.keys("enter"), format!("interface Prices {{\n    ///\n    /// |\n{method}"));
 }
 
 #[gpui_kit::test]
@@ -303,6 +364,69 @@ fn the_caret_keeps_the_vertical_scroll_offset(cx: &mut TestAppContext) {
     open.keys("down down");
     let kept = top(&mut open);
     assert!(near_the_end - kept > gpui_kit::px(80.), "{near_the_end:?} {kept:?}");
+}
+
+#[gpui_kit::test]
+fn an_element_of_a_list_moves_with_the_caret(cx: &mut TestAppContext) {
+    let mut open = Open::new(cx, "a.ts", "f(new Map<string, number>(), |x)");
+    let (left, right) = if cfg!(target_os = "macos") {
+        ("cmd-alt-shift-left", "cmd-alt-shift-right")
+    } else {
+        ("ctrl-alt-shift-left", "ctrl-alt-shift-right")
+    };
+    assert_eq!(open.keys(left), "f(|x, new Map<string, number>())");
+    assert_eq!(open.keys(left), "f(|x, new Map<string, number>())");
+    assert_eq!(open.keys(right), "f(new Map<string, number>(), |x)");
+}
+
+#[gpui_kit::test]
+fn fill_paragraph_wraps_a_comment_at_the_hard_wrap_column(cx: &mut TestAppContext) {
+    let mut open = Open::new(cx, "a.rs", "// one two\n// three| four\nfn f() {}\n");
+    assert_eq!(open.act_on(ide_gpui::actions::FillParagraph), "// one two three| four\nfn f() {}\n");
+    open.setting("editor.codeStyle.hardWrapAt", 12.into());
+    assert_eq!(open.act_on(ide_gpui::actions::FillParagraph), "// one two\n// three|\n// four\nfn f() {}\n");
+}
+
+#[gpui_kit::test]
+fn the_caret_goes_from_one_emmet_edit_point_to_the_next(cx: &mut TestAppContext) {
+    use ide_gpui::actions::{NextEditPoint, PreviousEditPoint};
+    let mut open = Open::new(cx, "a.html", "|<ul class=\"\">\n  <li></li>\n</ul>\n");
+    assert_eq!(open.act_on(NextEditPoint), "<ul class=\"|\">\n  <li></li>\n</ul>\n");
+    assert_eq!(open.act_on(NextEditPoint), "<ul class=\"\">\n  <li>|</li>\n</ul>\n");
+    assert_eq!(open.act_on(PreviousEditPoint), "<ul class=\"|\">\n  <li></li>\n</ul>\n");
+}
+
+#[gpui_kit::test]
+fn unwrap_removes_the_statement_around_the_caret_or_asks_which(cx: &mut TestAppContext) {
+    use ide_gpui::actions::Unwrap;
+    let mut open = Open::new(cx, "a.js", "if (a) {\n    b|();\n}\n");
+    assert_eq!(open.act_on(Unwrap), "b|();\n");
+    open.set("for (;;) {\n    if (a) {\n        b|();\n    }\n}\n");
+    open.rig.cx.dispatch_action(Unwrap);
+    open.rig.cx.run_until_parked();
+    let ws = open.rig.ws.clone();
+    let chooser = ws.read_with(&open.rig.cx, |w, _| w.chooser().clone());
+    assert_eq!(chooser.read_with(&open.rig.cx, |c, _| c.labels()), ["Unwrap 'if'", "Unwrap 'for'"]);
+    let view = ws.read_with(&open.rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let marks = |cx: &VisualTestContext| view.read_with(cx, |v, cx| v.decor.unwrap.get_ranges(cx));
+    // The head of the `if`, its body and its brace; then those of the loop.
+    assert_eq!(marks(&open.rig.cx), [15..32, 32..36, 36..42]);
+    open.rig.cx.simulate_keystrokes("down");
+    assert_eq!(marks(&open.rig.cx), [0..15, 15..42, 42..44]);
+    open.rig.cx.simulate_keystrokes("enter");
+    assert_eq!(open.marked(), "if (a) {\n    b|();\n}\n");
+    assert!(marks(&open.rig.cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn complete_current_statement_closes_the_call_and_goes_to_the_next_line(cx: &mut TestAppContext) {
+    use ide_gpui::actions::CompleteStatement;
+    let mut open = Open::new(cx, "a.js", "function f() {\n    g(a, h(|1\n}\n");
+    assert_eq!(open.act_on(CompleteStatement), "function f() {\n    g(a, h(1));\n    |\n}\n");
+    open.set("if (|a)\n");
+    let key = if cfg!(target_os = "macos") { "cmd-shift-enter" } else { "ctrl-shift-enter" };
+    open.rig.cx.simulate_keystrokes(key);
+    assert_eq!(open.marked(), "if (a) {\n    |\n}\n");
 }
 
 /// Enter belongs to the open Alt+Enter list, also where the language breaks lines in its own way.

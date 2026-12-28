@@ -1999,6 +1999,16 @@ pub fn junit_runner_jar(data_dir: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Extracts the Android preview host helper (`java/android-preview`) into the application's data directory.
+pub fn android_preview_jar(data_dir: &Path) -> Option<PathBuf> {
+    install_bundle(
+        data_dir,
+        "android-preview",
+        "1.0.0",
+        include_bytes!("../../../java/android-preview/openidea-android-preview.jar"),
+    )
+}
+
 /// The IDE's Java build (`java/java-build`): the resident javac server and the Maven
 /// extension that records the build model.
 const JAVA_BUILD: &[u8] = include_bytes!("../../../java/java-build/openidea-java-build.jar");
@@ -2227,5 +2237,16 @@ mod usages_bundle_tests {
         .unwrap();
         std::fs::write(tmp.path().join("app/build/x.gradle.kts"), "jvmToolchain(8)").unwrap();
         assert_eq!(crate::java::gradle_toolchain_versions(tmp.path()), [11, 17]);
+    }
+
+    #[test]
+    fn android_preview_jar_installs_and_matches_embedded_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = super::android_preview_jar(dir.path()).unwrap();
+        assert_eq!(jar, dir.path().join("android-preview-1.0.0.jar"));
+        assert_eq!(
+            std::fs::read(&jar).unwrap(),
+            include_bytes!("../../../java/android-preview/openidea-android-preview.jar")
+        );
     }
 }

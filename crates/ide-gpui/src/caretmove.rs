@@ -37,20 +37,59 @@ fn word_stop(text: &str, at: usize, forward: bool, (starts, ends): (bool, bool))
 }
 
 /// Move Caret to Next / Previous Word, extending the selection with `select`; false when the editor's own moves do.
-pub(crate) fn by_word(view: &mut DocView, forward: bool, select: bool, cx: &mut Context<DocView>) -> bool {
-    let setting = smart(view, |s| s.editor.general.word_move_stops.clone());
-    if !matches!(setting.as_str(), "neighbor" | "start" | "end" | "both") {
+/// `different` goes by "CamelHumps" words while the setting is off, and by whole words while it is on.
+pub(crate) fn by_word(
+    view: &mut DocView,
+    forward: bool,
+    select: bool,
+    different: bool,
+    cx: &mut Context<DocView>,
+) -> bool {
+    let (setting, camel) = smart(view, |s| (s.editor.general.word_move_stops.clone(), s.editor.smart_keys.camel_humps));
+    let camel = camel != different;
+    if !camel && !different && !matches!(setting.as_str(), "neighbor" | "start" | "end" | "both") {
         return false;
     }
     let stops = stops(&setting, forward);
     view.state.update(cx, |s, cx| {
         let text = s.text().to_string();
         let moved = |sel: &Sel| {
-            let head = word_stop(&text, sel.head, forward, stops);
+            let head = match (camel, sel.range()) {
+                (true, r) if !select && !r.is_empty() => {
+                    if forward {
+                        r.end
+                    } else {
+                        r.start
+                    }
+                }
+                (true, _) => crate::humps::stop(&text, sel.head, forward, stops),
+                (false, _) => word_stop(&text, sel.head, forward, stops),
+            };
             Sel { anchor: if select { sel.anchor } else { head }, head }
         };
         let list: Vec<Sel> = selections(s).iter().map(moved).collect();
         set_selections(s, &list, cx);
+    });
+    true
+}
+
+/// Delete to Word Start / End; false when the editor's own delete does. `different` as in [`by_word`].
+pub(crate) fn delete_word(
+    view: &mut DocView,
+    forward: bool,
+    different: bool,
+    window: &mut Window,
+    cx: &mut Context<DocView>,
+) -> bool {
+    let camel = smart(view, |s| s.editor.smart_keys.camel_humps) != different;
+    if view.read_only || !camel && !different {
+        return false;
+    }
+    view.state.clone().update(cx, |s, cx| {
+        let out = crate::humps::delete(&s.text().to_string(), &selections(s), forward, camel);
+        if let Some(out) = out {
+            apply(s, out, window, cx);
+        }
     });
     true
 }

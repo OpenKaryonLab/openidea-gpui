@@ -419,6 +419,7 @@ fn click(rig: &mut Rig, selector: &str) {
     press(rig, selector, MouseButton::Left)
 }
 
+#[cfg(unix)]
 fn sh(id: &str, args: &[&str]) -> ide_run::RunConfig {
     serde_json::from_value(serde_json::json!({
         "id": id, "name": id, "kind": "shell", "command": "sh", "args": args, "cwd": null, "env": {},
@@ -427,6 +428,7 @@ fn sh(id: &str, args: &[&str]) -> ide_run::RunConfig {
     .unwrap()
 }
 
+#[cfg(unix)]
 fn printed(rig: &mut Rig, runs: &gpui_kit::Entity<ide_gpui::run::Run>, start: &str) -> usize {
     let line = |r: &ide_gpui::run::Run, cx: &gpui_kit::App| {
         r.view(0).and_then(|v| v.read(cx).text().lines().position(|l| l.starts_with(start)))
@@ -1184,6 +1186,7 @@ fn a_linked_plugin_waits_until_the_user_allows_it(cx: &mut TestAppContext) {
 }
 
 /// Runs `command` of the `maven-build` fixture and waits for its notification.
+#[cfg(unix)]
 fn maven_says(rig: &mut Rig, command: &str, arg: Option<&str>, wanted: &str) {
     let run = RunCommand {
         plugin: "maven-build".into(),

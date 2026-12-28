@@ -54,6 +54,8 @@ pub enum MarkKind {
     },
     /// The line calls the method it is in.
     Recursive,
+    /// A command in a code block of a Markdown file.
+    Command(crate::mdcommands::Command),
     /// A plugin's line marker.
     Plugin(Arc<crate::plugins::markers::PluginMark>),
     /// A colour of the line, with the declaration of the variable that gives it.
@@ -87,6 +89,9 @@ pub struct Marks {
     recursive: RefCell<Vec<Mark>>,
     colors: RefCell<Vec<Mark>>,
     plugins: RefCell<Vec<Mark>>,
+    commands: RefCell<Vec<Mark>>,
+    /// The command lines the IDE knew at the last scan of a Markdown file.
+    known: RefCell<crate::mdcommands::Known>,
     features: RefCell<Vec<Mark>>,
     /// Where the stub markers' counterpart was looked for: a change there refreshes them.
     stub_candidates: RefCell<Vec<PathBuf>>,
@@ -150,6 +155,7 @@ impl Marks {
         Self::in_rows(&self.recursive, &rows, &mut f);
         Self::in_rows(&self.colors, &rows, &mut f);
         Self::in_rows(&self.plugins, &rows, &mut f);
+        Self::in_rows(&self.commands, &rows, &mut f);
         Self::in_rows(&self.features, &rows, &mut f);
     }
 
@@ -167,6 +173,7 @@ impl Marks {
                 &self.recursive,
                 &self.colors,
                 &self.plugins,
+                &self.commands,
                 &self.features,
             ] {
                 for m in list.borrow().iter() {
@@ -235,6 +242,7 @@ impl Marks {
             &self.recursive,
             &self.colors,
             &self.plugins,
+            &self.commands,
             &self.features,
         ] {
             list.borrow_mut().retain_mut(|m| {
@@ -247,6 +255,14 @@ impl Marks {
 }
 
 pub type FoldTints = std::rc::Rc<RefCell<std::collections::HashMap<usize, Hsla>>>;
+
+/// What the menu of a gutter's play icon offers.
+#[derive(Clone)]
+pub enum RunMenu {
+    Target(Target),
+    /// The rows of a Markdown command.
+    Commands(Vec<(String, crate::mdcommands::Launch)>),
+}
 
 pub struct Decor {
     /// Counts the edits of the text; an answer for an older count is dropped.
@@ -266,13 +282,17 @@ pub struct Decor {
     pub popup: Option<usize>,
     /// The words of the shown change that replaced others, marked while its popup is open.
     popup_words: RangeDecorationCollection,
+    /// What Unwrap/Remove takes away and keeps for the selected row of its list.
+    pub unwrap: RangeDecorationCollection,
     /// The outline node whose siblings the crumb chooser lists.
     pub crumb_popup: Option<usize>,
     /// The Run / Debug menu of a play icon: its row and target.
-    pub run_menu: Option<(u32, Target)>,
+    pub run_menu: Option<(u32, RunMenu)>,
     /// The colours of a style sheet painted behind their text, and the text colour that reads on each.
     swatches: RangeDecorationCollection,
     swatch_text: TextDecorationCollection,
+    /// The colours of the parts of documentation comments.
+    doc_text: TextDecorationCollection,
     occurrences: RangeDecorationCollection,
     /// Whether each of `occurrences` is a write.
     writes: Vec<bool>,
@@ -298,7 +318,7 @@ pub struct Decor {
     pub outline: Outline,
     pub indent: (u8, bool),
     pub sticky_rows: usize,
-    tasks: [Option<Task<()>>; 16],
+    tasks: [Option<Task<()>>; Slot::Count as usize],
 }
 
 #[derive(Clone, Copy)]
@@ -315,10 +335,14 @@ pub(crate) enum Slot {
     Recursive,
     Colors,
     ServerColors,
+    DocTags,
     Plugins,
     Actions,
     Indexed,
     Indexing,
+    Commands,
+    /// The number of slots; stays last.
+    Count,
 }
 
 impl Decor {
@@ -341,11 +365,13 @@ impl Decor {
             stripe: state.create_overview_ruler_decorations_collection(Vec::new(), cx),
             hunks: Vec::new(),
             popup: None,
+            unwrap: state.create_range_decorations_collection(Vec::new(), cx),
             popup_words: state.create_range_decorations_collection(Vec::new(), cx),
             crumb_popup: None,
             run_menu: None,
             swatches: state.create_range_decorations_collection(Vec::new(), cx),
             swatch_text: state.create_decorations_collection(Vec::new(), cx),
+            doc_text: state.create_decorations_collection(Vec::new(), cx),
             writes: Vec::new(),
             fold_tints: FoldTints::default(),
             occurrences: state.create_range_decorations_collection(Vec::new(), cx),
@@ -386,6 +412,10 @@ impl Decor {
 
     pub fn swatch_ranges(&self, cx: &App) -> Vec<Range<usize>> {
         self.swatches.get_ranges(cx)
+    }
+
+    pub fn doc_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.doc_text.get_ranges(cx)
     }
 
     pub fn occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -487,7 +517,9 @@ pub fn open(view: &mut DocView, cx: &mut Context<DocView>) {
     stubs_later(view, Duration::ZERO, cx);
     endpoints_later(view, Duration::ZERO, cx);
     colors_later(view, Duration::ZERO, cx);
+    doc_tags_later(view, Duration::ZERO, cx);
     run_targets(view, Duration::ZERO, cx);
+    commands_later(view, Duration::ZERO, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::plugins::markers::open(view, cx);
     crate::plugins::tabtitles::refresh(view, cx);
@@ -535,9 +567,11 @@ pub fn backend_event(view: &mut DocView, event: &crate::backend::BackendEvent, c
             crate::lens::reconfigured(view, cx);
             endpoints_later(view, Duration::ZERO, cx);
             colors_later(view, Duration::ZERO, cx);
+            commands_later(view, Duration::ZERO, cx);
             crate::cargofeatures::refresh(view, cx);
             cx.notify();
         }
+        BackendEvent::Ide(IdeEvent::ProjectTrustChanged { .. }) => commands_later(view, Duration::ZERO, cx),
         _ => {}
     }
 }
@@ -558,7 +592,9 @@ pub fn edited(view: &mut DocView, cx: &mut Context<DocView>) {
     outline_later(view, OUTLINE_AFTER_EDIT, cx);
     paired_later(view, cx);
     colors_later(view, RUN_AFTER_EDIT, cx);
+    doc_tags_later(view, RUN_AFTER_EDIT, cx);
     run_targets(view, RUN_AFTER_EDIT, cx);
+    commands_later(view, RUN_AFTER_EDIT, cx);
     crate::lens::later(view, crate::lens::AFTER, cx);
     crate::plugins::markers::edited(view, cx);
     view.fields = None;
@@ -604,6 +640,54 @@ fn run_targets(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
         },
     );
     view.decor.put(Slot::Run, task);
+}
+
+/// The command lines the IDE knows in the project of `view`.
+fn known_commands(view: &DocView, cx: &App) -> crate::mdcommands::Known {
+    let run = view.decor.marks.runs.borrow().as_ref().and_then(|r| r.upgrade());
+    crate::mdcommands::Known::new(view.root.as_deref(), run.as_ref().map(|r| r.read(cx).configs()).unwrap_or_default())
+}
+
+/// The run icons of a Markdown file's commands: only in a trusted project, and while the setting is on.
+fn commands_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    if !crate::mdcommands::is_markdown(&view.path) {
+        return;
+    }
+    let task = fetch(
+        cx,
+        delay,
+        true,
+        |v, cx| {
+            let known = known_commands(v, cx);
+            v.decor.marks.known.replace(known.clone());
+            (v.state.read(cx).text().clone(), known)
+        },
+        |host, w, _, (text, known)| async move {
+            if !crate::backend::effective_settings(&host, &w).languages.markdown.run_commands {
+                return Ok(Vec::new());
+            }
+            Ok(crate::mdcommands::find(&text.to_string(), &|line| known.accepts(line)))
+        },
+        |v, found: Option<Vec<crate::mdcommands::Command>>, cx| {
+            let marks = &v.decor.marks;
+            marks.most.take();
+            let mark = |c: crate::mdcommands::Command| Mark { row: c.row as u32, kind: MarkKind::Command(c) };
+            *marks.commands.borrow_mut() = found.unwrap_or_default().into_iter().map(mark).collect();
+            v.state.update(cx, |_, cx| cx.notify());
+        },
+    );
+    view.decor.put(Slot::Commands, task);
+}
+
+/// What the run icon of a Markdown command at `row` offers for the text as it is now.
+fn command_menu(view: &DocView, row: u32, block: bool, cx: &App) -> Option<RunMenu> {
+    let (host, w) = (&view.backend.host, &view.backend.window);
+    host.require_trust(w).ok()?;
+    let known = known_commands(view, cx);
+    let found = crate::mdcommands::find(&view.state.read(cx).text().to_string(), &|line| known.accepts(line));
+    let command = found.into_iter().find(|c| c.row == row as usize && c.block == block)?;
+    let choice = crate::backend::effective_settings(host, w).languages.markdown.command_directory;
+    Some(RunMenu::Commands(crate::mdcommands::menu(command, &view.path, view.root.as_deref()?, choice)))
 }
 
 /// The play icons of the scanned targets: a C / C++ test needs the CMake target that runs it; a `main` no target
@@ -714,6 +798,9 @@ pub fn refresh_states(view: &mut DocView, run: &Entity<crate::run::Run>, cx: &mu
         show_targets(&view.decor.marks, &view.path, &rel_of(view), Some(run.read(cx)));
     }
     set_states(view, run.read(cx), cx);
+    if crate::mdcommands::is_markdown(&view.path) && *view.decor.marks.known.borrow() != known_commands(view, cx) {
+        commands_later(view, Duration::ZERO, cx);
+    }
     view.state.update(cx, |_, cx| cx.notify());
 }
 
@@ -1149,9 +1236,33 @@ fn server_colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<Doc
 }
 
 /// Finds the colours of a style sheet; `var()` usages resolve through the project's custom properties.
+fn doc_tags_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
+    if !crate::doctags::supported(&view.language) {
+        return;
+    }
+    let language = view.language.clone();
+    let task = fetch(
+        cx,
+        delay,
+        false,
+        move |v, cx| (v.state.read(cx).text().clone(), language),
+        |_, _, _, (text, language)| async move { Ok(crate::doctags::find(&text.to_string(), &language)) },
+        |v, found, cx| {
+            let Some(found) = found else { return };
+            let theme = theme::highlight(cx);
+            let marks = found.into_iter().filter_map(|(range, kind)| {
+                Some(TextDecoration::new(range, theme.style.syntax.style_in(&v.language, kind.style())?))
+            });
+            v.decor.doc_text.set(marks.collect(), cx);
+            v.state.update(cx, |_, cx| cx.notify());
+        },
+    );
+    view.decor.put(Slot::DocTags, task);
+}
+
 fn colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
     server_colors_later(view, delay, cx);
-    if !crate::colors::supported(&view.language) {
+    if !crate::colors::supported(&view.language) && !crate::colors::android(&view.language) {
         return;
     }
     let language = view.language.clone();
@@ -1162,7 +1273,11 @@ fn colors_later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) 
         move |v, cx| (v.state.read(cx).text().clone(), language),
         |host, w, doc, (text, language)| async move {
             let mut places = std::collections::HashMap::new();
-            for v in ide_host::ops::nav::web_css_variables(&host, &w, doc).await.unwrap_or_default() {
+            let variables = match crate::colors::android(&language) {
+                true => Vec::new(),
+                false => ide_host::ops::nav::web_css_variables(&host, &w, doc).await.unwrap_or_default(),
+            };
+            for v in variables {
                 let place = (v.location.path.to_path_buf(), v.location.range.start);
                 places.entry(v.name).or_insert((v.value.unwrap_or_default(), place));
             }
@@ -1589,6 +1704,7 @@ pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
         let hunks = std::mem::take(&mut view.decor.hunks);
         apply_hunks(view, hunks, cx);
         stripe(view, cx);
+        doc_tags_later(view, Duration::ZERO, cx);
     }
 }
 
@@ -1602,7 +1718,11 @@ pub fn icon_click(view: &mut DocView, row: usize, slot: usize, cx: &mut Context<
             cx.emit(crate::editor::DocEvent::HttpRequest(mark.row));
         }
         MarkKind::Run(target) => {
-            view.decor.run_menu = Some((mark.row, target));
+            view.decor.run_menu = Some((mark.row, RunMenu::Target(target)));
+            cx.notify();
+        }
+        MarkKind::Command(command) => {
+            view.decor.run_menu = command_menu(view, mark.row, command.block, cx).map(|menu| (mark.row, menu));
             cx.notify();
         }
         MarkKind::Endpoint(endpoint) => cx.emit(crate::editor::DocEvent::Endpoint(endpoint)),

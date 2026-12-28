@@ -343,24 +343,71 @@ fn inspection(view: &DocView, cx: &mut Context<DocView>) -> AnyElement {
         .into_any_element()
 }
 
+type Launch = std::rc::Rc<dyn Fn() -> crate::editor::DocEvent>;
+
+/// The menu a play icon opens; the id of a row is its place in `launches`.
+fn launch_menu(
+    at: Point<Pixels>,
+    rows: &[crate::ctxpop::Row],
+    launches: Vec<Launch>,
+    cx: &mut Context<DocView>,
+) -> AnyElement {
+    let (me, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
+    let pick = move |id: usize| -> crate::ctxpop::Pick {
+        let (me, launch) = (me.clone(), launches.get(id).cloned());
+        Box::new(move |_, _, cx| {
+            me.update(cx, |this, cx| {
+                this.decor.run_menu = None;
+                if let Some(event) = &launch {
+                    cx.emit(event());
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+    };
+    let close = move |_: &mut Window, cx: &mut App| {
+        closing
+            .update(cx, |this, cx| {
+                this.decor.run_menu = None;
+                cx.notify();
+            })
+            .ok();
+    };
+    crate::ctxpop::menu("run-menu", at, rows, pick, close, cx).into_any_element()
+}
+
 /// The Run / Debug menu a play icon opens.
 fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
-    let (row, target) = view.decor.run_menu.clone()?;
+    let (row, menu) = view.decor.run_menu.clone()?;
     let (rb, ib) = {
         let s = view.state.read(cx);
         (s.row_bounds(row as usize)?, s.input_bounds())
+    };
+    use crate::ctxpop::Row;
+    use crate::editor::DocEvent;
+    let at = point(ib.left() + px(8.), rb.top() + crate::viewopts::code_line_height());
+    let target = match menu {
+        decor::RunMenu::Target(target) => target,
+        decor::RunMenu::Commands(commands) => {
+            let mut rows = Vec::new();
+            let mut launches: Vec<Launch> = Vec::new();
+            for (i, (label, launch)) in commands.into_iter().enumerate() {
+                rows.push(Row::data(i, label).key(format!("run-command-{i}")));
+                launches.push(std::rc::Rc::new(move || DocEvent::Command(launch.clone())));
+            }
+            return Some(launch_menu(at, &rows, launches, cx));
+        }
     };
     let native = decor::native_kotlin(view, &target, cx);
     let config = crate::decor::target_config(view, row, &target, cx).filter(|_| native.as_ref().is_none_or(|n| n.jvm));
     if config.is_none() && native.is_none() {
         return None;
     }
-    use crate::ctxpop::Row;
-    use crate::editor::DocEvent;
-    type Launch = fn(Box<ide_run::RunConfig>) -> DocEvent;
-    let mut launches: Vec<(Launch, ide_run::RunConfig)> = Vec::new();
-    let mut item = |key: String, label: String, how: Launch, config: ide_run::RunConfig| {
-        launches.push((how, config));
+    type How = fn(Box<ide_run::RunConfig>) -> DocEvent;
+    let mut launches: Vec<Launch> = Vec::new();
+    let mut item = |key: String, label: String, how: How, config: ide_run::RunConfig| {
+        launches.push(std::rc::Rc::new(move || how(Box::new(config.clone()))));
         Row::item(launches.len() - 1, label).key(key)
     };
     let note = |key: String, text: String| Row::item(usize::MAX, text).key(key).when(false);
@@ -406,30 +453,7 @@ fn run_menu(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {
     for (i, why) in native.iter().flat_map(|n| n.blocked.iter().enumerate()) {
         rows.push(note(format!("run-blocked-{i}"), why.clone()));
     }
-    let at = point(ib.left() + px(8.), rb.top() + crate::viewopts::code_line_height());
-    let (me, closing) = (cx.entity().downgrade(), cx.entity().downgrade());
-    let pick = move |id: usize| -> crate::ctxpop::Pick {
-        let (me, launch) = (me.clone(), launches.get(id).cloned());
-        Box::new(move |_, _, cx| {
-            me.update(cx, |this, cx| {
-                this.decor.run_menu = None;
-                if let Some((how, config)) = &launch {
-                    cx.emit(how(Box::new(config.clone())));
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-    };
-    let close = move |_: &mut Window, cx: &mut App| {
-        closing
-            .update(cx, |this, cx| {
-                this.decor.run_menu = None;
-                cx.notify();
-            })
-            .ok();
-    };
-    Some(crate::ctxpop::menu("run-menu", at, &rows, pick, close, cx).into_any_element())
+    Some(launch_menu(at, &rows, launches, cx))
 }
 
 fn popup(view: &DocView, cx: &mut Context<DocView>) -> Option<AnyElement> {

@@ -161,7 +161,8 @@ fn alt_enter_on_an_if_offers_the_javascript_intentions(cx: &mut TestAppContext) 
     };
     let wanted = "Split into 2 'if' statements";
     rig.until("the intentions", |cx| titles(cx).iter().any(|t| t == wanted));
-    assert!(titles(&rig.cx).iter().any(|t| t == "Replace '&&' with '||'"), "{:?}", titles(&rig.cx));
+    let morgan = titles(&rig.cx).iter().filter(|t| *t == "Replace '&&' with '||'").count();
+    assert_eq!(morgan, 1, "{:?}", titles(&rig.cx));
     for _ in 0..titles(&rig.cx).iter().position(|t| t == wanted).unwrap() {
         rig.cx.simulate_keystrokes("down");
     }

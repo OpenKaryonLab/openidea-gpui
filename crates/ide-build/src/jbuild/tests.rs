@@ -2422,7 +2422,7 @@ fn workspace(projects: &[(&str, String)], installed: &[String], files: &[(&str, 
         linked_projects: projects.iter().map(|(dir, _)| format!("{dir}/pom.xml")).collect(),
         ..Default::default()
     };
-    let mut model = crate::load_linked(&root, &cache, Some(repo), &settings, &Default::default());
+    let mut model = crate::load_linked(&root, &cache, Some(repo), &settings, &Default::default(), &Default::default());
     for p in &mut model.maven.as_mut().unwrap().projects {
         p.command = mvn.to_string_lossy().into_owned();
         p.options.extend(options.iter().cloned());
@@ -3234,7 +3234,7 @@ fn relevant_maven_reactors_skips_unrelated_sibling_services() {
         linked_projects: projects.iter().map(|(dir, _)| format!("{dir}/pom.xml")).collect(),
         ..Default::default()
     };
-    let model = crate::load_linked(root, &cache, None, &settings, &Default::default());
+    let model = crate::load_linked(root, &cache, None, &settings, &Default::default(), &Default::default());
     let service = JavaBuildService::default();
     let jdk = |_: Option<u32>| None;
     let build = JavaBuild {
@@ -3463,7 +3463,7 @@ fn relevant_maven_reactors_ignores_non_import_dependency_management_but_keeps_bo
         linked_projects: projects.iter().map(|(dir, _)| format!("{dir}/pom.xml")).collect(),
         ..Default::default()
     };
-    let model = crate::load_linked(root, &cache, None, &settings, &Default::default());
+    let model = crate::load_linked(root, &cache, None, &settings, &Default::default(), &Default::default());
     let service = JavaBuildService::default();
     let jdk = |_: Option<u32>| None;
     let build = JavaBuild {
@@ -3509,7 +3509,7 @@ fn order_maven_reactors_deps_first_orders_upstream_before_dependents() {
         linked_projects: projects.iter().map(|(dir, _)| format!("{dir}/pom.xml")).collect(),
         ..Default::default()
     };
-    let model = crate::load_linked(root, &cache, None, &settings, &Default::default());
+    let model = crate::load_linked(root, &cache, None, &settings, &Default::default(), &Default::default());
     let service = JavaBuildService::default();
     let jdk = |_: Option<u32>| None;
     let build = JavaBuild {

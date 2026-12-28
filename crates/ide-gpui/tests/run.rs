@@ -2180,7 +2180,7 @@ fn a_makefile_rule_runs_from_its_gutter_icon(cx: &mut TestAppContext) {
     assert!(rig.cx.debug_bounds("debug-item").is_none(), "make has no debugger");
     let lint = rig.cx.debug_bounds("run-item-lint").expect("the second goal").center();
     let config = view.read_with(&rig.cx, |v, cx| {
-        let target = v.decor.run_menu.clone().unwrap().1;
+        let Some((_, ide_gpui::decor::RunMenu::Target(target))) = v.decor.run_menu.clone() else { panic!("no menu") };
         ide_gpui::decor::target_config(v, 2, &target, cx).unwrap()
     });
     assert_eq!((config.command.as_str(), config.args.join(" ")), ("make", "-f tasks.mk clean".to_owned()));

@@ -1,4 +1,9 @@
 use super::*;
+use crate::syntax::Syntax;
+use crate::syntax::intentions::IntentionStyle;
+
+/// How the actions of this file start; the other finders of these languages offer theirs too.
+const TITLES: &[&str] = &["Flip '", "Replace '", "Split into 2 'if'", "Join two 'if'"];
 
 const FLIP_IF: &[&str] = &["Flip 'if-else'"];
 const MORGAN: &[&str] = &["Replace '&&' with '||'", "Replace '||' with '&&'"];
@@ -19,13 +24,14 @@ type Row = (&'static [&'static str], &'static str, &'static str, Option<&'static
 fn found(lang: &str, marked: &str) -> Vec<(String, String, usize)> {
     let caret = marked.find('¦').expect("a caret");
     let text = marked.replacen('¦', "", 1);
+    let style = IntentionStyle { unit: "  ".into(), php_level: None };
     Syntax::new()
-        .javascript_intentions(&LanguageId::new(lang), &text, caret, "  ")
+        .intentions(&LanguageId::new(lang), &text, caret..caret, &style)
         .into_iter()
+        .filter(|i| TITLES.iter().any(|t| i.title.starts_with(t)))
         .map(|i| {
-            let title = i.names.iter().fold(i.title.to_owned(), |t, (n, v)| t.replace(&format!("{{{n}}}"), v));
             assert!(i.edits.windows(2).all(|w| w[0].0.end < w[1].0.start), "{:?}", i.edits);
-            (title, apply(&text, &i.edits), i.caret)
+            (i.title.into_owned(), apply(&text, &i.edits), i.select.start)
         })
         .collect()
 }

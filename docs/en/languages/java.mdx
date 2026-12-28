@@ -133,6 +133,10 @@ Install it first (for example `brew install detekt`) or set its path in the same
 
 For a finding of a detekt 1.x project that has a baseline, right-click it in **Problems** and choose **Add to Detekt Baseline…**. The preview shows the one `<ID>` line that is added to `CurrentIssues`; **Add** writes it as an undoable edit and checks the file again. Nothing is written when the file or the baseline changed since the check, or when the baseline is not a detekt 1.x baseline.
 
+## Documentation comments
+
+Enter after `/**`, or after `///` for a Markdown documentation comment (Java 23), above a method, constructor, record or generic type lists the `@param`, `@return` and `@throws` lines the declaration calls for, with the caret on the summary line. Turn this off with **Insert documentation comment stub** in **Settings › Editor › General › Smart Keys**. Inside the comment, Enter continues it with `*` or `///`. Tags, `@param` names, HTML and the `[links]` of a Markdown comment are highlighted.
+
 ## Run and test
 
 | What                              | How it runs                                                                                                                      |

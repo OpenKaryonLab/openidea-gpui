@@ -141,6 +141,10 @@ pub struct GradleProject {
     #[serde(default)]
     #[specta(optional)]
     pub test_tasks: Option<Vec<GradleTestTask>>,
+    /// Whether the last sync reported an Android plugin in the project.
+    #[serde(default)]
+    #[specta(optional)]
+    pub android: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -470,7 +474,7 @@ fn wrapper(dir: &Path) -> String {
     if cfg!(windows) { "gradle.bat".into() } else { "gradle".into() }
 }
 
-fn rel(root: &Path, p: &Path) -> String {
+pub(crate) fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
@@ -539,6 +543,7 @@ fn project_at(root: &Path, path: String, name: String, pdir: &Path) -> GradlePro
         build: None,
         kotlin: None,
         test_tasks: None,
+        android: false,
     }
 }
 
@@ -681,6 +686,30 @@ pub enum ReportedRoot {
     Hidden,
 }
 
+fn reported_project(root: &Path, p: &ReportedProject, name: String) -> GradleProject {
+    let mut project = project_at(root, p.path.clone(), name, Path::new(&p.dir));
+    // buildSrc is built before the build, never addressable as `:buildSrc:<task>`.
+    if p.build.as_deref().is_some_and(|b| b.ends_with(":buildSrc")) {
+        project.tasks.clear();
+    }
+    project.resolvable_configurations = p.resolvable_configurations.clone();
+    project.build = p.build.clone();
+    project.kotlin = p.kotlin.clone();
+    project.test_tasks = Some(test_tasks(root, p));
+    project
+}
+
+/// Adds the projects of `kept`, from before a failed sync, that the build scripts do not show
+/// (a computed `include`).
+pub(crate) fn restore_projects(root: &Path, model: &mut GradleModel, kept: &[ReportedProject]) {
+    for p in kept {
+        if !model.projects.iter().any(|project| project.path == p.path) {
+            let name = p.path.rsplit(':').next().unwrap_or_default().to_owned();
+            model.projects.push(reported_project(root, p, name));
+        }
+    }
+}
+
 /// Replaces the statically read projects with the ones Gradle reported (root first):
 /// settings scripts may compute their projects, which no static reading sees.
 pub fn merge_reported_projects(root: &Path, model: &mut GradleModel, reported: &[ReportedProject]) {
@@ -695,16 +724,7 @@ pub fn merge_reported_projects(root: &Path, model: &mut GradleModel, reported: &
                 ":" => root_name.clone().unwrap_or_default(),
                 path => path.rsplit(':').next().unwrap_or_default().to_owned(),
             };
-            let mut project = project_at(root, p.path.clone(), name, Path::new(&p.dir));
-            // buildSrc is built before the build, never addressable as `:buildSrc:<task>`.
-            if p.build.as_deref().is_some_and(|b| b.ends_with(":buildSrc")) {
-                project.tasks.clear();
-            }
-            project.resolvable_configurations = p.resolvable_configurations.clone();
-            project.build = p.build.clone();
-            project.kotlin = p.kotlin.clone();
-            project.test_tasks = Some(test_tasks(root, p));
-            project
+            reported_project(root, p, name)
         })
         .collect();
     // Each build reports its projects when it is evaluated (nested builds first).
@@ -1551,15 +1571,18 @@ pub(crate) fn write_test_builds(
 ) -> [(PathBuf, bool); 2] {
     let plain = base.join("plain");
     let isolated = base.join("isolated");
+    // Several of these builds run at once. A daemon looks at the others in its registry to decide whether to stop,
+    // even one still waiting for its client, so each test keeps a registry of its own.
+    let registry = base.join("daemons").to_string_lossy().replace('\\', "/");
+    let own = format!("org.gradle.daemon=false\norg.gradle.daemon.registry.base={registry}\n");
     let mut all = vec![
-        (plain.join("gradle.properties"), "org.gradle.daemon=false\n".to_owned()),
+        (plain.join("gradle.properties"), own.clone()),
         (plain.join("settings.gradle"), "rootProject.name = 'plain'\ninclude 'app'\n".to_owned()),
         (plain.join("app/build.gradle"), groovy.to_owned()),
         (
             isolated.join("gradle.properties"),
-            "org.gradle.daemon=false\norg.gradle.configuration-cache=true\n\
-             org.gradle.isolated-projects=true\norg.gradle.unsafe.isolated-projects=true\n"
-                .to_owned(),
+            own + "org.gradle.configuration-cache=true\n\
+                   org.gradle.isolated-projects=true\norg.gradle.unsafe.isolated-projects=true\n",
         ),
         (
             isolated.join("settings.gradle.kts"),

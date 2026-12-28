@@ -24,6 +24,7 @@ futures.workspace = true
 gpui-kit = { version = "=0.12.0", features = ["tree-sitter-languages"] }
 ide-analysis.workspace = true
 ide-android.workspace = true
+ide-android-preview.workspace = true
 ide-core.workspace = true
 ide-coverage.workspace = true
 ide-profiler.workspace = true
@@ -71,6 +72,7 @@ ide-build.workspace = true
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 imagesize = "0.15"
 lsp-types.workspace = true
+markdown = "1.0.0"
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true

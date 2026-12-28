@@ -80,6 +80,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// Finds parts of a text in other languages that no injections query can.
+#[derive(Clone, Copy)]
+pub struct InjectionFinder {
+    /// Whether a language can have any.
+    pub applies: fn(&str) -> bool,
+    /// The languages and byte ranges of those parts in a tree of the language. They win over the query's.
+    pub find: fn(&str, tree_sitter::Node, &str) -> Vec<(SharedString, Vec<Range<usize>>)>,
+}
+
+static INJECTION_FINDER: std::sync::OnceLock<InjectionFinder> = std::sync::OnceLock::new();
+
+/// Sets the finder every highlighter asks; the first one stays.
+pub fn set_injection_finder(finder: InjectionFinder) {
+    let _ = INJECTION_FINDER.set(finder);
+}
+
+fn injection_finder(language: &str) -> Option<&'static InjectionFinder> {
+    INJECTION_FINDER.get().filter(|f| (f.applies)(language))
+}
+
 /// An injection match left unparsed because the parse budget ran out.
 pub(crate) struct DeferredInjection {
     language_name: SharedString,
@@ -113,7 +133,8 @@ pub(crate) struct InjectionLayer {
 
 /// Data needed to compute injection layers on a background thread.
 pub(crate) struct InjectionParseData {
-    pub(crate) query: Arc<Query>,
+    pub(crate) language: SharedString,
+    pub(crate) query: Option<Arc<Query>>,
     pub(crate) content_capture_index: Option<u32>,
     pub(crate) language_capture_index: Option<u32>,
     /// Old injection layers, edited to match the text being parsed, whose
@@ -729,8 +750,12 @@ impl SyntaxHighlighter {
     /// Returns the data needed to compute injection layers on a background thread.
     /// Returns `None` if this language has no injections.
     pub(crate) fn injection_parse_data(&self) -> Option<InjectionParseData> {
-        let query = self.injections_query.clone()?;
+        let query = self.injections_query.clone();
+        if query.is_none() && injection_finder(&self.language).is_none() {
+            return None;
+        }
         Some(InjectionParseData {
+            language: self.language.clone(),
             query,
             content_capture_index: self.injection_content_capture_index,
             language_capture_index: self.injection_language_capture_index,
@@ -827,12 +852,10 @@ impl SyntaxHighlighter {
             ControlFlow::Continue(())
         };
         let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches_with_options(
-            &data.query,
-            root_node,
-            TextProvider(text),
-            QueryCursorOptions::new().progress_callback(&mut query_progress),
-        );
+        let mut matches = data.query.as_deref().map(|query| {
+            let options = QueryCursorOptions::new().progress_callback(&mut query_progress);
+            cursor.matches_with_options(query, root_node, TextProvider(text), options)
+        });
 
         let mut combined_ranges: HashMap<SharedString, CombinedRanges> = HashMap::new();
         // Old layers were edited along with the text, so a non-combined layer
@@ -863,10 +886,50 @@ impl SyntaxHighlighter {
         let mut new_layers = Vec::new();
         let mut deferred = Vec::new();
         let mut non_combined_parses = 0usize;
-        while let Some(query_match) = matches.next() {
+        let mut found_ranges: Vec<Range<usize>> = Vec::new();
+        if let Some(finder) = injection_finder(&data.language) {
+            for (name, ranges) in (finder.find)(&data.language, root_node, &text.to_string()) {
+                let Some((language_name, highlight_query)) = resolve_language(&name, &mut highlight_queries) else {
+                    continue;
+                };
+                let point = |at: usize| {
+                    let point = text.offset_to_point(at);
+                    Point::new(point.row, point.column)
+                };
+                let ranges: Vec<_> = ranges
+                    .into_iter()
+                    .map(|r| tree_sitter::Range {
+                        start_byte: r.start,
+                        end_byte: r.end,
+                        start_point: point(r.start),
+                        end_point: point(r.end),
+                    })
+                    .collect();
+                if !injection_ranges_within_limits(&ranges) {
+                    continue;
+                }
+                let old_tree = old_layer_trees.get(&(language_name.clone(), ranges_cache_key(&ranges))).copied();
+                let layer = Self::parse_injection_layer(
+                    &language_name,
+                    highlight_query,
+                    ranges,
+                    old_tree,
+                    false,
+                    text,
+                    timeout,
+                );
+                if let Some(layer) = layer {
+                    found_ranges.push(layer.byte_range.clone());
+                    new_layers.push(layer);
+                }
+            }
+        }
+        while let Some((query, query_match)) =
+            data.query.as_deref().zip(matches.as_mut().and_then(|matches| matches.next()))
+        {
             let mut language_name: Option<SharedString> = None;
             let mut combined = false;
-            for prop in data.query.property_settings(query_match.pattern_index) {
+            for prop in query.property_settings(query_match.pattern_index) {
                 match prop.key.as_ref() {
                     "injection.language" => {
                         language_name = prop.value.as_ref().map(|v| SharedString::from(v.to_string()));
@@ -898,7 +961,9 @@ impl SyntaxHighlighter {
             let resolved_language = if let Some(resolved) = resolved_languages.get(&raw_language_name) {
                 resolved.clone()
             } else {
-                let resolved = resolve_language(&raw_language_name, &mut highlight_queries);
+                // OpenIDEA: the label of a here-document (`<<SQL`) is in capitals.
+                let resolved = resolve_language(&raw_language_name, &mut highlight_queries)
+                    .or_else(|| resolve_language(&raw_language_name.to_lowercase(), &mut highlight_queries));
                 resolved_languages.insert(raw_language_name, resolved.clone());
                 resolved
             };
@@ -929,6 +994,9 @@ impl SyntaxHighlighter {
                     .push_limited(ranges);
             } else {
                 if !injection_ranges_within_limits(&ranges) {
+                    continue;
+                }
+                if ranges.iter().any(|r| found_ranges.iter().any(|f| r.start_byte < f.end && f.start < r.end_byte)) {
                     continue;
                 }
 

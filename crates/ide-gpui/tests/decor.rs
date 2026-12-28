@@ -626,6 +626,24 @@ fn a_style_sheet_shows_its_colours_and_paints_them_behind_the_text_on_request(cx
 }
 
 #[gpui_kit::test]
+fn android_colours_and_documentation_tags_of_java(cx: &mut TestAppContext) {
+    let java = "/** @param c {@link Color} */\nclass A { int c = Color.parseColor(\"#80FF0000\"); }\n";
+    let mut rig = common::rig_with(cx, &[("A.java", java.as_bytes())]);
+    let file = rig.project().join("A.java");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let v = view.clone();
+    rig.until_clocked("the swatch and the tags", |cx| {
+        v.read_with(cx, |v, cx| v.decor.marks.nth(1, 0).is_some() && !v.decor.doc_ranges(cx).is_empty())
+    });
+    let tags = view.read_with(&rig.cx, |v, cx| v.decor.doc_ranges(cx));
+    let tags: Vec<_> = tags.into_iter().map(|r| &java[r]).collect();
+    assert_eq!(tags, ["/** ", "@param", " ", "c", " {", "@link", " Color} */"]);
+}
+
+#[gpui_kit::test]
 fn a_fold_that_hides_a_usage_takes_the_usage_colour(cx: &mut TestAppContext) {
     let text = "let abc = 1;\nfn f() {\n    abc;\n}\nfn g() {\n    other;\n}\n";
     let (mut rig, _) = common::rig_fake(cx, &[("a.fk", text.as_bytes())]);
@@ -677,4 +695,45 @@ fn a_colour_of_the_language_server_is_a_swatch_before_its_class(cx: &mut TestApp
         state.read_with(cx, |s, _| of(s))
     };
     wait(&mut rig, "the swatches", |cx| swatches(cx) == [6, 21]);
+}
+
+#[gpui_kit::test]
+fn a_shell_block_of_a_markdown_file_runs_in_the_terminal_of_a_trusted_project(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, point, px};
+    let mut rig = rig_with(cx, &[]);
+    project_file(&rig, "docs/a.md", "# A\n\n```sh\n$ pwd > where.txt # here\n```\n");
+    let view = open(&mut rig, "docs/a.md");
+    rig.settle(std::time::Duration::from_secs(1));
+    let icon = |cx: &gpui_kit::VisualTestContext| view.read_with(cx, |v, _| v.decor.marks.nth(2, 0).is_some());
+    assert!(!icon(&rig.cx), "no icon before the project is trusted");
+    rig.trust();
+    wait(&mut rig, "the run icon", |cx| icon(cx));
+
+    edit(&mut rig, &view, Position::new(0, 0), "new\n");
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let (rb, icons) = state.read_with(&rig.cx, |s, _| {
+        let (x, width) = s.gutter_column_span(gpui_kit::component::input::GutterColumn::Icons).unwrap();
+        (s.row_bounds(3).unwrap(), x + width)
+    });
+    rig.cx.simulate_mouse_down(point(icons - px(6.), rb.center().y), MouseButton::Left, Modifiers::none());
+    redraw(&mut rig);
+    assert!(rig.cx.debug_bounds("run-command-0").is_some(), "the project's folder");
+    let file_folder = rig.cx.debug_bounds("run-command-1").expect("the file's folder");
+    rig.cx.simulate_click(file_folder.center(), Modifiers::none());
+    let made = rig.project().join("docs/where.txt");
+    wait(&mut rig, "the command", |_| std::fs::read_to_string(&made).is_ok_and(|t| t.trim_end().ends_with("docs")));
+}
+
+#[gpui_kit::test]
+fn markdown_commands_have_no_icons_when_the_setting_is_off(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.md", b"```sh\nls\n```\n")]);
+    rig.trust();
+    let view = open(&mut rig, "a.md");
+    let icon = |cx: &gpui_kit::VisualTestContext| view.read_with(cx, |v, _| v.decor.marks.nth(0, 0).is_some());
+    wait(&mut rig, "the run icon", |cx| icon(cx));
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let global = ide_workspace::SettingsScope::Global;
+    let key = "languages.markdown.runCommands".to_owned();
+    ide_host::ops::project::settings_set(&backend.host, &backend.window, global, key, "false".into()).unwrap();
+    wait(&mut rig, "no icon", |cx| !icon(cx));
 }

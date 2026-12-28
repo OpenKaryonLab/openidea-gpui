@@ -1,8 +1,10 @@
 //! Colours in style sheets: a swatch in the gutter for each colour of a line (a literal, a colour function, or a
 //! `var(--name)` that resolves to one), and `editor.appearance.colorPreviewBackground` paints them behind their text.
+//! In Java and Kotlin the colours Android reads from a string: `Color.parseColor("#80FF0000")`, `"#FF0000".toColorInt()`.
 
 use gpui_kit::{Hsla, Rgba};
 use std::ops::Range;
+use std::sync::LazyLock;
 
 /// The most colours looked for in one file.
 const MAX_COLORS: usize = 5000;
@@ -18,6 +20,28 @@ pub struct Color {
 
 pub fn supported(language: &str) -> bool {
     matches!(language, "css" | "scss" | "less" | "html" | "gohtml" | "vue" | "svelte" | "astro")
+}
+
+/// The languages Android apps are written in.
+pub fn android(language: &str) -> bool {
+    matches!(language, "java" | "kotlin")
+}
+
+/// The strings Android's `Color.parseColor("…")` and androidx.core's `"…".toColorInt()` read, with the alpha first. Any
+/// name ending in `Color` counts: next to Compose's `Color`, Android's is imported under an alias (`AndroidColor`).
+fn android_colors(text: &str) -> Vec<Color> {
+    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let hex = "#(?:[0-9A-Fa-f]{2})?[0-9A-Fa-f]{6}";
+        let call = format!(r#"\b\w*Color\s*\.\s*parseColor\s*\(\s*"({hex})"|"({hex})"\s*\.\s*toColorInt\s*\("#);
+        regex::Regex::new(&call).unwrap()
+    });
+    let found = CALL.captures_iter(text).filter_map(|m| m.get(1).or_else(|| m.get(2))).take(MAX_COLORS);
+    let color = |m: regex::Match| {
+        let digits = &m.as_str()[1..];
+        let (alpha, rgb) = digits.split_at(digits.len() - 6);
+        Some(Color { range: m.range(), color: hex_color(&format!("{rgb}{alpha}"))?.into(), variable: None })
+    };
+    found.filter_map(color).collect()
 }
 
 /// The style sheets inside `text`: all of it, or its `<style>` blocks.
@@ -99,6 +123,9 @@ fn values(code: &[u8]) -> Vec<Range<usize>> {
 
 /// The colours of `text`, in order. `variable` gives the value of a custom property (`--name`).
 pub fn find(text: &str, language: &str, variable: &dyn Fn(&str) -> Option<String>) -> Vec<Color> {
+    if android(language) {
+        return android_colors(text);
+    }
     let mut out = Vec::new();
     for sheet in sheets(text, language) {
         let code = code_of(&text[sheet.clone()], language != "css");
@@ -406,6 +433,37 @@ mod tests {
 
     fn one(value: &str) -> Option<String> {
         colors(&format!("a {{ color: {value}; }}"), "css").into_iter().next().map(|(_, c)| c)
+    }
+
+    #[test]
+    fn android_reads_the_alpha_first() {
+        let read = |language: &str, text: &str| -> Vec<(String, String, u8)> {
+            let found = find(text, language, &|_| None);
+            let alpha = |c: Hsla| (c.a * 255.).round() as u8;
+            found.into_iter().map(|c| (text[c.range].to_owned(), hex(c.color), alpha(c.color))).collect()
+        };
+        let red = |source: &str, alpha: u8| vec![(source.to_owned(), "ff0000".to_owned(), alpha)];
+        for (language, line) in [
+            ("kotlin", "val c = Color.parseColor(\"#80FF0000\")"),
+            ("java", "int c = android.graphics.Color.parseColor( \"#80FF0000\" );"),
+            ("kotlin", "val c = Color(AndroidColor.parseColor(\"#80FF0000\"))"),
+            ("kotlin", "val c = \"#80FF0000\".toColorInt()"),
+            ("kotlin", "mix(\"#80FF0000\", Color.parseColor(\"#80FF0000\"))"),
+        ] {
+            assert_eq!(read(language, line), red("#80FF0000", 128), "{line}");
+        }
+        assert_eq!(read("kotlin", "Color.parseColor(\"#ff0000\")"), red("#ff0000", 255));
+        for (language, line) in [
+            ("kotlin", "val c = \"#80FF0000\""),
+            ("java", "Color c = Color.web(\"#80FF0000\");"),
+            ("kotlin", "val c = theme.parseColor(\"#80FF0000\")"),
+            ("kotlin", "pick(Color.parseColor(name), \"#80FF0000\")"),
+            ("kotlin", "pick(\"#80FF0000\", name.toColorInt())"),
+            ("kotlin", "Color.parseColor(\"#fff\")"),
+            ("typescript", "Color.parseColor(\"#80FF0000\")"),
+        ] {
+            assert_eq!(read(language, line), [], "{line}");
+        }
     }
 
     #[test]

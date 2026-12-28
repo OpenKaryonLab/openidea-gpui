@@ -1238,7 +1238,9 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&intel, window, |this, _, event: &IntelEvent, window, cx| match event {
-                IntelEvent::Open(path, _) if this.backend.is_dir(path) => this.open_folder(path.clone(), window, cx),
+                IntelEvent::Open(path, _) if this.backend.is_dir(path) || crate::librarypath::is_archive_dir(path) => {
+                    this.open_folder(path.clone(), window, cx)
+                }
                 IntelEvent::Open(path, pos) => this.open_file(path.clone(), *pos, window, cx),
                 IntelEvent::Reveal(path, pos) => {
                     this.editors.update(cx, |area, cx| area.reveal_source(path.clone(), *pos, window, cx))
@@ -1309,6 +1311,7 @@ impl Workspace {
                             crate::httpclient::Source { path: path.clone(), text: text.clone(), index: *index };
                         this.http.pending = Some(source);
                     }
+                    AreaEvent::Command(launch) => this.run_command_line(launch.clone(), window, cx),
                     AreaEvent::Endpoint(endpoint) => this.url_actions((**endpoint).clone(), window, cx),
                     AreaEvent::UrlRequest(url) => this.generate_url_request(url, window, cx),
                     AreaEvent::Assembly(path) => this.assembly_pending = Some(path.clone()),
@@ -3630,6 +3633,9 @@ impl Workspace {
         if root.as_ref().is_some_and(|r| dir.starts_with(r)) {
             self.show_tool(ToolId::Project, cx);
             self.tree.update(cx, |t, cx| t.open_folder(&dir, window, cx));
+        } else if self.tree.read(cx).in_library(&dir) || ide_vfs::is_archive_path(&dir) {
+            self.show_tool(ToolId::Project, cx);
+            self.tree.update(cx, |t, cx| t.select_opened(&dir, window, cx));
         } else if self.backend.is_file(&dir.join("go.mod")) {
             self.open_file(dir.join("go.mod"), None, window, cx);
         } else {
@@ -5386,6 +5392,46 @@ impl Workspace {
         self.export_html = Some(dialog.downgrade());
     }
 
+    /// Tools › Export Markdown File to HTML…: the rendered text as it is in the editor, saved where asked.
+    pub fn export_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_editor(cx) else { return };
+        let (file, text) = (view.read(cx).path.clone(), view.read(cx).text(cx));
+        let look = crate::mdexport::Look::now(cx);
+        let name = file.with_extension("html").file_name().map(|n| n.to_string_lossy().into_owned());
+        let dir = file.parent().filter(|d| d.is_dir()).map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let asked = cx.prompt_for_new_path(&dir, name.as_deref());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(target))) = asked.await else { return };
+            let page = target.clone();
+            let written = cx.background_spawn(async move {
+                let made = crate::mdexport::export(&text, &file, &page, &look);
+                std::fs::write(&page, made.html).map(|()| made.missing)
+            });
+            let written = written.await;
+            this.update(cx, |this, cx| {
+                let path = target.display().to_string();
+                match written {
+                    Ok(missing) => {
+                        let mut text = crate::locale::message("Exported to HTML: {path}", "path", &path);
+                        let level = if missing.is_empty() { Level::Info } else { Level::Warning };
+                        if !missing.is_empty() {
+                            let images = missing.join(", ");
+                            text.push('\n');
+                            text += &crate::locale::message("Images not found: {images}", "images", &images);
+                        }
+                        this.notify(level, text, cx);
+                    }
+                    Err(e) => {
+                        let text = crate::locale::message("Cannot export to HTML: {e}", "e", &e.to_string());
+                        this.notify(Level::Error, text, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn export_html_dialog(&self) -> Option<Entity<crate::exporthtml::ExportHtmlDialog>> {
         self.export_html.as_ref()?.upgrade()
     }
@@ -6101,6 +6147,43 @@ impl Workspace {
         let Some(config) = config else { return };
         self.show_tool(ToolId::Run, cx);
         cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+    }
+
+    /// Runs a command of a Markdown file; nothing in an untrusted project.
+    fn run_command_line(&mut self, launch: crate::mdcommands::Launch, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::mdcommands::{BuildTool, Launch, tool_line};
+        if !self.project.as_ref().is_some_and(|p| p.trusted) {
+            return;
+        }
+        let line = match launch {
+            Launch::Terminal { lines, dir } => {
+                self.show_tool(ToolId::Terminal, cx);
+                let run = move |t: &mut crate::term::TermPanel, window: &mut Window, cx: &mut Context<_>| {
+                    t.run_lines(&lines, dir, window, cx)
+                };
+                return self.in_terminal_window(window, cx, run);
+            }
+            Launch::Line(line) => line,
+        };
+        let config =
+            self.run_bar.read(cx).run().read(cx).configs().iter().find(|c| c.name == line).map(|c| c.id.clone());
+        if let Some(id) = config {
+            return self.run_target(crate::runany::Target::Config(id), cx);
+        }
+        // The build tool's panel runs it as its tasks; without a model the shell does.
+        let config = match tool_line(&line) {
+            Some((BuildTool::Gradle, tasks)) => self.gradle.read(cx).line_config(tasks, cx),
+            Some((BuildTool::Maven, goals)) => self.maven.read(cx).line_config(goals),
+            None => None,
+        };
+        match config {
+            Some(config) => {
+                self.show_tool(ToolId::Run, cx);
+                let run = self.run_bar.read(cx).run().clone();
+                cx.defer(move |cx| run.update(cx, |r, cx| r.start(config, cx)));
+            }
+            None => self.run_target(crate::runany::Target::Line(line), cx),
+        }
     }
 
     pub fn chooser(&self) -> &Entity<crate::chooser::Chooser> {

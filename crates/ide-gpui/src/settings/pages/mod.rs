@@ -3,7 +3,7 @@
 //! acts on.
 
 mod actions_on_save;
-mod android;
+pub mod android;
 mod appearance;
 mod build;
 pub mod cmake;
@@ -13,7 +13,9 @@ mod editor;
 pub mod files;
 mod go;
 mod import;
+mod inspections;
 mod java;
+mod markdown;
 pub mod php;
 pub mod postfix;
 mod profiles;
@@ -82,6 +84,7 @@ pub(super) fn ensure_builtins(cx: &mut App) {
     builtins.extend(php::pages());
     builtins.extend(python::pages());
     builtins.extend(ruby::pages());
+    builtins.push(markdown::page());
     builtins.extend(tools::pages(cx));
     builtins.push(actions_on_save::page());
     builtins.push(import::page());

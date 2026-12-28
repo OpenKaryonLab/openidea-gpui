@@ -106,6 +106,8 @@ struct Paged {
 }
 
 type OnPick = Rc<dyn Fn(Picked, &mut Window, &mut App)>;
+/// Told the item of the selected row whenever it changes, and `None` when the list closes.
+type OnActive = Rc<dyn Fn(Option<usize>, &mut App)>;
 /// Lists the rows for the typed text, each with the text it is picked as.
 type Fetch = Rc<dyn Fn(String, &mut App) -> Task<Vec<(Item, String)>>>;
 
@@ -166,6 +168,7 @@ pub struct Chooser {
     anchor: Option<Point<Pixels>>,
     open: bool,
     on_pick: Option<OnPick>,
+    on_active: Option<OnActive>,
     fetch: Option<Fetch>,
     paged: Option<Paged>,
     /// What the rows of a fetched or paged list are picked as.
@@ -195,6 +198,7 @@ impl Chooser {
             anchor: None,
             open: false,
             on_pick: None,
+            on_active: None,
             fetch: None,
             paged: None,
             values: Vec::new(),
@@ -228,6 +232,7 @@ impl Chooser {
         self.values = Vec::new();
         self.fetching = None;
         self.on_pick = Some(Rc::new(on_pick));
+        self.on_active = None;
         self.open = true;
         let placeholder = placeholder.into();
         self.input.update(cx, |s, cx| {
@@ -392,6 +397,18 @@ impl Chooser {
         self.anchor
     }
 
+    /// Has `f` follow the selected row, starting with the one selected now.
+    pub fn set_on_active(&mut self, f: impl Fn(Option<usize>, &mut App) + 'static, cx: &mut Context<Self>) {
+        self.on_active = Some(Rc::new(f));
+        self.tell_active(cx);
+    }
+
+    fn tell_active(&self, cx: &mut Context<Self>) {
+        if let Some(f) = self.on_active.clone() {
+            f(self.shown.get(self.selected).copied(), cx);
+        }
+    }
+
     fn tick(&mut self, item: usize, cx: &mut Context<Self>) {
         if let Some(ticked) = &mut self.ticked {
             if !ticked.remove(&item) {
@@ -456,6 +473,7 @@ impl Chooser {
             (true, "") | (false, _) => 0,
             (true, typed) => typed_row(&self.items, &self.shown, typed),
         };
+        self.tell_active(cx);
         cx.notify();
     }
 
@@ -473,6 +491,7 @@ impl Chooser {
             usize::MAX => (n - 1) as usize,
             at => (at as isize + by).rem_euclid(n) as usize,
         };
+        self.tell_active(cx);
         cx.notify();
     }
 
@@ -482,6 +501,9 @@ impl Chooser {
         }
         self.open = false;
         self.on_pick = None;
+        if let Some(f) = self.on_active.take() {
+            f(None, cx);
+        }
         self.fetch = None;
         self.paged = None;
         self.fetching = None;

@@ -68,6 +68,8 @@ Language servers that support LSP inline completion show a grey suggestion at th
 - In Rails, **Go to Declaration** also follows method symbols in callbacks (`before_action :load_user`) and in `if:` / `unless:` conditions (`validates :name, if: :admin?`) to their `def`, and controller actions in `config/routes.rb` (`to: "users#index"`, `resources :users`) to the controller.
 - In Cucumber projects, **Go to Declaration** on a `.feature` step opens its step definitions in JavaScript, TypeScript, Java, Kotlin, or Python (behave and pytest-bdd), and on a definition's pattern lists the steps it matches. Feature files in every Gherkin language work. A step no definition matches is marked **Undefined step**; `⌥⏎` / `Alt+Enter` creates its definition in the project's step file.
 - In GitHub workflows and `action.yml` files, **Go to Declaration** on a `uses:` value opens the action or reusable workflow in the repository (`./.github/actions/setup`), or the page of that version on GitHub (`actions/checkout@v4`).
+- Where the language server has no declaration, **Go to Declaration** follows links: a web address in the text, a quoted file path, and a Markdown link such as `[Setup](guide.md#setup)`, which opens at the heading, line (`#L12`) or HTML `id` its fragment names.
+- Without a running language server, **Go to Declaration** finds local variables by syntax and other names in the project index, and says so. In Java, Kotlin, Scala and Groovy the imports tell same-named classes apart, and a name imported with `as` leads to the class it stands for.
 
 Going to files, classes and symbols by name is covered in [Search and navigation](/en/guide/search).
 
@@ -88,13 +90,13 @@ Above declarations, a **N usages** hint and the last author of the code (from Gi
 
 | Action                   | macOS    | Windows / Linux |
 | ------------------------ | -------- | --------------- |
-| **Quick Documentation**  | `F1`     | `Ctrl+Q`        |
+| **Quick Documentation**  | `F1`     | `F1` / `Ctrl+J` |
 | **Quick Definition**     | `⌥Space` | `Ctrl+Shift+I`  |
 | **Expression Type Info** | `⌃⇧P`    | `Ctrl+Shift+P`  |
 | **Error Description**    | `⌘F1`    | `Ctrl+F1`       |
 | **Context Info**         | `⌃⇧Q`    | `Alt+Q`         |
 
-Hovering over code shows the documentation and any problem under the pointer after a short delay. In the **Quick Documentation** popup, links open other symbols' documentation in place, `←` / `→` walk back and forward, and `F4` jumps to the source. Pressing `F1` again while the popup has focus moves it into the **Documentation** tool window; while that window is open, `F1` shows documentation there instead of in a popup.
+Hovering over code shows the documentation and any problem under the pointer after a short delay. In the **Quick Documentation** popup, the links of Go documentation and the type names of a Go signature open that symbol's documentation in place, and **Back** returns. `⌘`-click (`Ctrl`-click) opens a link in the browser. Pressing `F1` again while the popup has focus moves it into the **Documentation** tool window; while that window is open, `F1` shows documentation there instead of in a popup.
 
 In the **Documentation** tool window, click the **Find in Documentation** toolbar button or press `⌘F` / `Ctrl+F` to search the current page. Matches are highlighted as you type; `Enter` / `Shift+Enter` or the previous/next buttons move between them, and `Escape` closes the find bar.
 

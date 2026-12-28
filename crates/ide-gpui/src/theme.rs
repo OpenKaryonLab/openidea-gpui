@@ -1126,6 +1126,18 @@ fn scheme(id: &str, red_green: bool) -> Syn {
 /// The colours a scheme gives single languages: grammar name, highlight name, style.
 type LanguageStyles = serde_json::Map<String, serde_json::Value>;
 
+/// The parts of a documentation comment (`doctags`); the markup of the Solarized schemes keeps the comment's colour.
+fn doc_tags(id: &str, keyword: u32, plain: u32) -> Vec<(&'static str, u32)> {
+    let (tag, value, markup) = match id {
+        "dark" => (0x67a37c, 0xabadb3, Some(0x68a67e)),
+        "light" => (0x8c8c8c, 0x3d3d3d, Some(0x8c8c8c)),
+        "dark-hc" => (0x8fcca3, 0xd2d4d9, Some(0x90c9a3)),
+        _ => (keyword, plain, None),
+    };
+    let markup = markup.map(|color| ("comment.doc.markup", color));
+    [("comment.doc.tag", tag), ("comment.doc.value", value)].into_iter().chain(markup).collect()
+}
+
 /// The colour of Java's and Kotlin's type parameters; `None` keeps the type colour.
 fn type_parameter(id: &str) -> Option<u32> {
     match id {
@@ -1271,6 +1283,13 @@ fn syntax(id: &str, red_green: bool) -> serde_json::Value {
         "variable.special": plain,
         "variant": ty,
     });
+    for (name, color) in doc_tags(id, s.keyword, s.plain) {
+        syntax[name] = style(h(color));
+    }
+    if id == "light" {
+        syntax["comment.doc.tag"]["underline"] = true.into();
+        syntax["comment.doc.markup"]["background"] = hex(h(0xe2ffe2)).into();
+    }
     syntax["languages"] = language_styles(id, red_green).into();
     syntax
 }

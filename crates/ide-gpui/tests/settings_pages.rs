@@ -776,3 +776,155 @@ fn adding_jdk_homes_in_a_project_updates_the_global_sdk_registry(cx: &mut TestAp
     let local = std::fs::read_to_string(rig.project().join(".openidea/settings.toml")).unwrap_or_default();
     assert!(!local.contains("addedJdks"));
 }
+
+/// Settings › Android shows the SDK the project resolves to and what it lacks, and follows a
+/// `local.properties` written while the page is open once the backend says the SDK changed.
+#[gpui_kit::test]
+fn the_android_page_shows_the_sdk_and_follows_its_changes(cx: &mut TestAppContext) {
+    use ide_gpui::settings::pages::{android::SdkView, cmake::current};
+    let mut rig = common::rig_with(cx, &[("settings.gradle", b"")]);
+    let root = rig.project();
+    let (first, second) = (root.join("sdk-a"), root.join("sdk-b"));
+    for sdk in [&first, &second] {
+        std::fs::create_dir_all(sdk.join("platforms")).unwrap();
+    }
+    std::fs::create_dir_all(second.join("platform-tools")).unwrap();
+    std::fs::write(second.join("platform-tools/adb").with_extension(std::env::consts::EXE_EXTENSION), "").unwrap();
+    let properties = |sdk: &Path| std::fs::write(root.join("local.properties"), format!("sdk.dir={}\n", sdk.display()));
+    properties(&first).unwrap();
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    let b = backend.clone();
+    rig.cx.update(|window, cx| ide_gpui::settings::open(b, Some("languages.android"), window, cx));
+    let shown = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            let view = current::<SdkView>(cx)?;
+            view.read(cx).shown(cx)
+        })
+    };
+    rig.until("the first SDK", |cx| shown(cx).is_some());
+    let (sdk, source, problems) = shown(&mut rig.cx).unwrap();
+    assert_eq!(sdk.as_deref(), Some(&*first.to_string_lossy()));
+    assert!(source.unwrap().starts_with("sdk.dir in local.properties"));
+    assert!(problems[0].contains("platform-tools"), "{problems:?}");
+    assert!(rig.cx.debug_bounds("android-sdk").is_some());
+
+    properties(&second).unwrap();
+    backend.emit(IdeEvent::AndroidSdkChanged { root: root.clone().into() });
+    let second = second.to_string_lossy().into_owned();
+    rig.until("the second SDK", |cx| shown(cx).is_some_and(|s| s.0.as_ref() == Some(&second)));
+    assert!(!shown(&mut rig.cx).unwrap().2.iter().any(|p| p.contains("platform-tools")));
+}
+
+/// Clicks the element `selector`.
+fn click(rig: &mut common::Rig, selector: &'static str) {
+    rig.cx.update(|window, _| window.refresh());
+    rig.cx.run_until_parked();
+    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    rig.cx.simulate_click(at, gpui_kit::Modifiers::default());
+    rig.cx.run_until_parked();
+}
+
+/// Opens the menu of the button `selector` and chooses its entry `n`, counted from one, with the keyboard.
+fn choose(rig: &mut common::Rig, selector: &'static str, n: usize) {
+    click(rig, selector);
+    for _ in 0..n {
+        rig.cx.simulate_keystrokes("down");
+    }
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+}
+
+/// Editor › Inspections: a profile is imported, exported, filtered, copied, emptied and deleted, all of it staged.
+#[gpui_kit::test]
+fn inspection_profiles_are_managed_on_their_page(cx: &mut TestAppContext) {
+    const GEAR: &str = "inspection-profile-actions";
+    let mut rig = common::rig_with(cx, &[("a.py", b"x = 1\n")]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    rig.trust();
+    let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
+    rig.cx.update(|window, cx| ide_gpui::settings::open(backend, Some("editor.inspections"), window, cx));
+    rig.until("the page", |cx| {
+        cx.update(|window, _| window.refresh());
+        cx.debug_bounds(GEAR).is_some()
+    });
+    let view = rig.cx.update(|_, cx| ide_gpui::settings::dialog_view(cx)).expect("Settings is open");
+    let draft = view.read_with(&rig.cx, |v, _| v.draft.clone());
+    let staged = |rig: &common::Rig, key: &str, scope| {
+        draft.read_with(&rig.cx, |d, _| d.get(&format!("inspections.{key}"), scope))
+    };
+
+    // Import: the file becomes the IDE's profile, selected.
+    let file = rig.project().join("strict.json");
+    let strict = json!({
+        "format": "openidea.inspection-profile", "version": 1, "name": "Strict", "description": "Team rules",
+        "overrides": { "lsp:ruff": { "severity": "error" } },
+    });
+    std::fs::write(&file, strict.to_string()).unwrap();
+    // The entry follows Delete, which a built-in profile skips.
+    let import = |rig: &mut common::Rig, entry: usize| {
+        choose(rig, GEAR, entry);
+        let chosen = file.clone();
+        rig.cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+        rig.cx.run_until_parked();
+    };
+    import(&mut rig, 3);
+    assert_eq!(staged(&rig, "profile", PageScope::Project), "ide:strict");
+    let profiles = staged(&rig, "ideProfiles", PageScope::Global);
+    assert_eq!(profiles["strict"]["description"], "Team rules");
+    assert_eq!(profiles["strict"]["overrides"], json!({ "lsp:ruff": { "severity": "error" } }));
+
+    // A second one of the name asks; Keep Both numbers it.
+    import(&mut rig, 4);
+    click(&mut rig, "profile-keep-both");
+    assert_eq!(staged(&rig, "profile", PageScope::Project), "ide:strict-2");
+    assert_eq!(staged(&rig, "ideProfiles", PageScope::Global)["strict-2"]["name"], "Strict 2");
+    import(&mut rig, 4);
+    click(&mut rig, "profile-overwrite");
+    assert_eq!(staged(&rig, "profile", PageScope::Project), "ide:strict");
+    assert_eq!(staged(&rig, "ideProfiles", PageScope::Global).as_object().unwrap().len(), 2);
+
+    // Export writes what is staged.
+    choose(&mut rig, GEAR, 5);
+    let target = rig.project().join("out.json");
+    let out = target.clone();
+    rig.cx.simulate_new_path_selection(move |_| Some(out));
+    rig.cx.run_until_parked();
+    rig.until("the file", |_| target.exists());
+    assert_eq!(serde_json::from_str::<Json>(&std::fs::read_to_string(&target).unwrap()).unwrap(), strict);
+
+    // The severity menu: All severities, then Error.
+    let shown = |rig: &mut common::Rig, row: &'static str| {
+        rig.cx.update(|window, _| window.refresh());
+        rig.cx.run_until_parked();
+        rig.cx.debug_bounds(row).is_some()
+    };
+    assert!(shown(&mut rig, "inspection-lsp:ruff") && shown(&mut rig, "inspection-builtin:spelling"));
+    choose(&mut rig, "inspection-severity-filter", 2);
+    assert!(shown(&mut rig, "inspection-lsp:ruff") && !shown(&mut rig, "inspection-builtin:spelling"));
+    choose(&mut rig, "inspection-severity-filter", 1);
+
+    // Reset to Empty, then Copy to Project.
+    choose(&mut rig, GEAR, 7);
+    let empty = staged(&rig, "ideProfiles", PageScope::Global)["strict"]["overrides"].clone();
+    assert_eq!(empty["lsp:ruff"], json!({ "enabled": false }));
+    assert_eq!(empty["builtin:spelling"], json!({ "enabled": false }));
+    choose(&mut rig, GEAR, 2);
+    assert_eq!(staged(&rig, "profile", PageScope::Project), "project:strict");
+    assert_eq!(staged(&rig, "projectProfiles", PageScope::Project)["strict"]["overrides"], empty);
+
+    // Delete asks first and falls back to the level's default.
+    choose(&mut rig, GEAR, 3);
+    assert_eq!(staged(&rig, "profile", PageScope::Project), "project:strict");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(staged(&rig, "profile", PageScope::Project), "project");
+
+    // Nothing was written until Apply.
+    let settings = rig.ws.read_with(&rig.cx, |w, _| w.backend().effective());
+    assert!(settings.inspections.ide_profiles.is_empty());
+    apply_draft(&mut rig, &draft);
+    let settings = rig.ws.read_with(&rig.cx, |w, _| w.backend().effective());
+    assert_eq!(settings.inspections.ide_profiles.len(), 2);
+    assert_eq!(settings.inspections.profile, "project");
+}

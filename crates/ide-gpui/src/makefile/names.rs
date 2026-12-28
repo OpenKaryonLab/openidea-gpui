@@ -410,7 +410,7 @@ mod tests {
         let at = marked.find('|').unwrap();
         let found = definitions(&root.join("app/Makefile"), &marked.replacen('|', "", 1), at);
         let place = |(path, text, at): (PathBuf, String, usize)| {
-            let path = path.strip_prefix(root).unwrap().display().to_string();
+            let path = path.strip_prefix(root).unwrap().display().to_string().replace('\\', "/");
             format!("{path}:{}", text[..at].matches('\n').count())
         };
         found.map(|(_, all)| all.into_iter().map(place).collect()).unwrap_or_default()

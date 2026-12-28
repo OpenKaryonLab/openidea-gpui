@@ -73,6 +73,8 @@ pub enum DocEvent {
     Profile(Box<ide_run::RunConfig>),
     /// The play icon of the request on this line of an `.http` file.
     HttpRequest(u32),
+    /// Run a command of a Markdown file.
+    Command(crate::mdcommands::Launch),
     /// The gutter icon of a request mapping was clicked.
     Endpoint(Box<ide_host::ops::routes::Endpoint>),
     /// Generate Request in HTTP Client on this URL.
@@ -546,10 +548,6 @@ impl DocView {
                 language: language.clone(),
             };
             state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(request)));
-        }
-        if provider.is_some() && crate::jsintent::applies(&language) {
-            let intentions = crate::jsintent::Intentions { backend: backend.clone(), view: cx.weak_entity() };
-            state.update(cx, |state, _| state.lsp_mut().code_action_providers.push(Rc::new(intentions)));
         }
         if provider.is_some() && language == "php" {
             let intentions = crate::phpintent::Intentions { backend: backend.clone() };
@@ -2144,7 +2142,13 @@ impl DocView {
                     .then(|| crate::lsp::include_span(&line))
                     .flatten()
                     .map(|s| line_start + s.start..line_start + s.end);
+                // Between the words of an address or a path too.
+                let link = || {
+                    let span = crate::doclinks::span(&line, offset - line_start)?;
+                    Some(line_start + span.start..line_start + span.end)
+                };
                 include
+                    .or_else(link)
                     .or_else(|| text.word_range(offset))
                     .and_then(|word| state.range_to_bounds(&word))
                     .is_some_and(|b| b.contains(&event.position))
@@ -4550,6 +4554,14 @@ impl Render for DocView {
                     });
                 }
             }))
+            .on_action(cx.listener(|this, _: &crate::lsp::ExpressionTypeInfo, window, cx| {
+                if let Some(provider) = this.provider.clone() {
+                    let (state, view) = (this.state.clone(), cx.entity());
+                    this.quick.close();
+                    this.key_hover = true;
+                    window.defer(cx, move |_, cx| crate::quickdoc::QuickDoc::open_type(view, &provider, &state, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::lsp::ExternalDocumentation, _, cx| {
                 crate::pydoc::open_external(this, cx);
             }))
@@ -5090,6 +5102,8 @@ enum DocOp {
 type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 pub enum AreaEvent {
+    /// Run a command of a Markdown file.
+    Command(crate::mdcommands::Launch),
     /// A .NET assembly: it opens as its types.
     Assembly(PathBuf),
     /// A CSV or TSV file too large to edit: it opens as a read-only table.
@@ -5340,6 +5354,9 @@ mod cmd {
     pub const TAB: usize = 100;
 }
 
+/// How long opening a library source waits for the Java server before the archive's own file shows.
+const LIBRARY_SOURCE_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Focus,
@@ -5363,6 +5380,12 @@ pub struct EditorArea {
     root: Option<PathBuf>,
     /// Every open document once, whatever groups show it.
     tabs: Vec<Entity<DocView>>,
+    /// Library classes no server has a document of: the next open shows the file.
+    as_itself: std::collections::HashSet<PathBuf>,
+    /// The files a Java server keeps for library classes.
+    library_files: std::collections::HashSet<PathBuf>,
+    /// The user was told the Java server uses another JDK than the library's.
+    other_java_said: bool,
     groups: Vec<Group>,
     layout: Node,
     focus: usize,
@@ -5514,6 +5537,9 @@ impl EditorArea {
             moves: Default::default(),
             moving: Vec::new(),
             moved: HashMap::new(),
+            as_itself: Default::default(),
+            library_files: Default::default(),
+            other_java_said: false,
             closed: Vec::new(),
         }
     }
@@ -5586,6 +5612,7 @@ impl EditorArea {
             tab.update(cx, |v, _| v.root = root.clone());
         }
         self.root = root;
+        self.other_java_said = false;
         self.services.requirements.update(cx, |r, cx| r.project_changed(cx));
     }
 
@@ -5889,6 +5916,31 @@ impl EditorArea {
         (g.extra_front, g.diff_front) = (Some(g.extras.len() - 1), false);
         self.changed(cx);
         view
+    }
+
+    /// As [`Self::open_extra`], in the group beside the active one, which keeps the keyboard; a lone group gets a
+    /// neighbour on its right.
+    pub fn open_extra_beside(
+        &mut self,
+        key: &str,
+        title: impl Into<SharedString>,
+        icon: &'static str,
+        make: impl FnOnce(&mut Context<Self>) -> AnyView,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((gi, i)) = self.find_extra(key) {
+            let g = &mut self.groups[gi];
+            (g.extra_front, g.diff_front) = (Some(i), false);
+            return self.changed(cx);
+        }
+        let target = self.beside();
+        let Some(gi) = self.at(target) else { return };
+        let view = make(cx);
+        let g = &mut self.groups[gi];
+        g.extras.push(ExtraTab { key: key.to_owned(), title: title.into(), icon, view, mark: None });
+        (g.extra_front, g.diff_front) = (Some(g.extras.len() - 1), false);
+        self.maximized = false;
+        self.changed(cx);
     }
 
     fn find_extra(&self, key: &str) -> Option<(usize, usize)> {
@@ -6510,6 +6562,12 @@ impl EditorArea {
         }
         if activate {
             self.wanted = Some((path.clone(), mode));
+            if crate::librarypath::opens_through_server(&path)
+                && !self.as_itself.remove(&path)
+                && !self.tabs.iter().any(|t| t.read(cx).path == path)
+            {
+                return self.open_library_class(path, pos, gid, window, cx);
+            }
         }
         if let Some(view) = self.tabs.iter().find(|t| t.read(cx).path == path).cloned() {
             self.apply_recovered(&view, window, cx);
@@ -6567,6 +6625,9 @@ impl EditorArea {
                                         });
                                     }
                                 });
+                                if this.library_files.contains(&path) {
+                                    view.update(cx, |v, cx| v.set_read_only(true, cx));
+                                }
                                 cx.subscribe_in(&view, window, Self::on_doc_event).detach();
                                 cx.observe(&view, |this, view, cx| {
                                     if this.preview == Some(view.entity_id()) && view.read(cx).is_dirty() {
@@ -6619,6 +6680,98 @@ impl EditorArea {
             }
         })
         .detach();
+    }
+
+    /// Opens the Java server's document of the class or library source `path`, or `path` itself when no server
+    /// has one. A source does not wait long for a server that is starting: its tab is replaced later.
+    fn open_library_class(
+        &mut self,
+        path: PathBuf,
+        pos: Option<Pos>,
+        gid: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use futures::FutureExt as _;
+        let source = crate::librarypath::is_library_source(&path);
+        let asked = path.clone();
+        let mut request = self
+            .services
+            .backend
+            .call_trusted(cx, move |host, w| async move {
+                if source {
+                    ops::lsp::lsp_resolve_library_source(&host, &w, asked).await
+                } else {
+                    let uri = ops::lsp::lsp_resolve_class_file(&host, &w, asked).await?;
+                    Ok(ops::lsp::LibrarySourceDocument { uri, other_java: None })
+                }
+            })
+            .fuse();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut late = cx.background_executor().timer(LIBRARY_SOURCE_WAIT).fuse();
+            let found = if source {
+                futures::select_biased! {
+                    found = request => Some(found),
+                    _ = late => None,
+                }
+            } else {
+                Some((&mut request).await)
+            };
+            let waiting = found.is_none();
+            let shown = this.update_in(cx, |this, window, cx| {
+                let mode = this.wanted.as_ref().filter(|(p, _)| *p == path).map_or(OpenMode::Behind, |(_, m)| *m);
+                let target = found.and_then(Result::ok).map(|found| this.library_target(&path, found, cx));
+                if target.is_none() {
+                    this.as_itself.insert(path.clone());
+                }
+                let target = target.unwrap_or_else(|| path.clone());
+                if this.want_preview.as_ref() == Some(&path) {
+                    this.want_preview = Some(target.clone());
+                }
+                this.open_in(target, pos, gid, mode, window, cx);
+            });
+            if !waiting || shown.is_err() {
+                return;
+            }
+            let Ok(found) = request.await else { return };
+            this.update_in(cx, |this, window, cx| {
+                let Some(view) = this.tabs.iter().find(|t| t.read(cx).path == path).cloned() else { return };
+                let target = this.library_target(&path, found, cx);
+                let at = view.read(cx).state.read(cx).cursor_position();
+                let focused = view.read(cx).state.read(cx).focus_handle(cx).is_focused(window);
+                let mode = match this.active() == Some(&view) {
+                    true if focused => OpenMode::Focus,
+                    true => OpenMode::KeepTreeFocus,
+                    false => OpenMode::Behind,
+                };
+                this.open_in(target, Some(Pos::new(at.line, at.character)), gid, mode, window, cx);
+                this.close_everywhere(&view, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The path to open for what the Java server answered for `path`. The file a server keeps for a class of
+    /// an archive is read-only.
+    fn library_target(
+        &mut self,
+        path: &Path,
+        found: ops::lsp::LibrarySourceDocument,
+        cx: &mut Context<Self>,
+    ) -> PathBuf {
+        if let Some(version) = found.other_java.filter(|_| !std::mem::replace(&mut self.other_java_said, true)) {
+            let title = crate::locale::message("JDK classes open from Java {version}", "version", &version.to_string());
+            let hint = crate::locale::text(
+                "The Java language server uses another JDK than this library. Choose the project JDK in Project Structure.",
+            );
+            self.overlay.update(cx, |o, cx| o.notify(Level::Info, format!("{title}. {hint}"), cx));
+        }
+        let target = PathBuf::from(found.uri);
+        if ide_vfs::is_archive_path(path) && !ide_core::is_virtual_uri(&target.to_string_lossy()) {
+            self.library_files.insert(target.clone());
+        }
+        target
     }
 
     /// One open of a session restore is over: the caret comes back, and with the last one the layout is final.
@@ -6693,6 +6846,7 @@ impl EditorArea {
             DocEvent::StageHunk(path, start, lines) => cx.emit(AreaEvent::StageHunk(path.clone(), *start, *lines)),
             DocEvent::CommitHunk(shown) => cx.emit(AreaEvent::CommitHunk(shown.clone())),
             DocEvent::Run(config) => cx.emit(AreaEvent::Run(config.clone())),
+            DocEvent::Command(launch) => cx.emit(AreaEvent::Command(launch.clone())),
             DocEvent::Endpoint(endpoint) => cx.emit(AreaEvent::Endpoint(endpoint.clone())),
             DocEvent::UrlRequest(url) => cx.emit(AreaEvent::UrlRequest(url.clone())),
             DocEvent::FileUsages => cx.emit(AreaEvent::FileUsages(view.read(cx).path.clone())),

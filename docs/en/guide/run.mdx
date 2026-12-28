@@ -59,6 +59,12 @@ If you edit a detected configuration, the change is saved as a user configuratio
 
 After a test run, the gutter icon turns green or red to show the last result of that test.
 
+In a Markdown file of a trusted project, the ▶ icon on the opening fence of a shell code block (`sh`, `bash`, `zsh`,
+`console`, `powershell`…) runs the block in a new terminal tab, without its `$` prompts, comments and printed output. A
+line of any code block has its own icon when it is the name of a run configuration, or a Maven or Gradle command in a
+project that has them. **Settings › Languages & Frameworks › Markdown** turns the icons off and chooses the folder the
+blocks run in; without a choice the menu offers both the project directory and the file's parent directory.
+
 In a Kotlin Multiplatform module, a top-level `main` of a native source set runs through the Gradle run task of the
 native executable that starts at it, one **Run '…'** item per executable (reload the Gradle project after changing
 `binaries`). Executables for another platform or without a run task are listed greyed out with the reason, and a

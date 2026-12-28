@@ -192,6 +192,14 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             crate::actions::ReformatWithPrettier,
             JoinLines,
             ToggleCase,
+            CycleCase,
+            crate::actions::CompleteStatement,
+            crate::actions::Unwrap,
+            crate::actions::NextEditPoint,
+            crate::actions::PreviousEditPoint,
+            crate::actions::FillParagraph,
+            crate::actions::MoveElementLeft,
+            crate::actions::MoveElementRight,
             StartNewLine,
             PasteFromHistory,
             CopyReference,
@@ -200,7 +208,13 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
             TextStart,
             TextEnd,
             TextStartWithSelection,
-            TextEndWithSelection
+            TextEndWithSelection,
+            crate::actions::NextWordInDifferentHumpsMode,
+            crate::actions::PreviousWordInDifferentHumpsMode,
+            crate::actions::NextWordInDifferentHumpsModeWithSelection,
+            crate::actions::PreviousWordInDifferentHumpsModeWithSelection,
+            crate::actions::DeleteToWordStartInDifferentHumpsMode,
+            crate::actions::DeleteToWordEndInDifferentHumpsMode
         );
         let rust = ws.active_editor(cx).is_some_and(|v| {
             let v = v.read(cx);
@@ -361,6 +375,35 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), crate::android::SelectBuildVariant, |this, window, cx| {
         crate::android::select_variant(this, window, cx)
     });
+    let emulator = ws.run_bar().read(cx).run().read(cx).chosen_emulator().map_or((false, false), |(_, on)| on);
+    on!(emulator.0, crate::android::devices::LaunchEmulator, |this, _, cx| {
+        this.run_bar().read(cx).run().clone().update(cx, |r, cx| r.launch_avd(false, cx))
+    });
+    on!(emulator.0, crate::android::devices::ColdBootEmulator, |this, _, cx| {
+        this.run_bar().read(cx).run().clone().update(cx, |r, cx| r.launch_avd(true, cx))
+    });
+    on!(emulator.1, crate::android::devices::StopEmulator, |this, _, cx| {
+        this.run_bar().read(cx).run().clone().update(cx, |r, cx| r.stop_emulator(cx))
+    });
+    on!(project == Some(true), crate::android::devices::PairDevices, |this, window, cx| {
+        crate::android::devices::pair(this, window, cx)
+    });
+    on!(project.is_some(), crate::android::preview::ShowAndroidPreview, |this, window, cx| {
+        crate::android::preview::show(this, window, cx)
+    });
+    if let Some(preview) = crate::android::preview::current(ws, cx) {
+        let busy = preview.read(cx).is_busy();
+        on!(true, crate::android::preview::RefreshAndroidPreview, |this, _, cx| {
+            if let Some(preview) = crate::android::preview::current(this, cx) {
+                preview.update(cx, |p, cx| p.refresh(cx));
+            }
+        });
+        on!(busy, crate::android::preview::CancelAndroidPreview, |this, _, cx| {
+            if let Some(preview) = crate::android::preview::current(this, cx) {
+                preview.update(cx, |p, cx| p.cancel(cx));
+            }
+        });
+    }
     on!(project == Some(true), crate::javadoc::GenerateJavadoc, |this, window, cx| {
         crate::javadoc::open(this, window, cx)
     });
@@ -436,6 +479,8 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(ws.active_editor(cx).is_some(), crate::exporthtml::ExportToHtml, |this, window, cx| {
         this.export_to_html(window, cx)
     });
+    let markdown = ws.active_editor(cx).is_some_and(|v| crate::mdexport::applies(&v.read(cx).path));
+    on!(markdown, crate::mdexport::ExportMarkdown, |this, window, cx| this.export_markdown(window, cx));
     on!(ws.project().is_some(), SaveContext, |this, window, cx| this.save_context(window, cx));
     on!(ws.project().is_some(), RestoreContext, |this, window, cx| this.pick_context(false, window, cx));
     on!(ws.project().is_some(), DeleteContext, |this, window, cx| this.pick_context(true, window, cx));
@@ -1012,7 +1057,9 @@ fn tools() -> Vec<MenuItem> {
             .checked(crate::rainbow::look().separators),
         MenuItem::action("External Documentation", crate::lsp::ExternalDocumentation),
         MenuItem::action("Show Macro Expansion", crate::lsp::ShowMacroExpansion),
+        MenuItem::action("Expression Type Info", crate::lsp::ExpressionTypeInfo),
         MenuItem::action("Inspect Semantic Token", crate::tokeninfo::InspectSemanticToken),
+        MenuItem::action("Android Preview", crate::android::preview::ShowAndroidPreview),
         MenuItem::action("Increase Font Size", crate::viewopts::IncreaseFontSize),
         MenuItem::action("Decrease Font Size", crate::viewopts::DecreaseFontSize),
         MenuItem::action("Reset Font Size", crate::viewopts::ResetFontSize),
@@ -1078,6 +1125,8 @@ fn tools_actions() -> Vec<MenuItem> {
         MenuItem::action("External Tools\u{2026}", crate::exttools::ExternalTools),
         MenuItem::action("Explain npm Versions", crate::npmversionsview::ExplainNpmVersions),
         MenuItem::separator(),
+        MenuItem::action("Export Markdown File to HTML\u{2026}", crate::mdexport::ExportMarkdown),
+        MenuItem::separator(),
         MenuItem::action("Generate Javadoc\u{2026}", crate::javadoc::GenerateJavadoc),
         MenuItem::action("JShell Console", crate::jshell::ShowJshellConsole),
         MenuItem::separator(),
@@ -1140,6 +1189,16 @@ pub fn menus() -> Vec<Menu> {
         MenuItem::action("Build Project", BuildProject),
         MenuItem::action("Rebuild Project", RebuildProject),
         MenuItem::action("Select Build Variant\u{2026}", crate::android::SelectBuildVariant),
+        MenuItem::Submenu(Menu {
+            name: "Android Devices".into(),
+            items: vec![
+                MenuItem::action("Launch Emulator", crate::android::devices::LaunchEmulator),
+                MenuItem::action("Cold Boot Emulator", crate::android::devices::ColdBootEmulator),
+                MenuItem::action("Stop Emulator", crate::android::devices::StopEmulator),
+                MenuItem::action("Pair Devices Using Wi-Fi\u{2026}", crate::android::devices::PairDevices),
+            ],
+            disabled: false,
+        }),
         #[cfg(target_os = "macos")]
         MenuItem::Submenu(Menu {
             name: "Xcode".into(),
@@ -1319,7 +1378,10 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Select All", SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Join Lines", JoinLines),
+                MenuItem::action("Complete Current Statement", crate::actions::CompleteStatement),
+                MenuItem::action("Fill Paragraph", crate::actions::FillParagraph),
                 MenuItem::action("Toggle Case", ToggleCase),
+                MenuItem::action("Cycle Identifier Case", CycleCase),
                 MenuItem::action("Start New Line", StartNewLine),
                 MenuItem::action("Encode XML/HTML Special Characters", EscapeEntities),
                 MenuItem::Submenu(Menu {
@@ -1371,6 +1433,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
+                MenuItem::action("Next Emmet Edit Point", crate::actions::NextEditPoint),
+                MenuItem::action("Previous Emmet Edit Point", crate::actions::PreviousEditPoint),
                 MenuItem::Submenu(Menu {
                     name: "Select Tab".into(),
                     disabled: false,
@@ -1412,6 +1476,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Completion", ShowCompletions),
                 MenuItem::action("Insert Live Template\u{2026}", crate::templates::InsertLiveTemplate),
                 MenuItem::action("Surround With\u{2026}", crate::templates::SurroundWith),
+                MenuItem::action("Unwrap/Remove\u{2026}", crate::actions::Unwrap),
                 MenuItem::action("Surround with Live Template\u{2026}", crate::templates::SurroundWithLiveTemplate),
                 MenuItem::separator(),
                 MenuItem::action("Override Methods\u{2026}", crate::memberchooser::OverrideMethods),
@@ -1435,6 +1500,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Move Line Down", MoveLineDown),
                 MenuItem::action("Move Statement Up", MoveStatementUp),
                 MenuItem::action("Move Statement Down", MoveStatementDown),
+                MenuItem::action("Move Element Left", crate::actions::MoveElementLeft),
+                MenuItem::action("Move Element Right", crate::actions::MoveElementRight),
                 MenuItem::separator(),
                 MenuItem::action("Extend Selection", ExtendSelection),
                 MenuItem::action("Shrink Selection", ShrinkSelection),

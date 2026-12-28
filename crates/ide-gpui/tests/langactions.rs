@@ -367,3 +367,76 @@ fn csharp_types_nothing_uses_are_greyed_out(cx: &mut TestAppContext) {
     let found = rig.cx.update(|_, cx| unused(cx));
     assert_eq!(found, [("Class 'Lonely' is never used".to_owned(), 1)]);
 }
+
+/// Alt+Enter on a string asks for its language and writes the comment; then the same menu takes it away.
+#[gpui_kit::test]
+fn a_language_is_injected_from_the_list_and_removed(cx: &mut TestAppContext) {
+    let source = "class A {\n  String q = \"sel|ect 1\";\n}\n";
+    let plain = source.replacen('|', "", 1);
+    let (mut rig, state) = editor(cx, "A.java", source);
+    choose(&mut rig, &state, "Inject language…");
+    rig.cx.simulate_input("yaml");
+    rig.cx.simulate_keystrokes("enter");
+    rig.cx.run_until_parked();
+    assert_eq!(text(&rig, &state), format!("class A {{\n  // language=YAML\n{}", &plain[10..]));
+    let caret = state.read_with(&rig.cx, |s, _| s.cursor());
+    assert!(text(&rig, &state)[..caret].ends_with("\"sel"), "the caret stays in the string");
+    rig.cx.simulate_keystrokes(UNDO);
+    assert_eq!(text(&rig, &state), plain, "one undo step");
+    rig.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-y" });
+
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        s.set_selected_range(caret..caret, cx);
+        s.focus(window, cx);
+    });
+    choose(&mut rig, &state, "Uninject language");
+    assert_eq!(text(&rig, &state), plain);
+}
+
+/// The id after `language=` completes from the known languages.
+#[gpui_kit::test]
+fn the_language_of_a_comment_completes(cx: &mut TestAppContext) {
+    let (mut rig, state) = editor(cx, "a.py", "# language=|\nq = \"\"\n");
+    rig.cx.simulate_input("ya");
+    let s = state.clone();
+    rig.until("the languages", |cx| s.read_with(cx, |s, _| s.completion_menu_state().open));
+    rig.cx.simulate_keystrokes("enter");
+    assert_eq!(text(&rig, &state), "# language=YAML\nq = \"\"\n");
+}
+
+/// Create Link's shortcut in a Markdown file; where no link can go it stays Toggle Case.
+#[gpui_kit::test]
+fn create_link_uses_the_url_in_the_clipboard(cx: &mut TestAppContext) {
+    let keys = if cfg!(target_os = "macos") { "cmd-shift-u" } else { "ctrl-shift-u" };
+    let (mut rig, state) = editor(cx, "a.md", "see |docs\n\n```\ncode\n```\n");
+    rig.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("https://a.b/c".into()));
+    let select = |rig: &mut Rig, range: std::ops::Range<usize>| {
+        state.update_in(&mut rig.cx, |s, _, cx| s.set_selected_range(range, cx));
+    };
+    select(&mut rig, 4..8);
+    rig.cx.simulate_keystrokes(keys);
+    assert_eq!(text(&rig, &state), "see [docs](https://a.b/c)\n\n```\ncode\n```\n");
+    assert_eq!(state.read_with(&rig.cx, |s, _| s.selected_range()), 11..24, "the address is selected");
+    rig.cx.simulate_keystrokes(UNDO);
+    assert_eq!(text(&rig, &state), "see docs\n\n```\ncode\n```\n", "one undo step");
+    select(&mut rig, 14..18);
+    rig.cx.simulate_keystrokes(keys);
+    assert_eq!(text(&rig, &state), "see docs\n\n```\nCODE\n```\n");
+}
+
+/// Tools › Export Markdown File to HTML… saves the text of the editor, not that of the disk.
+#[gpui_kit::test]
+fn a_markdown_file_is_exported_as_a_page(cx: &mut TestAppContext) {
+    let (mut rig, state) = editor(cx, "guide.md", "|# Guide\n\n![](gone.png)\n");
+    rig.cx.simulate_input("unsaved\n\n");
+    rig.cx.simulate_keystrokes("escape");
+    assert!(text(&rig, &state).starts_with("unsaved"));
+    rig.cx.dispatch_action(ide_gpui::mdexport::ExportMarkdown);
+    rig.cx.run_until_parked();
+    assert!(rig.cx.did_prompt_for_new_path());
+    let target = rig.project().join("guide.html");
+    rig.cx.simulate_new_path_selection(|_| Some(target.clone()));
+    rig.until("the page", |_| std::fs::read_to_string(&target).is_ok_and(|t| t.ends_with("</html>\n")));
+    let html = std::fs::read_to_string(&target).unwrap();
+    assert!(html.contains("<p>unsaved</p>") && html.contains("<h1 id=\"guide\">Guide</h1>"), "{html}");
+}

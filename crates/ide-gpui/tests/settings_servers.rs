@@ -4,7 +4,7 @@
 
 mod common;
 
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use ide_gpui::settings::pages::servers::{Field, ServersView};
 use ide_gpui::settings::{Draft, PageScope};
 use serde_json::{Value as Json, json};
@@ -490,11 +490,12 @@ fn the_registered_page_takes_typing_and_stages_each_edit(cx: &mut TestAppContext
     assert_eq!(staged, "typed-bin2", "typing in the field stages the edit");
 }
 
+#[cfg(unix)]
 fn open_file(rig: &mut common::Rig, name: &str) {
     let file = rig.project().join(name);
     rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file.clone(), None, window, cx)));
     let ws = rig.ws.clone();
-    rig.until("the tab", |cx: &mut VisualTestContext| {
+    rig.until("the tab", |cx: &mut gpui_kit::VisualTestContext| {
         ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|v| v.read(cx).path == file))
     });
 }

@@ -7,9 +7,9 @@ use crate::editor::DocView;
 use gpui_kit::*;
 use std::ops::Range;
 
-actions!(markdown, [ToggleBold, ToggleItalic, ToggleStrikethrough, ToggleCodeSpan]);
+actions!(markdown, [ToggleBold, ToggleItalic, ToggleStrikethrough, ToggleCodeSpan, CreateLink]);
 
-type Span = Range<usize>;
+pub(crate) type Span = Range<usize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -32,15 +32,15 @@ impl Style {
 
 /// Styled text, or (`style` None) a link, picture or address, with the text between its markers.
 #[derive(Clone, Debug, PartialEq)]
-struct Inline {
-    style: Option<Style>,
-    all: Span,
-    content: Span,
+pub(crate) struct Inline {
+    pub style: Option<Style>,
+    pub all: Span,
+    pub content: Span,
 }
 
 impl Inline {
     /// Markers inside would be text.
-    fn atom(&self) -> bool {
+    pub fn atom(&self) -> bool {
         self.style == Some(Style::Code) || self.style.is_none() && self.content == self.all
     }
 
@@ -49,26 +49,26 @@ impl Inline {
     }
 }
 
-fn overlap(a: &Span, b: &Span) -> bool {
+pub(crate) fn overlap(a: &Span, b: &Span) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn covers(outer: &Span, inner: &Span) -> bool {
+pub(crate) fn covers(outer: &Span, inner: &Span) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
-fn trimmed(text: &str, span: Span) -> Span {
+pub(crate) fn trimmed(text: &str, span: Span) -> Span {
     let part = &text[span.clone()];
     let start = span.start + part.len() - part.trim_start().len();
     start..(span.start + part.trim_end().len()).max(start)
 }
 
-fn word(c: Option<char>) -> bool {
+pub(crate) fn word(c: Option<char>) -> bool {
     c.is_some_and(char::is_alphanumeric)
 }
 
 /// The inline Markdown of `span`, in the order it starts, an outer one before those in it.
-fn inlines(text: &str, span: &Span) -> Vec<Inline> {
+pub(crate) fn inlines(text: &str, span: &Span) -> Vec<Inline> {
     let bytes = text.as_bytes();
     let run = |at: usize| bytes[at..span.end].iter().take_while(|b| **b == bytes[at]).count();
     let mut out: Vec<Inline> = Vec::new();
@@ -163,7 +163,7 @@ fn inlines(text: &str, span: &Span) -> Vec<Inline> {
 }
 
 /// The `]` and the end of the link whose text starts at the `[` at `at`.
-fn link(text: &str, at: usize, end: usize) -> Option<(usize, usize)> {
+pub(crate) fn link(text: &str, at: usize, end: usize) -> Option<(usize, usize)> {
     let closing = |at: usize, open: u8, close: u8| {
         let (mut depth, mut skip) = (0usize, false);
         text.as_bytes()[at..end].iter().position(|b| {
@@ -186,7 +186,7 @@ fn link(text: &str, at: usize, end: usize) -> Option<(usize, usize)> {
 }
 
 /// The text of every line that is inline Markdown, without what marks its block; the cells of a table's rows.
-fn blocks(text: &str) -> Vec<Span> {
+pub(crate) fn blocks(text: &str) -> Vec<Span> {
     let mut out = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
     let mut html = false;
@@ -285,15 +285,15 @@ fn definition(body: &str) -> bool {
     body.starts_with('[') && body.find("]:").is_some_and(|i| !body[1..i].contains(']'))
 }
 
-/// Widens `span` until no link, code or other style is cut in half.
-fn widen(mut span: Span, inlines: &[Inline], style: Style) -> Span {
+/// Widens `span` until no link, code or style other than `style` is cut in half.
+pub(crate) fn widen(mut span: Span, inlines: &[Inline], style: Option<Style>) -> Span {
     loop {
         let before = span.clone();
         for i in inlines {
             if !overlap(&i.all, &span) || covers(&span, &i.all) {
                 continue;
             }
-            if i.style == Some(style) {
+            if style.is_some() && i.style == style {
                 // Its own markers move as a whole.
                 if i.all.start < span.start && span.start < i.content.start {
                     span.start = i.all.start;
@@ -301,7 +301,7 @@ fn widen(mut span: Span, inlines: &[Inline], style: Style) -> Span {
                 if i.content.end < span.end && span.end < i.all.end {
                     span.end = i.all.end;
                 }
-            } else if !covers(&i.content, &span) || i.atom() || cut_apart(inlines, i, style) {
+            } else if !covers(&i.content, &span) || i.atom() || style.is_some_and(|s| cut_apart(inlines, i, s)) {
                 span = span.start.min(i.all.start)..span.end.max(i.all.end);
             }
         }
@@ -413,7 +413,11 @@ pub fn toggle(text: &str, sels: &[Sel], style: Style) -> Option<Out> {
             let at = range.start;
             let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
             let line = line..text[line..].find('\n').map_or(text.len(), |i| line + i);
-            let found = blocks.iter().position(|(b, _)| b.start <= at && at <= b.end);
+            // The space typed after a line's last word is not in its block.
+            let found = blocks.iter().position(|(b, _)| b.start <= at && at <= b.end).or_else(|| {
+                let last = blocks.iter().rposition(|(b, _)| line.start <= b.start && b.end < at)?;
+                text[blocks[last].0.end..at].trim().is_empty().then_some(last)
+            });
             // `****` alone on a line reads as a rule, and an empty line holds no text yet.
             let bare = text[line.clone()].trim().chars().all(|c| matches!(c, '*' | '~' | '`'));
             let inside = found.map_or(&[][..], |b| &blocks[b].1);
@@ -458,7 +462,7 @@ pub fn toggle(text: &str, sels: &[Sel], style: Style) -> Option<Out> {
             if span.is_empty() {
                 continue;
             }
-            let span = widen(span, inside, style);
+            let span = widen(span, inside, Some(style));
             let mut markers: Vec<Span> =
                 inside.iter().filter(|i| !i.atom() || i.style.is_some()).flat_map(Inline::markers).collect();
             let all = letters(text, &subtract(&span, &markers));
@@ -553,7 +557,7 @@ pub fn toggle(text: &str, sels: &[Sel], style: Style) -> Option<Out> {
 }
 
 /// Whether the line at `at` is in a fence, front matter or an HTML block: a letter put there makes no text block.
-fn in_code(text: &str, at: usize) -> bool {
+pub(crate) fn in_code(text: &str, at: usize) -> bool {
     let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = text[line..].find('\n').map_or(text.len(), |i| line + i);
     let probe = format!("{}a{}", &text[..line], &text[end..]);
@@ -619,6 +623,7 @@ mod tests {
             (Style::Code, "a ‹word› b", "a `‹word›` b"),
             (Style::Bold, "a | b", "a **|** b"),
             (Style::Code, "a | b", "a `|` b"),
+            (Style::Bold, "a |", "a **|**"),
             (Style::Bold, "|", "**|**"),
             (Style::Strike, "|", "~~|~~"),
             (Style::Italic, "**‹word›**", "***‹word›***"),

@@ -17,14 +17,15 @@ mod grammars;
 mod highlight;
 mod inheritance;
 mod intentions;
+mod java_embedded;
 mod java_recursion;
 mod java_strings;
 mod java_to_kotlin;
-mod javascript_intentions;
 mod kotlin_actual;
 mod kotlin_refactor;
 mod kotlin_replace;
 mod kotlin_ts;
+mod langcomment;
 pub(crate) mod lines;
 mod literals;
 pub mod markup;
@@ -85,7 +86,6 @@ pub use intentions::{Change, Intention, IntentionStyle, moved, tables as markdow
 pub use java_recursion::JavaRecursion;
 pub use java_strings::{JavaString, JavaStringEdits};
 pub use java_to_kotlin::JavaToKotlin;
-pub use javascript_intentions::JavaScriptIntention;
 pub use kotlin_actual::{ActualStub, DeclShape};
 pub use kotlin_refactor::{
     KotlinArg, KotlinCall, KotlinClass, KotlinDecl, KotlinEdits, KotlinFunction, KotlinIntroduce, KotlinMember,
@@ -100,6 +100,7 @@ pub use kotlin_ts::{
     KotlinHandler, KotlinUnit, TsClient, TsDeclared, TsItemKind, TsItemState, TsPlanItem, insertion_text,
     kotlin_ts_client, plan_insertion,
 };
+pub use langcomment::{INJECTED_LANGUAGES, comment_injections, takes_language_comments};
 pub use lines::{shift_pos, shift_range};
 pub use literals::{Literal, LiteralKind, SpellingKind, SpellingRegion};
 pub use outline::{merge_impl_traits, merge_kinds, merge_visibility};
@@ -121,6 +122,7 @@ pub use script_tests::{ScriptTest, merge_script_tests};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+pub use toc::heading_anchor;
 use tree_sitter::{Language, Parser, Tree};
 pub use variable_roles::{VariableRole, VariableRoles};
 pub use vue::{VueComponentImport, VueRefAccess, VueRefElement};

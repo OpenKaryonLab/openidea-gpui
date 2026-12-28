@@ -1,5 +1,5 @@
-//! The context actions that do more than edit the text: Explain Shell and Go's struct layout; and the titles of those
-//! that quote the code. `intentions.rs` lists them with the others.
+//! The context actions that do more than edit the text: Explain Shell, Go's struct layout and Inject Language; and the
+//! titles of those that quote the code. `intentions.rs` lists them with the others.
 
 use crate::editor::DocView;
 use crate::prompt::{Choice, Level, Prompt};
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 pub const CARGO: &str = "cargo";
 
 pub fn supported(language: &str) -> bool {
-    matches!(language, "go" | "shellscript")
+    matches!(language, "go" | "shellscript") || ide_language::takes_language_comments(language)
 }
 
 /// `title` in the interface language; the catalog has `'{0}'` and `'{1}'` for what a title quotes of the code.
@@ -47,18 +47,23 @@ pub enum Special {
     ExplainShell(String),
     /// Reorders the fields of the Go struct at this offset once no usage depends on their order.
     StructLayout { at: usize, stamp: u64, name: String, before: u64, after: u64 },
+    /// Asks for the language of the string at the caret.
+    InjectLanguage,
 }
 
-pub fn find(host: &ide_host::Host, language: &LanguageId, text: &str, range: Range<usize>) -> Option<Special> {
-    match language.as_str() {
+pub fn find(host: &ide_host::Host, language: &LanguageId, text: &str, range: Range<usize>) -> Vec<Special> {
+    let caret = range.is_empty().then_some(range.start);
+    let own = match language.as_str() {
         "shellscript" => host.syntax().shell_command(language, text, range).map(Special::ExplainShell),
-        "go" if range.is_empty() => {
-            let fix = host.syntax().go_struct_layout(text, range.start)?;
+        "go" => caret.and_then(|at| {
+            let fix = host.syntax().go_struct_layout(text, at)?;
             let ide_language::StructLayout { name, before, after, .. } = fix;
-            Some(Special::StructLayout { at: range.start, stamp: stamp(text), name, before, after })
-        }
+            Some(Special::StructLayout { at, stamp: stamp(text), name, before, after })
+        }),
         _ => None,
-    }
+    };
+    let inject = caret.filter(|at| host.syntax().inject_language(language, text, *at, "SQL").is_some());
+    own.into_iter().chain(inject.map(|_| Special::InjectLanguage)).collect()
 }
 
 /// The entry of the menu; call it on the UI thread, which knows the interface language.
@@ -70,6 +75,7 @@ pub fn action(what: Special) -> lsp_types::CodeAction {
                 "Update struct '{name}' layout ({before} \u{2192} {after} bytes)",
                 &[("name", name), ("before", &before.to_string()), ("after", &after.to_string())],
             ),
+            Special::InjectLanguage => crate::locale::text("Inject language…").to_string(),
         },
         kind: Some(lsp_types::CodeActionKind::REFACTOR_REWRITE),
         data: serde_json::to_value(what).ok(),
@@ -91,6 +97,7 @@ pub fn perform(view: &WeakEntity<DocView>, action: &lsp_types::CodeAction, windo
                     update_layout(view, at, window, cx);
                 }
             }
+            Special::InjectLanguage => crate::langcomments::choose(window, cx),
         })
         .ok();
     });

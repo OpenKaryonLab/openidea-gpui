@@ -39,7 +39,8 @@ fn is_maven_test_goal(a: &str) -> bool {
 }
 
 pub fn is_gradle_jvm_task(a: &str) -> bool {
-    matches!(a.rsplit(':').next(), Some("test" | "bootRun" | "run" | "integrationTest" | "check"))
+    let task = a.rsplit(':').next().unwrap_or(a);
+    matches!(task, "test" | "bootRun" | "run" | "integrationTest" | "check") || crate::android::unittests::is_task(task)
 }
 
 /// A Maven goal that runs the application in Maven's own JVM (`tomcat7:run`, `exec:java`).

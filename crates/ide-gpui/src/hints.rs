@@ -271,6 +271,59 @@ pub fn delta_tokens(
     out
 }
 
+/// The languages inside a Java file's annotation strings as absolute `(line, first column, length, highlight)`, in
+/// characters.
+fn embedded_tokens(syntax: &ide_language::Syntax, text: &Rope) -> Vec<[u32; 4]> {
+    use ide_language::SyntaxHighlightKind as K;
+    let full = text.to_string();
+    let found = syntax.java_embedded(&full).into_iter().filter_map(|(range, kind)| {
+        let name = match kind {
+            K::Keyword => "keyword",
+            K::Comment => "comment",
+            K::Number => "number",
+            K::Operator => "operator",
+            K::Property => "property",
+            K::FunctionCall => "function.call",
+            K::Attribute => "attribute",
+            _ => "variable",
+        };
+        let highlight = TOKEN_TYPES.iter().position(|known| *known == name)?;
+        let line = full[..range.start].rfind('\n').map_or(0, |at| at + 1);
+        let row = text.offset_to_point(range.start).row;
+        let chars = |r: Range<usize>| full[r].chars().count() as u32;
+        Some([row as u32, chars(line..range.start), chars(range.clone()), highlight as u32])
+    });
+    found.collect()
+}
+
+/// `tokens` with `embedded` in place of the ones they overlap.
+fn with_embedded(tokens: Vec<lsp_types::SemanticToken>, embedded: &[[u32; 4]]) -> Vec<lsp_types::SemanticToken> {
+    if embedded.is_empty() {
+        return tokens;
+    }
+    let (mut line, mut start) = (0, 0);
+    let absolute = tokens.into_iter().map(|t| {
+        start = if t.delta_line == 0 { start + t.delta_start } else { t.delta_start };
+        line += t.delta_line;
+        [line, start, t.length, t.token_type]
+    });
+    let free = |t: &[u32; 4]| {
+        let next = embedded.partition_point(|e| (e[0], e[1] + e[2]) <= (t[0], t[1]));
+        embedded.get(next).is_none_or(|e| (e[0], e[1]) >= (t[0], t[1] + t[2]))
+    };
+    let mut all: Vec<[u32; 4]> = absolute.filter(free).chain(embedded.iter().copied()).collect();
+    all.sort_unstable();
+    let mut prev = (0, 0);
+    all.into_iter()
+        .map(|[line, start, length, token_type]| {
+            let delta_start = if line == prev.0 { start - prev.1 } else { start };
+            let delta_line = line - prev.0;
+            prev = (line, start);
+            lsp_types::SemanticToken { delta_line, delta_start, length, token_type, token_modifiers_bitset: 0 }
+        })
+        .collect()
+}
+
 /// `types` without the one clangd reports inactive code as: that code keeps its syntax colours.
 fn without_comments(types: &[String]) -> Vec<String> {
     types.iter().map(|t| if t == "comment" { String::new() } else { t.clone() }).collect()
@@ -336,17 +389,29 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                         Ok(tokens) => (tokens, Vec::new(), None),
                         Err(e) => {
                             let failure = failure(e.as_ref());
-                            cx.update(|cx| {
+                            let served = answer.borrow().as_ref().is_some_and(|l| matches!(l.answer, Ok(Some(_))));
+                            let current = cx.update(|cx| {
                                 let view = provider.view().upgrade();
                                 // A request cancelled for the same text was not superseded by an edit: nothing newer will answer.
                                 let current = view.as_ref().is_some_and(|v| *v.read(cx).state.read(cx).text() == text);
                                 if failure.kind != ide_core::error::ErrorKind::Cancelled || current {
-                                    let last =
-                                        crate::tokeninfo::Last { text, answer: Err(failure), ..Default::default() };
+                                    let last = crate::tokeninfo::Last {
+                                        text: text.clone(),
+                                        answer: Err(failure),
+                                        ..Default::default()
+                                    };
                                     crate::tokeninfo::publish(&answer, view, last, cx);
                                 }
+                                current
                             });
-                            return Err(e);
+                            // Without a server the strings of annotations have their languages all the same.
+                            if !current || served || language.as_ref().is_none_or(|l| l.as_str() != "java") {
+                                return Err(e);
+                            }
+                            let embedded =
+                                cx.background_spawn(async move { embedded_tokens(&host.syntax(), &text) }).await;
+                            let data = with_embedded(Vec::new(), &embedded);
+                            return Ok(lsp_types::SemanticTokens { result_id: None, data });
                         }
                     }
                 }
@@ -378,6 +443,8 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
             }
             let (data, tokens, text, file) = cx
                 .background_spawn(async move {
+                    let java = language.as_ref().is_some_and(|l| l.as_str() == "java");
+                    let embedded = if java { embedded_tokens(&host.syntax(), &text) } else { Vec::new() };
                     let file = file.unwrap_or_else(|| match (&tokens, &language) {
                         (Some(_), Some(language)) => FileKind {
                             grammar: crate::syntax::grammar_of(&host, language.as_str()),
@@ -395,7 +462,7 @@ impl DocumentRangeSemanticTokensProvider for Semantic {
                             if c_family && !dim { without_comments(&t.token_types) } else { t.token_types.clone() };
                         delta_tokens(&t.data, &types, &t.token_modifiers, &file, line)
                     });
-                    (data, tokens, text, file)
+                    (with_embedded(data, &embedded), tokens, text, file)
                 })
                 .await;
             let last = crate::tokeninfo::Last { text, answer: Ok(tokens), servers: Vec::new(), file, asked };

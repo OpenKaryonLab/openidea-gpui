@@ -326,3 +326,23 @@ fn a_real_rust_analyzer_gives_its_own_type_names(cx: &mut TestAppContext) {
     assert!(matches!(found.applied, Applied::Highlight { name: "function", .. }));
     assert!(matches!(found.source, Source::Server(Some(_))), "{:?}", found.source);
 }
+
+/// No server runs: the query's words have their own colours, not the string's.
+#[gpui_kit::test]
+fn a_spring_query_is_coloured_as_jpql(cx: &mut TestAppContext) {
+    let source = "import org.springframework.data.jpa.repository.Query;\ninterface Repo {\n  @Query(\"select u from User u\")\n  User find();\n}\n";
+    let mut rig = common::rig_with(cx, &[("Repo.java", source.as_bytes())]);
+    let view = open_file(&mut rig, "Repo.java", 1);
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    let line = "  @Query(\"";
+    rig.until_clocked("the query's keywords", |cx| {
+        state.read_with(cx, |s, _| {
+            let tokens = s.lsp().semantic_tokens_cache();
+            let at = |word: &str| (line.len() + "select u from User u".find(word).unwrap()) as u32;
+            let is = |word: &str, kind: &str| {
+                tokens.iter().any(|(r, k)| (r.start.line, r.start.character) == (2, at(word)) && k.as_ref() == kind)
+            };
+            is("select", "keyword") && is("from", "keyword") && is("User", "variable")
+        })
+    });
+}

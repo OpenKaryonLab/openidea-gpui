@@ -1,4 +1,5 @@
-//! Markdown: "Fix list item numbering" on the ordered list at the caret and "Reformat table" on its table.
+//! Markdown: "Fix list item numbering" on the ordered list at the caret, "Reformat table" on its table and "Omit
+//! heading from table of contents" on a heading.
 
 use super::{Ask, Intention};
 use std::ops::Range;
@@ -13,6 +14,13 @@ pub(super) fn find(ask: &Ask, out: &mut Vec<Intention>) {
     let table = table_at(ask, caret).map(|t| t.reformatted(ask.text));
     if let Some(edits) = table.filter(|e| !e.is_empty()) {
         out.push(ask.offer("Reformat table", edits));
+    }
+    if let Some(at) = ask.tree.and_then(|tree| super::super::toc::heading_to_omit(ask.text, tree.root_node(), caret)) {
+        const COMMENT: &str = "<!-- omit from toc -->\n";
+        let mut found = ask.offer("Omit heading from table of contents", vec![(at..at, COMMENT.to_owned())]);
+        // The caret stays in the heading, also at its start.
+        found.select = caret + COMMENT.len()..caret + COMMENT.len();
+        out.push(found);
     }
 }
 
@@ -374,5 +382,34 @@ mod tests {
         );
         assert_eq!(table("| a   |\n| --- |\n| ¦1   |\n"), None);
         assert_eq!(table("a | b¦\n"), None);
+    }
+
+    #[test]
+    fn a_heading_is_left_out_of_the_table_of_contents() {
+        let omit = |marked: &str| run(marked, "Omit heading from table of contents");
+        for (before, after) in [
+            ("# A\n\n## B¦c\n", "# A\n\n<!-- omit from toc -->\n## B¦c\n"),
+            ("text\n# A¦", "text\n<!-- omit from toc -->\n# A¦"),
+            ("A\nb\n==¦=\n", "<!-- omit from toc -->\nA\nb\n==¦=\n"),
+            ("x\n\n ¦ # A", "x\n\n<!-- omit from toc -->\n ¦ # A"),
+            ("---\na: b\n---\n# A¦", "---\na: b\n---\n<!-- omit from toc -->\n# A¦"),
+            ("<!-- x -->\n# A¦", "<!-- x -->\n<!-- omit from toc -->\n# A¦"),
+            ("x\n\n¦# A", "x\n\n<!-- omit from toc -->\n¦# A"),
+        ] {
+            assert_eq!(omit(before).as_deref(), Some(after), "{before}");
+            assert_eq!(omit(after), None, "{after}");
+        }
+        for none in [
+            "# A\n\nte¦xt",
+            "# A\n¦\n# B",
+            "<!-- omit from toc -->\n\n# A¦",
+            "# A¦ <!-- omit in toc -->",
+            "> # A¦",
+            "- # A¦",
+            "---\ntitle¦: x\n---\n# A",
+            "```sh\n# A¦\n```",
+        ] {
+            assert_eq!(omit(none), None, "{none}");
+        }
     }
 }

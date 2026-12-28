@@ -11,8 +11,8 @@ use crate::workspace::Workspace;
 use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use gpui_kit::base::input::Enter;
 use gpui_kit::base::input::{
-    AddCursorAbove, AddCursorBelow, MoveEnd, MoveHome, MoveToNextWord, MoveToPreviousWord, SelectToNextWordEnd,
-    SelectToPreviousWordStart, SelectToStartOfLine,
+    AddCursorAbove, AddCursorBelow, DeleteToNextWordEnd, DeleteToPreviousWordStart, MoveEnd, MoveHome, MoveToNextWord,
+    MoveToPreviousWord, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStartOfLine,
 };
 use gpui_kit::component::input::{Copy, Cut, EditorState, IndentInline, Paste};
 use gpui_kit::*;
@@ -53,6 +53,14 @@ actions!(
         ReformatWithPrettier,
         JoinLines,
         ToggleCase,
+        CycleCase,
+        CompleteStatement,
+        Unwrap,
+        NextEditPoint,
+        PreviousEditPoint,
+        FillParagraph,
+        MoveElementLeft,
+        MoveElementRight,
         StartNewLine,
         PasteFromHistory,
         CopyReference,
@@ -64,6 +72,12 @@ actions!(
         TextEnd,
         TextStartWithSelection,
         TextEndWithSelection,
+        NextWordInDifferentHumpsMode,
+        PreviousWordInDifferentHumpsMode,
+        NextWordInDifferentHumpsModeWithSelection,
+        PreviousWordInDifferentHumpsModeWithSelection,
+        DeleteToWordStartInDifferentHumpsMode,
+        DeleteToWordEndInDifferentHumpsMode,
     ]
 );
 
@@ -99,11 +113,11 @@ pub struct Out {
     pub sels: Vec<Sel>,
 }
 
-fn line_start(t: &str, at: usize) -> usize {
+pub(crate) fn line_start(t: &str, at: usize) -> usize {
     t[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
-fn line_end(t: &str, at: usize) -> usize {
+pub(crate) fn line_end(t: &str, at: usize) -> usize {
     t[at..].find('\n').map_or(t.len(), |i| at + i)
 }
 
@@ -1162,7 +1176,13 @@ fn style(view: &mut DocView, style: Style, window: &mut Window, cx: &mut Context
 }
 
 fn by_word(view: &mut DocView, forward: bool, select: bool, window: &mut Window, cx: &mut Context<DocView>) {
-    if view.focused(window, cx) && crate::caretmove::by_word(view, forward, select, cx) {
+    if view.focused(window, cx) && crate::caretmove::by_word(view, forward, select, false, cx) {
+        cx.stop_propagation();
+    }
+}
+
+fn delete_word(view: &mut DocView, forward: bool, window: &mut Window, cx: &mut Context<DocView>) {
+    if view.focused(window, cx) && crate::caretmove::delete_word(view, forward, false, window, cx) {
         cx.stop_propagation();
     }
 }
@@ -1194,6 +1214,37 @@ fn edit(
     if let Some(out) = f(&text, &sels, &view.language) {
         state.update(cx, |s, cx| apply(s, out, window, cx));
     }
+}
+
+/// As [`edit`], with the syntax tree of the text; `None` for a language without a grammar.
+fn edit_parsed(
+    view: &mut DocView,
+    window: &mut Window,
+    cx: &mut Context<DocView>,
+    f: impl Fn(&str, &[Sel], &str, Option<tree_sitter::Node<'_>>) -> Option<Out>,
+) {
+    edit(view, window, cx, |t, s, l| match crate::smartkeys::parsed(l, t, |root| Some(f(t, s, l, Some(root)))) {
+        Some(out) => out,
+        None => f(t, s, l, None),
+    })
+}
+
+/// Next / Previous Emmet Edit Point; in a file without tags the key goes on to its next binding.
+fn edit_point(view: &mut DocView, forward: bool, cx: &mut Context<DocView>) {
+    if !crate::editpoints::has_tags(&view.language) {
+        return cx.propagate();
+    }
+    view.state.update(cx, |s, cx| {
+        let (text, sels) = (s.text().to_string(), selections(s));
+        let step = |root: tree_sitter::Node<'_>| crate::editpoints::step(&text, root, &sels, forward);
+        if let Some(sels) = crate::smartkeys::parsed(&view.language, &text, step) {
+            set_selections(s, &sels, cx);
+        }
+    });
+}
+
+fn move_element(view: &mut DocView, right: bool, window: &mut Window, cx: &mut Context<DocView>) {
+    edit_parsed(view, window, cx, |t, s, _, root| crate::moveelement::swap(t, s, right, root))
 }
 
 /// Whether every selection is in the script part of a CFML file: a `<cfscript>` block or a script component.
@@ -1642,6 +1693,22 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     }))
     .on_action(cx.listener(|this, _: &JoinLines, w, cx| edit(this, w, cx, join_lines)))
     .on_action(cx.listener(|this, _: &ToggleCase, w, cx| edit(this, w, cx, |t, s, _| toggle_case(t, s))))
+    .on_action(cx.listener(|this, _: &CycleCase, w, cx| {
+        let on = smart(this, |s| s.editor.smart_keys.cycle_case.clone());
+        edit(this, w, cx, |t, s, _| crate::identcase::cycle(t, s, &on))
+    }))
+    .on_action(cx.listener(|this, _: &CompleteStatement, w, cx| {
+        let finish = |this: &mut DocView, w: &mut Window, cx: &mut Context<DocView>| {
+            let unit = this.indent.unit();
+            edit(this, w, cx, |t, s, l| crate::finishstatement::complete(t, s, l, &unit));
+        };
+        if !this.state.read(cx).is_context_menu_open(cx) {
+            return finish(this, w, cx);
+        }
+        // The item selected in the completion popup is inserted first.
+        w.dispatch_action(Enter { secondary: false, shift: false }.boxed_clone(), cx);
+        cx.defer_in(w, finish);
+    }))
     .on_action(cx.listener(|this, _: &StartNewLine, w, cx| {
         if this.state.read(cx).is_context_menu_open(cx) {
             w.dispatch_action(Enter { secondary: false, shift: true }.boxed_clone(), cx);
@@ -1686,11 +1753,34 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &crate::mdstyle::ToggleItalic, w, cx| style(this, Style::Italic, w, cx)))
     .on_action(cx.listener(|this, _: &crate::mdstyle::ToggleStrikethrough, w, cx| style(this, Style::Strike, w, cx)))
     .on_action(cx.listener(|this, _: &crate::mdstyle::ToggleCodeSpan, w, cx| style(this, Style::Code, w, cx)))
+    .on_action(cx.listener(|this, _: &crate::mdstyle::CreateLink, w, cx| {
+        if !crate::mdlink::apply(this, w, cx) {
+            cx.propagate();
+        }
+    }))
     .on_action(cx.listener(|this, _: &EscapeEntities, w, cx| edit(this, w, cx, crate::entities::encode)))
     .on_action(cx.listener(|this, _: &TextStart, _, cx| text_boundary(this, false, false, cx)))
     .on_action(cx.listener(|this, _: &TextEnd, _, cx| text_boundary(this, true, false, cx)))
     .on_action(cx.listener(|this, _: &TextStartWithSelection, _, cx| text_boundary(this, false, true, cx)))
     .on_action(cx.listener(|this, _: &TextEndWithSelection, _, cx| text_boundary(this, true, true, cx)))
+    .on_action(cx.listener(|this, _: &NextWordInDifferentHumpsMode, _, cx| {
+        crate::caretmove::by_word(this, true, false, true, cx);
+    }))
+    .on_action(cx.listener(|this, _: &PreviousWordInDifferentHumpsMode, _, cx| {
+        crate::caretmove::by_word(this, false, false, true, cx);
+    }))
+    .on_action(cx.listener(|this, _: &NextWordInDifferentHumpsModeWithSelection, _, cx| {
+        crate::caretmove::by_word(this, true, true, true, cx);
+    }))
+    .on_action(cx.listener(|this, _: &PreviousWordInDifferentHumpsModeWithSelection, _, cx| {
+        crate::caretmove::by_word(this, false, true, true, cx);
+    }))
+    .on_action(cx.listener(|this, _: &DeleteToWordStartInDifferentHumpsMode, w, cx| {
+        crate::caretmove::delete_word(this, false, true, w, cx);
+    }))
+    .on_action(cx.listener(|this, _: &DeleteToWordEndInDifferentHumpsMode, w, cx| {
+        crate::caretmove::delete_word(this, true, true, w, cx);
+    }))
     .on_action(cx.listener(|this, _: &PasteFromHistory, _, cx| {
         if this.read_only {
             return;
@@ -1708,6 +1798,15 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .on_action(cx.listener(|this, _: &DeleteLine, w, cx| edit(this, w, cx, |t, s, _| delete_lines(t, s))))
     .on_action(cx.listener(|this, _: &MoveLineUp, w, cx| edit(this, w, cx, |t, s, _| move_lines(t, s, true))))
     .on_action(cx.listener(|this, _: &MoveLineDown, w, cx| edit(this, w, cx, |t, s, _| move_lines(t, s, false))))
+    .on_action(cx.listener(|this, _: &NextEditPoint, _, cx| edit_point(this, true, cx)))
+    .on_action(cx.listener(|this, _: &PreviousEditPoint, _, cx| edit_point(this, false, cx)))
+    .on_action(cx.listener(|this, _: &Unwrap, w, cx| crate::unwrap::run(this, w, cx)))
+    .on_action(cx.listener(|this, _: &FillParagraph, w, cx| {
+        let (width, tab) = (this.margin_column as usize, this.tab_size);
+        edit_parsed(this, w, cx, |t, s, l, root| crate::fillparagraph::fill(t, s, l, width, tab, root))
+    }))
+    .on_action(cx.listener(|this, _: &MoveElementLeft, w, cx| move_element(this, false, w, cx)))
+    .on_action(cx.listener(|this, _: &MoveElementRight, w, cx| move_element(this, true, w, cx)))
     .on_action(
         cx.listener(|this, _: &MoveStatementUp, w, cx| edit(this, w, cx, |t, s, l| move_statement_in(l, t, s, true))),
     )
@@ -1776,6 +1875,8 @@ pub fn attach(root: Div, cx: &mut Context<DocView>) -> Div {
     .capture_action(cx.listener(|this, _: &MoveToPreviousWord, w, cx| by_word(this, false, false, w, cx)))
     .capture_action(cx.listener(|this, _: &SelectToNextWordEnd, w, cx| by_word(this, true, true, w, cx)))
     .capture_action(cx.listener(|this, _: &SelectToPreviousWordStart, w, cx| by_word(this, false, true, w, cx)))
+    .capture_action(cx.listener(|this, _: &DeleteToNextWordEnd, w, cx| delete_word(this, true, w, cx)))
+    .capture_action(cx.listener(|this, _: &DeleteToPreviousWordStart, w, cx| delete_word(this, false, w, cx)))
     .capture_action(cx.listener(|this, _: &SelectToStartOfLine, w, cx| {
         if home(this, true, w, cx) {
             cx.stop_propagation();

@@ -1,6 +1,8 @@
 //! Copy and paste inside JavaScript and TypeScript strings (`stringClipboard.ts` of the web): what is pasted into a
 //! quoted string is escaped, several lines become one string per line joined with `+` where a concatenation can stand,
-//! and what is copied from a string loses its escapes. JSX attributes have no escapes and stay as they are.
+//! and what is copied from a string loses its escapes. JSX attributes have no escapes and stay as they are. In C# and
+//! Swift the same is done for plain strings, on one line; verbatim, raw, multi-line and interpolated ones stay as they
+//! are.
 
 use crate::actions::{Out, Sel};
 use std::ops::Range;
@@ -8,8 +10,21 @@ use tree_sitter::Node;
 
 const MAX: usize = 1_000_000;
 
-fn applies(language: &str) -> bool {
-    matches!(language, "javascript" | "javascriptreact" | "typescript" | "typescriptreact")
+/// Whose escapes are written and read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    Js,
+    CSharp,
+    Swift,
+}
+
+fn escapes(language: &str) -> Option<Escapes> {
+    match language {
+        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" => Some(Escapes::Js),
+        "csharp" => Some(Escapes::CSharp),
+        "swift" => Some(Escapes::Swift),
+        _ => None,
+    }
 }
 
 struct Literal {
@@ -20,7 +35,8 @@ struct Literal {
 
 /// The string literals that hold `sels` whole, without cutting an escape in two; `None` unless each is in one.
 fn literals(language: &str, text: &str, sels: &[Sel], unit: &str) -> Option<Vec<Literal>> {
-    if !applies(language) || text.len() > MAX || sels.is_empty() {
+    let kind = escapes(language)?;
+    if text.len() > MAX || sels.is_empty() {
         return None;
     }
     let quoted = |s: &Sel| {
@@ -30,27 +46,42 @@ fn literals(language: &str, text: &str, sels: &[Sel], unit: &str) -> Option<Vec<
     if !sels.iter().all(quoted) {
         return None;
     }
-    let find = |root: Node| sels.iter().map(|s| literal(root, text, s.range(), unit)).collect::<Option<Vec<_>>>();
+    let find = |root: Node| sels.iter().map(|s| literal(kind, root, text, s.range(), unit)).collect::<Option<Vec<_>>>();
     crate::literals::SYNTAX
         .with_parsed(&ide_core::LanguageId::new(language), text, &|| false, |p| find(p.tree.root_node()))
         .ok()?
 }
 
-fn literal(root: Node, text: &str, range: Range<usize>, unit: &str) -> Option<Literal> {
+fn literal(kind: Escapes, root: Node, text: &str, range: Range<usize>, unit: &str) -> Option<Literal> {
     let mut node = root.descendant_for_byte_range(range.start, range.end)?;
-    while node.kind() != "string" {
+    let string = match kind {
+        Escapes::Js => "string",
+        Escapes::CSharp => "string_literal",
+        Escapes::Swift => "line_string_literal",
+    };
+    while node.kind() != string {
         node = node.parent()?;
     }
     let source = &text[node.byte_range()];
     let quote = source.chars().next()?;
-    let whole = source.len() >= 2 && source.ends_with(quote) && !node.has_error();
+    let whole = source.len() >= 2 && source.ends_with(quote) && (kind != Escapes::Js || !node.has_error());
     if !whole || range.start <= node.start_byte() || range.end >= node.end_byte() {
         return None;
     }
     let mut cursor = node.walk();
     let cut = |n: Node| [range.start, range.end].iter().any(|at| n.start_byte() < *at && *at < n.end_byte());
-    if node.children(&mut cursor).any(|n| n.kind() == "escape_sequence" && cut(n)) {
+    let mut parts = node.children(&mut cursor);
+    if parts.any(|n| {
+        n.kind() == "interpolated_expression" || matches!(n.kind(), "escape_sequence" | "str_escaped_char") && cut(n)
+    }) {
         return None;
+    }
+    if kind != Escapes::Js {
+        // The path of a `#line` has no escapes; an empty `$""` reads as a `$` and a string.
+        let marked = text[..node.start_byte()].ends_with(['$', '@', '#']);
+        let directive = node.parent().is_some_and(|p| p.kind().starts_with("preproc_"));
+        let plain = !marked && !directive && !source.contains('\n');
+        return (plain && quote == '"').then_some(Literal { quote, split: None });
     }
     // Markup without a closing tag yet reads as plain code.
     let before = text[..node.start_byte()].strip_suffix('=');
@@ -118,7 +149,7 @@ fn concatenable(node: Node, parent: Node, text: &str) -> bool {
     }
 }
 
-fn escaped(text: &str, quote: char) -> String {
+fn escaped(text: &str, quote: char, kind: Escapes) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -127,7 +158,10 @@ fn escaped(text: &str, quote: char) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             _ if c == quote => out.extend(['\\', c]),
-            '\0'..='\x1f' | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '\0'..='\x1f' if kind == Escapes::Swift => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            '\u{85}' if kind != Escapes::CSharp => out.push(c),
+            '\u{2028}' | '\u{2029}' if kind == Escapes::Swift => out.push(c),
+            '\0'..='\x1f' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
             _ => out.push(c),
         }
     }
@@ -136,6 +170,7 @@ fn escaped(text: &str, quote: char) -> String {
 
 /// What pasting `text` does when every selection is inside a string; `None` leaves the paste as it is.
 pub fn paste(language: &str, doc: &str, sels: &[Sel], text: &str, unit: &str) -> Option<Out> {
+    let kind = escapes(language)?;
     let text = text.replace("\r\n", "\n");
     let mut sels = sels.to_vec();
     sels.sort_by_key(|s| s.range().start);
@@ -143,10 +178,10 @@ pub fn paste(language: &str, doc: &str, sels: &[Sel], text: &str, unit: &str) ->
     let insert = |l: &Literal| match &l.split {
         // A line break at the end stays in the last string instead of adding an empty one.
         Some(indent) => {
-            let lines: Vec<String> = text.split_inclusive('\n').map(|line| escaped(line, l.quote)).collect();
+            let lines: Vec<String> = text.split_inclusive('\n').map(|line| escaped(line, l.quote, kind)).collect();
             lines.join(&format!("{0} +\n{indent}{0}", l.quote))
         }
-        None => escaped(&text, l.quote),
+        None => escaped(&text, l.quote, kind),
     };
     let edits: Vec<(Range<usize>, String)> = sels.iter().zip(&literals).map(|(s, l)| (s.range(), insert(l))).collect();
     if edits.iter().all(|(_, insert)| *insert == text) {
@@ -170,10 +205,11 @@ pub fn copied(language: &str, doc: &str, sels: &[Sel]) -> Option<String> {
         return None;
     }
     literals(language, doc, &sels, "")?;
-    Some(sels.iter().map(|s| unescaped(&doc[s.range()])).collect::<Vec<_>>().join("\n"))
+    let kind = escapes(language)?;
+    Some(sels.iter().map(|s| unescaped(&doc[s.range()], kind)).collect::<Vec<_>>().join("\n"))
 }
 
-fn unescaped(text: &str) -> String {
+fn unescaped(text: &str, kind: Escapes) -> String {
     // Two `\u` escapes may be the halves of one character.
     let mut units: Vec<u16> = Vec::with_capacity(text.len());
     let mut rest = text;
@@ -183,7 +219,10 @@ fn unescaped(text: &str) -> String {
             rest = &rest[c.len_utf8()..];
             continue;
         }
-        let (len, value) = escape(&rest[1..]);
+        let (len, value) = match kind {
+            Escapes::Js => escape(&rest[1..]),
+            _ => strict_escape(&rest[1..], kind),
+        };
         match value {
             Some(value) => units.extend(value),
             None => units.extend(rest[..1 + len].encode_utf16()),
@@ -222,6 +261,45 @@ fn escape(rest: &str) -> (usize, Option<Vec<u16>>) {
         _ => c,
     };
     (c.len_utf8(), unit(simple))
+}
+
+/// [`escape`] in C# and Swift, where a backslash before any other character is an error and stays.
+fn strict_escape(rest: &str, kind: Escapes) -> (usize, Option<Vec<u16>>) {
+    let Some(c) = rest.chars().next() else { return (0, None) };
+    let csharp = kind == Escapes::CSharp;
+    let simple = match c {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => '\0',
+        '\\' | '"' | '\'' => c,
+        'a' if csharp => '\x07',
+        'b' if csharp => '\x08',
+        'e' if csharp => '\x1b',
+        'f' if csharp => '\x0c',
+        'v' if csharp => '\x0b',
+        'x' | 'u' | 'U' => {
+            // How many digits there may be, and what stands around them.
+            let (open, least, most) = match c {
+                'x' if csharp => (1, 1, 4),
+                'u' if csharp => (1, 4, 4),
+                'U' if csharp => (1, 8, 8),
+                'u' if rest[1..].starts_with('{') => (2, 1, 8),
+                _ => return (1, None),
+            };
+            let digits = rest[open..].bytes().take(most).take_while(u8::is_ascii_hexdigit).count();
+            let end = open + digits;
+            let closed = csharp || rest[end..].starts_with('}');
+            let value = u32::from_str_radix(&rest[open..end], 16).ok().filter(|_| digits >= least && closed);
+            let units = value.and_then(|v| match u16::try_from(v) {
+                Ok(unit) if csharp || char::from_u32(v).is_some() => Some(vec![unit]),
+                _ => char::from_u32(v).map(|c| c.encode_utf16(&mut [0; 2]).to_vec()),
+            });
+            return if units.is_some() { (end + usize::from(!csharp), units) } else { (1, None) };
+        }
+        _ => return (c.len_utf8(), None),
+    };
+    (1, Some(vec![simple as u16]))
 }
 
 #[cfg(test)]
@@ -293,6 +371,66 @@ mod tests {
         );
         for raw in ["f('¦ab¦');", "f(¦'a\\n'¦);", "f('¦a\\¦n');", "f(`¦\\n¦`);"] {
             assert_eq!(copy("javascript", raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn plain_csharp_and_swift_strings_take_escapes() {
+        const TEXT: &str = "say \"hi\" \\path\\new\t$a {b}\nnext";
+        const ESCAPED: &str = "say \\\"hi\\\" \\\\path\\\\new\\t$a {b}\\nnext";
+        for (lang, code) in [("csharp", "class A { string a = \"¦\"; }"), ("swift", "let a = \"¦\"")] {
+            assert_eq!(pasted(lang, code, TEXT), Some(code.replace('¦', &format!("{ESCAPED}¦"))), "{lang}");
+            assert_eq!(copy(lang, &code.replace('¦', &format!("¦{ESCAPED}¦"))).as_deref(), Some(TEXT), "{lang}");
+        }
+        for code in ["f(\"#\", \"¦\")", "f(\"a /b\", \"¦\")", "f(a / b, \"¦\")", "f(/* c */ \"¦\")"] {
+            assert_eq!(pasted("swift", code, "\""), Some(code.replace('¦', "\\\"¦")), "{code}");
+        }
+        let control = "\0\x1b\u{85}\u{2028}";
+        let csharp = pasted("csharp", "var a = \"¦\";", control);
+        assert_eq!(csharp.as_deref(), Some("var a = \"\\u0000\\u001b\\u0085\\u2028¦\";"));
+        let swift = pasted("swift", "let a = \"¦\"", control);
+        assert_eq!(swift.as_deref(), Some("let a = \"\\u{0}\\u{1b}\u{85}\u{2028}¦\""));
+    }
+
+    #[test]
+    fn a_copy_reads_only_the_languages_own_escapes() {
+        let csharp = copy("csharp", "var a = \"¦\\x41\\u0042\\U00000043\\0\\a\\e\\q¦\";");
+        assert_eq!(csharp.as_deref(), Some("ABC\0\x07\x1b\\q"));
+        assert_eq!(copy("csharp", "var a = \"¦\\uD83D\\uDE00\\U0001F600¦\";").as_deref(), Some("😀😀"));
+        let swift = copy("swift", "let a = \"¦\\u{41}\\u{1F600}\\0\\'\\x41\\b¦\"");
+        assert_eq!(swift.as_deref(), Some("A😀\0'\\x41\\b"));
+    }
+
+    #[test]
+    fn other_csharp_and_swift_literals_stay_as_they_are() {
+        for code in [
+            "var a = @\"¦\";",
+            "var a = $\"¦\";",
+            "var a = \"\"\"¦\"\"\";",
+            "var a = \"\"\"\n\"¦\"\n\"\"\";",
+            "var a = \"\"\"\n  \"¦\"\n  \"\"\";",
+            "var a = $\"\"\"\n  {b}\"¦\"\n  \"\"\";",
+            "#line 1 \"¦\"",
+            "var a = '¦';",
+            "// \"¦\"",
+        ] {
+            assert_eq!(pasted("csharp", code, "\"\\"), None, "{code}");
+        }
+        for code in [
+            "let a = #\"¦\"#",
+            "let a = \"\"\"\n\"¦\"\n\"\"\"",
+            "let a = \"\"\"\n  \"¦\"\n  \"\"\"",
+            "let a = \"\"\"\n  \\(b)\"¦\"\n  \"\"\"",
+            "let a = \"¦\\(b)\"",
+            "// \"¦\"",
+            "let a = #\"say \"hi\" there \"¦\" end\"#",
+            "let a = ##\"say \"hi\" \"¦\"\"##",
+            "let r = /\"¦\"/",
+            "let r = /a\"b\"c\"¦\"/",
+            "f(#/\"¦\"/#)",
+            "s.first{/\"¦\"/}",
+        ] {
+            assert_eq!(pasted("swift", code, "\"\\"), None, "{code}");
         }
     }
 }

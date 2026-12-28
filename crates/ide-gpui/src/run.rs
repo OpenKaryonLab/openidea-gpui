@@ -297,6 +297,9 @@ pub struct Run {
     configs: Vec<RunConfig>,
     /// The Gradle projects with a Kotlin Multiplatform model (see `kotlinnative`).
     kotlin: Vec<ide_build::GradleModel>,
+    /// The Gradle builds with Android modules, and those modules with their selected variants.
+    android_builds: Vec<ide_build::GradleModel>,
+    android_modules: Vec<ide_build::android::AndroidModule>,
     /// Bumped by each load or set of `kotlin`: an older load that finishes last is dropped.
     kotlin_serial: u64,
     selected: Option<String>,
@@ -455,6 +458,8 @@ impl Run {
             backend,
             configs: Vec::new(),
             kotlin: Vec::new(),
+            android_builds: Vec::new(),
+            android_modules: Vec::new(),
             kotlin_serial: 0,
             flutter: Default::default(),
             devices: Default::default(),
@@ -653,6 +658,7 @@ impl Run {
     pub fn set_kotlin(&mut self, models: &[ide_build::GradleModel], cx: &mut Context<Self>) {
         self.kotlin_serial += 1;
         self.kotlin = crate::kotlinnative::only_kotlin(models);
+        self.android_builds = models.iter().filter(|m| m.projects.iter().any(|p| p.android)).cloned().collect();
         cx.notify();
     }
 
@@ -1043,6 +1049,8 @@ impl Run {
             self.clangd_db = cmake::Database::default();
             self.configs.clear();
             self.kotlin.clear();
+            self.android_builds.clear();
+            self.android_modules.clear();
             self.templates.clear();
             self.selected = None;
             for pending in self.pending.drain(..).filter_map(|p| p.1.upgrade()) {
@@ -1062,6 +1070,8 @@ impl Run {
         if !self.trusted(cx) {
             self.configs.clear();
             self.kotlin.clear();
+            self.android_builds.clear();
+            self.android_modules.clear();
             self.kotlin_serial += 1;
             self.selected = None;
             self.message = self.key.is_some().then(|| RESTRICTED.to_owned());
@@ -1079,11 +1089,13 @@ impl Run {
         let synced = self.backend.call(cx, |host, w| async move { ops::build::android_modules(&host, &w).await });
         let more = cx.background_spawn(async move {
             let synced = synced.await.unwrap_or_default();
-            root.map(|r| {
-                let hidden = ide_run::load_suppressed_config_ids(&r).unwrap_or_default();
-                ([crate::android::run_configs(&r, &synced), unity::run_configs(&r)].concat(), hidden)
-            })
-            .unwrap_or_default()
+            let (more, hidden) = root
+                .map(|r| {
+                    let hidden = ide_run::load_suppressed_config_ids(&r).unwrap_or_default();
+                    ([crate::android::run_configs(&r, &synced), unity::run_configs(&r)].concat(), hidden)
+                })
+                .unwrap_or_default();
+            (more, hidden, synced)
         });
         let asked = self.key.clone();
         cx.spawn(async move |this, cx| {
@@ -1095,7 +1107,8 @@ impl Run {
                 }
                 match result {
                     Ok(mut configs) => {
-                        let (more, hidden) = more;
+                        let (more, hidden, synced) = more;
+                        this.set_android(more.iter().any(|c| c.kind == "android"), &synced, cx);
                         configs.retain(xcode::visible);
                         add_detected(&mut configs, more, &hidden);
                         let keep = this.selected.clone().filter(|id| configs.iter().any(|c| &c.id == id));
@@ -1712,6 +1725,20 @@ impl Run {
             self.tell(why.clone(), cx);
             return job.fail(self, why, cx);
         }
+        // A test of an Android module runs with the variant chosen now.
+        let android = crate::android::unittests::with_variant(
+            config,
+            self.root().unwrap_or(Path::new("")),
+            &self.android_builds,
+            &self.android_modules,
+        );
+        let config = match android {
+            Ok(config) => config,
+            Err(why) => {
+                self.tell(why.clone(), cx);
+                return job.fail(self, why, cx);
+            }
+        };
         job.chain.push(config.id.clone());
         let editors = self.workspace.read_with(cx, |w, _| w.editors().clone()).ok();
         // A background configure does not save the user's files.
@@ -2098,7 +2125,10 @@ impl Run {
         if let Some(chosen) = self.chosen_device(&config).filter(|_| own && job.device.is_none()) {
             return self.launch_on_device(config, job, chosen, cx);
         }
-        let config = self.for_device(config, cx);
+        let mut config = self.for_device(config, cx);
+        if let Some(device) = job.device.as_ref().filter(|_| config.kind == "android") {
+            devices::on_device(&mut config, device, false);
+        }
         if config.kind != "android" || config.env.contains_key("ANDROID_SERIAL") {
             return self.launch_on(config, job, cx);
         }
@@ -4137,7 +4167,7 @@ impl Render for RunBar {
                 .tooltip(theme::tooltip("Flutter Device"))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Devices, cx)))
         });
-        let plugin_device = self.plugin_device(cx).map(|name| {
+        let plugin_device = self.plugin_device(cx).map(|(name, tip, muted)| {
             div()
                 .id("run-devices")
                 .debug_selector(|| "run-devices".into())
@@ -4151,9 +4181,9 @@ impl Render for RunBar {
                 .cursor_pointer()
                 .when(self.menu == Some(Menu::PluginDevices), |d| d.bg(p.toolbar_hover))
                 .hover(|d| d.bg(p.toolbar_hover))
-                .child(div().truncate().child(name))
+                .child(div().truncate().when(muted, |d| d.text_color(p.fg_muted)).child(name))
                 .child(icons::icon_tinted("chevron-down", px(14.), Some(p.fg_muted), cx))
-                .tooltip(theme::tooltip("Run Device"))
+                .tooltip(theme::tooltip(tip))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::PluginDevices, cx)))
         });
         let chooser = div()

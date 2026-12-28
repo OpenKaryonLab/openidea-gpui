@@ -237,6 +237,8 @@ pub struct Backend {
     core: Arc<Core>,
     pub store: Arc<Store>,
     tx: UnboundedSender<Tagged>,
+    /// The folders and archives (`<archive>!`) External Libraries lists, which hold Java packages.
+    pub library_roots: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 type FileStamp = Option<(std::time::SystemTime, u64)>;
@@ -545,7 +547,8 @@ impl Backend {
             labels.insert(label.clone());
         }
         core.runtime.spawn(watch_settings(core.clone(), host.clone(), label.clone(), tx.clone()));
-        let backend = Backend { host, recent, dirs, window: label, events, core, store, tx };
+        let backend =
+            Backend { host, recent, dirs, window: label, events, core, store, tx, library_roots: Arc::default() };
         if !backend.is_remote() {
             backend.apply_recent_limit();
         }

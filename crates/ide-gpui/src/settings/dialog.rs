@@ -558,10 +558,18 @@ mod tests {
     /// Names, samples and units that read the same in Russian.
     #[rustfmt::skip]
     const SAME_IN_RUSSIAN: &[&str] = &[
+        "Markdown",
+        "PascalCase",
+        "SCREAMING_SNAKE_CASE",
+        "camelCase",
+        "kebab-case",
+        "snake_case",
         ".NET", "Android", "Android SDK", "Composer", "Docker", "Docker Compose", "JRE", "Laravel Pint", "Maven", "PHP", "PHP-CS-Fixer",
         "composer.json", "yappi", "Cargo Check", "C/C++", "CMake", "Classic Mac OS (\\r)", "Clippy", "Detekt", "English", "Epytext",
         "GOEXPERIMENT", "GOPATH", "GOROOT", "Git", "Go", "Go SDK", "Google", "Gradle", "Gradle JVM", "HTTP",
-        "HotSwap", "IntelliJ IDEA", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
+        "HotSwap", "IntelliJ IDEA", "Pixel 8", "Pixel 9 Pro XL", "Pixel Tablet",
+        "Theme.DeviceDefault", "Theme.DeviceDefault.Light", "Theme.Material", "Theme.Material.Light",
+        "Theme.Material.Light.NoActionBar", "Theme.Material.NoActionBar", "JDKs", "Java", "NAME=value; NAME2=value", "NumPy", "OS", "OpenIDEA",
         "Python", "Python › Black", "Python › Ruff", "RuboCop", "Ruby", "Ruby SDK", "Rust", "Rustfmt", "SDK",
         "SDKs", "SOCKS", "Swift", "TODO", "TypeScript", "Unittests", "Unity", "Windows (\\r\\n)", "Wrapper", "Xcode",
         "amd64", "android", "arm", "arm64", "cProfile", "cgo", "darwin", "freebsd", "ios", "js", "linux",

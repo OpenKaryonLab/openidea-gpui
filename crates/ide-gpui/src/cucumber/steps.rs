@@ -474,16 +474,86 @@ impl Dialect {
     }
 }
 
-/// The dialect of a feature file's `# language: <code>` header, English when it names none or an unknown one.
-fn dialect_of(text: &str) -> &'static Dialect {
-    static DIALECTS: LazyLock<HashMap<String, Dialect>> =
-        LazyLock::new(|| serde_json::from_str(include_str!("../../data/gherkin.json")).unwrap());
+static DIALECTS: LazyLock<HashMap<String, Dialect>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../../data/gherkin.json")).unwrap());
+
+/// What a section of a feature file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Feature,
+    Rule,
+    Background,
+    Scenario,
+    Examples,
+}
+
+/// The keywords a feature file may use, to colour them.
+pub struct Words {
+    sections: HashMap<&'static str, Section>,
+    /// Longest first.
+    steps: Vec<&'static str>,
+}
+
+impl Words {
+    fn new(dialects: &[&'static Dialect]) -> Self {
+        let sections = dialects.iter().flat_map(|d| {
+            let kinds = [
+                (&d.features, Section::Feature),
+                (&d.rules, Section::Rule),
+                (&d.backgrounds, Section::Background),
+                (&d.scenarios, Section::Scenario),
+                (&d.outlines, Section::Scenario),
+                (&d.examples, Section::Examples),
+            ];
+            kinds.into_iter().flat_map(|(words, section)| words.iter().map(move |w| (w.as_str(), section)))
+        });
+        let mut steps: Vec<_> = dialects.iter().flat_map(|d| d.keywords()).map(|(word, _)| word).collect();
+        steps.sort_by_key(|word| (std::cmp::Reverse(word.len()), *word));
+        steps.dedup();
+        // One word can name different sections in two languages: the earlier kind stands.
+        let mut by_word = HashMap::new();
+        for (word, section) in sections {
+            let kind = by_word.entry(word).or_insert(section);
+            *kind = std::cmp::min_by_key(*kind, section, |s| *s as u8);
+        }
+        Self { sections: by_word, steps }
+    }
+
+    /// The section a trimmed line opens, and the length of its keyword with the colon.
+    pub fn section(&self, line: &str) -> Option<(usize, Section)> {
+        let (word, _) = line.split_once(':')?;
+        Some((word.len() + 1, *self.sections.get(word)?))
+    }
+
+    /// The length of the step keyword a trimmed line starts with.
+    pub fn step(&self, line: &str) -> Option<usize> {
+        self.steps.iter().find(|word| line.starts_with(**word)).map(|word| word.len())
+    }
+}
+
+/// The keywords of a feature file: of the language its header names, or of every language.
+pub fn words_of(text: &str) -> &'static Words {
+    static WORDS: LazyLock<HashMap<&'static str, Words>> = LazyLock::new(|| {
+        let mut all: Vec<_> = DIALECTS.values().collect();
+        all.sort_by_key(|d| !std::ptr::eq(*d, &DIALECTS["en"]));
+        let one = DIALECTS.iter().map(|(code, dialect)| (code.as_str(), Words::new(&[dialect])));
+        one.chain([("", Words::new(&all))]).collect()
+    });
+    language_of(text).and_then(|code| WORDS.get(code)).unwrap_or_else(|| &WORDS[""])
+}
+
+/// The language a feature file's `# language: <code>` header names.
+fn language_of(text: &str) -> Option<&str> {
     let header = text.lines().map(str::trim).filter(|l| !l.is_empty()).map_while(|l| l.strip_prefix('#'));
-    let code = header.into_iter().find_map(|l| {
+    header.into_iter().find_map(|l| {
         let named = l.trim_start().strip_prefix("language")?.trim_start().strip_prefix(':')?;
         named.split_whitespace().next()
-    });
-    code.and_then(|c| DIALECTS.get(c)).unwrap_or_else(|| &DIALECTS["en"])
+    })
+}
+
+/// The dialect of a feature file's header, English when it names none or an unknown one.
+fn dialect_of(text: &str) -> &'static Dialect {
+    language_of(text).and_then(|c| DIALECTS.get(c)).unwrap_or_else(|| &DIALECTS["en"])
 }
 
 /// The cells of a `| a | b |` row, with `\|` and `\\` unescaped; other backslashes stay as written.

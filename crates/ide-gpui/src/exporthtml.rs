@@ -40,11 +40,11 @@ pub struct Page<'a> {
     pub background: Hsla,
 }
 
-fn escaped(s: &str) -> String {
+pub(crate) fn escaped(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-fn css(color: Hsla) -> String {
+pub(crate) fn css(color: Hsla) -> String {
     let c = Rgba::from(color);
     let byte = |v: f32| (v * 255.).round() as u8;
     match byte(c.a) {
@@ -53,7 +53,7 @@ fn css(color: Hsla) -> String {
     }
 }
 
-fn declarations(style: &HighlightStyle) -> String {
+pub(crate) fn declarations(style: &HighlightStyle) -> String {
     let mut out = Vec::new();
     out.extend(style.color.map(|c| format!("color: {}", css(c))));
     out.extend(style.background_color.map(|c| format!("background-color: {}", css(c))));

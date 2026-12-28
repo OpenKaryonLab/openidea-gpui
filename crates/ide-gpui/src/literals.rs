@@ -3,6 +3,7 @@
 use ide_language::Syntax;
 use std::ops::Range;
 use std::sync::LazyLock;
+use tree_sitter::Node;
 
 /// The grammars, for a parse of a buffer outside the document cache; loaded once for the whole app.
 pub static SYNTAX: LazyLock<Syntax> = LazyLock::new(Syntax::new);
@@ -95,6 +96,21 @@ impl Literals {
         const NESTED: usize = 64;
         let after = self.0.partition_point(|l| l.range.start <= at);
         self.0[..after].iter().rev().take(NESTED).find(|l| l.range.contains(&at))
+    }
+}
+
+/// The innermost string or comment that holds the character at `at`; code interpolated in a string is in neither.
+pub fn literal_at(root: Node<'_>, at: usize) -> Option<(Node<'_>, Kind)> {
+    let mut node = root.descendant_for_byte_range(at, at + 1)?;
+    loop {
+        let kind = node.kind();
+        let heredoc = kind.contains("heredoc") || kind.contains("nowdoc");
+        let found = kind_of(kind, false).or(heredoc.then_some(Kind::String)).filter(|_| node.is_named());
+        if let Some(found) = found {
+            return Some((node, found));
+        }
+        let code = kind.contains("interpolat") || kind.contains("substitution");
+        node = node.parent().filter(|_| !code)?;
     }
 }
 

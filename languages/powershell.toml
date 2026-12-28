@@ -4,6 +4,7 @@ extensions = ["ps1", "psm1", "psd1", "pssc", "psrc"]
 first-line = "^#!.*\\bpwsh\\b"
 line-comment = "#"
 block-comment = ["<#", "#>"]
+tree-sitter = "powershell"
 indent = { tab-size = 4, insert-spaces = true }
 ui-mode = "PowerShell"
 

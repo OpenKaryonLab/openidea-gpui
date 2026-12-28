@@ -417,7 +417,18 @@ pub async fn attach_launch(
     };
     let listening = json!({"projectRoot": dir, "hostName": "127.0.0.1", "port": port, "timeout": 30_000});
     match debugger_for(host, window, &dir, false, kotlin_breakpoint).await {
-        Debugger::Kotlin => return Ok((attach(KOTLIN_ADAPTER, listening), module)),
+        Debugger::Kotlin => {
+            let mut listening = listening;
+            if config.kind == "android" {
+                let modules = ops::build::android_modules(host, window).await.unwrap_or_default();
+                let app = config.extras.params.get("module").map_or("", String::as_str);
+                let roots = android_source_roots(&modules, app);
+                if !roots.is_empty() {
+                    listening["sourceRoots"] = json!(roots);
+                }
+            }
+            return Ok((attach(KOTLIN_ADAPTER, listening), module));
+        }
         Debugger::KotlinLsp(port) => return Ok((into_kotlin_lsp(attach(KOTLIN_ADAPTER, listening), port), module)),
         Debugger::Java => {}
     }
@@ -442,9 +453,37 @@ pub async fn attach_launch(
     Ok((attach(JAVA_ADAPTER, extra), module))
 }
 
+/// The source folders of the app module `app` and the project's libraries, in their selected variants: the other
+/// flavors' copies of a class stay out. Empty when Gradle never reported `app`.
+fn android_source_roots(modules: &[ide_build::android::AndroidModule], app: &str) -> Vec<String> {
+    let Some(app) = modules.iter().find(|m| m.path == app) else { return Vec::new() };
+    let libraries = modules.iter().filter(|m| m.path != app.path && m.kind != "application");
+    std::iter::once(app).chain(libraries).flat_map(|m| m.source_roots.iter().cloned()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_android_app_is_debugged_with_its_variants_sources_and_those_of_the_libraries() {
+        let module = |path: &str, kind: &str, roots: &[&str]| -> ide_build::android::AndroidModule {
+            serde_json::from_value(json!({
+                "path": path, "dir": "", "kind": kind, "selected": "debug", "variants": [], "sourceRoots": roots,
+            }))
+            .unwrap()
+        };
+        let modules = [
+            module(":core", "library", &["/p/core/src/main/kotlin"]),
+            module(":app", "application", &["/p/app/src/main/kotlin", "/p/app/src/free/kotlin"]),
+            module(":other", "application", &["/p/other/src/main/kotlin"]),
+        ];
+        assert_eq!(
+            android_source_roots(&modules, ":app"),
+            ["/p/app/src/main/kotlin", "/p/app/src/free/kotlin", "/p/core/src/main/kotlin"]
+        );
+        assert!(android_source_roots(&modules, ":gone").is_empty());
+    }
 
     #[test]
     fn the_stepping_settings_become_java_debug_step_filters() {

@@ -36,7 +36,9 @@ fn sweep(rig: &mut Rig) {
 }
 
 fn dispatch_all(rig: &mut Rig) -> usize {
-    let names: Vec<&'static str> = rig.cx.update(|_, cx| cx.all_action_names().to_vec());
+    let mut names: Vec<&'static str> = rig.cx.update(|_, cx| cx.all_action_names().to_vec());
+    // The registry's order differs from build to build.
+    names.sort_unstable();
     let mut sent = 0;
     for name in names.into_iter().filter(|n| !EXCLUDED.iter().any(|x| n.contains(x))) {
         rig.cx.update(|window, cx| {

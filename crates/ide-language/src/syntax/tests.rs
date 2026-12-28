@@ -1188,6 +1188,45 @@ fn outline_more_languages() {
         ",
     );
     check_outline(
+        "dockerfile",
+        "FROM rust:1.80 AS build\nRUN cargo build\nFROM scratch\nCOPY --from=build /a /b\n",
+        "
+        Class build
+        ",
+    );
+    check_outline(
+        "powershell",
+        "class Foo : Bar {\n  [string]$Name\n  [int] Go([int]$b) { return 1 }\n}\nenum Color { Red\n Blue }\nfunction Get-Thing($x) { }\n",
+        "
+        Class Foo
+          Field $Name
+          Method Go
+        Enum Color
+          EnumMember Red
+          EnumMember Blue
+        Function Get-Thing
+        ",
+    );
+    check_outline(
+        "r",
+        "K <- 3\nf <- function(x) {\n  local <- x\n}\ng = function(a) a\n",
+        "
+        Variable K
+        Function f
+        Function g
+        ",
+    );
+    check_outline(
+        "perl",
+        "package Foo;\nour $VERSION = 1;\nmy $local = 2;\nsub new { 1 }\nsub go { 2 }\n",
+        "
+        Package Foo
+        Variable $VERSION
+        Function new
+        Function go
+        ",
+    );
+    check_outline(
         "cmake",
         "project(Foo)\nfunction(my_fn arg)\n  message(${arg})\nendfunction()\nadd_executable(app main.c)\n",
         "
