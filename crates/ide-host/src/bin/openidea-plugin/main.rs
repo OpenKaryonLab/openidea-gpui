@@ -429,9 +429,8 @@ fn plugins_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("OPENIDEA_PLUGINS_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    ide_host::data_dirs::data_dir("ai.l0ng.openidea")
-        .map(|d| d.join("plugins"))
-        .map_err(|error| format!("{error}; set OPENIDEA_PLUGINS_DIR"))
+    let profile = std::env::var_os(ide_host::data_dirs::DESKTOP_DATA_ENV).map(PathBuf::from);
+    Ok(ide_host::data_dirs::desktop_data(dirs::data_dir(), profile).join("plugins"))
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -484,7 +483,7 @@ fn link(dir: &Path, add: bool) -> Result<(), String> {
     std::fs::write(&tmp, json)
         .and_then(|()| std::fs::rename(&tmp, &file))
         .map_err(|e| format!("{}: {e}", file.display()))?;
-    println!("open Settings › Plugins in OpenIDEA to load the change");
+    println!("open Settings › Plugins in KaryoForge to load the change");
     Ok(())
 }
 

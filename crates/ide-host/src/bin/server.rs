@@ -40,7 +40,7 @@ web mode options:
   --base-path <prefix>    Optional reverse-proxy URL prefix (default: $OPENIDEA_BASE_PATH)
   --web-dir <dir>         Built frontend directory (default: $OPENIDEA_WEB_DIR or auto-detected dist/)
   --project <path>        Workspace directory to open on startup (default: $OPENIDEA_WORKSPACE_DIR)
-  --home <dir>            Persistent config/data directory (default: $OPENIDEA_SERVER_HOME or ~/.openidea)
+  --home <dir>            Persistent config/data directory (default: $OPENIDEA_SERVER_HOME or ~/.karyoforge)
   --token <secret|auto>   Access token ($OPENIDEA_WEB_TOKEN; default: auto-generated random token)
   --no-auth               Disable token auth ($OPENIDEA_WEB_NO_AUTH=1; use only behind an authenticating proxy)
   --no-trust-project      Prompt before trusting --project instead of trusting it automatically"
@@ -275,7 +275,7 @@ fn init_process_env(base: &std::path::Path) {
 
 fn server_home() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_default();
-    std::env::var_os("OPENIDEA_SERVER_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".openidea"))
+    std::env::var_os("OPENIDEA_SERVER_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".karyoforge"))
 }
 
 async fn run(base: PathBuf, mode: Mode) -> i32 {

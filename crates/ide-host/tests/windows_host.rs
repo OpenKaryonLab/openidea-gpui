@@ -16,8 +16,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-const PROGRAM: &str = ".openidea/server/1.2.3/ab12/openidea-server.exe";
-const OTHER_BUILD: &str = ".openidea/server/1.2.3/cd34/openidea-server.exe";
+const PROGRAM: &str = ".karyoforge/server/1.2.3/ab12/openidea-server.exe";
+const OTHER_BUILD: &str = ".karyoforge/server/1.2.3/cd34/openidea-server.exe";
 
 async fn request<T: serde::de::DeserializeOwned>(peer: &Peer, method: &str, params: Value) -> T {
     tokio::time::timeout(Duration::from_secs(60), peer.request(method, params, None))

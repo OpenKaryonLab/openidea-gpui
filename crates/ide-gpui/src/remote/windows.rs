@@ -14,7 +14,7 @@ const WAIT: Duration = Duration::from_secs(30);
 const INSTALL_WAIT: Duration = Duration::from_secs(300);
 const EXE: &str = "openidea-server.exe";
 /// In the home folder.
-const SERVERS: &str = ".openidea/server";
+const SERVERS: &str = ".karyoforge/server";
 /// Precedes the answer of a script: the login shell may print first.
 const PROBE_MARK: &str = "openidea-answer:";
 /// Every port something listens on, as `:<port>`.
@@ -50,7 +50,7 @@ fn may_be_windows(uname: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 struct Probe {
     arch: String,
-    /// `C:\Users\me`.
+    /// `C:\Profiles\me`.
     home: String,
     /// Installed builds of this version (folder names).
     builds: Vec<String>,
@@ -198,12 +198,12 @@ mod tests {
 
     #[test]
     fn reads_the_probe_after_its_mark() {
-        let text = format!("banner\r\n{PROBE_MARK}\nAMD64\nC:\\Users\\Jo Doe\nab12\ncd34\n");
+        let text = format!("banner\r\n{PROBE_MARK}\nAMD64\nC:\\Profiles\\Jo Doe\nab12\ncd34\n");
         assert_eq!(
             parse_probe(&text),
             Some(Probe {
                 arch: "x86_64".into(),
-                home: r"C:\Users\Jo Doe".into(),
+                home: r"C:\Profiles\Jo Doe".into(),
                 builds: vec!["ab12".into(), "cd34".into()]
             })
         );
@@ -213,7 +213,7 @@ mod tests {
     /// cmd refuses a longer command line.
     #[test]
     fn scripts_fit_a_cmd_command_line() {
-        let dir = format!("C:/Users/{}/{SERVERS}/0.1.100", "n".repeat(64));
+        let dir = format!("C:/Profiles/{}/{SERVERS}/0.1.100", "n".repeat(64));
         let archive = format!("{dir}/0123456789abcdef/openidea-server.4294967295-{}.part", u64::MAX);
         for script in [probe_script("0.1.100"), install_script(&dir, "0123456789abcdef", &archive, u64::MAX)] {
             let command = powershell_command(&script);
@@ -239,7 +239,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let drive = tmp.path().join("C:");
         std::fs::create_dir_all(drive.join("src/app")).unwrap();
-        let (home, data) = (drive.join("Users/me"), tmp.path().join("data"));
+        let (home, data) = (drive.join("Profiles/me"), tmp.path().join("data"));
         std::fs::create_dir_all(&home).unwrap();
         let (servers, uploaded) = (home.join(SERVERS).join(env!("CARGO_PKG_VERSION")), tmp.path().join("installed"));
         let installed = uploaded.clone();
@@ -249,7 +249,7 @@ mod tests {
                 let builds = || std::fs::read_to_string(&installed).unwrap_or_default();
                 match script(command) {
                     Some(s) if s.contains("PROCESSOR_ARCHITECTURE") => {
-                        (format!("hello\r\n{PROBE_MARK}\nAMD64\nC:\\Users\\me\n{}", builds()), 0)
+                        (format!("hello\r\n{PROBE_MARK}\nAMD64\nC:\\Profiles\\me\n{}", builds()), 0)
                     }
                     Some(s) if s.contains("GZipStream") => {
                         let build = std::fs::read_dir(&servers).unwrap().next().unwrap().unwrap();
@@ -297,7 +297,7 @@ mod tests {
         let command = attach_command(&session, &data, "C:/src/my app").await.unwrap();
         let build = std::fs::read_to_string(&uploaded).unwrap();
         let argument = ide_host::daemon::encode_project_path("C:/src/my app");
-        let program = format!(r".openidea\server\{version}\{}\openidea-server.exe", build.trim());
+        let program = format!(r".karyoforge\server\{version}\{}\openidea-server.exe", build.trim());
         assert_eq!(command, format!("{program} --attach {argument} 2>&1"));
         // An installed build is not sent again.
         let dir = home.join(SERVERS).join(version).join(build.trim());

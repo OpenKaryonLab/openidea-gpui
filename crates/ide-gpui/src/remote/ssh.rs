@@ -315,7 +315,7 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
     fs.close().await;
     let bytes = tokio::fs::read(path).await?;
     let build = blake3::hash(&bytes).to_hex();
-    let bin = format!("{}/.openidea/server/{}/{build}/openidea-server", home?, env!("CARGO_PKG_VERSION"));
+    let bin = format!("{}/.karyoforge/server/{}/{build}/openidea-server", home?, env!("CARGO_PKG_VERSION"));
     if session.exec(&format!("test -x {}", quote(&bin)), None).await?.success() {
         return Ok(bin);
     }
@@ -330,7 +330,7 @@ async fn ensure_server(session: &Session, data: &Path) -> IdeResult<String> {
 
 /// Installs the server on its stdin as the build `$1` and prints its path.
 pub(super) const INSTALL: &str = r#"set -eu
-d="$HOME/.openidea/server/$1"
+d="$HOME/.karyoforge/server/$1"
 mkdir -p "$d"
 p="$d/openidea-server.part.$$"
 cat > "$p"

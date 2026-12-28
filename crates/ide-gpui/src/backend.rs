@@ -25,10 +25,9 @@ use std::time::Duration;
 /// How long a quit or a termination signal waits for the host to stop its children.
 pub const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
 
-pub const IDENTITY: &str = "org.openkaryon.karyoforge-gpui";
+pub use ide_host::data_dirs::{DESKTOP_DATA_ENV as ENV_DATA_DIR, DESKTOP_ID as IDENTITY};
 
 pub const ENV_CONFIG_DIR: &str = "KARYOFORGE_GPUI_CONFIG_DIR";
-pub const ENV_DATA_DIR: &str = "KARYOFORGE_GPUI_DATA_DIR";
 
 /// Separate from both OpenIDEA profiles and the IntelliJ edition.
 #[derive(Clone, Debug)]
@@ -50,7 +49,11 @@ impl Dirs {
                 .filter(|p| p.is_absolute())
                 .unwrap_or_else(|| base.unwrap_or_else(std::env::temp_dir).join(IDENTITY))
         };
-        Self { config: under(ENV_CONFIG_DIR, config), data: under(ENV_DATA_DIR, data), home: None }
+        Self {
+            config: under(ENV_CONFIG_DIR, config),
+            data: ide_host::data_dirs::desktop_data(data, get(ENV_DATA_DIR)),
+            home: None,
+        }
     }
 
     pub fn under(base: &Path) -> Self {

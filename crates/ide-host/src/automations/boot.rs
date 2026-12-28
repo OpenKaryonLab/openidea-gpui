@@ -11,9 +11,9 @@ use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const SERVICE_LABEL: &str = "ai.l0ng.openidea.scheduler";
-pub const SYSTEMD_UNIT_NAME: &str = "openidea-scheduler.service";
-const WINDOWS_SCRIPT_NAME: &str = "openidea-scheduler.cmd";
+pub const SERVICE_LABEL: &str = "org.openkaryon.karyoforge-gpui.scheduler";
+pub const SYSTEMD_UNIT_NAME: &str = "karyoforge-scheduler.service";
+const WINDOWS_SCRIPT_NAME: &str = "karyoforge-scheduler.cmd";
 const OVERRIDE_ENV: &str = "OPENIDEA_BOOT_SERVICE_DIR";
 const DISABLE_OS_CALLS_ENV: &str = "OPENIDEA_DISABLE_OS_SERVICE_CALLS";
 
@@ -334,7 +334,7 @@ impl BootServiceManager {
         if should_register {
             let exe = self
                 .scheduler_executable()
-                .ok_or_else(|| IdeError::unavailable("cannot locate OpenIDEA executable for --scheduler"))?;
+                .ok_or_else(|| IdeError::unavailable("cannot locate KaryoForge executable for --scheduler"))?;
             let content = render_service_file_for(platform, &exe, base_dir)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -478,7 +478,7 @@ pub fn render_macos_plist(exe: &Path, base_dir: &Path) -> IdeResult<String> {
   <string>{SERVICE_LABEL}</string>
   <key>AssociatedBundleIdentifiers</key>
   <array>
-    <string>ai.l0ng.openidea</string>
+    <string>org.openkaryon.karyoforge-gpui</string>
   </array>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -511,7 +511,7 @@ pub fn render_systemd_unit(exe: &Path, base_dir: &Path) -> IdeResult<String> {
     let home_str = systemd_escape_literal_quoted(home_raw);
     Ok(format!(
         "[Unit]\n\
-         Description=OpenIDEA Headless Agent Automation Scheduler\n\
+         Description=KaryoForge Headless Agent Automation Scheduler\n\
          After=network-online.target\n\
          \n\
          [Service]\n\
@@ -613,7 +613,7 @@ mod tests {
         assert!(render_windows_cmd(exe, home).is_err());
         let win_ok = render_windows_cmd(
             Path::new(r"C:\Program Files\OpenIDEA\open%idea$1.exe"),
-            Path::new(r"C:\Users\dev&co\100%data$dir"),
+            Path::new(r"C:\Profiles\dev&co\100%data$dir"),
         )
         .unwrap();
         assert!(win_ok.contains("100%%data$dir"));

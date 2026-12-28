@@ -5,6 +5,25 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Shared by the desktop and plugin CLI. A profile override names the directory itself.
+pub const DESKTOP_ID: &str = "org.openkaryon.karyoforge-gpui";
+pub const DESKTOP_DATA_ENV: &str = "KARYOFORGE_GPUI_DATA_DIR";
+
+pub fn desktop_data(base: Option<PathBuf>, profile: Option<PathBuf>) -> PathBuf {
+    profile.filter(|p| p.is_absolute()).unwrap_or_else(|| base.unwrap_or_else(std::env::temp_dir).join(DESKTOP_ID))
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_profile_does_not_inherit_the_upstream_plugins_directory() {
+    let base = std::env::temp_dir();
+    let default = base.join("org.openkaryon.karyoforge-gpui");
+    assert_eq!(desktop_data(Some(base.clone()), None), default);
+    assert_eq!(desktop_data(Some(base.clone()), Some("relative".into())), default);
+    let custom = base.join("portable profile");
+    assert_eq!(desktop_data(Some(base), Some(custom.clone())), custom);
+}
+
 /// Moves the rebuildable local data (tools, language servers, indexes, caches).
 pub const LOCAL_DATA_ENV: &str = "OPENIDEA_LOCAL_DATA_DIR";
 /// Moves the configuration (settings, recent projects, language definitions, window state).
