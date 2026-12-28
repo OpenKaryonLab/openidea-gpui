@@ -31,8 +31,8 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 identity=$(security find-identity -v -p codesigning "$keychain" |
   awk -F'"' -v team="($APPLE_TEAM_ID)" '$2 ~ /^Developer ID Application: / && index($2, team) {print $2}')
 [[ -n "$identity" && "$identity" != *$'\n'* ]] || { echo "::error::expected one Developer ID Application identity"; exit 1; }
-xcrun notarytool store-credentials openidea-release --keychain "$keychain" \
+xcrun notarytool store-credentials karyoforge-release --keychain "$keychain" \
   --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
 unset APPLE_CERT_P12 APPLE_CERT_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD
 umask 022
-DEVELOPER_ID="$identity" NOTARY_PROFILE=openidea-release NOTARY_KEYCHAIN="$keychain" packaging/macos/bundle.sh --dmg
+DEVELOPER_ID="$identity" NOTARY_PROFILE=karyoforge-release NOTARY_KEYCHAIN="$keychain" packaging/macos/bundle.sh --dmg

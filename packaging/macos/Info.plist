@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>OpenIDEA GPUI</string>
+	<string>KaryoForge</string>
 	<key>CFBundleDisplayName</key>
-	<string>OpenIDEA GPUI</string>
+	<string>KaryoForge</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.pecnikas.openidea-gpui</string>
+	<string>org.openkaryon.karyoforge-gpui</string>
 	<key>CFBundleExecutable</key>
-	<string>openidea-gpui</string>
+	<string>karyoforge</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>

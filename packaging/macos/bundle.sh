@@ -25,10 +25,11 @@ version="${VERSION:-$(awk '/^version *=/{gsub(/[" ]/,"",$3);print $3;exit}' "$ro
 mkdir -p "$dist"
 scratch="$(mktemp -d "$dist/.bundle.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-app="$scratch/OpenIDEA GPUI.app"
+app="$scratch/KaryoForge.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m755 "$release/openidea-gpui" "$release/openidea-server" "$app/Contents/MacOS/"
-cp "$here/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+install -m755 "$release/openidea-gpui" "$app/Contents/MacOS/karyoforge"
+install -m755 "$release/openidea-server" "$app/Contents/MacOS/"
+bash "$here/make-icon.sh" "$app/Contents/Resources/AppIcon.icns"
 for f in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do cp "$root/$f" "$app/Contents/Resources/$f"; done
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
 developer_id="${DEVELOPER_ID:-}"
@@ -55,7 +56,7 @@ if [ -n "$developer_id" ]; then
   sign=(--options runtime --timestamp --entitlements "$here/entitlements.plist" --sign "$developer_id")
 fi
 codesign --force "${sign[@]}" "$app/Contents/MacOS/openidea-server"
-codesign --force "${sign[@]}" "$app/Contents/MacOS/openidea-gpui"
+codesign --force "${sign[@]}" "$app/Contents/MacOS/karyoforge"
 codesign --force "${sign[@]}" "$app"
 codesign --verify --strict "$app/Contents/MacOS/openidea-server"
 codesign --verify --deep --strict "$app"
@@ -69,14 +70,14 @@ if [ -n "$notary" ]; then
 fi
 
 if [ "${1:-}" = "--dmg" ]; then
-  name="OpenIDEA-GPUI-$version-macos-$(uname -m).dmg"
+  name="KaryoForge-$version-macos-$(uname -m).dmg"
   dmg="$scratch/$name"
   stage="$scratch/image"
   mkdir "$stage"
   cp -R "$app" "$stage/"
   for f in LICENSE NOTICE THIRD_PARTY_LICENSES.md; do cp "$root/$f" "$stage/$f"; done
   ln -s /Applications "$stage/Applications"
-  hdiutil create -volname "OpenIDEA GPUI" -srcfolder "$stage" -format UDZO -ov "$dmg" >/dev/null
+  hdiutil create -volname "KaryoForge" -srcfolder "$stage" -format UDZO -ov "$dmg" >/dev/null
   if [ -n "$developer_id" ]; then
     codesign --force --timestamp --sign "$developer_id" "$dmg"
   fi
@@ -90,6 +91,6 @@ if [ "${1:-}" = "--dmg" ]; then
   mv -f "$dmg" "$dmg.sha256" "$dist/"
   echo "built $dist/$name"
 fi
-rm -rf "$dist/OpenIDEA GPUI.app"
+rm -rf "$dist/KaryoForge.app"
 mv "$app" "$dist/"
-echo "built $dist/OpenIDEA GPUI.app ($version)"
+echo "built $dist/KaryoForge.app ($version)"
