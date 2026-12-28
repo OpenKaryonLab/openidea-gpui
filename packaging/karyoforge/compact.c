@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     char *client = NULL;
-    if (asprintf(&client, "%s/karyoforge-gpui", dirname(exe)) < 0) {
+    if (asprintf(&client, "%s/karyoforge", dirname(exe)) < 0) {
         perror("Cannot resolve KaryoForge");
         free(exe);
         return 1;

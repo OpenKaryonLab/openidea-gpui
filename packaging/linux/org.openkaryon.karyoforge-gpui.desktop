@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=KaryoForge
+GenericName=IDE
+Comment=Open and edit software projects
+Comment[ru]=Открытие и редактирование проектов
+Exec=karyoforge %F
+Icon=org.openkaryon.karyoforge-gpui
+Terminal=false
+Categories=Development;IDE;
+Keywords=IDE;Python;Rust;Go;Kotlin;Java;
+StartupWMClass=org.openkaryon.karyoforge-gpui
+StartupNotify=true

@@ -3,9 +3,13 @@
 # A release sets KARYOFORGE_REVISION to the commit exported there with git archive.
 # Without it the client and the archive are marked as a dev build.
 set -euo pipefail
-cd /work/src
-test -f /input/crates/ide-gpui/src/backend.rs
+input="${KARYOFORGE_INPUT:-/input}"
+work="${KARYOFORGE_WORK:-/work}"
+test -f "$input/crates/ide-gpui/src/backend.rs"
 test -n "${CARGO_TARGET_DIR:-}"
+# Use the same code generation profile on CI and in the local builder.
+# The checked function order depends on these settings.
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_LTO=off
 unset OPENIDEA_BUILD
 if [ -n "${KARYOFORGE_REVISION:-}" ]; then
   if [[ ! "$KARYOFORGE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
@@ -13,7 +17,7 @@ if [ -n "${KARYOFORGE_REVISION:-}" ]; then
     exit 1
   fi
   # A checkout can hold changes that its commit does not have.
-  if [ -e /input/.git ]; then
+  if [ -e "$input/.git" ]; then
     echo "Build a release from a git archive export, not from a checkout" >&2
     exit 1
   fi
@@ -22,8 +26,9 @@ if [ -n "${KARYOFORGE_REVISION:-}" ]; then
 fi
 # Use the Linux filesystem for thousands of compiler inputs. A fresh snapshot
 # also prevents old files from surviving source renames between builds.
-snapshot="$(mktemp -d /work/snapshot.XXXXXX)"
-tar -C /input --exclude='./.git' --exclude='./target' --exclude='./dist' -cf - . | tar -C "$snapshot" -xf -
+snapshot="$(mktemp -d "$work/snapshot.XXXXXX")"
+trap 'rm -rf -- "$snapshot"' EXIT
+tar -C "$input" --exclude='./.git' --exclude='./target' --exclude='./dist' -cf - . | tar -C "$snapshot" -xf -
 cd "$snapshot"
 rustc --version
 python3 packaging/karyoforge/prepare-linux.py

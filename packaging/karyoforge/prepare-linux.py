@@ -8,7 +8,7 @@ import tarfile
 import tomllib
 
 root = Path.cwd()
-if root.parent != Path("/work") or not root.name.startswith("snapshot.") or (root / ".git").exists():
+if root.parent != Path(os.environ.get("KARYOFORGE_WORK", "/work")).resolve() or not root.name.startswith("snapshot.") or (root / ".git").exists():
     raise SystemExit("Expected a disposable /work/snapshot.* source tree")
 
 cache = Path(os.environ["CARGO_HOME"]) / "registry/cache"
