@@ -10,6 +10,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 180
     env:
+      OPENIDEA_BUILD: ${{ github.sha }}
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       CARGO_PROFILE_RELEASE_LTO: 'false'
@@ -20,7 +21,7 @@ jobs:
           cache-key: windows-x86_64
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
-        run: cargo build --release --locked -p ide-gpui
+        run: ./packaging/windows/build.ps1
       - name: Package
         run: ./packaging/windows/package.ps1
       - name: Run Rust, open the folder dialog and use the terminal
@@ -31,7 +32,7 @@ jobs:
         if: always()
         with:
           name: windows-smoke-screenshots
-          path: ${{ runner.temp }}/openidea-smoke-results/*.png
+          path: ${{ runner.temp }}/karyoforge-smoke-results/*.png
           if-no-files-found: warn
           retention-days: 7
       - name: Verify native shortcuts

@@ -27,7 +27,7 @@ function Wait-SmokeCondition([string]$Name, [scriptblock]$Check, [int]$Seconds =
     $end = [datetime]::UtcNow.AddSeconds($Seconds)
     do {
         $app.Refresh()
-        if ($app.HasExited) { throw "OpenIDEA exited with code $($app.ExitCode) while waiting for $Name" }
+        if ($app.HasExited) { throw "KaryoForge exited with code $($app.ExitCode) while waiting for $Name" }
         if (& $Check) { Write-Host "Verified $Name"; return }
         Start-Sleep -Milliseconds 250
     } while ([datetime]::UtcNow -lt $end)
@@ -36,7 +36,7 @@ function Wait-SmokeCondition([string]$Name, [scriptblock]$Check, [int]$Seconds =
 
 function Send-AppKeys([IntPtr]$Window, [string]$Keys) {
     if ($Window -eq [IntPtr]::Zero -or [SmokeWindow]::GetForegroundWindow() -ne $Window) {
-        throw 'OpenIDEA lost focus before keyboard input'
+        throw 'KaryoForge lost focus before keyboard input'
     }
     [System.Windows.Forms.SendKeys]::SendWait($Keys)
 }
@@ -45,7 +45,7 @@ function Save-AppImage([IntPtr]$Window, [string]$Name) {
     Start-Sleep -Milliseconds 400
     $bounds = [SmokeWindow+Rect]::new()
     if ([SmokeWindow]::GetForegroundWindow() -ne $Window -or ![SmokeWindow]::GetWindowRect($Window, [ref]$bounds)) {
-        throw "Cannot capture the foreground OpenIDEA window for $Name"
+        throw "Cannot capture the foreground KaryoForge window for $Name"
     }
     $image = [System.Drawing.Bitmap]::new(($bounds.Right - $bounds.Left), ($bounds.Bottom - $bounds.Top))
     try {
@@ -57,10 +57,10 @@ function Save-AppImage([IntPtr]$Window, [string]$Name) {
 }
 
 $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
-$evidence = Join-Path $env:RUNNER_TEMP 'openidea-smoke-results'
+$evidence = Join-Path $env:RUNNER_TEMP 'karyoforge-smoke-results'
 $archive = Get-Item "$PSScriptRoot/../../dist/*.zip"
 Expand-Archive -LiteralPath $archive.FullName -DestinationPath "$root/app"
-$exe = Get-Item "$root/app/*/openidea-gpui.exe"
+$exe = Get-Item "$root/app/*/karyoforge.exe"
 $project = Join-Path $root 'Rust Sample'
 New-Item -ItemType Directory -Path "$project/src", "$root/data", $evidence -Force | Out-Null
 # Trust only this generated, dependency-free fixture in the disposable data directory.
@@ -83,7 +83,7 @@ $app = Start-Process $exe.FullName -ArgumentList "`"$project`" `"$project/src/ma
     -Environment $environment -PassThru
 try {
     Wait-SmokeCondition 'Rust project window' {
-        $app.MainWindowTitle -like 'Rust Sample * KaryoForge GPUI' -and $app.Responding
+        $app.MainWindowTitle -like 'Rust Sample * KaryoForge' -and $app.Responding
     } 60
     $main = $app.MainWindowHandle
     $null = [SmokeWindow]::SetForegroundWindow($main)
@@ -110,7 +110,7 @@ try {
     Start-Sleep -Seconds 3
     Send-AppKeys $main 'echo $env:term_program > terminal.txt{ENTER}'
     Wait-SmokeCondition 'Alt+F12 and command execution in the project terminal' {
-        (Test-Path "$project/terminal.txt") -and ([string](Get-Content "$project/terminal.txt" -Raw)).Trim() -eq 'OpenIDEA'
+        (Test-Path "$project/terminal.txt") -and ([string](Get-Content "$project/terminal.txt" -Raw)).Trim() -eq 'KaryoForge'
     }
     Save-AppImage $main '04-terminal'
 } finally {
