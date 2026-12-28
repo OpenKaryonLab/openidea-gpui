@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// This repository's releases: a server is never installed from another project's builds.
-const RELEASES: &str = "https://github.com/Pecnikas/openidea-gpui/releases/download";
+const RELEASES: &str = "https://github.com/OpenKaryon/karyoforge/releases/download";
 
 /// Where [`fetch`] downloads a server from.
 #[derive(Clone, Debug)]
@@ -33,12 +33,12 @@ pub const PLATFORMS: &[(&str, &str)] =
 
 /// The release asset of the server for `os`-`arch` (gzip-compressed binary).
 pub fn asset_name(os: &str, arch: &str) -> String {
-    format!("openidea-server-{os}-{arch}.gz")
+    format!("karyoforge-server-{os}-{arch}.gz")
 }
 
 /// Where a downloaded server of `version` is kept.
 pub fn cached_path(app_data: &Path, version: &str, os: &str, arch: &str) -> PathBuf {
-    app_data.join("server").join(version).join(format!("{os}-{arch}")).join("openidea-server")
+    app_data.join("karyoforge-server").join(version).join(format!("{os}-{arch}")).join("openidea-server")
 }
 
 /// The server of `version` for `os`-`arch`: the cached download, or the release
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn servers_come_from_this_repositorys_releases_only() {
-        assert_eq!(ReleaseSource::default().base, "https://github.com/Pecnikas/openidea-gpui/releases/download");
+        assert_eq!(ReleaseSource::default().base, "https://github.com/OpenKaryon/karyoforge/releases/download");
     }
 
     #[test]
@@ -252,7 +252,7 @@ mod tests {
         for (os, arch) in PLATFORMS {
             assert!(workflow.contains(&format!("packaging/server.sh {os} {arch}")), "no server for {os}-{arch}");
         }
-        let uploads = workflow.lines().filter(|l| l.trim().trim_start_matches("path: ") == "dist/openidea-server-*");
+        let uploads = workflow.lines().filter(|l| l.trim().trim_start_matches("path: ") == "dist/karyoforge-server-*");
         assert_eq!(uploads.count(), PLATFORMS.len(), "every server build is published");
 
         // What the script writes is what `fetch` verifies and installs.
@@ -286,9 +286,9 @@ mod tests {
 
     #[test]
     fn names_and_cache_layout() {
-        assert_eq!(asset_name("linux", "x86_64"), "openidea-server-linux-x86_64.gz");
+        assert_eq!(asset_name("linux", "x86_64"), "karyoforge-server-linux-x86_64.gz");
         let p = cached_path(Path::new("/data"), "1.2.3", "linux", "aarch64");
-        assert_eq!(p, Path::new("/data/server/1.2.3/linux-aarch64/openidea-server"));
+        assert_eq!(p, Path::new("/data/karyoforge-server/1.2.3/linux-aarch64/openidea-server"));
     }
 
     #[test]

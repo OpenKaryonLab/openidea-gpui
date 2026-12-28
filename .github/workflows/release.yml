@@ -1,9 +1,9 @@
 name: Release
 # A pushed tag v<version> (the version in crates/ide-gpui/Cargo.toml) builds the macOS arm64 DMG,
-# the Linux x86_64 tarball and the remote development servers (openidea-server-<os>-<arch>.gz with its
+# the Linux x86_64 tarball and the remote development servers (karyoforge-server-<os>-<arch>.gz with its
 # .sha256, which the app downloads for a host it has no build for) and publishes them in a GitHub
 # Release with that tag; a tag with a suffix
-# (v0.2.0-rc.1) makes a prerelease. The notes are the version's section of CHANGELOG.md, else the
+# (v0.2.0-rc.1) makes a prerelease. The notes are the version's section of the bundled notes, else the
 # tag message. An existing release keeps its notes and gets the files replaced.
 #
 # Run by hand (Actions > Release > Run workflow) it builds the chosen branch or tag:
@@ -32,6 +32,7 @@ concurrency:
   group: release-${{ inputs.release_tag || github.ref_name }}
 
 env:
+  OPENIDEA_BUILD: ${{ github.sha }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
@@ -91,7 +92,7 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash .github/scripts/sign-macos.sh
       - name: Check the bundled remote server
-        run: '"dist/OpenIDEA GPUI.app/Contents/MacOS/openidea-server" --version'
+        run: '"dist/KaryoForge.app/Contents/MacOS/openidea-server" --version'
       - name: Remote server
         run: packaging/server.sh macos aarch64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -100,18 +101,18 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.dmg.sha256
-            dist/openidea-server-*
+            dist/karyoforge-server-*
           if-no-files-found: error
 
   linux:
     name: Linux x86_64
     needs: version
-    # The oldest supported Ubuntu image: the binary needs at least its glibc (2.35).
-    runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     env:
-      # Faster CI builds, slightly slower binary.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_BUILD_JOBS: 3
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Free disk space
@@ -120,17 +121,21 @@ jobs:
         with:
           cache-key: release-linux
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build
-        run: cargo build --release --locked -p ide-gpui -p ide-host --bin openidea-gpui --bin openidea-server
-      - name: Tarball
-        run: packaging/linux/package.sh
-      - name: Check the installed remote server
+      - name: Optimized desktop and server
         run: |
-          stage=$(mktemp -d)
-          tar -xzf dist/*.tar.gz -C "$stage"
-          PREFIX="$stage/install" "$stage"/openidea-gpui-*/install.sh
-          test -x "$stage/install/bin/openidea-gpui"
-          "$stage/install/bin/openidea-server" --version
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends clang lld desktop-file-utils
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          export KARYOFORGE_WORK="$RUNNER_TEMP"
+          export KARYOFORGE_INPUT="$(mktemp -d)"
+          export KARYOFORGE_OUTPUT="$GITHUB_WORKSPACE/dist"
+          export KARYOFORGE_REVISION="$GITHUB_SHA"
+          git archive HEAD | tar xf - -C "$KARYOFORGE_INPUT"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          bash packaging/karyoforge/build-linux.sh
+      - name: Verify install, upgrade and coexistence
+        run: bash packaging/linux/smoke.sh dist/*.tar.gz
       - name: Remote server
         run: packaging/server.sh linux x86_64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -139,7 +144,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
-            dist/openidea-server-*
+            dist/karyoforge-server-*
           if-no-files-found: error
 
   server-linux-arm64:
@@ -165,15 +170,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-linux-aarch64
-          path: dist/openidea-server-*
+          path: dist/karyoforge-server-*
           if-no-files-found: error
 
   server-windows:
-    name: Remote server Windows
+    name: Windows client and remote server
     needs: version
-    # Windows SSH hosts; the app itself is built by windows.yml.
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -186,7 +190,11 @@ jobs:
           cache-key: release-server-windows
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
-        run: cargo build --release --locked -p ide-host --bin openidea-server
+        shell: pwsh
+        run: |
+          ./packaging/windows/build.ps1
+          ./packaging/windows/package.ps1
+          ./packaging/windows/smoke.ps1
       - name: Remote server
         run: |
           target/release/openidea-server.exe --version
@@ -194,7 +202,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-windows-x86_64
-          path: dist/openidea-server-*
+          path: |
+            dist/karyoforge-server-*
+            dist/*.zip
+            dist/*.zip.sha256
           if-no-files-found: error
 
   publish:
@@ -225,15 +236,15 @@ jobs:
           set -euo pipefail
           tag_version=${TAG#v}
           awk -v v="$tag_version" '/^\[[^]]*\]: /{ exit } /^## /{ if (f) exit; h=$2; gsub(/[][]/,"",h); if (h==v) { f=1; next } } f' \
-            CHANGELOG.md > notes.md || true
+            crates/ide-gpui/notes/whats_new.md > notes.md || true
           if [ -z "$(tr -d '[:space:]' < notes.md)" ] && [ "$(git cat-file -t "refs/tags/$TAG" 2>/dev/null)" = tag ]; then
             git for-each-ref "refs/tags/$TAG" --format='%(contents:subject)%0a%0a%(contents:body)' > notes.md
           fi
           if [ -z "$(tr -d '[:space:]' < notes.md)" ]; then
-            echo "OpenIDEA GPUI $tag_version." > notes.md
+            echo "KaryoForge $tag_version." > notes.md
           fi
           if [[ "$SIGN_RELEASE" == true ]]; then
-            macos_install='The app and DMG are signed with Developer ID and notarized. Verify the installed app with `xcrun stapler validate "/Applications/OpenIDEA GPUI.app"` and `spctl --assess --type execute --verbose "/Applications/OpenIDEA GPUI.app"`.'
+            macos_install='The app and DMG are signed with Developer ID and notarized. Verify the installed app with `xcrun stapler validate "/Applications/KaryoForge.app"` and `spctl --assess --type execute --verbose "/Applications/KaryoForge.app"`.'
           else
             macos_install='This build is signed ad hoc. After the first launch, close the warning and choose System Settings > Privacy & Security > Open Anyway.'
           fi
@@ -241,8 +252,9 @@ jobs:
 
           ## Install
 
-          - macOS (Apple Silicon): download \`OpenIDEA-GPUI-$VERSION-macos-arm64.dmg\` and its \`.sha256\`, check it with \`shasum -a 256 -c OpenIDEA-GPUI-$VERSION-macos-arm64.dmg.sha256\` and drag the app to Applications. $macos_install
-          - Linux (x86_64): download \`OpenIDEA-GPUI-$VERSION-linux-x86_64.tar.gz\` and its \`.sha256\`, check it with \`sha256sum -c OpenIDEA-GPUI-$VERSION-linux-x86_64.tar.gz.sha256\`, unpack it and run \`./install.sh\` in the folder (or start \`./openidea-gpui\` from there).
+          - macOS (Apple Silicon): download \`KaryoForge-$VERSION-macos-arm64.dmg\` and its \`.sha256\`, check it with \`shasum -a 256 -c KaryoForge-$VERSION-macos-arm64.dmg.sha256\` and drag the app to Applications. $macos_install
+          - Windows (x86_64): check the SHA-256, extract KaryoForge-$VERSION-windows-x86_64.zip and run karyoforge.exe.
+          - Linux (x86_64): download \`KaryoForge-$VERSION-linux-x86_64.tar.gz\` and its \`.sha256\`, check it with \`sha256sum -c KaryoForge-$VERSION-linux-x86_64.tar.gz.sha256\`, unpack it and run \`./install.sh\` in the folder (or start \`./karyoforge\` from there).
           EOF
           cat notes.md
       - name: Create or update the release
@@ -277,7 +289,7 @@ jobs:
             fi
             exit 0
           fi
-          flags=(--title "OpenIDEA GPUI ${TAG#v}" --notes-file notes.md)
+          flags=(--title "KaryoForge ${TAG#v}" --notes-file notes.md)
           [[ "$TAG" == *-* ]] && flags+=(--prerelease)
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             flags+=(--verify-tag)

@@ -9,9 +9,9 @@ ENV CARGO_HOME=/work/cargo CARGO_TARGET_DIR=/work/target CARGO_BUILD_JOBS=10 \
     CARGO_NET_RETRY=5 CARGO_HTTP_TIMEOUT=150 CARGO_HTTP_MULTIPLEXING=false
 WORKDIR /work/src
 
-# Checks only: two ide-sdk tests create a virtual environment with pip and look for node on the PATH.
+# Checks only: SDK tests need Python and Node. Server archive tests use curl with a local file URL.
 FROM base AS test
-RUN apt-get update -qq && apt-get install -y --no-install-recommends python3-venv nodejs
+RUN apt-get update -qq && apt-get install -y --no-install-recommends python3-venv nodejs curl
 
 # The last stage is the default, so packages never come from the image with the test tools.
 FROM base AS build
