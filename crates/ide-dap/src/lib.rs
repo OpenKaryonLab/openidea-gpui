@@ -1681,7 +1681,7 @@ impl DebugManager {
                 "initialize",
                 json!({
                     "clientID": "openidea",
-                    "clientName": "OpenIDEA",
+                    "clientName": "KaryoForge",
                     "adapterID": if is_kotlin_lsp { kotlin_lsp::DAP_ADAPTER_ID } else { s.adapter.as_str() },
                     "locale": "en",
                     "linesStartAt1": true,

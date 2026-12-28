@@ -45,7 +45,7 @@ pub fn init_script(k: &KotlinSettings) -> Option<String> {
     }
     // The values are digits and dots only (`effective`), safe inside a Groovy string.
     Some(format!(
-        r#"// Written by OpenIDEA from Settings › Build › Compiler › Kotlin Compiler.
+        r#"// Written by KaryoForge from Settings › Build › Compiler › Kotlin Compiler.
 def openideaKotlin = [languageVersion: '{language}', apiVersion: '{api}', jvmTarget: '{jvm}', warningsAsErrors: {werror}]
 allprojects {{
     tasks.configureEach {{ task ->
@@ -70,7 +70,7 @@ allprojects {{
                 if (openideaKotlin.warningsAsErrors) options.allWarningsAsErrors = true
             }}
         }} catch (Exception e) {{
-            task.logger.warn("OpenIDEA: Kotlin compiler settings not applied to ${{task.path}}: ${{e.message}}")
+            task.logger.warn("KaryoForge: Kotlin compiler settings not applied to ${{task.path}}: ${{e.message}}")
         }}
     }}
 }}

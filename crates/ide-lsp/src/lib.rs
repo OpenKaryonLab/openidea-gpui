@@ -1914,7 +1914,7 @@ impl LspManager {
         let locale = server.effective_locale().unwrap_or_else(|| self.current_locale());
         let mut params = json!({
             "processId": std::process::id(),
-            "clientInfo": { "name": "OpenIDEA", "version": env!("CARGO_PKG_VERSION") },
+            "clientInfo": { "name": "KaryoForge", "version": env!("CARGO_PKG_VERSION") },
             "locale": locale,
             "rootPath": server.root.to_string_lossy(),
             "rootUri": root_uri,
@@ -6720,13 +6720,13 @@ mod tool_dir_tests {
 command = "jdtls""#,
         )
         .unwrap();
-        let tool = Path::new(r"C:\Users\me\AppData\Roaming\openidea\tools\java-debug");
+        let tool = Path::new(r"C:\Homes\me\AppData\Roaming\openidea\tools\java-debug");
         assert!(!config_mentions(&config, tool));
-        config.args = vec![r"-javaagent:C:\Users\me\AppData\Roaming\openidea\tools\java-debug\bin\x.jar".into()];
+        config.args = vec![r"-javaagent:C:\Homes\me\AppData\Roaming\openidea\tools\java-debug\bin\x.jar".into()];
         assert!(config_mentions(&config, tool));
-        config.args = vec!["--bundle=C:/Users/me/AppData/Roaming/openidea/tools/java-debug/bin/x.jar".into()];
+        config.args = vec!["--bundle=C:/Homes/me/AppData/Roaming/openidea/tools/java-debug/bin/x.jar".into()];
         assert!(config_mentions(&config, tool));
-        assert!(!config_mentions(&config, Path::new(r"C:\Users\me\AppData\Roaming\openidea\tools\jdtls")));
+        assert!(!config_mentions(&config, Path::new(r"C:\Homes\me\AppData\Roaming\openidea\tools\jdtls")));
     }
 }
 

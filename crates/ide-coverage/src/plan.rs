@@ -5,7 +5,7 @@ use ide_run::RunConfig;
 use ide_run::wrap::{self, program_name};
 use std::path::Path;
 
-const GRADLE_INIT: &str = r#"// Written by OpenIDEA for Run with Coverage.
+const GRADLE_INIT: &str = r#"// Written by KaryoForge for Run with Coverage.
 import org.gradle.util.GradleVersion
 // `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.
 def each = { tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? tasks.configureEach(action) : tasks.all(action) }
@@ -484,7 +484,7 @@ fn c8(root: &Path, config: &RunConfig, dir: &Path, out: &Path) -> CoveragePrepar
 }
 
 /// Loaded first (`ide_run::ruby_preload`) when the project never starts SimpleCov itself.
-const SIMPLECOV_PRELOAD: &str = r#"# Written by OpenIDEA for Run with Coverage.
+const SIMPLECOV_PRELOAD: &str = r#"# Written by KaryoForge for Run with Coverage.
 begin
   require "simplecov"
 rescue LoadError

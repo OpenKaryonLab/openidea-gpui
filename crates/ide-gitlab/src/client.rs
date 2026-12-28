@@ -443,7 +443,7 @@ fn ca_client(base: url::Url, pem: &str) -> IdeResult<reqwest::Client> {
         .tls_backend_preconfigured(tls)
         .redirect(scoped_redirects(base))
         .connect_timeout(Duration::from_secs(30))
-        .user_agent(concat!("OpenIDEA/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("KaryoForge/", env!("CARGO_PKG_VERSION")));
     ide_http::client::with_proxy(builder, &ide_core::proxy_settings::proxy())
         .build()
         .map_err(|e| IdeError::internal(format!("HTTP client: {e}")))

@@ -110,7 +110,8 @@ impl Loopback {
             let request = String::from_utf8_lossy(&buf[..len]);
             let target = request.split_whitespace().nth(1).unwrap_or_default().to_owned();
             let outcome = callback_outcome(&target, state);
-            let page = |text: &str| format!("<!doctype html><meta charset=utf-8><title>OpenIDEA</title><p>{text}</p>");
+            let page =
+                |text: &str| format!("<!doctype html><meta charset=utf-8><title>KaryoForge</title><p>{text}</p>");
             let (status, body) = match &outcome {
                 Some(Ok(_)) => ("200 OK", page("Signed in to GitLab. You can close this tab and return to the IDE.")),
                 Some(Err(_)) => ("200 OK", page("GitLab sign-in failed. Return to the IDE for details.")),

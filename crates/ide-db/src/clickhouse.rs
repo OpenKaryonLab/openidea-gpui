@@ -110,7 +110,7 @@ impl ClickhousePool {
             .read_timeout(read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT))
             .pool_max_idle_per_host(4)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("OpenIDEA/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("KaryoForge/", env!("CARGO_PKG_VERSION")));
         let ca = source.ssl_ca_file.trim();
         if !ca.is_empty() {
             let pem = read_pem(ca, "CA certificate")?;

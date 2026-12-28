@@ -483,7 +483,7 @@ pub async fn prepare_debugpy(spec: &mut AdapterSpec) -> IdeResult<()> {
         return Ok(());
     }
     Err(IdeError::unavailable(format!(
-        "{DEBUGPY_MISSING} for {}. Install OpenIDEA's copy (works with every interpreter) or run `{} -m pip install debugpy`",
+        "{DEBUGPY_MISSING} for {}. Install KaryoForge's copy (works with every interpreter) or run `{} -m pip install debugpy`",
         python.display(),
         python.display()
     )))
@@ -645,7 +645,7 @@ pub fn missing(spec: &AdapterSpec) -> IdeError {
 
 fn missing_with(spec: &AdapterSpec, hint: Option<&str>) -> IdeError {
     let mut msg = format!(
-        "debug adapter `{}` not found (`{}` is neither installed by OpenIDEA nor on PATH)",
+        "debug adapter `{}` not found (`{}` is neither installed by KaryoForge nor on PATH)",
         spec.adapter, spec.command
     );
     if let Some(hint) = hint {
@@ -1016,7 +1016,7 @@ mod tests {
     /// (the Store's Python is installed), so the Python Debug Server starts the real one.
     #[test]
     fn debugpy_skips_store_aliases_that_do_not_run() {
-        let alias = PathBuf::from("C:/Users/me/AppData/Local/Microsoft/WindowsApps/python3.exe");
+        let alias = PathBuf::from("C:/Homes/me/AppData/Local/Microsoft/WindowsApps/python3.exe");
         let real = PathBuf::from("C:/Program Files/Python313/python.exe");
         assert!(is_app_execution_alias(&alias) && !is_app_execution_alias(&real));
         let both = vec![alias.clone(), real.clone()];

@@ -719,7 +719,7 @@ async fn prepare_debug(
     if probe != Some(0) && !(unknown && debugpy_lib.is_none()) {
         let Some(lib) = debugpy_lib else {
             return Err(IdeError::unavailable(format!(
-                "debugpy is not installed for {} on {}. Install OpenIDEA's copy, which is uploaded to the host for debugging, or install debugpy there",
+                "debugpy is not installed for {} on {}. Install KaryoForge's copy, which is uploaded to the host for debugging, or install debugpy there",
                 debug_interpreter(&command, &bootstrap).display(),
                 session.label()
             )));
@@ -738,7 +738,7 @@ async fn prepare_debug(
             let partial = temp(&remote_lib);
             upload = Some(Box::new(move |out| {
                 Box::pin(async move {
-                    out(OutputChunk::System { text: format!("Uploading OpenIDEA's debugpy to {remote_lib}...\n") });
+                    out(OutputChunk::System { text: format!("Uploading KaryoForge's debugpy to {remote_lib}...\n") });
                     let result = match sync_external_libraries(&copy, &[(lib, partial.clone())], true).await {
                         Ok(_) => settle(&copy, &partial, &remote_lib).await,
                         Err(e) => Err(e),

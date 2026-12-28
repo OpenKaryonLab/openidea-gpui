@@ -23,7 +23,7 @@ pub fn groovy_string(s: &str) -> String {
 
 /// What the launch init scripts start with: `each(tasks, action)`, and `eachProject(action)` and
 /// `afterProjects(action)`, which configure every project of the build, also under Isolated Projects.
-pub const PROJECTS: &str = r#"// Written by OpenIDEA for a launch of this build.
+pub const PROJECTS: &str = r#"// Written by KaryoForge for a launch of this build.
 import org.gradle.util.GradleVersion
 // `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.
 def each = { tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? tasks.configureEach(action) : tasks.all(action) }

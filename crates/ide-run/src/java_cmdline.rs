@@ -390,7 +390,7 @@ pub fn file_url(path: &str, dir: bool) -> String {
 /// `META-INF/MANIFEST.MF` listing `entries`, lines wrapped at 72 bytes (continuations start with a space).
 pub fn manifest(entries: &[PathBuf]) -> String {
     let urls: Vec<String> = entries.iter().map(|e| file_url(&e.to_string_lossy(), e.is_dir())).collect();
-    let mut out = String::from("Manifest-Version: 1.0\r\nCreated-By: OpenIDEA\r\n");
+    let mut out = String::from("Manifest-Version: 1.0\r\nCreated-By: KaryoForge\r\n");
     out.push_str(&wrap_header(&format!("Class-Path: {}", urls.join(" "))));
     out.push_str("\r\n");
     out
@@ -450,7 +450,7 @@ mod tests {
         std::fs::write(jdk.join("release"), "JAVA_VERSION=\"11.0.18\"").unwrap();
         let java = jdk.join("bin/java");
         let few = vec!["/r/a.jar".to_owned(); 10];
-        let many = vec![r"C:\Users\dev\.m2\repository\org\x\lib\1.0\lib-1.0.jar".to_owned(); 600];
+        let many = vec![r"C:\Homes\dev\.m2\repository\org\x\lib\1.0\lib-1.0.jar".to_owned(); 600];
         assert_eq!(shortening_for(&java, &few, &[], true), Shortening::None);
         assert_eq!(shortening_for(&java, &many, &[], true), Shortening::ArgFile);
         assert_eq!(shortening_for(&java, &many, &[], false), Shortening::None);
@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(file_url("/p/a b/x.jar", false), "file:/p/a%20b/x.jar");
         assert_eq!(file_url("/p/classes", true), "file:/p/classes/");
         assert_eq!(file_url("/p/classes/", true), "file:/p/classes/");
-        assert_eq!(file_url(r"C:\Users\me\.m2\a+b#c.jar", false), "file:/C:/Users/me/.m2/a%2Bb%23c.jar");
+        assert_eq!(file_url(r"C:\Homes\me\.m2\a+b#c.jar", false), "file:/C:/Homes/me/.m2/a%2Bb%23c.jar");
         assert_eq!(file_url(r"\\srv\share\x.jar", false), "file:////srv/share/x.jar");
         assert_eq!(file_url("/p/用户/x.jar", false), "file:/p/%E7%94%A8%E6%88%B7/x.jar");
         assert_eq!(file_url("/p/100%/x.jar", false), "file:/p/100%25/x.jar");
@@ -582,7 +582,7 @@ mod tests {
         std::fs::write(jdk.join("release"), "JAVA_VERSION=\"1.8.0_372\"").unwrap();
         let java = jdk.join("bin/java.exe");
         let cp: Vec<String> = (0..270)
-            .map(|i| format!(r"C:\Users\developer01\.m2\repository\org\springframework\boot\spring-boot-starter-lib-{i}\2.7.18\spring-boot-starter-lib-{i}-2.7.18.jar"))
+            .map(|i| format!(r"C:\Homes\developer01\.m2\repository\org\springframework\boot\spring-boot-starter-lib-{i}\2.7.18\spring-boot-starter-lib-{i}-2.7.18.jar"))
             .collect();
         let cp = format!(r"C:\work\demo\target\classes;{}", cp.join(";"));
         assert!(cp.len() > 32_767);
@@ -724,7 +724,7 @@ mod tests {
         assert!(shorten_classpath_to_jar(java, &short, &[], 0, dir.path(), true, dir.path()).unwrap().is_none());
 
         let many: Vec<String> = (0..500)
-            .map(|i| format!(r"C:\Users\dev\.m2\repository\org\springframework\boot\dep-{i:04}\dep-{i:04}.jar"))
+            .map(|i| format!(r"C:\Homes\dev\.m2\repository\org\springframework\boot\dep-{i:04}\dep-{i:04}.jar"))
             .collect();
         let jar = shorten_classpath_to_jar(java, &many, &[], 256, dir.path(), true, dir.path())
             .unwrap()

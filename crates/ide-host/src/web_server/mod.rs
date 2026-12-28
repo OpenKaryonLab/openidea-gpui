@@ -1,4 +1,4 @@
-//! HTTP + WebSocket web server for running OpenIDEA in a browser on a configurable host and port.
+//! HTTP + WebSocket web server for running KaryoForge in a browser on a configurable host and port.
 //!
 //! Serves the built frontend assets alongside a WebSocket RPC endpoint (`api/ws`) backed by the
 //! same [`Host`] and [`Dispatcher`] used by remote development. Designed to work directly and
@@ -390,7 +390,7 @@ pub async fn run(config: WebServerConfig, base: PathBuf) -> i32 {
         running.addr,
         prefix
     );
-    eprintln!("OpenIDEA Web IDE listening on http://{}:{}{}", display_host, running.addr.port(), prefix);
+    eprintln!("KaryoForge Web IDE listening on http://{}:{}{}", display_host, running.addr.port(), prefix);
     if let Some(ref token) = config.auth_token {
         eprintln!("Access URL with token: http://{}:{}{}?token={}", display_host, running.addr.port(), prefix, token);
     }
@@ -776,7 +776,7 @@ fn login_page_response() -> Response<Full<Bytes>> {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenIDEA — Sign In</title>
+<title>KaryoForge — Sign In</title>
 <style>
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #1e1f22; color: #dfe1e5; display: grid; place-items: center; min-height: 100vh; }
   form { background: #2b2d30; border: 1px solid #393b40; border-radius: 8px; padding: 24px; width: min(360px, 90vw); display: flex; flex-direction: column; gap: 12px; }
@@ -789,7 +789,7 @@ fn login_page_response() -> Response<Full<Bytes>> {
 </head>
 <body>
 <form id="f">
-  <h1>OpenIDEA Web</h1>
+  <h1>KaryoForge Web</h1>
   <p>Enter the server access token to continue.</p>
   <input id="t" name="token" type="password" placeholder="Access token" autocomplete="current-password" autofocus required />
   <button type="submit">Connect</button>
@@ -1322,7 +1322,7 @@ mod tests {
 
     #[test]
     fn injects_web_meta_tag_into_head() {
-        let html = "<!doctype html><html><head><title>OpenIDEA</title></head><body></body></html>";
+        let html = "<!doctype html><html><head><title>KaryoForge</title></head><body></body></html>";
         let injected = inject_web_meta(html);
         assert!(injected.contains(WEB_META_TAG));
         assert!(injected.find(WEB_META_TAG).unwrap() < injected.find("</head>").unwrap());

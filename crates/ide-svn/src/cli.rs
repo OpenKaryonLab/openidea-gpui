@@ -375,7 +375,7 @@ fn checked_executable(settings: &Settings) -> IdeResult<PathBuf> {
     let (major, minor) = version_of(&exe)?;
     if (major, minor) < MIN_VERSION {
         return Err(IdeError::unavailable(format!(
-            "Subversion {major}.{minor} is too old; OpenIDEA needs {}.{} or later",
+            "Subversion {major}.{minor} is too old; KaryoForge needs {}.{} or later",
             MIN_VERSION.0, MIN_VERSION.1
         ))
         .with_tool("svn"));
@@ -451,7 +451,7 @@ impl Svn {
         if let Some((username, password)) = CREDENTIALS.with(|c| c.borrow().clone()) {
             if version_of(&exe)? < PASSWORD_FROM_STDIN {
                 return Err(IdeError::unavailable(format!(
-                    "signing in from OpenIDEA needs Subversion {}.{} or later",
+                    "signing in from KaryoForge needs Subversion {}.{} or later",
                     PASSWORD_FROM_STDIN.0, PASSWORD_FROM_STDIN.1
                 ))
                 .with_tool("svn"));
@@ -616,7 +616,7 @@ fn exec(
             && let Some(question) = stderr.unanswered()
         {
             stop(&mut child);
-            return Err(IdeError::unavailable(format!("svn asks something OpenIDEA cannot answer: {question}"))
+            return Err(IdeError::unavailable(format!("svn asks something KaryoForge cannot answer: {question}"))
                 .with_tool("svn"));
         }
         std::thread::sleep(Duration::from_millis(10));

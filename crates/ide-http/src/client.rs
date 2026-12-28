@@ -117,7 +117,7 @@ fn base_builder_with(
         .redirect(redirect)
         .resolve_to_addrs("localhost", &loopback)
         .connect_timeout(Duration::from_secs(30))
-        .user_agent(concat!("OpenIDEA-HttpClient/", env!("CARGO_PKG_VERSION"))))
+        .user_agent(concat!("KaryoForge-HttpClient/", env!("CARGO_PKG_VERSION"))))
 }
 
 /// A client with an explicit redirect policy, for callers enforcing network grants.

@@ -1282,7 +1282,7 @@ impl Tools {
                 Ok(false) => {}
                 Err(error) => emit(InstallEvent::Line {
                     text: format!(
-                        "The previous {} could not be put back ({}); restarting OpenIDEA tries again",
+                        "The previous {} could not be put back ({}); restarting KaryoForge tries again",
                         spec.display, error.message
                     ),
                 }),
@@ -2260,7 +2260,7 @@ fn move_aside(dest: &Path, aside: &Path, cancel: &CancellationToken) -> IdeResul
             Err(IdeError::new(
                 ErrorKind::Io,
                 format!(
-                    "The installed {name} is still in use by another program (another OpenIDEA window or \
+                    "The installed {name} is still in use by another program (another KaryoForge window or \
                      instance, a build daemon, or antivirus scanning it). Close it and install again. ({e})"
                 ),
             ))

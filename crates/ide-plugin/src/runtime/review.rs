@@ -399,7 +399,7 @@ impl Runtime {
                     wit::PreviewBody::Message(_) => Err(invalid("review message too long")),
                     wit::PreviewBody::Diff(diff) => Ok(ReviewReply::Diff(diff.into())),
                     wit::PreviewBody::Other(e) => Ok(ReviewReply::Message(format!(
-                        "This preview needs a newer version of OpenIDEA ({}).",
+                        "This preview needs a newer version of KaryoForge ({}).",
                         e.kind.chars().take(64).collect::<String>()
                     ))),
                 }

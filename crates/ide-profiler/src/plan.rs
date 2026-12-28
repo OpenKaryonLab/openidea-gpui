@@ -512,7 +512,7 @@ fn async_profiler(
 fn perf(config: &RunConfig) -> Result<PathBuf, Box<ProfilePrepared>> {
     if !cfg!(target_os = "linux") {
         return Err(Box::new(unsupported(
-            "Native programs are profiled with Linux perf; on this system there is no sampling profiler OpenIDEA can drive without root.",
+            "Native programs are profiled with Linux perf; on this system there is no sampling profiler KaryoForge can drive without root.",
         )));
     }
     ide_core::process::find_executable("perf", &wrap::search_path(config)).ok_or_else(|| {
@@ -916,9 +916,9 @@ mod tests {
 
     #[test]
     fn gradle_jfr_script_names_each_recording_after_its_task() {
-        let out = Path::new(r"C:\Users\me\it's\profiles\1");
+        let out = Path::new(r"C:\Homes\me\it's\profiles\1");
         let text = gradle_jfr_script(out);
-        let file_prefix = r"filename=C:\\Users\\me\\it\'s\\profiles\\1\\' + t.path";
+        let file_prefix = r"filename=C:\\Homes\\me\\it\'s\\profiles\\1\\' + t.path";
         let file_prefix = if cfg!(windows) { file_prefix.to_owned() } else { file_prefix.replace(r"1\\'", r"1/'") };
         assert!(text.contains(&file_prefix), "{text}");
         assert!(text.contains("-XX:StartFlightRecording=name=openidea,settings=profile,dumponexit=true,"), "{text}");

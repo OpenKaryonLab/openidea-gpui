@@ -40,7 +40,7 @@ pub const SESSION_REPLACED: &str = "session_replaced";
 pub const CHANNEL_END: &str = "channel_end";
 /// What `openidea-server --attach` reports when another build's backend keeps the project
 /// (clients match it to offer stopping that backend).
-pub const OTHER_BUILD_BUSY: &str = "Another build of OpenIDEA still has this project open, is running tasks, or has \
+pub const OTHER_BUILD_BUSY: &str = "Another build of KaryoForge still has this project open, is running tasks, or has \
      unsaved changes. Reconnect with that build, or stop its backend and open the project again.";
 pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 

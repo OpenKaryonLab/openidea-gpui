@@ -1131,7 +1131,7 @@ impl PluginEngine {
 fn link_error(detail: &str) -> String {
     format!(
         "the component doesn't match the plugin API of this IDE ({API_VERSION}): {detail}. \
-         If it was built for a newer OpenIDEA, update OpenIDEA; otherwise rebuild it with the {API_VERSION} SDK"
+         If it was built for a newer KaryoForge, update KaryoForge; otherwise rebuild it with the {API_VERSION} SDK"
     )
 }
 
@@ -1175,7 +1175,7 @@ pub fn check_api(built_for: &semver::Version, host: &semver::Version) -> Result<
     let newer = b > h;
     let (b, h) = (format!("{}.{}", b.0, b.1), format!("{}.{}", h.0, h.1));
     Err(if newer {
-        format!("the component was built for plugin API {b}, newer than this IDE's {h}: update OpenIDEA")
+        format!("the component was built for plugin API {b}, newer than this IDE's {h}: update KaryoForge")
     } else {
         format!("the component was built for plugin API {b}; this IDE runs {h}: rebuild it with the {h} SDK")
     })
@@ -3418,9 +3418,9 @@ fn view_from_wit(v: wit_vt::View) -> View {
         wit_vt::Body::Other(e) => match e.kind.as_str() {
             "table" => match sortable_table_from_json(&e.data) {
                 Some(t) => ViewBody::Table(t),
-                None => ViewBody::Message("This view needs a newer version of OpenIDEA (table).".into()),
+                None => ViewBody::Message("This view needs a newer version of KaryoForge (table).".into()),
             },
-            _ => ViewBody::Message(format!("This view needs a newer version of OpenIDEA ({}).", clip(e.kind, 64))),
+            _ => ViewBody::Message(format!("This view needs a newer version of KaryoForge ({}).", clip(e.kind, 64))),
         },
         wit_vt::Body::Tree(items) => ViewBody::Tree(
             items
@@ -4183,7 +4183,7 @@ mod tests {
     fn bodies_and_fields_of_a_newer_api_degrade() {
         let view = |body| wit_vt::View { toolbar: Vec::new(), body, status: None };
         let shown = view_from_wit(view(wit_vt::Body::Other(ext("markdown"))));
-        assert_eq!(shown.body, ViewBody::Message("This view needs a newer version of OpenIDEA (markdown).".into()));
+        assert_eq!(shown.body, ViewBody::Message("This view needs a newer version of KaryoForge (markdown).".into()));
         let field = |key: &str, value| wit_vt::Field { key: key.into(), label: key.into(), value };
         let form = view_from_wit(view(wit_vt::Body::Form(vec![
             field("color", wit_vt::FieldValue::Other(ext("color"))),

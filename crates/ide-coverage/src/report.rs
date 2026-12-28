@@ -7,7 +7,8 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// Tells an earlier report, which may be replaced, from a page of the user's.
-const MARKER: &str = r#"<meta name="generator" content="OpenIDEA coverage report">"#;
+const MARKER: &str = r#"<meta name="generator" content="KaryoForge coverage report">"#;
+const LEGACY_MARKER: &str = r#"<meta name="generator" content="OpenIDEA coverage report">"#;
 const PAGES: &str = "sources";
 const STYLE: &str = "\
 :root{color-scheme:light dark;--fg:#1f2329;--muted:#6b7280;--line:#e3e5e8;--bg:#fff;--link:#2f5fd0;--c:#dff3e2;--p:#fbf0c9;--u:#fbdedd}\
@@ -136,7 +137,8 @@ pub fn write_report(
     let index = dir.join("index.html");
     let pages = dir.join(PAGES);
     if index.exists() {
-        if !std::fs::read(&index).map_err(at(&index))?.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()) {
+        let html = std::fs::read(&index).map_err(at(&index))?;
+        if ![MARKER, LEGACY_MARKER].iter().any(|marker| html.windows(marker.len()).any(|w| w == marker.as_bytes())) {
             return Err(not_a_report(&index));
         }
     } else if pages.exists() {
@@ -314,6 +316,12 @@ mod tests {
         assert!(read(&dir, "sources/1.html").contains("<h1>b.ts</h1>"));
         assert!(!dir.join("sources/2.html").exists());
         assert_eq!(read(&dir, "sources/notes.html"), "mine");
+
+        let report = read(&dir, "index.html");
+        assert!(report.contains(MARKER));
+        std::fs::write(dir.join("index.html"), report.replace(MARKER, LEGACY_MARKER)).unwrap();
+        write(&suite(vec![]), &dir).unwrap();
+        assert!(read(&dir, "index.html").contains(MARKER));
 
         let site = temp.path().join("site");
         std::fs::create_dir(&site).unwrap();

@@ -387,7 +387,7 @@ pub async fn svn_version(host: &Host, window: &str, executable: String) -> IdeRe
             Ok((major, minor)) if (major, minor) < ide_svn::MIN_VERSION => (
                 Some(format!("{major}.{minor}")),
                 Some(format!(
-                    "OpenIDEA needs Subversion {}.{} or later",
+                    "KaryoForge needs Subversion {}.{} or later",
                     ide_svn::MIN_VERSION.0,
                     ide_svn::MIN_VERSION.1
                 )),

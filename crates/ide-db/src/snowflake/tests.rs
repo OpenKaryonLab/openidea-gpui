@@ -179,7 +179,7 @@ async fn key_pair_login_then_a_statement_on_the_session() {
     assert_eq!(data["AUTHENTICATOR"], "SNOWFLAKE_JWT");
     assert_eq!(data["LOGIN_NAME"], "jane");
     assert_eq!(data["ACCOUNT_NAME"], "127");
-    assert_eq!(data["CLIENT_APP_ID"], "OpenIDEA");
+    assert_eq!(data["CLIENT_APP_ID"], "KaryoForge");
     assert!(data.get("PASSWORD").is_none());
     assert_eq!(
         data["SESSION_PARAMETERS"],
@@ -661,7 +661,7 @@ async fn browser_sign_in_presents_the_token_and_proof_key_then_reuses_the_id_tok
             stream.read_to_end(&mut reply).await.unwrap();
             let reply = String::from_utf8_lossy(&reply).into_owned();
             assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
-            assert!(reply.contains("return to OpenIDEA"), "{reply}");
+            assert!(reply.contains("return to KaryoForge"), "{reply}");
         });
         Ok(())
     }));
@@ -996,8 +996,8 @@ async fn one_data_source_in_two_projects_has_a_session_in_each() {
     let second = r#"{"success":true,"data":{"token":"session-token-2","masterToken":"master-token-2"}}"#;
     let server = serve(listener, vec![ok(LOGIN_OK), ok(second), ok(one()), ok(one()), ok(CLOSED_OK), ok(CLOSED_OK)]);
     // A plugin's data source has the same id in every project.
-    let first = Pool::connect(&source(port), None, Some(std::path::Path::new("/projects/a"))).await.unwrap();
-    let other = Pool::connect(&source(port), None, Some(std::path::Path::new("/projects/b"))).await.unwrap();
+    let first = Pool::connect(&source(port), None, Some(std::path::Path::new("/workspaces/a"))).await.unwrap();
+    let other = Pool::connect(&source(port), None, Some(std::path::Path::new("/workspaces/b"))).await.unwrap();
     let cancel = CancellationToken::new();
     first.execute("select 1", 1, &cancel).await.unwrap();
     other.execute("select 2", 1, &cancel).await.unwrap();
