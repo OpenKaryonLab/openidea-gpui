@@ -1,74 +1,66 @@
-<div align="center">
-  <img src="packaging/macos/AppIcon.png" alt="" width="112">
-  <h1>OpenIDEA GPUI</h1>
-  <p><b>A native IDE that works like IntelliJ IDEA, written in Rust and drawn on the GPU.</b></p>
-  <p>
-    <a href="https://github.com/Pecnikas/openidea-gpui/releases/latest"><img src="https://img.shields.io/github/v/release/Pecnikas/openidea-gpui" alt="Latest release"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Pecnikas/openidea-gpui" alt="Apache-2.0"></a>
-  </p>
-  <p><a href="#install">Install</a> · <a href="#features">Features</a> · <a href="#build-from-source">Build</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="CHANGELOG.md">Changelog</a></p>
-</div>
+# KaryoForge
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/screenshot-dark.png">
-  <img src=".github/screenshot.png" alt="A Rust project open in OpenIDEA GPUI, with inlay hints, quick documentation and program output">
-</picture>
+KaryoForge is a local-first IDE for software development and data analysis
+from [OpenKaryon](https://github.com/OpenKaryon). It is written in Rust and
+uses GPUI for its desktop interface.
 
-## In numbers
+KaryoForge is based on [OpenIDEA GPUI by Pecnikas](https://github.com/Pecnikas/openidea-gpui),
+which is itself based on [OpenIDEA](https://github.com/l0ng-ai/openidea).
+We maintain KaryoForge independently and bring in selected changes from both
+upstream projects.
 
-| | |
-| --- | --- |
-| **0.2 s** | to open a project window |
-| **344 MB** | of memory with a 4,700-file project open |
-| **216 MB** | Linux download, app and remote server, no JVM or browser engine |
-| **111** | languages and file formats |
-| **89** | language servers and **15** debug adapters, preconfigured |
-| **12,500+** | automated tests |
+The earlier edition built on IntelliJ IDEA Community is archived in
+[karyoforge-legacy](https://github.com/OpenKaryon/karyoforge-legacy).
 
-<sub>Speed and memory: version 0.3.0 on Linux, 4 vCPU at 2.1 GHz, software rendering, median of 5 warm starts, language servers not counted.</sub>
+## Available in this repository
 
-## Features
+You can edit and debug code, run tests, review Git changes, work with Jupyter
+notebooks and query databases in the same project. Language support depends
+on the interpreters, toolchains and language servers available on your system.
 
-- **Editor**: completion, inlay hints, quick fixes, refactorings, multiple carets, live templates, Vim mode
-- **Navigation**: Search Everywhere, Find in Files, usages, structure, call and type hierarchy
-- **Run and debug**: gutter icons, run configurations, test tree, breakpoints with conditions, coverage, profiler
-- **Git**: commit by hunk, log, branches, interactive rebase, three-way merge, shelf, blame, GitHub and GitLab reviews
-- **Built-in tools**: terminal, database client, HTTP client, Docker, notebooks, SSH deployment
-- **AI agents**: coding agents with approvals and reviewable diffs, plus an MCP server that lets them use the IDE
-- **Yours to shape**: light and dark themes, a configurable keymap, WebAssembly plugins
+KaryoForge adds a lightweight Python analysis profile that prefers `ty`,
+an importer for JetBrains run configurations and Linux rendering optimizations
+that reuse previously drawn text when scrolling. The importer lets you review
+each configuration before saving it. It does not import the entire project model.
 
-**Languages with run, test and debug support:** Rust, Go, Java, Kotlin, Python, TypeScript, JavaScript, C, C++, Swift and Ruby.
+The desktop profile is `org.openkaryon.karyoforge-gpui`. User settings and
+caches are separate from OpenIDEA. Both applications use the same
+`.openidea/` directory inside a project.
 
-## Install
-
-Download the latest build from [Releases](https://github.com/Pecnikas/openidea-gpui/releases/latest).
-
-**macOS** (Apple silicon): open the `.dmg` and drag the app to Applications. On the first launch, allow it in **System Settings → Privacy & Security → Open Anyway**.
-
-**Linux** (x86_64, glibc 2.35+, Vulkan):
-
-```sh
-tar xzf OpenIDEA-GPUI-*-linux-x86_64.tar.gz
-cd openidea-gpui-*/ && ./install.sh
-```
-
-## Build from source
-
-You need Rust 1.100 and, on macOS, the Xcode command line tools. Linux packages are listed in [packaging](packaging/README.md).
-
-```sh
-git clone https://github.com/Pecnikas/openidea-gpui
-cd openidea-gpui
-cargo run --release -p ide-gpui
-```
-
-## Documentation
-
-- [App reference](crates/ide-gpui/README.md): data folders, environment variables, command line
+- [Desktop settings, data locations and known limits](crates/ide-gpui/README.md)
+- [Editing and navigation](docs/en/guide/editor.mdx)
+- [Code completion and language servers](docs/en/guide/code-intelligence.mdx)
+- [Python development](docs/en/languages/python.mdx)
+- [Python environments and JetBrains run configuration import](packaging/karyoforge/README.md#python-and-project-migration)
+- [Jupyter notebooks](docs/en/guide/notebook.mdx)
+- [Databases and SQL](docs/en/guide/database.mdx)
+- [Run configurations](docs/en/guide/run.mdx), [debugging](docs/en/guide/debugging.mdx) and [testing](docs/en/guide/testing.mdx)
+- [Version control](docs/en/guide/vcs.mdx)
+- [Remote development over SSH](docs/en/guide/remote/ssh.mdx)
 - [Plugins](plugins/README.md) and [themes](plugins/themes.md)
-- [Packages and releases](packaging/README.md)
-- [Contributing](CONTRIBUTING.md)
+- [Linux packaging and software rendering](packaging/karyoforge/README.md)
+- [Contribution guidelines](CONTRIBUTING.md)
 
-## License
+## Local commands
 
-[Apache 2.0](LICENSE). A fork of [OpenIDEA](https://github.com/l0ng-ai/openidea), built with [GPUI](https://www.gpui.rs) and [gpui-component](https://github.com/longbridge/gpui-component). Independent of the OpenIDEA project and of JetBrains; see [NOTICE](NOTICE) and [third-party licenses](THIRD_PARTY_LICENSES.md).
+Install the Rust toolchain pinned in [mise.toml](mise.toml) and the
+[build dependencies for your platform](docs/en/contribute/setup.mdx).
+
+```sh
+git clone https://github.com/OpenKaryon/karyoforge.git
+cd karyoforge
+cargo run --locked --release -p ide-gpui --bin openidea-gpui
+```
+
+The Cargo binary retains the upstream name `openidea-gpui`. The
+[KaryoForge Linux build](packaging/karyoforge/README.md#build-a-release-with-docker-on-x86-64-linux)
+applies additional rendering patches and packages the desktop launcher as
+`karyoforge-gpui` alongside `openidea-server`. For local builds and tests with
+limited disk space, see [build storage limits](packaging/karyoforge/README.md#bounded-local-linux-builds).
+
+For Python projects, select an interpreter in **Settings → Python**. Install
+`ipykernel` in that environment to run notebook cells and `debugpy` to debug
+Python code.
+
+KaryoForge uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and
+[third-party licenses](THIRD_PARTY_LICENSES.md) for attribution.
