@@ -892,7 +892,10 @@ async fn start_inner(
     } else {
         on_output
     };
-    host.processes.start(&project.root, &config, &options, sink, Box::new(move |c| on_output(c)))
+    // Activation scripts can block. Keep them off the async worker.
+    let processes = host.processes.clone();
+    host.blocking(move || processes.start(&project.root, &config, &options, sink, Box::new(move |c| on_output(c))))
+        .await
 }
 
 /// When the project's Gradle build was last re-imported after a run. jdtls leaves out a library folder that does not
