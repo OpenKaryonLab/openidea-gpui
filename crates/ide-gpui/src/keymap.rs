@@ -109,7 +109,9 @@ fn ctrl_shortcuts() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-f6", RefactorSignature, ed),
         KeyBinding::new("alt-delete", RefactorSafeDelete, ed),
         KeyBinding::new("ctrl-alt-shift-k", ConvertJavaToKotlin, ed),
-        KeyBinding::new("ctrl-shift-f10", RunContext, ed),
+        KeyBinding::new("ctrl-q", QuickDocumentation, ed),
+        KeyBinding::new("ctrl-shift-r", crate::find_popup::ReplaceInFiles, ws),
+        KeyBinding::new("ctrl-shift-r", crate::find_popup::ReplaceInFiles, Some("Input")),
         KeyBinding::new("ctrl-b", crate::mdstyle::ToggleBold, Some(MARKDOWN)),
         KeyBinding::new("ctrl-shift-s", crate::mdstyle::ToggleStrikethrough, Some(MARKDOWN)),
         KeyBinding::new("ctrl-shift-c", crate::mdstyle::ToggleCodeSpan, Some(MARKDOWN)),
@@ -473,7 +475,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-r", RunSelected, ws),
         KeyBinding::new("ctrl-d", StartDebug, ws),
         // run.runContext / run.debugContext
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         KeyBinding::new("ctrl-shift-r", RunContext, ed),
+        KeyBinding::new("ctrl-shift-f10", RunContext, ed),
         KeyBinding::new("ctrl-shift-d", DebugContext, ed),
         KeyBinding::new("ctrl-r", NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-d", NoAction, Some("Terminal")),
@@ -1068,6 +1072,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "Export Conversation as Markdown\u{2026}",
         ),
         a::<crate::editor::ToggleHeader>("View", "csv.toggleHeader", "Toggle First Row as Header"),
+        a::<crate::db::ShowDiagram>("Tools", "db.showDiagram", "Show Table Diagram"),
         a::<crate::db::ChooseSqlSource>("Tools", "db.chooseSqlSource", "Choose SQL Data Source"),
         a::<crate::db::ExecuteQuery>("Tools", "db.executeQuery", "Execute"),
         a::<crate::db::StopQuery>("Tools", "db.stopQuery", "Stop Query"),

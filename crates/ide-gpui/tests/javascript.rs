@@ -124,7 +124,7 @@ fn ctrl_shift_r_runs_the_javascript_file_with_node_from_its_package(cx: &mut Tes
     let target = view.read_with(&rig.cx, |v, cx| v.context_target(cx)).expect("the file is runnable");
     assert_eq!(ide_gpui::targets::title(&target), "Run 'main.js'");
 
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     let run = run(&rig);
     let r = run.clone();
     rig.until("the exit", |cx| r.read_with(cx, |r, _| r.exit_code(0).is_some()));
@@ -159,7 +159,7 @@ fn a_package_json_script_runs_from_its_line_as_the_detected_configuration(cx: &m
     rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(at..at, cx)));
     let target = view.read_with(&rig.cx, |v, cx| v.context_target(cx)).unwrap();
     assert_eq!(ide_gpui::targets::title(&target), "Run 'hello'");
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     let r = run.clone();
     rig.until("the exit", |cx| r.read_with(cx, |r, _| r.exit_code(0).is_some()));
     let shown = output(&rig, &run);
@@ -336,7 +336,7 @@ fn a_mocha_test_runs_alone_from_its_line_and_rerun_failed_greps_the_failed_test(
     rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(at..at, cx)));
     let target = view.read_with(&rig.cx, |v, cx| v.context_target(cx)).unwrap();
     assert_eq!(ide_gpui::targets::title(&target), "Run 'pricing > withTax > rejects a negative rate'");
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     let r = run.clone();
     rig.until("the exit", |cx| r.read_with(cx, |r, _| r.exit_code(0).is_some_and(|c| c.is_some())));
     let config = run.read_with(&rig.cx, |r, _| r.tab_config(0).cloned().unwrap());
@@ -516,7 +516,7 @@ fn a_vitest_test_in_a_workspace_member_runs_alone_from_the_member(cx: &mut TestA
     rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(at..at, cx)));
     let target = view.read_with(&rig.cx, |v, cx| v.context_target(cx)).unwrap();
     assert_eq!(ide_gpui::targets::title(&target), "Run 'Stock > shipping > ships what is there'");
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     let r = run.clone();
     rig.until("the exit", |cx| r.read_with(cx, |r, _| r.exit_code(0).is_some_and(|c| c.is_some())));
     let config = run.read_with(&rig.cx, |r, _| r.tab_config(0).cloned().unwrap());
@@ -590,7 +590,7 @@ fn a_jasmine_spec_runs_alone_from_its_line_and_rerun_failed_filters_the_failed_s
     rig.cx.update(|_, cx| state.update(cx, |s, cx| s.set_selected_range(at..at, cx)));
     let target = view.read_with(&rig.cx, |v, cx| v.context_target(cx)).unwrap();
     assert_eq!(ide_gpui::targets::title(&target), "Run 'cart > addItem > rejects a zero quantity'");
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     let r = run.clone();
     rig.until("the exit", |cx| r.read_with(cx, |r, _| r.exit_code(0).is_some_and(|c| c.is_some())));
     let config = run.read_with(&rig.cx, |r, _| r.tab_config(0).cloned().unwrap());

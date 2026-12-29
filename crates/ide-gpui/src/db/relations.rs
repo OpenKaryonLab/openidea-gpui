@@ -297,6 +297,12 @@ impl TableView {
         bar.into_any_element()
     }
 
+    pub(crate) fn show_diagram(&mut self, cx: &mut Context<Self>) {
+        self.nav.diagram = true;
+        self.nav.seeds.insert(self.target().name);
+        cx.notify();
+    }
+
     pub(super) fn diagram(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = *theme::palette(cx);
         let Some(model) = &self.nav.model else { return div().child("Loading relationships…").into_any_element() };

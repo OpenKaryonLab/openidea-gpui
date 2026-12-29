@@ -866,6 +866,15 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&database, window, |this, _, event: &crate::db::DatabaseEvent, window, cx| match event {
+                crate::db::DatabaseEvent::Diagram(source, schema, table) => {
+                    this.open_db_table(source.clone(), schema.clone(), table.clone(), window, cx);
+                    let key = crate::db::table_key(&source.id, schema, table);
+                    if let Some(t) =
+                        this.editors.read(cx).extra(&key).and_then(|v| v.downcast::<crate::db::TableView>().ok())
+                    {
+                        t.update(cx, |v, cx| v.show_diagram(cx));
+                    }
+                }
                 crate::db::DatabaseEvent::OpenConsole(source) => this.open_db_console(source.clone(), window, cx),
                 crate::db::DatabaseEvent::OpenTable(source, schema, table, column) => {
                     this.open_db_table(source.clone(), schema.clone(), table.clone(), window, cx);
@@ -7142,6 +7151,27 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &crate::db::ChooseSqlSource, window, cx| this.file_query(false, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &crate::db::ShowDiagram, window, cx| {
+                let editors = this.editors.read(cx);
+                let table = editors
+                    .front_extra()
+                    .and_then(|key| editors.extra(&key))
+                    .and_then(|v| v.downcast::<crate::db::TableView>().ok());
+                if let Some(t) = table {
+                    t.update(cx, |t, cx| t.show_diagram(cx));
+                } else {
+                    let panel = this.database_panel();
+                    if matches!(panel.read(cx).selected, Some(crate::db::Node::Table(..) | crate::db::Node::Column(..)))
+                    {
+                        panel.update(cx, |d, cx| d.show_diagram(cx))
+                    } else {
+                        this.open_tool(ToolId::Database, window, cx);
+                        this.overlay.update(cx, |o, cx| {
+                            o.notify(crate::prompt::Level::Info, "Select a database table first", cx)
+                        });
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.browse(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, window, cx| this.browse_new_window(window, cx)))
             .on_action(cx.listener(|this, _: &crate::resbundle::NewResourceBundle, _, cx| {

@@ -151,7 +151,7 @@ fn the_editor_menu_runs_and_debugs_a_ts_file(cx: &mut TestAppContext) {
     });
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| s.focus(window, cx));
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     rig.cx.simulate_keystrokes("ctrl-shift-d");
     rig.cx.run_until_parked();
     let started = started.borrow().clone();
@@ -275,8 +275,8 @@ fn run_right_after_trust_waits_for_the_project_node(cx: &mut TestAppContext) {
         serde_json::Value::String(node.display().to_string()).to_string(),
     )
     .unwrap();
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
-    rig.cx.simulate_keystrokes("ctrl-shift-r");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
+    rig.cx.simulate_keystrokes("ctrl-shift-f10");
     let run = rig.ws.read_with(&rig.cx, |w, cx| w.run_bar().read(cx).run().clone());
     rig.until("the Run tab", |cx| run.read_with(cx, |r, _| r.tab_count() > 0));
     std::thread::sleep(std::time::Duration::from_millis(800));

@@ -407,6 +407,7 @@ impl DatabasePanel {
         let is_source = matches!(self.selected, Some(Node::Source(_)));
         let opens = matches!(self.selected, Some(Node::Table(..) | Node::Column(..)));
         let mut rows = vec![
+            MenuRow::item(8, "Show Diagram").when(one && opens),
             MenuRow::item(0, "Edit Data").when(one && opens),
             MenuRow::item(1, "Open Query Console").when(source.is_some()),
             MenuRow::item(2, "Run SQL Script\u{2026}").when(!self.script_targets().is_empty() && self.script.is_none()),
@@ -453,6 +454,7 @@ impl DatabasePanel {
                             4 => this.toggle_sizes(cx),
                             5 => this.close_source(false, window, cx),
                             6 => this.close_source(true, window, cx),
+                            8 => this.show_diagram(cx),
                             7 => this.ask_drop(window, cx),
                             _ => this.tree.plugin.run(i - PLUGIN, window, cx),
                         }

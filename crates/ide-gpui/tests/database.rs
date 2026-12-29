@@ -1228,6 +1228,21 @@ fn an_open_transaction_requires_a_decision_before_close(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn diagram_action_opens_neighbors_from_the_tree(cx: &mut TestAppContext) {
+    let (mut rig, panel, _) = prepared(
+        cx,
+        &[
+            "create table a(id integer primary key)",
+            "create table b(id integer primary key,owner integer references a(id))",
+        ],
+    );
+    let id = source_id(&rig, &panel);
+    panel.update(&mut rig.cx, |p, _| p.selected = Some(ide_gpui::db::Node::Table(id, "main".into(), "a".into())));
+    rig.cx.dispatch_action(ide_gpui::db::ShowDiagram);
+    rig.until("tables in diagram", |cx| cx.debug_bounds("db-diagram-node-1").is_some());
+}
+
+#[gpui_kit::test]
 fn explicit_setup_discovers_new_xml_but_only_imports_checked_rows(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("one.db", b""), ("two.db", b"")]);
     rig.trust();

@@ -60,6 +60,7 @@ actions!(
         DropObjects,
         RunSqlScript,
         ShowTableSizes,
+        ShowDiagram,
         ExpandColumnList
     ]
 );
@@ -1086,6 +1087,7 @@ impl Node {
 
 pub enum DatabaseEvent {
     OpenConsole(DataSource),
+    Diagram(DataSource, String, String),
     /// Schema and table, and the column to show.
     OpenTable(DataSource, String, String, Option<String>),
 }
@@ -1380,6 +1382,14 @@ impl DatabasePanel {
                 }
             }
             Node::Schema(..) => self.toggle(node.clone(), cx),
+        }
+    }
+
+    pub(crate) fn show_diagram(&self, cx: &mut Context<Self>) {
+        if let Some(Node::Table(id, schema, table) | Node::Column(id, schema, table, _)) = &self.selected
+            && let Some(source) = self.source(id)
+        {
+            cx.emit(DatabaseEvent::Diagram(source.clone(), schema.clone(), table.clone()))
         }
     }
 
