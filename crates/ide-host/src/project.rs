@@ -825,6 +825,7 @@ impl Host {
                     }
                     // Atomic saves by external tools surface as `created`.
                     documents.on_disk_changed(&[&changed[..], &ignored].concat());
+                    documents.invalidate_closed_file_text(&batch.removed);
                     // Dropped events: an open file's own may be among them.
                     if let Some(scope) = &batch.rescan {
                         documents.on_events_dropped(|path| scope.covers_file(path));
@@ -1117,6 +1118,7 @@ impl Host {
                     Box::new(move |batch| {
                         let changed: Vec<PathBuf> = batch.created.iter().chain(&batch.modified).cloned().collect();
                         documents.on_disk_changed(&changed);
+                        documents.invalidate_closed_file_text(&batch.removed);
                         if let Some(scope) = &batch.rescan {
                             documents.on_events_dropped(|path| scope.covers_file(path));
                         }
@@ -1909,6 +1911,8 @@ fn light_watcher(
         Box::new(move |batch| {
             let changed: Vec<PathBuf> = batch.created.iter().chain(&batch.modified).cloned().collect();
             documents.on_disk_changed(&changed);
+            documents.invalidate_closed_file_text(&batch.removed);
+            documents.invalidate_closed_file_text(&batch.ignored);
             if let Some(scope) = &batch.rescan {
                 documents.on_events_dropped(|path| scope.covers_file(path));
             }
@@ -3341,7 +3345,14 @@ impl Project {
                 continue;
             }
             let lsp = Arc::downgrade(&self.lsp);
+            let documents = self.documents.clone();
             let on_change = Box::new(move |batch: &ide_vfs::FsBatch| {
+                documents.invalidate_closed_file_text(
+                    &[&batch.created[..], &batch.modified, &batch.removed, &batch.ignored].concat(),
+                );
+                if batch.rescan.is_some() {
+                    documents.clear_closed_file_text();
+                }
                 if let Some(lsp) = lsp.upgrade() {
                     watched_files_changed(&lsp, batch);
                 }
@@ -3357,10 +3368,17 @@ impl Project {
     #[cfg(windows)]
     fn watch_for_language_servers(&self, roots: Vec<PathBuf>) {
         let lsp = Arc::downgrade(&self.lsp);
+        let documents = self.documents.clone();
         let closed = self.closed.clone();
         let mut watchers = self.lsp_watchers.lock();
         let roots = if closed.is_cancelled() { Vec::new() } else { roots };
         watchers.replace(roots, move |batch| {
+            documents.invalidate_closed_file_text(
+                &[&batch.created[..], &batch.modified, &batch.removed, &batch.ignored].concat(),
+            );
+            if batch.rescan.is_some() {
+                documents.clear_closed_file_text();
+            }
             if !closed.is_cancelled()
                 && let Some(lsp) = lsp.upgrade()
             {
@@ -3414,6 +3432,7 @@ fn content_root_watcher(
                 phpstan.files_removed(batch.removed.iter());
             }
             documents.on_disk_changed(&[&changed[..], &ignored].concat());
+            documents.invalidate_closed_file_text(&batch.removed);
             if let Some(scope) = &batch.rescan {
                 documents.on_events_dropped(|path| scope.covers_file(path));
             }
