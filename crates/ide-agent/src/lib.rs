@@ -809,6 +809,9 @@ struct TaskFile {
     /// `None` for a worktree task, and a task saved before these were recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     touched: Option<BTreeSet<String>>,
+    /// Last turn in which the IDE saved each path. Never roll a local task back across a user save.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    editor_saves: BTreeMap<IpcPath, usize>,
     /// The checkout as the last turn started, in task files saved before every turn's was kept.
     #[serde(default, skip_serializing)]
     turn: Option<worktree::TurnStart>,
@@ -1106,6 +1109,7 @@ struct TaskState {
     saved: Option<String>,
     /// See `TaskFile::touched`.
     touched: Option<Arc<BTreeSet<String>>>,
+    editor_saves: BTreeMap<IpcPath, usize>,
     pending_rollback: u32,
     /// The user named the task; see `TaskFile::title_renamed`.
     title_renamed: bool,
@@ -1955,6 +1959,30 @@ impl AgentManager {
         matches.then_some(task)
     }
 
+    /// Local commands and editor saves share a checkout. A Git diff cannot distinguish the two.
+    pub fn editor_saved(&self, path: &Path) {
+        let tasks: Vec<_> = self.tasks.read().values().cloned().collect();
+        for task in tasks {
+            let mut s = task.state.lock();
+            if s.task.isolation != Isolation::Local {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&s.task.cwd.0) else { continue };
+            if !s.busy {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let previous = s.history.turns.last().and_then(Option::as_ref).and_then(|t| t.changed.as_ref());
+                if ![s.touched.as_deref(), previous].into_iter().flatten().any(|files| files.contains(&rel)) {
+                    continue;
+                }
+            }
+            let last = s.history.turns.len().saturating_sub(1);
+            if s.editor_saves.insert(path.into(), last) != Some(last) {
+                drop(s);
+                task.persist_soon();
+            }
+        }
+    }
+
     fn task(&self, id: &str) -> IdeResult<Arc<Task>> {
         self.tasks.read().get(id).cloned().ok_or_else(|| IdeError::not_found(format!("no agent task {id}")))
     }
@@ -2108,6 +2136,7 @@ impl AgentManager {
             before: BTreeMap::new(),
             saved: None,
             touched: Some(BTreeSet::new()),
+            editor_saves: BTreeMap::new(),
             turn: None,
             turns: Vec::new(),
             subagents: Vec::new(),
@@ -2214,6 +2243,7 @@ impl AgentManager {
             before: BTreeMap::new(),
             saved: None,
             touched: Some(BTreeSet::new()),
+            editor_saves: BTreeMap::new(),
             turn: None,
             turns: Vec::new(),
             subagents: Vec::new(),
@@ -2419,6 +2449,7 @@ impl AgentManager {
             pending_switch: None,
             before,
             saved,
+            editor_saves: BTreeMap::new(),
             touched: (req.isolation == Isolation::Local).then(BTreeSet::new),
             turn: None,
             turns: Vec::new(),
@@ -2917,6 +2948,7 @@ impl AgentManager {
                 before: (*s.before).clone(),
                 saved: s.saved.clone(),
                 touched: s.touched.as_deref().cloned(),
+                editor_saves: s.editor_saves.clone(),
                 // The copies are the source's: the fork's turns are recorded as it runs them.
                 turn: None,
                 turns: Vec::new(),
@@ -2985,7 +3017,7 @@ impl AgentManager {
                 }
             }
             task.kill();
-            let restamped = self.write_rewind(&task, planned).await?;
+            let restamped = self.write_rewind(turns as usize, &task, planned).await?;
             let (first, dir, kept) = {
                 let mut s = task.state.lock();
                 let first = match s.history.conversation.main.entries.get(cut) {
@@ -3039,7 +3071,7 @@ impl AgentManager {
             .request("_openidea/rollback", params, None)
             .await
             .map_err(|e| IdeError::internal(task.describe(e)))?;
-        let restamped = self.write_rewind(&task, planned).await?;
+        let restamped = self.write_rewind(turns as usize, &task, planned).await?;
         // Claude replaces its process on rollback; Codex keeps its subagents running.
         let stopped_work = live.driver == provider::Driver::Claude;
         if stopped_work {
@@ -4237,6 +4269,7 @@ impl AgentManager {
     /// restamps off-lock.
     async fn write_rewind(
         &self,
+        turn: usize,
         task: &Arc<Task>,
         planned: Vec<worktree::PutBack>,
     ) -> IdeResult<Vec<(String, worktree::Stamp)>> {
@@ -4247,12 +4280,20 @@ impl AgentManager {
             let s = task.state.lock();
             (s.before.clone(), s.saved.as_ref().map(|name| self.shared.paths.store_dir.join(name)))
         };
-        vcs(&self.shared, move || worktree::put_back(planned, &before, saved.as_deref())).await
+        let task = task.clone();
+        vcs(&self.shared, move || {
+            let planned = task.keep_editor_saves(planned, turn);
+            worktree::put_back(planned, &before, saved.as_deref())
+        })
+        .await
     }
 
     /// Drops the records of the turns from `turn` on and applies any restamps to `before`.
     fn finish_rewind(s: &mut TaskState, turn: usize, restamped: Vec<(String, worktree::Stamp)>) {
         s.history.turns.truncate(turn);
+        for saved in s.editor_saves.values_mut() {
+            *saved = (*saved).min(turn.saturating_sub(1));
+        }
         s.task.prompt_suggestions.clear();
         if let Some(expired) = &mut s.task.expired_checkpoints {
             expired.turns = expired.turns.min(turn as u32);
@@ -4296,6 +4337,7 @@ impl AgentManager {
             let s = task.state.lock();
             (s.before.clone(), s.saved.as_ref().map(|name| self.shared.paths.store_dir.join(name)), s.touched.clone())
         };
+        let current = task.clone();
         let (restamped, restored) = vcs(&self.shared, move || {
             let (changes, rev) = match view {
                 AgentChangesView::Group => (at.grouped_changes(&before)?.uncommitted, worktree::head_commit(at.cwd())?),
@@ -4304,6 +4346,7 @@ impl AgentManager {
             let changes = worktree::made_by_task(changes, touched.as_deref());
             let selected = changes.iter().filter(|c| rel_paths.as_ref().is_none_or(|p| p.contains(&c.rel_path)));
             let plan = worktree::plan_selected(at.cwd(), rev.as_deref(), selected, &before, saved.as_deref())?;
+            let plan = current.keep_editor_saves(plan, 0);
             let restored: Vec<_> = plan.iter().map(|file| file.rel.clone()).collect();
             let restamped = worktree::put_back(plan, &before, saved.as_deref())?;
             Ok((restamped, restored))
@@ -4331,7 +4374,7 @@ impl AgentManager {
 
     /// Puts the last turn's changed files among `rel_paths` (all with `None`) back as they
     /// were when it started.
-    async fn rollback_turn(&self, task: &Task, rel_paths: Option<Vec<String>>) -> IdeResult<()> {
+    async fn rollback_turn(&self, task: &Arc<Task>, rel_paths: Option<Vec<String>>) -> IdeResult<()> {
         let (cwd, turn, before, saved) = {
             let s = task.state.lock();
             if s.task.expired_checkpoints.is_some()
@@ -4351,6 +4394,8 @@ impl AgentManager {
             )
         };
         let dir = task.turn_dir();
+        let current = task.clone();
+        let last = task.state.lock().history.turns.len().saturating_sub(1);
         let restamped = vcs(&self.shared, move || {
             let mut changed = match &turn.changed {
                 Some(changed) => changed.clone(),
@@ -4360,6 +4405,7 @@ impl AgentManager {
                 changed.retain(|rel| rel_paths.contains(rel));
             }
             let planned = worktree::rewind(&cwd, &turn, &dir, &changed)?;
+            let planned = current.keep_editor_saves(planned, last);
             worktree::put_back(planned, &before, saved.as_deref())
         })
         .await?;
@@ -4786,6 +4832,7 @@ impl Task {
                 before: Arc::new(file.before),
                 saved: file.saved,
                 touched: file.touched.map(Arc::new),
+                editor_saves: file.editor_saves,
                 pending_rollback: file.pending_rollback,
                 title_renamed: file.title_renamed,
                 auto_title: file.auto_title,
@@ -4850,6 +4897,14 @@ impl Task {
     /// Where the copies of the files already changed as the turns started are kept.
     fn turn_dir(&self) -> PathBuf {
         self.shared.paths.store_dir.join(format!("{}.turn", self.id))
+    }
+
+    fn keep_editor_saves(&self, mut plan: Vec<worktree::PutBack>, start: usize) -> Vec<worktree::PutBack> {
+        let s = self.state.lock();
+        if s.task.isolation == Isolation::Local {
+            plan.retain(|file| !s.editor_saves.get(file.path.as_path()).is_some_and(|turn| *turn >= start));
+        }
+        plan
     }
 
     /// The checkout as the last turn started, with the folder of its copies.
@@ -5226,7 +5281,6 @@ impl Task {
     /// Has the task file written within `SAVE_DELAY`, once for every change asked for by then:
     /// for what the next `persist` (the turn's next stop, shutdown) saves anyway, and a crash
     /// before it costs at most what changed in this window.
-    #[cfg(test)]
     fn persist_soon(self: &Arc<Self>) {
         let epoch = self.shared.shutdown_epoch();
         self.persist_soon_for_epoch(epoch);
@@ -5329,6 +5383,7 @@ impl Task {
                 before: (*s.before).clone(),
                 saved: s.saved.clone(),
                 touched: s.touched.as_deref().cloned(),
+                editor_saves: s.editor_saves.clone(),
                 turn: None,
                 turns: s.history.turns.iter().map(|t| t.as_deref().cloned()).collect(),
                 subagents: s.history.conversation.saved_subagents(),

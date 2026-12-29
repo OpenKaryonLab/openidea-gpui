@@ -1175,6 +1175,7 @@ impl Host {
         tracing::info!("opened {} in window {window} in {} ms {laps:?}", root.display(), started.elapsed().as_millis());
 
         let (db, http_history, agents) = self.project_services(&root, &project_key, &settings, &sink);
+        documents.add_observer(Arc::new(AgentSaveObserver(Arc::downgrade(&agents))));
         watch_db_sources(&db, &sink, &self.runtime);
         let notebooks = crate::notebook::NotebookService::new(
             self.local_data_dir.join("notebook-runtime").join(uuid::Uuid::new_v4().to_string()),
@@ -4038,6 +4039,15 @@ impl ide_agent::EnvSecrets for AgentEnvSecrets {
 
     fn keys(&self, prefix: &str) -> Vec<String> {
         self.secrets.keys(prefix)
+    }
+}
+
+struct AgentSaveObserver(std::sync::Weak<ide_agent::AgentManager>);
+impl DocumentObserver for AgentSaveObserver {
+    fn saved(&self, _: ide_core::DocId, path: &Path, _: &str, _: &[u8]) {
+        if let Some(manager) = self.0.upgrade() {
+            manager.editor_saved(path);
+        }
     }
 }
 

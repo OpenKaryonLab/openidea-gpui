@@ -12209,3 +12209,38 @@ async fn rollback_clears_prompt_suggestions() {
     mgr.rollback(&task.id, 0, false).await.unwrap();
     assert!(mgr.task_snapshot(&task.id).unwrap().prompt_suggestions.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_rollback_preserves_editor_saves_within_the_same_turn() {
+    for mode in 0..3 {
+        let repo = Checkout::new(Eol::Lf);
+        repo.write("mine.txt", "base\n");
+        repo.write("built.txt", "base\n");
+        repo.commit("init");
+        let mgr = manager(&repo.dir, Arc::new(FakeAgent::default()));
+        let task = mgr
+            .create(NewAgentTask {
+                prompt: text("Hello"),
+                provider: "claude".into(),
+                isolation: Isolation::Local,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        one_turn(&mgr, &task.id, None, || {
+            repo.write("mine.txt", "user\n");
+            mgr.editor_saved(&repo.dir.join("mine.txt"));
+            repo.write("built.txt", "agent\n");
+        })
+        .await;
+        match mode {
+            0 => {
+                mgr.rollback(&task.id, 0, true).await.unwrap();
+            }
+            1 => mgr.rollback_changes(&task.id, None, AgentChangesView::LastTurn).await.unwrap(),
+            _ => mgr.rollback_changes(&task.id, None, AgentChangesView::SinceStart).await.unwrap(),
+        }
+        assert_eq!(repo.read("mine.txt"), "user\n", "mode {mode}");
+        assert_eq!(repo.read("built.txt"), "base\n");
+    }
+}
