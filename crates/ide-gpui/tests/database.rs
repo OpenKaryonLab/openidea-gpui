@@ -1243,6 +1243,38 @@ fn diagram_action_opens_neighbors_from_the_tree(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn study_preview_is_local_and_never_overwrites_a_folder(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("flow.dot", b"digraph { a -> b; }")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    let file = rig.project().join("flow.dot");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("DOT", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.preview_dot(window, cx)));
+    rig.until("graph", |cx| cx.debug_bounds("study-graph").is_some());
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.new_study(window, cx)));
+    let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    assert!(chooser.read_with(&rig.cx, |c, _| c.is_open()));
+    let folder = rig.project().join("study");
+    assert!(!folder.exists());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let create = |rig: &mut common::Rig| {
+        rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.pick(window, cx)));
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Create", window, cx)));
+    };
+    create(&mut rig);
+    let note = folder.join("README.md");
+    rig.until("notes", |_| std::fs::read_to_string(&note).is_ok_and(|s| s.contains("## Question")));
+    let existing = folder.join("keep.txt");
+    std::fs::write(&existing, "original").unwrap();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.new_study(window, cx)));
+    create(&mut rig);
+    rig.cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+}
+
+#[gpui_kit::test]
 fn explicit_setup_discovers_new_xml_but_only_imports_checked_rows(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("one.db", b""), ("two.db", b"")]);
     rig.trust();

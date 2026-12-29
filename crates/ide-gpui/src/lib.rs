@@ -274,6 +274,7 @@ pub mod statusbar;
 pub mod strclip;
 pub mod structural;
 pub mod structure;
+pub mod study;
 pub mod swift;
 pub mod swifttest;
 pub mod syncoutput;

@@ -4711,6 +4711,7 @@ impl Render for DocView {
             .children(find_bar)
             .map(|d| crate::recorder::observe(d, cx))
             .map(|d| crate::actions::attach(d, cx))
+            .when(crate::study::is_dot(&self.path), |d| d.child(crate::study::preview_button()))
             .when(self.is_sql(), |d| d.child(self.sql_bar(cx)))
             .on_action(cx.listener(|this, _: &ToggleHeader, _, cx| this.toggle_header(cx)))
             .children(delimited_bar)
