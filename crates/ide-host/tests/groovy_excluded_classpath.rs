@@ -39,13 +39,12 @@ impl Handler for Groovy {
 }
 
 async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..500 {
-        if f() {
-            return;
-        }
+    // Opening several Gradle projects at once takes a while on Windows.
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !f() {
+        assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 /// A Gradle project at `dir` with the packages `keep` and, in `scratch/clone`, `dep`.

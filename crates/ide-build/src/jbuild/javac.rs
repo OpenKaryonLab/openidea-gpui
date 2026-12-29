@@ -621,8 +621,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pool_retires_idle_servers_and_restarts_on_next_build() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let java_home = tmp.path().join("jdk");
         let bin = java_home.join("bin");
@@ -634,10 +632,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '{{\"kind\":\"ready\",\"version\":\"17.0.0\"}}\\n'\nwhile IFS= read -r line; do\n  case \"$line\" in *exit*) exit 0 ;; esac\ndone\n",
             log_file.display()
         );
-        std::fs::write(&java_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&java_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&java_bin, perms).unwrap();
+        ide_core::script::write_executable_script(&java_bin, script);
 
         let jar = tmp.path().join("java-build.jar");
         std::fs::write(&jar, b"").unwrap();

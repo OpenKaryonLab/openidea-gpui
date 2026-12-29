@@ -1782,6 +1782,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dir = dunce::canonicalize(dir.path()).unwrap();
         let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        // The files the walk found: with this system's separators all the way.
+        let native = |name: &str| dir.join(name).components().collect::<PathBuf>().to_string_lossy().into_owned();
         let (options, mut sources) = javadoc_module(&dir);
         sources.class_paths = vec!["run.jar".into(), "compile-only.jar".into()];
         let options = JavadocRequest { class_paths: vec!["classes".into(), "run.jar".into()], ..options };
@@ -1799,7 +1801,7 @@ mod tests {
             ["-classpath", &class_path],
             // Without `module-info.java` and its folder: the module has no module path.
             ["-sourcepath", &at("src/gen/in")],
-            [&at("src/a/A.java"), &at("src/gen/in/I.java")],
+            [&native("src/a/A.java"), &native("src/gen/in/I.java")],
         ];
         assert_eq!(args, expected.concat());
     }

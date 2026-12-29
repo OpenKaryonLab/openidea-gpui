@@ -187,5 +187,7 @@ fn a_full_query_marks_the_head_its_decorations_show() {
     });
     let head = concurrent.iter().find(|c| c.refs.iter().any(|r| r == "HEAD")).unwrap();
     assert_eq!(head.message.trim(), "commit 3");
-    assert_eq!(marks(concurrent), serial);
+    // The full and the summary walk may list the two branches in a different order.
+    let by_commit = |marks: Marks| marks.into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(by_commit(marks(concurrent)), by_commit(serial));
 }
