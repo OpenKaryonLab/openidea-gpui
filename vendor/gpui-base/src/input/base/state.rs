@@ -3171,6 +3171,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.update_scroll_offset_parts(old_offset.x + delta.x, old_y_f64 + f64::from(f32::from(delta.y)), cx);
         }
 
+        if self.is_code_editor() && (self.effective_scroll_y_f64() - old_y_f64).abs() > f64::EPSILON {
+            window.note_scroll(cx.entity_id());
+        }
+
         // Text that has room to scroll keeps a scroll over it even where the
         // text ends, so reaching the end does not scroll the region around the
         // input; text that fits leaves the scroll to that region.

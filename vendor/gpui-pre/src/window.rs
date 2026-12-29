@@ -1290,6 +1290,8 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    scroll_source: Option<EntityId>,
+    scroll_updates: SmallVec<[EntityId; 6]>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2496,6 +2498,8 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            scroll_source: None,
+            scroll_updates: SmallVec::new(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -4048,6 +4052,8 @@ impl Window {
         self.record_entities_accessed(cx);
         self.reset_cursor_style(cx);
         self.refreshing = false;
+        self.scroll_source = None;
+        self.scroll_updates.clear();
         self.invalidator.set_phase(DrawPhase::None);
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
@@ -4085,8 +4091,27 @@ impl Window {
         cx.entities.restore_accessed(entities);
     }
 
+    /// Mark a consumed scroll for this draw only. Another input or a full
+    /// refresh invalidates the hint before any cached views can be reused.
+    pub fn note_scroll(&mut self, source: EntityId) {
+        self.scroll_source = Some(source);
+    }
+
+    /// Only allow a scroll and the caller's known scroll observers. An
+    /// unrelated update, refresh, or accessibility pass needs a live render.
+    pub fn is_scroll_update(&self, source: EntityId, observers: &[EntityId]) -> bool {
+        self.scroll_source == Some(source)
+            && !self.refreshing
+            && !self.is_a11y_active()
+            && self.scroll_updates.contains(&source)
+            && self.scroll_updates.iter().all(|id| *id == source || observers.contains(id))
+    }
+
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        if self.scroll_source.is_some() {
+            self.scroll_updates.extend(views.iter().copied());
+        }
         for entity in views.drain() {
             self.mark_view_dirty(entity);
         }
@@ -6284,6 +6309,10 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        // A wheel packet must not mask a pending keystroke or an asynchronous
+        // change to one of the same entities before the next draw.
+        let already_dirty = self.invalidator.is_dirty();
+        self.scroll_source = None;
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -6444,6 +6473,9 @@ impl Window {
         // is the last chance for drag listeners to see the pointer leave and reset their state.
         self.promote_external_drag_to_platform(&event, cx);
 
+        if already_dirty {
+            self.scroll_source = None;
+        }
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
             self.input_rate_tracker.borrow_mut().record_input();
