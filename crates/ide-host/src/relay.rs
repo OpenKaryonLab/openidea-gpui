@@ -27,9 +27,22 @@ pub fn parse_args(args: &[String]) -> Result<(String, u16), String> {
 /// the target is done (the copy of `input` may still be blocked: the caller exits). Fails only
 /// when the connection can't be opened. An input EOF allows ten idle seconds for a final reply.
 pub fn relay(host: &str, port: u16, mut input: impl Read + Send + 'static, mut output: impl Write) -> io::Result<()> {
-    let mut from_target = connect(host, port)?;
-    from_target.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let mut to_target = from_target.try_clone()?;
+    let target = connect(host, port)?;
+    let mut to_target = target.try_clone()?;
+    // Read on a thread of its own and not with a read timeout, after which Windows leaves a connection undefined.
+    let mut from_target = target.try_clone()?;
+    let (replied, replies) = mpsc::sync_channel::<Vec<u8>>(4);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match from_target.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(0) | Err(_) => break,
+                Ok(n) if replied.send(buf[..n].to_vec()).is_err() => break,
+                Ok(_) => {}
+            }
+        }
+    });
     let writing = Arc::new(Mutex::new(None::<Instant>));
     let stalled = writing.clone();
     let (finished, eof) = mpsc::channel();
@@ -53,7 +66,6 @@ pub fn relay(host: &str, port: u16, mut input: impl Read + Send + 'static, mut o
         let _ = to_target.shutdown(Shutdown::Write);
         let _ = finished.send(Instant::now());
     });
-    let mut buf = [0u8; 16 * 1024];
     let mut input_closed = None;
     loop {
         // A blocked write must not hide Docker closing stdin indefinitely.
@@ -68,11 +80,11 @@ pub fn relay(host: &str, port: u16, mut input: impl Read + Send + 'static, mut o
         if input_closed.is_some_and(|at| at.elapsed() >= EOF_GRACE) {
             break;
         }
-        match from_target.read(&mut buf) {
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if output.write_all(&buf[..n]).and_then(|()| output.flush()).is_err() {
+        match replies.recv_timeout(Duration::from_millis(100)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(reply) => {
+                if output.write_all(&reply).and_then(|()| output.flush()).is_err() {
                     break;
                 }
                 if input_closed.is_some() {
@@ -81,7 +93,8 @@ pub fn relay(host: &str, port: u16, mut input: impl Read + Send + 'static, mut o
             }
         }
     }
-    let _ = from_target.shutdown(Shutdown::Both);
+    // This also ends the reading thread.
+    let _ = target.shutdown(Shutdown::Both);
     Ok(())
 }
 
