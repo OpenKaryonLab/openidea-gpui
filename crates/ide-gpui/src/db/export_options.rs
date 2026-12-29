@@ -1,4 +1,4 @@
-//! CSV of the rows currently loaded, with an explicit spreadsheet-safe mode.
+//! CSV of the loaded page or a fresh read-only stream, with an explicit spreadsheet-safe mode.
 use super::*;
 use gpui_kit::component::Selectable as _;
 
@@ -12,7 +12,11 @@ pub(super) struct Options {
 
 impl Options {
     pub fn bytes(self, columns: &[String], rows: &[Vec<Option<String>>]) -> Vec<u8> {
-        if !self.escape && !self.null_marker && !self.utf16 {
+        self.batch(columns, rows, true)
+    }
+
+    fn batch(self, columns: &[String], rows: &[Vec<Option<String>>], first: bool) -> Vec<u8> {
+        if first && !self.escape && !self.null_marker && !self.utf16 {
             return to_csv(columns, rows).into_bytes();
         }
         let field = |s: &str| {
@@ -38,26 +42,128 @@ impl Options {
             }
             out.push('\n')
         };
-        row(columns.iter().map(|s| Some(s.as_str())).collect());
+        if first {
+            row(columns.iter().map(|s| Some(s.as_str())).collect());
+        }
         for cells in rows {
             row(cells.iter().map(|s| s.as_deref()).collect())
         }
         if self.utf16 {
-            std::iter::once(0xfeff).chain(out.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+            first.then_some(0xfeff).into_iter().chain(out.encode_utf16()).flat_map(u16::to_le_bytes).collect()
         } else {
             out.into_bytes()
         }
     }
 }
 
+use ide_core::{CancellationToken, IdeError, IdeResult};
+use tokio::io::AsyncWriteExt as _;
+
+#[derive(Default)]
+pub(super) struct Job {
+    cancel: Option<CancellationToken>,
+    status: Option<String>,
+}
+
+impl Job {
+    pub fn active(&self) -> bool {
+        self.cancel.is_some()
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+async fn stream(
+    db: &ide_db::DbManager,
+    id: &str,
+    sql: String,
+    options: Options,
+    path: PathBuf,
+    cancel: CancellationToken,
+) -> IdeResult<usize> {
+    let dir = path.parent().ok_or_else(|| IdeError::invalid("Missing export folder"))?.to_owned();
+    let (file, temp) = tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(dir))
+        .await
+        .map_err(|e| IdeError::internal(e.to_string()))??
+        .into_parts();
+    let file = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::fs::File::from_std(file)));
+    let mut first = true;
+    let count = db
+        .export_query(id, sql, &cancel, |columns, rows| {
+            let names = columns.into_iter().map(|c| c.name).collect::<Vec<_>>();
+            let data = options.batch(&names, &rows, std::mem::take(&mut first));
+            let file = file.clone();
+            async move {
+                file.lock().await.write_all(&data).await?;
+                Ok(())
+            }
+        })
+        .await?;
+    let mut file =
+        std::sync::Arc::try_unwrap(file).map_err(|_| IdeError::internal("Export still writing"))?.into_inner();
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::task::spawn_blocking(move || {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        temp.persist(path).map_err(|e| IdeError::from(e.error))?;
+        Ok(count)
+    })
+    .await
+    .map_err(|e| IdeError::internal(e.to_string()))?
+}
+
+pub(super) fn status<T: 'static>(job: &Job, cx: &Context<T>, get: fn(&mut T) -> &mut Job) -> Option<AnyElement> {
+    let message = job.status.clone()?;
+    let busy = job.cancel.is_some();
+    Some(
+        div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .px_2()
+            .child(message)
+            .child(
+                Button::new("csv-status")
+                    .debug_selector(|| "csv-status".into())
+                    .small()
+                    .label(if busy { "Cancel export" } else { "Dismiss" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let job = get(this);
+                        if let Some(cancel) = &job.cancel {
+                            cancel.cancel();
+                            job.status = Some("Cancelling export…".into());
+                        } else {
+                            job.status = None;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .into_any_element(),
+    )
+}
+
 pub(super) fn bar<T: 'static>(
     opts: Options,
+    all: Option<(&Backend, &DataSource, String)>,
+    job: fn(&mut T) -> &mut Job,
     result: Option<&QueryResult>,
     cx: &Context<T>,
     get: fn(&mut T) -> &mut Options,
     save: fn(&mut T, &mut Window, &mut Context<T>),
 ) -> AnyElement {
     let count = result.map_or(0, |r| r.rows.len());
+    let all = all
+        .filter(|(_, source, sql)| ide_db::DbManager::can_export_query(source.driver, sql))
+        .map(|(backend, source, sql)| (backend.clone(), source.id.clone(), sql));
     let scope = if result.is_some_and(|r| r.has_more) { "Loaded page only" } else { "Loaded rows" };
     div()
         .id("csv-options")
@@ -98,6 +204,59 @@ pub(super) fn bar<T: 'static>(
                     cx.notify()
                 })),
         )
+        .when_some(all, |d, (backend, id, sql)| {
+            d.child(
+                Button::new("save-all-csv")
+                    .debug_selector(|| "save-all-csv".into())
+                    .small()
+                    .label("All rows · rerun SELECT read-only")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if job(this).cancel.is_some() {
+                            return;
+                        }
+                        get(this).open = false;
+                        let cancel = CancellationToken::new();
+                        *job(this) = Job { cancel: Some(cancel.clone()), status: Some("Exporting all rows…".into()) };
+                        cx.notify();
+                        let (backend, id, sql) = (backend.clone(), id.clone(), sql.clone());
+                        let data = backend.dirs.data.clone();
+                        let last = crate::session::ui_load::<PathBuf>(&data, EXPORT_KEY).filter(|d| d.is_dir());
+                        let asked = cx.prompt_for_new_path(&last.unwrap_or_else(dirs_home), Some("all-rows.csv"));
+                        cx.spawn_in(window, async move |this, cx| {
+                            let status = if let Ok(Ok(Some(path))) = asked.await {
+                                let folder = path.parent().map(Path::to_owned);
+                                let token = cancel.clone();
+                                let task = cx.update(|_, cx| {
+                                    backend.call_trusted(cx, move |host, w| async move {
+                                        let db = host.project(&w)?.db.clone();
+                                        stream(&db, &id, sql, opts, path, token).await
+                                    })
+                                });
+                                let Ok(task) = task else { return };
+                                let result = task.await;
+                                Some(match result {
+                                    Ok(n) => {
+                                        crate::session::ui_store(&data, EXPORT_KEY, &folder);
+                                        format!("Exported {n} rows")
+                                    }
+                                    Err(_) if cancel.is_cancelled() => "Export cancelled".to_owned(),
+                                    Err(e) => format!("Export failed: {}", e.message),
+                                })
+                            } else {
+                                None
+                            };
+                            this.update(cx, |this, cx| {
+                                let job = job(this);
+                                job.cancel = None;
+                                job.status = status;
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })),
+            )
+        })
         .into_any_element()
 }
 

@@ -155,7 +155,19 @@ fn export(bytes: Vec<u8>, name: String, backend: &Backend, window: &mut Window, 
         .spawn(cx, async move |cx| {
             if let Ok(Ok(Some(path))) = asked.await {
                 let target = path.clone();
-                match cx.background_executor().spawn(async move { std::fs::write(target, bytes) }).await {
+                match cx
+                    .background_executor()
+                    .spawn(async move {
+                        {
+                            use std::io::Write;
+                            let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+                            temp.write_all(&bytes)?;
+                            temp.as_file().sync_all()?;
+                            temp.persist(target).map(|_| ()).map_err(|e| e.error)
+                        }
+                    })
+                    .await
+                {
                     Ok(()) => crate::session::ui_store(&data, EXPORT_KEY, &path.parent()),
                     Err(e) => tracing::warn!("export to {}: {e}", path.display()),
                 }
@@ -178,6 +190,7 @@ pub struct Console {
     file: bool,
     pub transaction_open: bool,
     export_options: export_options::Options,
+    export_job: export_options::Job,
     editor: Entity<TextareaState>,
     pub outcomes: Vec<StatementOutcome>,
     /// The run failed as a whole (the connection, not a statement).
@@ -237,6 +250,7 @@ impl Console {
             file,
             transaction_open: false,
             export_options: Default::default(),
+            export_job: Default::default(),
             editor,
             outcomes: Vec::new(),
             error: None,
@@ -432,6 +446,10 @@ impl Console {
 
     /// Export to CSV: the rows shown, with every cell whole (cells shown cut short are read again first). When the
     /// result has more rows than were fetched, the suggested file name says which rows the file holds.
+    pub fn exporting(&self) -> bool {
+        self.export_job.active()
+    }
+
     pub fn export_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(result), Some(statement)) = (self.result.clone(), self.result_statement.clone()) else { return };
         let name = if result.has_more {
@@ -634,9 +652,15 @@ impl Render for Console {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .children(export_options::status(&self.export_job, cx, |this| &mut this.export_job))
             .when(self.export_options.open && self.result.is_some(), |d| {
                 d.child(export_options::bar(
                     self.export_options,
+                    self.result_statement
+                        .as_ref()
+                        .filter(|_| !self.transaction_open && !self.running)
+                        .map(|q| (&self.backend, &self.source, q.text.clone())),
+                    |this| &mut this.export_job,
                     self.result.as_ref(),
                     cx,
                     |this| &mut this.export_options,
@@ -669,6 +693,7 @@ pub struct TableView {
     backend: Backend,
     nav: relations::Navigation,
     export_options: export_options::Options,
+    export_job: export_options::Job,
     refresh: u64,
     pub source: DataSource,
     pub schema: String,
@@ -720,6 +745,7 @@ impl TableView {
             parked: Vec::new(),
             nav: Default::default(),
             export_options: Default::default(),
+            export_job: Default::default(),
             refresh: 0,
             backend,
             source,
@@ -1017,9 +1043,19 @@ impl Render for TableView {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .children(export_options::status(&self.export_job, cx, |this| &mut this.export_job))
             .when(self.export_options.open && self.page.is_some(), |d| {
                 d.child(export_options::bar(
                     self.export_options,
+                    (own && !self.loading).then(|| {
+                        let (filter, sort) = &self.filter.applied;
+                        (
+                            &self.backend,
+                            &self.source,
+                            ide_db::sql::table_query(self.source.driver, &self.schema, &self.table, Some(filter), sort),
+                        )
+                    }),
+                    |this| &mut this.export_job,
                     self.page.as_ref().map(|p| &p.result),
                     cx,
                     |this| &mut this.export_options,
