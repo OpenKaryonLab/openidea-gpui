@@ -280,6 +280,25 @@ fn a_slow_plugin_is_dropped_and_the_other_answers() {
 }
 
 #[test]
+fn a_plugin_too_slow_for_the_edit_path_is_told_from_one_without_colours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = tight(tmp.path());
+    install_pair(&host, tmp.path());
+    ready(&host, tmp.path());
+    let document = doc(tmp.path(), "javascript", 4);
+    let ask =
+        |nodes: &[_]| host.provide_syntax_decorations_or_late(&document, &[asked()], nodes, &CancellationToken::new());
+    let (marks, late) = ask(&signal("sleep:200"));
+    keeps_the_other(&marks);
+    assert!(late);
+    // The late call is over in the end, and nothing is missing any more.
+    assert!((0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        !ask(&pair()).1
+    }));
+}
+
+#[test]
 fn uninstalling_a_spinning_plugin_keeps_the_other_answering() {
     let tmp = tempfile::tempdir().unwrap();
     let host = Arc::new(tight(tmp.path()));

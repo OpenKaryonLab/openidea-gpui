@@ -33,6 +33,8 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 /// How long the text rests before the plugins are asked to colour it, and the wait for a parse under way.
 const SYNTAX_DELAY: Duration = Duration::from_millis(50);
+/// Colours the host or a slow plugin did not answer are asked for again after these waits.
+const SYNTAX_RETRIES: [Duration; 3] = [Duration::from_millis(250), Duration::from_secs(1), Duration::from_secs(4)];
 const PARSE_POLL: Duration = Duration::from_millis(100);
 const MAX_SYNTAX_NODES: usize = 8192;
 /// How much higher than its text a label is.
@@ -552,9 +554,14 @@ pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
                 None => cx.background_executor().timer(PARSE_POLL).await,
             }
         };
-        let batch = if nodes.is_empty() {
-            None
-        } else {
+        if nodes.is_empty() {
+            this.update(cx, |v, cx| v.plugin_marks.syntax.text.clone().set(Vec::new(), cx)).ok();
+            return;
+        }
+        // The next change of the text or the lines on screen replaces this task.
+        let mut waits = SYNTAX_RETRIES.into_iter();
+        loop {
+            let nodes = nodes.clone();
             let Ok(ask) = this.update(cx, |v, cx| {
                 let plugins = v.backend.plugins()?;
                 Some(provider.ask(&v.plugin_marks.syntax.slot, text.len(), cx, move |host, w, id, doc| async move {
@@ -563,30 +570,48 @@ pub fn tick(view: &mut DocView, cx: &mut Context<DocView>) {
             }) else {
                 return;
             };
-            match ask {
+            let batch = match ask {
                 Some(ask) => ask.await.ok(),
                 None => None,
+            };
+            let wait = batch.as_ref().is_none_or(|b| b.late).then(|| waits.next()).flatten();
+            // What is missing now is not taken away yet: it is asked for once more.
+            if wait.is_none() || batch.as_ref().is_some_and(|b| b.stale || !b.marks.is_empty()) {
+                let Ok(stale) = this.update(cx, |v, cx| show_syntax(v, &text, batch, cx)) else { return };
+                if stale {
+                    return;
+                }
             }
-        };
-        this.update(cx, |v, cx| {
-            if batch.as_ref().is_some_and(|b| b.stale) {
-                v.plugin_marks.syntax.seen = None;
-                return cx.notify();
-            }
-            let (p, dark) = (*theme::palette(cx), theme::is_dark(cx));
-            let marks = batch.into_iter().flat_map(|b| b.marks).filter_map(|m| {
-                let color = match &m.foreground {
-                    Some(own) => hex(Some(if dark { &own.dark } else { &own.light }))?,
-                    None => p.rainbow()[m.token.strip_prefix("rainbow-")?.parse::<usize>().ok()?.checked_sub(1)?],
-                };
-                let range = crate::lsp::offset_of(&text, m.range.start)..crate::lsp::offset_of(&text, m.range.end);
-                Some(TextDecoration::new(range, HighlightStyle { color: Some(color), ..Default::default() }))
-            });
-            let marks = marks.collect();
-            v.plugin_marks.syntax.text.clone().set(marks, cx);
-        })
-        .ok();
+            let Some(wait) = wait else { return };
+            cx.background_executor().timer(wait).await;
+        }
     }));
+}
+
+/// Shows the colours of `batch`; whether they are of an older text, and are asked for anew.
+fn show_syntax(
+    v: &mut DocView,
+    text: &Rope,
+    batch: Option<ide_plugin::SyntaxDecorationBatch>,
+    cx: &mut Context<DocView>,
+) -> bool {
+    if batch.as_ref().is_some_and(|b| b.stale) {
+        v.plugin_marks.syntax.seen = None;
+        cx.notify();
+        return true;
+    }
+    let (p, dark) = (*theme::palette(cx), theme::is_dark(cx));
+    let marks = batch.into_iter().flat_map(|b| b.marks).filter_map(|m| {
+        let color = match &m.foreground {
+            Some(own) => hex(Some(if dark { &own.dark } else { &own.light }))?,
+            None => p.rainbow()[m.token.strip_prefix("rainbow-")?.parse::<usize>().ok()?.checked_sub(1)?],
+        };
+        let range = crate::lsp::offset_of(text, m.range.start)..crate::lsp::offset_of(text, m.range.end);
+        Some(TextDecoration::new(range, HighlightStyle { color: Some(color), ..Default::default() }))
+    });
+    let marks = marks.collect();
+    v.plugin_marks.syntax.text.clone().set(marks, cx);
+    false
 }
 
 /// The text, the lines on screen and the syntax tree over them; `None` while the text is being parsed.

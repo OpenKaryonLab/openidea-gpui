@@ -1164,6 +1164,9 @@ pub struct SyntaxDecorationBatch {
     pub version: u64,
     pub epoch: u64,
     pub stale: bool,
+    /// A plugin has not answered in time, so its colours are missing: ask again.
+    #[serde(default)]
+    pub late: bool,
     pub marks: Vec<SyntaxDecoration>,
 }
 

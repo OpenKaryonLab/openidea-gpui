@@ -388,7 +388,7 @@ pub async fn plugin_syntax_decorations(
     epoch: u64,
 ) -> IdeResult<SyntaxDecorationBatch> {
     let Ok(project) = host.project(window) else {
-        return Ok(SyntaxDecorationBatch { version: 0, epoch, stale: false, marks: Vec::new() });
+        return Ok(SyntaxDecorationBatch { version: 0, epoch, stale: false, late: false, marks: Vec::new() });
     };
     let plugins = plugins.clone();
     let documents = project.documents.clone();
@@ -402,10 +402,10 @@ pub async fn plugin_syntax_decorations(
         let version = u64::from(snap.version);
         // `large` is the code insight limit stamped when the document was opened.
         if snap.large {
-            return Ok(Some((version, Vec::new())));
+            return Ok(Some((version, (Vec::new(), false))));
         }
         let document = ProviderDocument { path: snap.path.0, language: snap.language.0, version, text: snap.text };
-        let marks = plugins.provide_syntax_decorations(&document, &ranges, &nodes, &work_cancel);
+        let marks = plugins.provide_syntax_decorations_or_late(&document, &ranges, &nodes, &work_cancel);
         Ok(Some((version, marks)))
     })
     .await;
@@ -413,8 +413,8 @@ pub async fn plugin_syntax_decorations(
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
-    let Some((version, marks)) = result? else {
-        return Ok(SyntaxDecorationBatch { version: 0, epoch, stale: false, marks: Vec::new() });
+    let Some((version, (marks, late))) = result? else {
+        return Ok(SyntaxDecorationBatch { version: 0, epoch, stale: false, late: false, marks: Vec::new() });
     };
     let current = host
         .project(window)
@@ -427,10 +427,11 @@ pub async fn plugin_syntax_decorations(
             version: current.unwrap_or(version),
             epoch,
             stale: true,
+            late: false,
             marks: Vec::new(),
         });
     }
-    Ok(SyntaxDecorationBatch { version, epoch, stale: false, marks })
+    Ok(SyntaxDecorationBatch { version, epoch, stale: false, late, marks })
 }
 
 /// Every plugin's console highlight rules (later changes arrive as `consoleRulesChanged`).

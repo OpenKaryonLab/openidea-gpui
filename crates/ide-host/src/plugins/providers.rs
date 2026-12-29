@@ -653,8 +653,10 @@ impl PluginHost {
         plugins: impl IntoIterator<Item = Arc<LoadedPlugin>>,
         cancel: &CancellationToken,
         f: impl FnOnce(&mut Runtime, Duration) -> Result<R, CallError> + Clone + Send + 'static,
-    ) -> Vec<(Arc<LoadedPlugin>, R)> {
-        std::thread::scope(|scope| {
+    ) -> (Vec<(Arc<LoadedPlugin>, R)>, bool) {
+        let late = std::sync::atomic::AtomicBool::new(false);
+        let answers = std::thread::scope(|scope| {
+            let late = &late;
             let calls: Vec<_> = plugins
                 .into_iter()
                 .map(|plugin| {
@@ -673,13 +675,17 @@ impl PluginHost {
                             actor.call_edit_cancellable(cancel, CANCEL_GRACE, self.limits.edit_soft, move |rt| {
                                 f(rt, hard)
                             });
+                        if matches!(result, Err(ActorError::SoftTimeout)) {
+                            late.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let items = self.finish_provider_call(&plugin, &actor, started, result)?;
                         (!cancel.is_cancelled()).then_some((plugin, items))
                     })
                 })
                 .collect();
             calls.into_iter().filter_map(|call| call.join().ok().flatten()).collect()
-        })
+        });
+        (answers, late.into_inner())
     }
 
     pub(super) fn finish_provider_call<R>(
@@ -977,6 +983,7 @@ impl PluginHost {
         }
         let doc = Arc::new(doc.clone());
         self.edit_calls_cancellable(plugins, cancel, move |rt, timeout| rt.provide_diagnostics(&doc, timeout))
+            .0
             .into_iter()
             .map(|(plugin, items)| (plugin.id().to_owned(), items))
             .collect()
@@ -1070,34 +1077,47 @@ impl PluginHost {
         nodes: &[ide_plugin::SyntaxNodeSnapshot],
         cancel: &CancellationToken,
     ) -> Vec<ide_plugin::SyntaxDecoration> {
+        self.provide_syntax_decorations_or_late(doc, ranges, nodes, cancel).0
+    }
+
+    /// The colours, and whether a plugin was too slow for the edit path: its answer is missing, not empty.
+    pub fn provide_syntax_decorations_or_late(
+        &self,
+        doc: &ProviderDocument,
+        ranges: &[ide_core::Range],
+        nodes: &[ide_plugin::SyntaxNodeSnapshot],
+        cancel: &CancellationToken,
+    ) -> (Vec<ide_plugin::SyntaxDecoration>, bool) {
         if ranges.is_empty() || nodes.is_empty() || cancel.is_cancelled() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let plugins: Vec<_> =
             self.syntax_decoration_plugins(&doc.language).filter(|p| self.enabled_for_path(p, &doc.path)).collect();
         if plugins.is_empty() || ide_plugin::validate_syntax_snapshot(&doc.text, ranges, nodes).is_err() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let owned_ranges = Arc::<[_]>::from(ranges);
         let owned_nodes = Arc::<[_]>::from(nodes);
         let d = Arc::new(doc.clone());
-        self.edit_calls_cancellable(plugins, cancel, move |rt, timeout| {
+        let (answers, late) = self.edit_calls_cancellable(plugins, cancel, move |rt, timeout| {
             rt.provide_syntax_decorations(&d, &owned_ranges, &owned_nodes, timeout)
-        })
-        .into_iter()
-        .flat_map(|(plugin, marks)| {
-            let id = plugin.id().to_owned();
-            ide_plugin::filter_syntax_marks(&doc.text, ranges, marks).into_iter().map(move |mark| {
-                ide_plugin::SyntaxDecoration {
-                    plugin: id.clone(),
-                    range: mark.range,
-                    token: mark.token,
-                    foreground: mark.foreground,
-                }
+        });
+        let marks = answers
+            .into_iter()
+            .flat_map(|(plugin, marks)| {
+                let id = plugin.id().to_owned();
+                ide_plugin::filter_syntax_marks(&doc.text, ranges, marks).into_iter().map(move |mark| {
+                    ide_plugin::SyntaxDecoration {
+                        plugin: id.clone(),
+                        range: mark.range,
+                        token: mark.token,
+                        foreground: mark.foreground,
+                    }
+                })
             })
-        })
-        .take(ide_plugin::MAX_SYNTAX_MARKS)
-        .collect()
+            .take(ide_plugin::MAX_SYNTAX_MARKS)
+            .collect();
+        (marks, late)
     }
 
     fn syntax_decoration_plugins(&self, language: &str) -> impl Iterator<Item = Arc<LoadedPlugin>> {
