@@ -314,3 +314,41 @@ fn postgresql(cx: &mut TestAppContext) {
     assert_eq!(client.value(left), "0", "nothing keeps running in the server");
     client.run(&format!("drop schema {SCHEMA} cascade"));
 }
+
+/// Closing the tab asks for a transaction decision. Use a disposable table to
+/// observe both decisions without changing the existing row-editing scenario.
+#[gpui_kit::test]
+fn postgres_console_decisions_and_ordered_export(cx: &mut TestAppContext) {
+    let Some(mut client) = connect(cx, "OPENIDEA_TEST_POSTGRES", DbDriver::Postgres, "postgres") else { return };
+    let table = format!("console_decision_{}", std::process::id());
+    client.run(&format!("create table {table}(id integer primary key, n integer)"));
+    client.run(&format!("insert into {table} values(1,0)"));
+    let key = console_key(&client.id);
+    let area = client.rig.ws.read_with(&client.rig.cx, |w, _| w.editors().clone());
+    let overlay = client.rig.ws.read_with(&client.rig.cx, |w, _| w.overlay().clone());
+    let console = client.console.clone();
+    let select = format!("select n from {table} where id=1");
+    for (action, n) in [("Commit", 71), ("Roll back", 99)] {
+        client.run("begin");
+        client.run(&format!("update {table} set n={n} where id=1"));
+        assert_eq!(client.value(&select), n.to_string());
+        assert!(console.read_with(&client.rig.cx, |c, _| c.transaction_open));
+        client.rig.cx.update(|window, cx| area.update(cx, |a, cx| a.close_extra_asking(&key, window, cx)));
+        client.rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(action, window, cx)));
+        assert_eq!(client.finish(), None);
+        assert!(!console.read_with(&client.rig.cx, |c, _| c.transaction_open));
+        assert_eq!(client.value(&select), "71", "{action}");
+    }
+    client.run(&format!("drop table {table}"));
+    client.run("select id from generate_series(1,15000) id order by id desc");
+    let csv = client.rig.dir.path().join("ordered.csv");
+    click(&mut client.rig, "db-console-export", 1);
+    click(&mut client.rig, "save-all-csv", 1);
+    let target = csv.clone();
+    client.rig.cx.simulate_new_path_selection(move |_| Some(target));
+    client.rig.until("all rows", |cx| console.read_with(cx, |c, _| !c.exporting()));
+    let data = std::fs::read_to_string(csv).unwrap();
+    let mut lines = data.lines();
+    assert_eq!(lines.next(), Some("id"));
+    assert!(lines.eq((1..=15000).rev().map(|n| n.to_string())));
+}

@@ -1288,7 +1288,12 @@ fn explicit_setup_discovers_new_xml_but_only_imports_checked_rows(cx: &mut TestA
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, xml).unwrap();
     let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
-    for expected in [2, 1] {
+    let changed = xml.replace("</component>",r#"<data-source name="Third" uuid="three"><jdbc-url>jdbc:sqlite:$PROJECT_DIR$/three.db</jdbc-url></data-source></component>"#);
+    for (round, expected) in [2, 1, 2, 1].into_iter().enumerate() {
+        if round == 2 {
+            std::fs::write(rig.project().join("three.db"), b"").unwrap();
+            std::fs::write(&path, &changed).unwrap();
+        }
         rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.project_setup(window, cx)));
         rig.until("inventory", |cx| chooser.read_with(cx, |c, _| c.is_open()));
         rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.set_query("Data sources", window, cx)));
@@ -1299,14 +1304,114 @@ fn explicit_setup_discovers_new_xml_but_only_imports_checked_rows(cx: &mut TestA
         });
         assert_eq!(chooser.read_with(&rig.cx, |c, _| c.labels()).len(), expected);
         if expected == 2 {
+            if round == 2 {
+                assert!(chooser.read_with(&rig.cx, |c, _| c.labels()).iter().any(|label| label.contains("Third")));
+                rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.set_query("Third", window, cx)));
+                rig.cx.run_until_parked();
+            }
             rig.cx.update(|window, cx| {
                 chooser.update(cx, |c, cx| {
                     c.tick_selected(cx);
                     c.pick(window, cx)
                 })
             });
-            rig.until("one imported source", |cx| panel.read_with(cx, |p, _| p.sources.len() == 1));
+            rig.until("one additional imported source", |cx| {
+                panel.read_with(cx, |p, _| p.sources.len() == 1 + round / 2)
+            });
+        } else {
+            rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.close(window, cx)));
         }
     }
-    assert_eq!(std::fs::read_to_string(path).unwrap(), xml);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), changed);
+}
+
+#[gpui_kit::test]
+fn full_export_is_ordered_and_cancellation_preserves_the_destination(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(
+        cx,
+        &[
+            "create table t(id integer primary key)",
+            "with recursive n(i) as (select 1 union all select i+1 from n where i<15000) insert into t select i from n",
+            "select id from t order by id desc",
+        ],
+    );
+    let csv = rig.dir.path().join("full.csv");
+    std::fs::write(&csv, "original").unwrap();
+    let export = |rig: &mut common::Rig| {
+        click(rig, "db-console-export", 1);
+        click(rig, "save-all-csv", 1);
+        let target = csv.clone();
+        rig.cx.simulate_new_path_selection(move |_| Some(target));
+    };
+    export(&mut rig);
+    rig.until("all rows", |cx| console.read_with(cx, |c, _| !c.exporting()));
+    let data = std::fs::read_to_string(&csv).unwrap();
+    let mut lines = data.lines();
+    assert_eq!(lines.next(), Some("id"));
+    assert!(lines.eq((1..=15000).rev().map(|n| n.to_string())));
+    click(&mut rig, "csv-status", 1);
+    run(&mut rig, &console, "select a.id from t a cross join t b");
+    export(&mut rig);
+    rig.until("export running", |cx| cx.debug_bounds("csv-status").is_some());
+    click(&mut rig, "csv-status", 1);
+    rig.until("cancel", |cx| console.read_with(cx, |c, _| !c.exporting()));
+    assert_eq!(std::fs::read_to_string(csv).unwrap(), data);
+}
+
+fn changed_while_choosing(cx: &mut TestAppContext, edit: bool) {
+    let (mut rig, _, _) = prepared(cx, &["select 7"]);
+    let path = rig.project().join("changed.sql");
+    std::fs::write(&path, "select 12").unwrap();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path, None, window, cx)));
+    rig.until("SQL file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let doc = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = doc.read_with(&rig.cx, |d, _| d.state.clone());
+    rig.cx.simulate_keystrokes("ctrl-a ctrl-enter");
+    rig.until("choose source", |cx| ws.read_with(cx, |w, cx| w.chooser().read(cx).is_open()));
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        if edit {
+            s.insert("select 77".to_owned(), window, cx);
+        } else {
+            s.set_selected_range(0..3, cx);
+        }
+    });
+    rig.cx.run_until_parked();
+    let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.pick(window, cx)));
+    rig.until("attached session", |cx| doc.read_with(cx, |d, _| d.sql_console.is_some()));
+    doc.read_with(&rig.cx, |d, cx| {
+        let c = d.sql_console.as_ref().unwrap().read(cx);
+        assert!(!c.running && c.outcomes.is_empty());
+    });
+}
+#[gpui_kit::test]
+fn selection_changed_during_source_picker(cx: &mut TestAppContext) {
+    changed_while_choosing(cx, false)
+}
+#[gpui_kit::test]
+fn text_changed_during_source_picker(cx: &mut TestAppContext) {
+    changed_while_choosing(cx, true)
+}
+
+#[gpui_kit::test]
+fn running_query_keeps_its_tab_until_stopped(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(cx, &["select 1"]);
+    let area = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    let key = console.read_with(&rig.cx, |c, _| ide_gpui::db::console_key(&c.source.id));
+    rig.cx.update(|window, cx| {
+        console.update(cx, |c, cx| {
+            c.set_text(
+                "with recursive n(i) as (select 1 union all select i+1 from n where i<5000000) select max(i) from n",
+                window,
+                cx,
+            )
+        })
+    });
+    click(&mut rig, "db-console-run", 1);
+    assert!(console.read_with(&rig.cx, |c, _| c.running));
+    rig.cx.update(|window, cx| area.update(cx, |a, cx| a.close_extra_asking(&key, window, cx)));
+    assert!(area.read_with(&rig.cx, |a, _| a.extra(&key).is_some()));
+    console.read_with(&rig.cx, |c, _| c.stop());
+    rig.until("stopped", |cx| console.read_with(cx, |c, _| !c.running));
 }
