@@ -2839,3 +2839,33 @@ fn cfml_survives_unclosed_and_mismatched_tags() {
         let _ = syntax().tags(&lang("cfml"), src);
     }
 }
+
+#[test]
+fn outline_python_type_aliases() {
+    let src = "type Point = tuple[float, float]\ntype Pair[T] = tuple[T, T]\ntype _Internal = int\n";
+    let items = syntax().outline(&lang("python"), src);
+    assert_eq!(
+        items.iter().map(|item| (item.kind, item.name.as_str())).collect::<Vec<_>>(),
+        [(SymbolKind::TypeAlias, "Point"), (SymbolKind::TypeAlias, "Pair"), (SymbolKind::TypeAlias, "_Internal"),]
+    );
+    assert_eq!(items[0].selection_range, ide_core::Range::new(Pos::new(0, 5), Pos::new(0, 10)));
+    assert_eq!(items[1].selection_range, ide_core::Range::new(Pos::new(1, 5), Pos::new(1, 9)));
+    assert_eq!(items[2].visibility, Some(Visibility::Private));
+    let t = tags("python", src);
+    assert!(has_tag(&t, "Point", SymbolKind::TypeAlias, None));
+    assert!(has_tag(&t, "Pair", SymbolKind::TypeAlias, None));
+}
+
+#[test]
+fn outline_python_decorated_definitions_include_their_decorators() {
+    let src = "@dataclass\nclass Task:\n    @property\n    def title(self):\n        return ''\n";
+    let items = syntax().outline(&lang("python"), src);
+    let task = &items[0];
+    assert_eq!((task.kind, task.name.as_str()), (SymbolKind::Class, "Task"));
+    assert_eq!(task.range.start, Pos::new(0, 0));
+    assert_eq!(task.selection_range, ide_core::Range::new(Pos::new(1, 6), Pos::new(1, 10)));
+    let title = &task.children[0];
+    assert_eq!((title.kind, title.name.as_str()), (SymbolKind::Method, "title"));
+    assert_eq!(title.range.start, Pos::new(2, 4));
+    assert_eq!(title.selection_range, ide_core::Range::new(Pos::new(3, 8), Pos::new(3, 13)));
+}

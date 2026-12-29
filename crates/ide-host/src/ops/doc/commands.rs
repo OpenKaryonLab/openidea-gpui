@@ -132,6 +132,25 @@ pub async fn doc_set_line_ending(host: &Host, window: &str, doc: DocId, line_end
 #[command(trust = always)]
 pub async fn doc_outline(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<OutlineItem>> {
     let project = host.project(window)?;
+    // Keep provider results and the large-file fallback. Normal Python documents
+    // use the same versioned syntax tree as the editor, without starting an LSP.
+    if project.documents.language(doc)?.as_str() == "python"
+        && crate::ops::lsp::plugin_providers(host, window, doc, crate::plugins::ProviderKind::DocumentSymbols).is_none()
+    {
+        let python = Arc::clone(&project);
+        if let Some(items) = blocking(move || {
+            let snap = python.documents.text_snapshot(doc)?;
+            if snap.large || snap.language.as_str() != "python" {
+                return Ok(None);
+            }
+            let items = python.syntax.outline(doc, &snap.language, snap.version, &snap.text);
+            Ok((!items.is_empty()).then(|| Arc::unwrap_or_clone(items)))
+        })
+        .await?
+        {
+            return Ok(items);
+        }
+    }
     let lsp = project.lsp.document_symbols(doc).await.ok().flatten();
     let lsp = if lsp.as_ref().is_none_or(|v| v.is_empty()) {
         if let Some((plugins, d)) =
