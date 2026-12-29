@@ -216,7 +216,8 @@ pub(crate) fn parse_worktrees(text: &str) -> Vec<Worktree> {
             match key {
                 "worktree" => {
                     wt = Some(Worktree {
-                        path: value.into(),
+                        // Git writes `C:/x` on Windows, where the user copies `C:\x`.
+                        path: Path::new(value).components().collect::<PathBuf>().into(),
                         head: None,
                         branch: None,
                         main: out.is_empty(),

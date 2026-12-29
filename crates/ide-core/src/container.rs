@@ -117,7 +117,7 @@ impl ContainerExec {
         }
         out.extend(self.run_args.iter().cloned());
         // After the toolchain's options: the folder and the program the build planned win.
-        out.extend(["--name".to_owned(), name.to_owned(), "--workdir".to_owned(), cwd.to_string_lossy().into_owned()]);
+        out.extend(["--name".to_owned(), name.to_owned(), "--workdir".to_owned(), crate::ipc_path::to_ipc(cwd)]);
         let mut cli_env = self.env.clone();
         for (key, value) in env {
             if key.eq_ignore_ascii_case("PATH") {
