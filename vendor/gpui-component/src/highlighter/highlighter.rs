@@ -45,6 +45,8 @@ pub struct SyntaxHighlighter {
     language: SharedString,
     query: Option<Query>,
     capture_labels: Vec<SharedString>,
+    /// Only raw captures are reused. The theme and overlays can change on every frame.
+    viewport: Mutex<Option<(Range<usize>, Vec<HighlightItem>)>>,
     /// The full injections query. This is used to build injection layers during parsing.
     injections_query: Option<Arc<Query>>,
 
@@ -452,6 +454,7 @@ impl SyntaxHighlighter {
             text: Rope::new(),
             parser: Parser::new(),
             tree: None,
+            viewport: Default::default(),
             injection_layers: Mutex::default(),
             deferred_injections: Mutex::default(),
             deferred_injection_timeout: None,
@@ -566,6 +569,7 @@ impl SyntaxHighlighter {
             text: Rope::new(),
             parser,
             tree: None,
+            viewport: Default::default(),
             injection_layers: Mutex::default(),
             deferred_injections: Mutex::default(),
             deferred_injection_timeout: None,
@@ -584,6 +588,7 @@ impl SyntaxHighlighter {
     /// Apply only the structural `edit` to the existing tree and update the stored text,
     /// without re-parsing.
     pub fn edit_tree(&mut self, edit: Option<InputEdit>, text: &Rope) {
+        *lock(&self.viewport) = None;
         if let (Some(edit), Some(tree)) = (edit, self.tree.as_mut()) {
             tree.edit(&edit);
         }
@@ -684,6 +689,7 @@ impl SyntaxHighlighter {
             return true;
         }
 
+        *lock(&self.viewport) = None;
         // If there's no grammar for the language, just update the text.
         if self.parser.language().is_none() {
             self.text = text.clone();
@@ -1124,6 +1130,7 @@ impl SyntaxHighlighter {
             return;
         }
 
+        *lock(&self.viewport) = None;
         self.tree = Some(tree);
         self.set_injections(injections);
     }
@@ -1322,6 +1329,38 @@ impl SyntaxHighlighter {
         self.match_styles(0..text.len()).into_iter().map(|item| (item.range, item.name)).collect()
     }
 
+    // A sliding viewport over an unchanged Python buffer. Query one screen
+    // ahead and behind. A range query can capture siblings outside the window,
+    // so clip *before* resolving styles and retain capture precedence.
+    fn viewport_captures(&self, range: &Range<usize>) -> Vec<HighlightItem> {
+        const LIMIT: usize = 16 * 1024;
+        static ENABLED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("KARYOFORGE_NO_VIEWPORT_CAPTURES").is_none());
+        if self.language.as_ref() != "python"
+            || !(256..=LIMIT).contains(&range.len())
+            || self.text.len() < 2 * range.len()
+            || !*ENABLED
+            || !lock(&self.injection_layers).is_empty()
+            || !lock(&self.deferred_injections).is_empty()
+        {
+            return self.match_styles(range.clone());
+        }
+        let mut slot = lock(&self.viewport);
+        let visible = |item: &&HighlightItem| item.range.start < range.end && item.range.end > range.start;
+        if let Some((window, items)) = slot.as_ref()
+            && window.start <= range.start
+            && window.end >= range.end
+        {
+            return items.iter().filter(visible).cloned().collect();
+        }
+        let window =
+            range.start.saturating_sub(range.len())..range.end.saturating_add(range.len()).min(self.text.len());
+        let items = self.match_styles(window.clone());
+        let result = items.iter().filter(visible).cloned().collect();
+        *slot = (items.len() <= 1024).then_some((window, items));
+        result
+    }
+
     /// Returns the syntax highlight styles for a range of text.
     ///
     /// The argument `range` is the range of bytes in the text to highlight.
@@ -1355,7 +1394,7 @@ impl SyntaxHighlighter {
         let start_offset = range.start;
 
         self.parse_deferred_injections(range);
-        let highlights = self.match_styles(range.clone());
+        let highlights = self.viewport_captures(range);
 
         // let mut iter_count = 0;
         for item in highlights {
@@ -1598,6 +1637,42 @@ mod tests {
         let mut highlighter = SyntaxHighlighter::new("no-such-language");
         assert!(highlighter.update(None, &rope, None));
         assert!(highlighter.tree().is_none());
+    }
+
+    #[cfg(feature = "tree-sitter-python")]
+    #[test]
+    fn viewport_matches_fresh_python_queries_across_edits_and_direction_changes() {
+        let mut highlighter = SyntaxHighlighter::try_new("python").unwrap();
+        for prefix in ["", "# another header\n"] {
+            let code = format!(
+                "{}{}",
+                prefix,
+                "def name(x):\n    s = \"\"\"abc\nvalue\"\"\"\n    return f'answer {x + 2}' # note\n".repeat(220)
+            );
+            let rope = Rope::from(code.as_str());
+            assert!(highlighter.update(None, &rope, None));
+            assert!(lock(&highlighter.viewport).is_none());
+            assert!(highlighter.tree().is_some());
+            for start in [0, 84, 119, 560, 270, 2400, 1900, 0] {
+                let range = start..start + 1170;
+                let visible = |items: Vec<HighlightItem>| {
+                    items
+                        .into_iter()
+                        .filter(|i| i.range.start < range.end && i.range.end > range.start)
+                        .map(|i| (i.range, i.name))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    visible(highlighter.viewport_captures(&range)),
+                    visible(highlighter.match_styles(range.clone()))
+                );
+                if std::env::var_os("KARYOFORGE_NO_VIEWPORT_CAPTURES").is_none() {
+                    assert!(lock(&highlighter.viewport).is_some());
+                }
+            }
+        }
+        highlighter.edit_tree(None, &Rope::from("π"));
+        assert!(lock(&highlighter.viewport).is_none());
     }
 
     /// While a background reparse is pending (sync-parse timeout, or the
