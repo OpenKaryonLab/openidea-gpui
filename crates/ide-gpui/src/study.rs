@@ -172,6 +172,74 @@ struct Graph {
     levels: Vec<usize>,
 }
 const SIMPLE: &str = "Preview supports simple digraph pipelines with node names and -> edges";
+// Split only outside quoted text. Labels can contain separators, URL-like text,
+// and escaped quotes. There is deliberately no HTML or external resource loader.
+fn statements(body: &str) -> Result<Vec<&str>, &'static str> {
+    let mut parts = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut start = 0;
+        let mut quote = false;
+        let mut escaped = false;
+        for (i, c) in line.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' if quote => escaped = true,
+                '"' => quote = !quote,
+                ';' if !quote => {
+                    parts.push(line[start..i].trim());
+                    start = i + 1;
+                }
+                '/' if !quote && line[i..].starts_with("//") => {
+                    parts.push(line[start..i].trim());
+                    start = line.len();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if quote {
+            return Err(SIMPLE);
+        }
+        parts.push(line[start..].trim());
+    }
+    parts.retain(|p| !p.is_empty());
+    Ok(parts)
+}
+
+fn node_label(attrs: &str) -> Result<String, &'static str> {
+    let value = attrs
+        .trim()
+        .strip_suffix(']')
+        .and_then(|a| a.trim().strip_prefix("label"))
+        .and_then(|a| a.trim().strip_prefix('='))
+        .map(str::trim)
+        .ok_or(SIMPLE)?;
+    let value = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(SIMPLE)?;
+    let mut text = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(c @ ('"' | '\\')) => text.push(c),
+                _ => return Err(SIMPLE),
+            },
+            '"' => return Err(SIMPLE),
+            c => text.push(c),
+        }
+    }
+    if text.is_empty() || text.len() > 128 || text.chars().any(char::is_control) {
+        return Err(SIMPLE);
+    }
+    Ok(text)
+}
+
 impl Graph {
     fn parse(s: &str) -> Result<Self, &'static str> {
         let (prefix, body) = s.trim().strip_suffix('}').and_then(|v| v.split_once('{')).ok_or(SIMPLE)?;
@@ -180,36 +248,48 @@ impl Graph {
             return Err(SIMPLE);
         }
         let mut g = Graph::default();
-        for line in body.lines() {
-            let line = line.split("//").next().unwrap_or_default();
-            for st in line.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                let mut last = None;
-                for name in st.split("->").map(str::trim) {
-                    let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(name);
-                    if name.is_empty()
-                        || name.len() > 96
-                        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '-'))
-                    {
-                        return Err(SIMPLE);
-                    }
-                    let i = if let Some(i) = g.names.iter().position(|v| v == name) {
-                        i
-                    } else {
-                        if g.names.len() >= 128 {
-                            return Err("Preview supports up to 128 nodes");
-                        }
-                        g.names.push(name.to_owned());
-                        g.names.len() - 1
-                    };
-                    if let Some(from) = last {
-                        if g.edges.len() >= 256 {
-                            return Err("Preview supports up to 256 edges");
-                        }
-                        g.edges.push((from, i))
-                    }
-                    last = Some(i);
+        let mut labels = std::collections::HashMap::new();
+        for st in statements(body)? {
+            let (st, label) = if let Some((head, attrs)) = st.split_once('[') {
+                if head.contains("->") {
+                    return Err("Only node labels are supported");
                 }
+                (head.trim(), Some(node_label(attrs)?))
+            } else {
+                (st, None)
+            };
+            let mut last = None;
+            for name in st.split("->").map(str::trim) {
+                let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(name);
+                if name.is_empty()
+                    || name.len() > 96
+                    || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '-'))
+                {
+                    return Err(SIMPLE);
+                }
+                let i = if let Some(i) = g.names.iter().position(|v| v == name) {
+                    i
+                } else {
+                    if g.names.len() >= 128 {
+                        return Err("Preview supports up to 128 nodes");
+                    }
+                    g.names.push(name.to_owned());
+                    g.names.len() - 1
+                };
+                if let Some(from) = last {
+                    if g.edges.len() >= 256 {
+                        return Err("Preview supports up to 256 edges");
+                    }
+                    g.edges.push((from, i))
+                }
+                last = Some(i);
             }
+            if let (Some(i), Some(label)) = (last, label) {
+                labels.insert(i, label);
+            }
+        }
+        for (i, label) in labels {
+            g.names[i] = label;
         }
         if g.names.is_empty() {
             return Err(SIMPLE);
@@ -302,6 +382,23 @@ impl Render for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn labels_do_not_change_edges_or_activate_links() {
+        let g = Graph::parse(
+            r#"digraph {
+            # first stage
+            a -> b; a [label="One; // literal"]; // comment
+            b [label="Two \"quoted\""];
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(g.names, ["One; // literal", "Two \"quoted\""]);
+        assert_eq!(g.edges, [(0, 1)]);
+        for s in ["a [image=\"foo\"]", "a [label=<b>]", "a [label=\"open]", "a -> b [label=\"edge\"]"] {
+            assert!(Graph::parse(&format!("digraph {{ {s} }}")).is_err());
+        }
+    }
+
     #[test]
     fn layout_branches_and_rejects_cycles_and_invalid_folder_names() {
         let g = Graph::parse("digraph x { input -> one -> out; input -> two -> out; }").unwrap();
