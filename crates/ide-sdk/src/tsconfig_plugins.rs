@@ -158,6 +158,21 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    /// RUSTSEC-2026-0650: nested raw values got around serde_json's depth limit.
+    #[test]
+    fn a_crafted_tsconfig_does_not_overflow_the_stack() {
+        let mut nested = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "tsconfig.json", &nested);
+        assert!(plugins(&tmp.path().join("tsconfig.json"), 0, &mut String::new()).is_empty());
+    }
+
     #[test]
     fn declared_plugins_resolve_to_the_project_packages() {
         let tmp = tempfile::tempdir().unwrap();
