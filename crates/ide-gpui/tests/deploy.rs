@@ -306,3 +306,16 @@ fn remote_host_browses_an_ssh_configuration(cx: &mut TestAppContext) {
     rig.until("the error", |cx| panel.read_with(cx, |p, _| p.error.is_some()));
     assert!(on_screen(&mut rig, "rh-path"));
 }
+
+#[gpui_kit::test]
+fn overwrite_warning_is_a_project_setting(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("file.txt", b"v1")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.deployment_configuration(window, cx)));
+    let config: Entity<ConfigDialog> = rig.ws.read_with(&rig.cx, |w, _| w.deploy_dialog()).unwrap();
+    assert!(!config.read_with(&rig.cx, |c, _| c.warn_on_overwrite));
+    rig.cx.update(|_, cx| config.update(cx, |_, cx| cx.emit(ide_gpui::deploy::ConfigEvent::WarnOnOverwrite(true))));
+    rig.until("overwrite warning", |cx| ws.read_with(cx, |w, _| w.deployment_settings().warn_on_overwrite));
+    assert!(config.read_with(&rig.cx, |c, _| c.warn_on_overwrite));
+}

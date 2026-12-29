@@ -342,6 +342,7 @@ pub enum ConfigEvent {
     Remove(String),
     /// The default server; empty for none.
     SetDefault(String),
+    WarnOnOverwrite(bool),
     AddGroup(String),
     RemoveGroup(String),
     /// Puts a server into a group or takes it out.
@@ -358,6 +359,7 @@ pub struct ConfigDialog {
     pub groups: Vec<DeploymentGroup>,
     pub group_name: Entity<InputState>,
     pub default_server: String,
+    pub warn_on_overwrite: bool,
     pub name: Entity<InputState>,
     pub host: Entity<InputState>,
     pub port: Entity<InputState>,
@@ -390,6 +392,7 @@ impl ConfigDialog {
             groups: settings.groups.clone(),
             group_name,
             default_server: settings.default_server.clone(),
+            warn_on_overwrite: settings.warn_on_overwrite,
             name,
             host,
             port,
@@ -406,6 +409,7 @@ impl ConfigDialog {
         self.servers = settings.servers.clone();
         self.groups = settings.groups.clone();
         self.default_server = settings.default_server.clone();
+        self.warn_on_overwrite = settings.warn_on_overwrite;
         cx.notify();
     }
 
@@ -580,6 +584,12 @@ impl Render for ConfigDialog {
             .flex()
             .flex_col()
             .gap_2()
+            .child(
+                Checkbox::new("deploy-warn-overwrite")
+                    .label(crate::locale::text("Warn before overwriting files changed since the last transfer"))
+                    .checked(self.warn_on_overwrite)
+                    .on_click(cx.listener(|_, checked: &bool, _, cx| cx.emit(ConfigEvent::WarnOnOverwrite(*checked)))),
+            )
             .child(dialog::heading("Servers", cx))
             .children(servers)
             .when(self.servers.is_empty(), |d| d.child(dialog::hint("No deployment servers", cx)))

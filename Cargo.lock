@@ -6670,6 +6670,7 @@ dependencies = [
 name = "ide-remote"
 version = "0.1.56"
 dependencies = [
+ "blake3",
  "dunce",
  "futures",
  "globset",

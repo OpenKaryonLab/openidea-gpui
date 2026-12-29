@@ -370,7 +370,9 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::RemoteConnectionLost { .. }
         | IdeEvent::UpdateStatusChanged { .. }
         | IdeEvent::UpdateAvailable { .. } => false,
-        IdeEvent::McpRequest { .. } | IdeEvent::McpRequestClosed { .. } => trusted,
+        IdeEvent::McpRequest { .. } | IdeEvent::McpRequestClosed { .. } | IdeEvent::DeploymentConflicts { .. } => {
+            trusted
+        }
         IdeEvent::DbSourcesChanged
         | IdeEvent::AutomationsChanged
         | IdeEvent::PlotAdded { .. }

@@ -483,6 +483,7 @@ pub struct Workspace {
     scripts_waiting: HashSet<String>,
     /// The pick list of New Scratch File, Run Anything and New from Template.
     pub(crate) chooser: Entity<crate::chooser::Chooser>,
+    deployment_conflicts: std::collections::VecDeque<ide_core::event::DeploymentConflict>,
     pub(crate) plugin_prompts: crate::plugins::prompts::Prompts,
     plugin_navigation: Entity<crate::plugins::navigation::Navigation>,
     pub(crate) plugin_events: crate::plugins::events::Events,
@@ -1347,11 +1348,17 @@ impl Workspace {
                 }
                 cx.notify()
             }),
-            cx.observe_in(&overlay, window, |this, _, window, cx| this.next_plugin_prompt(window, cx)),
+            cx.observe_in(&overlay, window, |this, _, window, cx| {
+                this.next_plugin_prompt(window, cx);
+                this.next_deployment_conflict(window, cx);
+            }),
             cx.observe(&tree, |this, _, cx| this.track_plugin_tree(cx)),
             cx.subscribe(&plugin_navigation, |this, _, event, cx| this.on_navigation(event, cx)),
             cx.observe(&debugger, |this, _, cx| this.check_plugin_debugs(cx)),
-            cx.observe_in(&chooser, window, |this, _, window, cx| this.next_plugin_prompt(window, cx)),
+            cx.observe_in(&chooser, window, |this, _, window, cx| {
+                this.next_plugin_prompt(window, cx);
+                this.next_deployment_conflict(window, cx);
+            }),
             cx.on_focus_lost(window, |this, window, cx| {
                 if let Some(view) = this.editors.read(cx).active().cloned() {
                     view.update(cx, |v, cx| v.request_focus(cx));
@@ -1401,6 +1408,7 @@ impl Workspace {
             everywhere,
             find_popup: find_popup.clone(),
             chooser,
+            deployment_conflicts: Default::default(),
             plugin_prompts: Default::default(),
             plugin_navigation,
             plugin_events: Default::default(),
@@ -2631,6 +2639,51 @@ impl Workspace {
         None
     }
 
+    fn next_deployment_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.read(cx).is_open() || self.chooser.read(cx).is_open() {
+            return;
+        }
+        let Some(conflict) = self.deployment_conflicts.pop_front() else { return };
+        let ws = cx.weak_entity();
+        let prompt = Prompt {
+            title: "Remote file changed".into(),
+            body: format!(
+                "{} on {} changed since the last transfer. Overwrite it with {}?",
+                conflict.remote_path,
+                conflict.server,
+                conflict.path.display()
+            ),
+            input: None,
+            choices: vec![
+                Choice::cancel().primary(),
+                Choice::new("Overwrite", move |_, _, cx| {
+                    ws.update(cx, |w, cx| {
+                        let task = w.backend.call_trusted(cx, move |host, window| async move {
+                            ops::deploy::deploy_overwrite(&window, &host, conflict, ide_core::RequestId::next()).await
+                        });
+                        cx.spawn(async move |ws, cx| {
+                            let result = task.await;
+                            ws.update(cx, |w, cx| match result {
+                                Ok(r) if r.files == 1 => w.notify(Level::Info, "File uploaded", cx),
+                                Ok(_) => w.notify(
+                                    Level::Warning,
+                                    "The file changed again. Review it and retry the upload.",
+                                    cx,
+                                ),
+                                Err(e) => w.notify(Level::Error, e.message, cx),
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    })
+                    .ok();
+                })
+                .danger(),
+            ],
+        };
+        self.overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+    }
+
     pub fn upload_to_default_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.deploy_targets(window, cx);
         if paths.is_empty() {
@@ -2804,6 +2857,21 @@ impl Workspace {
                         d.default_server.clear();
                     }
                 }),
+                E::WarnOnOverwrite(on) => {
+                    let scope = if this.project.is_some() {
+                        ide_workspace::SettingsScope::Project
+                    } else {
+                        ide_workspace::SettingsScope::Global
+                    };
+                    ops::project::settings_set(
+                        &this.backend.host,
+                        &this.backend.window,
+                        scope,
+                        "deployment.warnOnOverwrite".into(),
+                        on.to_string(),
+                    )
+                    .map(|_| ())
+                }
                 E::SetDefault(id) => this.change_deployment(|d| d.default_server = id.clone()),
                 E::AddGroup(name) => this.change_deployment(|d| {
                     // The default is a server or a group by id: the two kinds never share one.
@@ -4643,6 +4711,13 @@ impl Workspace {
                     }
                     self.git(cx).update(cx, |g, cx| g.set_filter(filter, cx));
                 }
+            }
+            BackendEvent::Ide(IdeEvent::DeploymentConflicts { conflicts }) => {
+                for conflict in conflicts {
+                    self.deployment_conflicts.retain(|c| c.server != conflict.server || c.path != conflict.path);
+                    self.deployment_conflicts.push_back(conflict.clone());
+                }
+                self.next_deployment_conflict(window, cx);
             }
             BackendEvent::Ide(IdeEvent::McpRequestClosed { id }) => {
                 self.mcp_queue.retain(|(i, _)| i != id);
