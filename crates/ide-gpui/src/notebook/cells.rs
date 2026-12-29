@@ -117,12 +117,11 @@ impl NotebookView {
         if self.id().is_none() {
             return;
         }
-        let done = self.enqueue(After::Edit(edit), cx);
+        let done = self.enqueue(After::Edit(edit, window.window_handle()), cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Some(result)) = done.await else { return };
             this.update_in(cx, |this, window, cx| {
-                if let Ok(snapshot) = result {
-                    this.apply(snapshot, window, cx);
+                if result.is_ok() {
                     let at = this.editors.get(&cell).map(|e| {
                         let text = e.read(cx).text().clone();
                         lsp::pos_at(&text, caret.min(text.len()))

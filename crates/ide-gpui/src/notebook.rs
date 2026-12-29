@@ -68,7 +68,11 @@ enum After {
     /// Nothing more, even while the run it belongs to starts.
     Flush,
     Save,
-    Edit(NotebookEdit),
+    Edit(NotebookEdit, AnyWindowHandle),
+    History {
+        redo: bool,
+        window: AnyWindowHandle,
+    },
     Restart,
 }
 
@@ -543,6 +547,10 @@ impl NotebookView {
     ) -> oneshot::Receiver<Option<IdeResult<NotebookSnapshot>>> {
         let (done, answer) = oneshot::channel();
         let previous = self.tail.clone();
+        let apply_before_next = match &after {
+            After::Edit(_, window) | After::History { window, .. } => Some(*window),
+            _ => None,
+        };
         let link = cx.spawn(async move |this, cx| {
             if let Some(previous) = previous {
                 previous.await;
@@ -556,7 +564,7 @@ impl NotebookView {
                     let idle = match &after {
                         After::Send => edits.is_empty() || this.running,
                         After::Flush => edits.is_empty(),
-                        After::Save | After::Edit(_) | After::Restart => false,
+                        After::Save | After::Edit(..) | After::History { .. } | After::Restart => false,
                     };
                     if idle {
                         if matches!(after, After::Send) && !this.running {
@@ -583,7 +591,9 @@ impl NotebookView {
                         }
                         let snapshot = match after {
                             After::Save => ops::notebook::notebook_save(&host, &w, id).await?,
-                            After::Edit(edit) => ops::notebook::notebook_edit(&host, &w, id, version, edit).await?,
+                            After::History { redo: true, .. } => ops::notebook::notebook_redo(&host, &w, id).await?,
+                            After::History { redo: false, .. } => ops::notebook::notebook_undo(&host, &w, id).await?,
+                            After::Edit(edit, _) => ops::notebook::notebook_edit(&host, &w, id, version, edit).await?,
                             After::Restart => ops::notebook::notebook_restart(&host, &w, id).await?,
                             After::Send | After::Flush => {
                                 if !refresh && let Some(reply) = latest {
@@ -648,6 +658,21 @@ impl NotebookView {
                 cx.notify();
             })
             .ok();
+            // The next link can be Save or another edit. Reconcile editors before it reads pending text.
+            if let Some(window) = apply_before_next
+                && let Ok(NotebookEditResult::Snapshot(snapshot)) = &result
+            {
+                window
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |view, cx| {
+                            if view.id().as_ref() == Some(&snapshot.id) {
+                                view.apply(snapshot.clone(), window, cx);
+                            }
+                        })
+                        .ok();
+                    })
+                    .ok();
+            }
             let reply = match result {
                 Ok(NotebookEditResult::Ack(_)) => None,
                 Ok(NotebookEditResult::Snapshot(snapshot)) => Some(Ok(snapshot)),
@@ -910,8 +935,18 @@ impl NotebookView {
         self.change(edit, true, window, cx);
     }
 
+    // Source and structural edits share the document history. Never pop an unrelated cell's local stack.
+    fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.snapshot.is_none() {
+            return;
+        }
+        self.flush = None;
+        drop(self.enqueue(After::History { redo, window: window.window_handle() }, cx));
+    }
+
     pub fn delete_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(cell) = self.selected.clone() else { return };
+        window.focus(&self.focus, cx);
         self.change(NotebookEdit::DeleteCell { cell }, false, window, cx);
     }
 
@@ -952,13 +987,12 @@ impl NotebookView {
             return;
         }
         let before: Vec<String> = self.snapshot.iter().flat_map(|s| s.cells.iter().map(|c| c.id.clone())).collect();
-        let done = self.enqueue(After::Edit(edit), cx);
+        let done = self.enqueue(After::Edit(edit, window.window_handle()), cx);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Some(result)) = done.await else { return };
             this.update_in(cx, |this, window, cx| match result {
                 Ok(snapshot) => {
                     let added = snapshot.cells.iter().find(|c| !before.contains(&c.id)).map(|c| c.id.clone());
-                    this.apply(snapshot, window, cx);
                     if let Some(cell) = added.filter(|_| select_new) {
                         this.selected = Some(cell.clone());
                         if let Some(editor) = this.editors.get(&cell) {
@@ -1331,6 +1365,18 @@ impl Render for NotebookView {
             .text_size(metrics::fs_ui())
             .text_color(p.fg)
             .on_action(cx.listener(|this, _: &crate::workspace::Save, window, cx| this.save(window, cx)))
+            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
+                if !this.running {
+                    cx.stop_propagation();
+                    this.history(false, window, cx);
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, window, cx| {
+                if !this.running {
+                    cx.stop_propagation();
+                    this.history(true, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &RunCell, window, cx| this.run_selected(window, cx)))
             .on_action(cx.listener(|this, _: &RunCellAndSelectBelow, window, cx| this.run_and_select_below(window, cx)))
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| this.run_all(window, cx)))

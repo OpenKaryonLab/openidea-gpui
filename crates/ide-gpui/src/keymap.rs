@@ -114,6 +114,9 @@ fn ctrl_shortcuts() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-s", crate::mdstyle::ToggleStrikethrough, Some(MARKDOWN)),
         KeyBinding::new("ctrl-shift-c", crate::mdstyle::ToggleCodeSpan, Some(MARKDOWN)),
         KeyBinding::new("ctrl-shift-u", crate::mdstyle::CreateLink, Some(MARKDOWN)),
+        KeyBinding::new("ctrl-z", gpui_kit::component::input::Undo, Some("Notebook")),
+        KeyBinding::new("ctrl-shift-z", gpui_kit::component::input::Redo, Some("Notebook")),
+        KeyBinding::new("ctrl-y", gpui_kit::component::input::Redo, Some("Notebook")),
         KeyBinding::new("ctrl-enter", crate::db::ExecuteQuery, Some("DbConsole")),
         KeyBinding::new("ctrl-enter", crate::agent::SendPrompt, Some("AgentComposer || AgentQuestion")),
         KeyBinding::new("ctrl-enter", crate::git::CommitChanges, Some("CommitTree")),
@@ -175,6 +178,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-alt-right", NavForward, ws),
         // scratch.new
         KeyBinding::new("cmd-shift-n", crate::scratch::NewScratchFile, ws),
+        KeyBinding::new("cmd-z", gpui_kit::component::input::Undo, Some("Notebook")),
+        KeyBinding::new("cmd-shift-z", gpui_kit::component::input::Redo, Some("Notebook")),
         KeyBinding::new("cmd-enter", crate::db::ExecuteQuery, Some("DbConsole")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f2", crate::db::StopQuery, Some("DbConsole")),

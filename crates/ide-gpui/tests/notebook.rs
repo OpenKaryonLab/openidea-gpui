@@ -1007,3 +1007,40 @@ fn a_cell_is_split_at_the_caret_and_merged_with_its_neighbour(cx: &mut TestAppCo
     rig.cx.run_until_parked();
     assert_eq!(order(&view, &rig.cx).len(), 4, "code is not merged into Markdown");
 }
+
+#[gpui_kit::test]
+fn cell_history_survives_focus_changes_and_saves(cx: &mut TestAppContext) {
+    let mut source: serde_json::Value = serde_json::from_str(NOTEBOOK).unwrap();
+    let cell = &mut source["cells"][1];
+    cell["metadata"] = serde_json::json!({"tags": ["keep"]});
+    cell["execution_count"] = 2.into();
+    cell["outputs"] = serde_json::json!([{"output_type":"stream","name":"stdout","text":["42\n"]}]);
+    let mut rig = rig_with(cx, &[("history.ipynb", source.to_string().as_bytes())]);
+    rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
+    let (path, view) = open_notebook(&mut rig, "history.ipynb");
+    view.update(&mut rig.cx, |v, cx| v.select("sum".into(), cx));
+    click(&mut rig, "nb-delete");
+    advance(&mut rig, "deletion", |cx| order(&view, cx) == ["intro", "boom"]);
+    let (undo, redo) = ("cmd-z", "cmd-shift-z");
+    rig.cx.simulate_keystrokes(undo);
+    rig.until("toolbar undo", |cx| order(&view, cx) == ["intro", "sum", "boom"]);
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.editor("boom").unwrap().update(cx, |e, cx| e.focus(window, cx));
+        })
+    });
+    rig.cx.simulate_keystrokes(redo);
+    rig.until("redo in a cell", |cx| order(&view, cx) == ["intro", "boom"]);
+    rig.cx.simulate_keystrokes(undo);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.save(window, cx)));
+    rig.until("restored file", |cx| order(&view, cx).len() == 3 && view.read_with(cx, |v, cx| !v.is_dirty(cx)));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["cells"][1], source["cells"][1]);
+    let editor = view.read_with(&rig.cx, |v, _| v.editor("boom").unwrap().clone());
+    rig.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
+    rig.cx.simulate_keystrokes("a");
+    assert_ne!(editor.read_with(&rig.cx, |e, _| e.value()), "1 / 0");
+    rig.cx.simulate_keystrokes(undo);
+    rig.until("undo text", |cx| editor.read_with(cx, |e, _| e.value() == "1 / 0"));
+    assert_eq!(order(&view, &rig.cx), ["intro", "sum", "boom"]);
+}
