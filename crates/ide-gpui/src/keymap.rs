@@ -692,6 +692,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::settings::OpenSettings>("File", "file.settings", "Settings\u{2026}"),
         a::<SaveAll>("File", "file.save", "Save All"),
         a::<crate::exporthtml::ExportToHtml>("File", "file.exportToHtml", "Export to HTML\u{2026}"),
+        a::<crate::study::PreviewRecords>("View", "study.previewRecords", "Preview Scientific Records"),
         a::<crate::study::PreviewDot>("View", "study.previewDot", "Preview DOT Pipeline"),
         a::<crate::study::NewStudy>("File", "study.new", "New Study from Template"),
         a::<crate::project_setup::ProjectSetup>("File", "file.projectSetup", "Project Structure and Setup"),

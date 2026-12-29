@@ -989,6 +989,11 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
         crate::study::PreviewDot,
         |this, window, cx| this.preview_dot(window, cx)
     );
+    on!(
+        ws.active_editor(cx).is_some_and(|d| crate::study::supports_records(&d.read(cx).path)),
+        crate::study::PreviewRecords,
+        |this, window, cx| this.preview_records(window, cx)
+    );
     on!(project == Some(true), crate::project_setup::ProjectSetup, |this, window, cx| {
         this.project_setup(window, cx)
     });
@@ -1339,6 +1344,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Settings\u{2026}", crate::settings::OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("New Study from Template", crate::study::NewStudy),
+                MenuItem::action("Preview Scientific Records", crate::study::PreviewRecords),
                 MenuItem::action("Preview DOT Pipeline", crate::study::PreviewDot),
                 MenuItem::action("Project Structure and Setup", crate::project_setup::ProjectSetup),
                 MenuItem::action("Import JetBrains Settings…", ImportJetBrainsSettings),

@@ -8,7 +8,7 @@ use crate::{
 use gpui_kit::component::{Sizable as _, button::Button};
 use gpui_kit::*;
 use std::path::Path;
-actions!(study, [NewStudy, PreviewDot]);
+actions!(study, [NewStudy, PreviewDot, PreviewRecords]);
 
 pub fn is_dot(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dot") || e.eq_ignore_ascii_case("gv"))
@@ -20,7 +20,7 @@ pub(crate) fn preview_button() -> impl IntoElement {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(PreviewDot), cx))
 }
 
-const TEMPLATES: [(&str, &str, &str); 3] = [
+const TEMPLATES: [(&str, &str, &str); 6] = [
     (
         "Research notes",
         "README.md",
@@ -37,6 +37,13 @@ const TEMPLATES: [(&str, &str, &str); 3] = [
         "pipeline.dot",
         "digraph study {\n  input -> validate;\n  validate -> analysis;\n  analysis -> report;\n}\n",
     ),
+    ("R analysis", "analysis.R", "# Local analysis\nvalues <- c(1, 2, 3)\nsummary(values)\n"),
+    (
+        "Snakemake",
+        "Snakefile",
+        "rule summary:\n    output: \"summary.txt\"\n    run:\n        with open(output[0], \"w\") as report:\n            report.write(\"Study notes\\n\")\n",
+    ),
+    ("Nextflow", "main.nf", "nextflow.enable.dsl=2\n\nworkflow {\n    Channel.of('Study notes').view()\n}\n"),
 ];
 
 fn folder(name: &str) -> bool {
@@ -407,5 +414,189 @@ mod tests {
         assert!(Graph::parse("digraph { a -> }").is_err());
         assert!(folder("notes_2"));
         assert!(!folder("../x"));
+    }
+}
+
+// Only inspect the open buffer on an explicit request. Never pass paths or text to a shell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Records {
+    Fasta,
+    Fastq,
+    Table,
+}
+
+fn format_of(path: &Path) -> Option<Records> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "fa" | "fasta" | "faa" | "fna" => Some(Records::Fasta),
+        "fq" | "fastq" => Some(Records::Fastq),
+        "bed" | "vcf" | "gff" | "gff3" | "gtf" | "tsv" => Some(Records::Table),
+        _ => None,
+    }
+}
+pub fn supports_records(path: &Path) -> bool {
+    format_of(path).is_some()
+}
+pub(crate) fn records_button() -> impl IntoElement {
+    Button::new("preview-records")
+        .debug_selector(|| "preview-records".into())
+        .small()
+        .label("Preview records")
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(PreviewRecords), cx))
+}
+
+const SAMPLE: usize = 64 * 1024;
+const RECORD_LIMIT: usize = 100;
+fn snippet(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut text = chars.by_ref().take(100).collect::<String>();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+struct RecordView {
+    rows: Vec<Vec<String>>,
+    limited: bool,
+    kind: Records,
+}
+impl RecordView {
+    fn parse(kind: Records, input: &str, partial: bool) -> Result<Self, &'static str> {
+        let mut rows = Vec::new();
+        let mut lines = input.lines().peekable();
+        while rows.len() < RECORD_LIMIT {
+            let Some(line) = lines.next() else { break };
+            if line.is_empty() {
+                continue;
+            }
+            match kind {
+                Records::Table => {
+                    if line.starts_with('#') {
+                        continue;
+                    }
+                    rows.push(line.split('\t').take(12).map(snippet).collect());
+                }
+                Records::Fasta => {
+                    let id = line
+                        .strip_prefix('>')
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("Expected a FASTA header starting with >")?;
+                    let mut n = 0;
+                    while let Some(s) = lines.next_if(|s| !s.starts_with('>')) {
+                        n += s.chars().filter(|c| !c.is_whitespace()).count();
+                    }
+                    if partial && lines.peek().is_none() {
+                        break;
+                    }
+                    if n == 0 {
+                        return Err("Empty FASTA record");
+                    }
+                    rows.push(vec![snippet(id), n.to_string()]);
+                }
+                Records::Fastq => {
+                    let id = line
+                        .strip_prefix('@')
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or("Expected a FASTQ header starting with @")?;
+                    let (Some(seq), Some(plus), Some(quality)) = (lines.next(), lines.next(), lines.next()) else {
+                        if partial {
+                            break;
+                        }
+                        return Err("Incomplete FASTQ record");
+                    };
+                    if !plus.starts_with('+')
+                        || !seq.is_ascii()
+                        || !quality.is_ascii()
+                        || seq.is_empty()
+                        || seq.len() != quality.len()
+                    {
+                        return Err("Expected four FASTQ lines with matching sequence and quality lengths");
+                    }
+                    rows.push(vec![snippet(id), seq.len().to_string()]);
+                }
+            }
+        }
+        let limited = partial || lines.next().is_some();
+        if rows.is_empty() {
+            return Err("No complete records in the first 64 KiB");
+        }
+        Ok(Self { rows, limited, kind })
+    }
+}
+impl Render for RecordView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = *theme::palette(cx);
+        let scope = if self.limited { "Sample · first 64 KiB / 100 rows" } else { "Snapshot" };
+        let label = match self.kind {
+            Records::Table => "Tab-separated · first 12 fields",
+            Records::Fastq => "FASTQ · ID and length",
+            Records::Fasta => "FASTA · ID and length",
+        };
+        div()
+            .id("record-view")
+            .debug_selector(|| "record-view".into())
+            .size_full()
+            .overflow_scroll()
+            .bg(p.island)
+            .text_color(p.fg)
+            .p_2()
+            .child(div().py_2().child(format!("{label} · {scope} · {} records", self.rows.len())))
+            .children(self.rows.iter().enumerate().map(|(i, row)| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(div().flex_none().w(px(42.)).child((i + 1).to_string()))
+                    .children(row.iter().map(|v| div().flex_none().w(px(224.)).truncate().child(v.clone())))
+            }))
+    }
+}
+impl Workspace {
+    pub fn preview_records(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_editor(cx) else { return };
+        let d = doc.read(cx);
+        let Some(kind) = format_of(&d.path) else { return };
+        let text = d.state.read(cx).text();
+        let partial = text.len() > SAMPLE;
+        let mut end = text.len().min(SAMPLE);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let sample = text.slice(0..end).to_string();
+        let input = if partial { sample.rsplit_once('\n').map_or("", |(complete, _)| complete) } else { &sample };
+        let title = format!("{} · Records", d.path.file_name().unwrap_or_default().to_string_lossy());
+        let key = format!("records-{:?}", doc.entity_id());
+        match RecordView::parse(kind, input, partial) {
+            Ok(snapshot) => self.editors().update(cx, |area, cx| {
+                if let Some(view) = area.extra(&key).and_then(|v| v.downcast::<RecordView>().ok()) {
+                    view.update(cx, |view, cx| {
+                        *view = snapshot;
+                        cx.notify();
+                    });
+                    area.open_extra_beside(&key, title, "db-table", |_| view.into(), cx);
+                } else {
+                    area.open_extra_beside(&key, title, "db-table", |cx| cx.new(|_| snapshot).into(), cx)
+                }
+            }),
+            Err(why) => self.overlay().update(cx, |o, cx| o.notify(Level::Warning, why, cx)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    #[test]
+    fn bounded_record_samples_never_count_partial_records() {
+        let r = RecordView::parse(Records::Fasta, ">one\r\nAB\nC\n>two\nDE\n", true).unwrap();
+        assert_eq!(r.rows, [["one", "3"]]);
+        assert!(r.limited);
+        assert!(RecordView::parse(Records::Fastq, "@one\nABC\n+\n!!", false).is_err());
+        assert_eq!(RecordView::parse(Records::Fastq, "@one\nABC\n+\n!!!", false).unwrap().rows, [["one", "3"]]);
+        let table = RecordView::parse(Records::Table, &"1\t2\n".repeat(200), false).unwrap();
+        assert!(table.limited);
+        assert_eq!(table.rows.len(), 100);
     }
 }

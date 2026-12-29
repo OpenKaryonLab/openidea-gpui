@@ -1415,3 +1415,16 @@ fn running_query_keeps_its_tab_until_stopped(cx: &mut TestAppContext) {
     console.read_with(&rig.cx, |c, _| c.stop());
     rig.until("stopped", |cx| console.read_with(cx, |c, _| !c.running));
 }
+
+#[gpui_kit::test]
+fn preview_scientific_records_without_modifying_input(cx: &mut TestAppContext) {
+    let input = b">example\nABC\n";
+    let mut rig = rig_with(cx, &[("data.fa", input)]);
+    let ws = rig.ws.clone();
+    let path = rig.project().join("data.fa");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+    rig.until("preview action", |cx| cx.debug_bounds("preview-records").is_some());
+    click(&mut rig, "preview-records", 1);
+    rig.until("record table", |cx| cx.debug_bounds("record-view").is_some());
+    assert_eq!(std::fs::read(path).unwrap(), input);
+}
