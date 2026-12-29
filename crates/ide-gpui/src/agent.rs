@@ -234,6 +234,14 @@ pub enum Picker {
     Schedule,
 }
 
+/// The calls creating new tasks, the tasks there were before them, and what the new ones asked for so far.
+#[derive(Default)]
+struct Creating {
+    calls: usize,
+    known: HashSet<String>,
+    early: Vec<(String, ide_agent::AgentAttentionReason)>,
+}
+
 pub struct AgentPanel {
     backend: Backend,
     /// Newest first.
@@ -305,6 +313,11 @@ pub struct AgentPanel {
     completion_seq: u64,
     /// The `@` search with no file so far, by its `completion_seq`: the index may still be filling.
     files_unfound: Option<u64>,
+    /// New tasks being created: their events can come before the call that shows them returns.
+    creating: Creating,
+    /// Lets a UI test hold the answer to creating a task.
+    #[cfg(feature = "test-support")]
+    pub create_gate: Option<futures::channel::oneshot::Receiver<()>>,
     /// Lets a UI test hold a file search response while it edits the composer.
     #[cfg(feature = "test-support")]
     pub file_completion_gate: Option<(futures::channel::oneshot::Sender<()>, futures::channel::oneshot::Receiver<()>)>,
@@ -393,6 +406,8 @@ pub struct AgentPanel {
     _plugins_search: Option<Subscription>,
     /// The project's automations, their runs and the session schedules, kept current by `AutomationsChanged`.
     pub automation_snapshot: Option<Result<ide_agent::AutomationSnapshot, String>>,
+    /// How often they were read: only the answer to the last read is shown.
+    pub automations_asked: u64,
     /// The Automations page, while open in place of the task list.
     pub automations_page: Option<automations::AutomationsPage>,
     _automation_events: Subscription,
@@ -542,6 +557,9 @@ impl AgentPanel {
             completion: None,
             completion_seq: 0,
             files_unfound: None,
+            creating: Creating::default(),
+            #[cfg(feature = "test-support")]
+            create_gate: None,
             #[cfg(feature = "test-support")]
             file_completion_gate: None,
             commands: None,
@@ -597,6 +615,7 @@ impl AgentPanel {
             plugins_page: None,
             _plugins_search: None,
             automation_snapshot: None,
+            automations_asked: 0,
             automations_page: None,
             _automation_events: automation_events,
             mcp: None,
@@ -896,9 +915,10 @@ impl AgentPanel {
             AgentEvent::Providers => self.load_providers(cx),
             AgentEvent::ModelCatalog { catalog } => self.set_catalog(catalog, cx),
             AgentEvent::Attention { task, reason, .. } if self.pinned.is_none() => {
-                if let Some(title) = self.task(&task).map(|t| t.title.clone()) {
-                    let shown = self.selected.as_deref() == Some(&task);
-                    cx.emit(AgentPanelEvent::Attention { task, title, reason, shown });
+                if self.creating.calls > 0 && !self.creating.known.contains(&task) {
+                    self.creating.early.push((task, reason));
+                } else {
+                    self.ask_attention(task, reason, cx);
                 }
             }
             _ => {}
@@ -1279,11 +1299,24 @@ impl AgentPanel {
                 let create = self
                     .backend
                     .call_trusted(cx, move |host, w| async move { ops::agent::agent_create(&host, &w, request).await });
+                #[cfg(feature = "test-support")]
+                let create = match self.create_gate.take() {
+                    Some(release) => cx.spawn(async move |_, _| {
+                        let result = create.await;
+                        release.await.ok();
+                        result
+                    }),
+                    None => create,
+                };
+                if self.creating.calls == 0 {
+                    self.creating.known = self.tasks.iter().map(|t| t.id.clone()).collect();
+                }
+                self.creating.calls += 1;
                 self.after_or(
                     create,
                     move |this, task: AgentTask, _, cx| {
                         if !this.same_project(&expected) {
-                            return;
+                            return this.created(cx);
                         }
                         this.new_task_created();
                         let id = task.id.clone();
@@ -1291,8 +1324,10 @@ impl AgentPanel {
                             this.tasks.insert(0, task);
                         }
                         this.select(Some(id.clone()), cx);
+                        this.created(cx);
                     },
                     move |this, window, cx| {
+                        this.created(cx);
                         if !this.same_project(&project) {
                             return;
                         }
@@ -1318,6 +1353,23 @@ impl AgentPanel {
         self.files.clear();
         self.images.clear();
         cx.notify();
+    }
+
+    /// A new task was created, or could not be: what the new tasks asked for meanwhile is told now.
+    fn created(&mut self, cx: &mut Context<Self>) {
+        self.creating.calls -= 1;
+        if self.creating.calls == 0 {
+            for (task, reason) in std::mem::take(&mut self.creating).early {
+                self.ask_attention(task, reason, cx);
+            }
+        }
+    }
+
+    fn ask_attention(&self, task: String, reason: ide_agent::AgentAttentionReason, cx: &mut Context<Self>) {
+        if let Some(title) = self.task(&task).map(|t| t.title.clone()) {
+            let shown = self.selected.as_deref() == Some(&task);
+            cx.emit(AgentPanelEvent::Attention { task, title, reason, shown });
+        }
     }
 
     /// Runs `then` with the call's result, or shows its error.
