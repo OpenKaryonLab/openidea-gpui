@@ -1923,11 +1923,21 @@ impl Held {
             return c.execute_in(schema.as_deref(), sql, skip, max_rows, cancel).await;
         }
         let owned = self.begin_read_only().await?;
+        // Dropping a SQLx future alone does not interrupt sqlite3_step on its worker.
+        if let Held::Sqlite(c) = self {
+            let stop = cancel.clone();
+            c.lock_handle().await.map_err(db_err)?.set_progress_handler(1000, move || !stop.is_cancelled());
+        }
         let result = async {
             self.check_protected_statement(sql).await?;
             self.run_statement(pool, sql, skip, max_rows, cancel).await
         }
         .await;
+        if let Held::Sqlite(c) = self
+            && !cancel.is_cancelled()
+        {
+            c.lock_handle().await.map_err(db_err)?.remove_progress_handler();
+        }
         if cancel.is_cancelled()
             && let Held::Postgres(c) = self
             && c.options.read_only == PgReadOnly::Transaction

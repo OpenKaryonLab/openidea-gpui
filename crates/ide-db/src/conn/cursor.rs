@@ -263,7 +263,14 @@ impl crate::DbManager {
 /// nobody asks for [`IDLE`], or it is released (its channel closes).
 async fn serve(mut held: Held, pool: Arc<Pool>, sql: String, mut reads: mpsc::Receiver<Read>, export: bool) {
     let Some(first) = reads.recv().await else { return held.discard().await };
+    // A worker can be inside sqlite3_step even when no Rust future is polling.
+    // Use one signal for the lifetime of the cursor (page tokens change on resume).
+    let stop = CancellationToken::new();
     let prepare = async {
+        if let Held::Sqlite(c) = &mut held {
+            let token = stop.clone();
+            c.lock_handle().await.map_err(super::db_err)?.set_progress_handler(1000, move || !token.is_cancelled());
+        }
         let owned = held.begin_read_only().await?;
         if export && !owned {
             let begin = match held {
@@ -353,6 +360,13 @@ async fn serve(mut held: Held, pool: Arc<Pool>, sql: String, mut reads: mpsc::Re
         Held::Mysql(c) => serve!(&mut ***c, Some("SELECT CONNECTION_ID()"), |b: String| format!("KILL QUERY {b}")),
         _ => unreachable!("only the sqlx drivers keep cursors"),
     };
+    if let Held::Sqlite(c) = &mut held {
+        if export || !reusable {
+            stop.cancel();
+        } else if let Ok(mut handle) = c.lock_handle().await {
+            handle.remove_progress_handler();
+        }
+    }
     if let Some((reply, fetched)) = last {
         if export {
             // No session state (including SQLite query_only) may return to the pool.
@@ -405,6 +419,26 @@ mod tests {
         .await
         .unwrap();
         (tmp, db)
+    }
+
+    #[tokio::test]
+    async fn sqlite_cancel_stops_the_worker_and_releases_a_write_lock() {
+        let (_dir, db) = manager().await;
+        let cancel = CancellationToken::new();
+        let write=db.execute("s1","INSERT INTO t SELECT 1234, sum(i) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50000000) SELECT i FROM n)",0,&cancel);
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(write, stop);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            db.execute("s1", "INSERT INTO t VALUES (1234, 'ok')", 0, &CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     #[tokio::test]
