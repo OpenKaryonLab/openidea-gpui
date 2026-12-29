@@ -1189,3 +1189,54 @@ fn a_file_runs_its_selection_without_replacing_the_console(cx: &mut TestAppConte
     assert_eq!(file.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("14".into()));
     assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("7".into()));
 }
+
+#[gpui_kit::test]
+fn setup_lists_notebooks_without_writing_the_project(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("results/chart.ipynb", b"{}"), (".venv/no.ipynb", b"{}"), ("readme.md", b"hi")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.project_setup(window, cx)));
+    let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    rig.until("setup", |cx| chooser.read_with(cx, |c, _| c.is_open()));
+    let labels = chooser.read_with(&rig.cx, |c, _| c.labels());
+    assert!(labels.iter().any(|s| s.ends_with("chart.ipynb")));
+    assert!(!labels.iter().any(|s| s.contains("no.ipynb")));
+    assert!(!rig.project().join(".idea/dataSources.xml").exists());
+}
+
+#[gpui_kit::test]
+fn explicit_setup_discovers_new_xml_but_only_imports_checked_rows(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("one.db", b""), ("two.db", b"")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    let panel = ws.read_with(&rig.cx, |w, _| w.database_panel());
+    let xml = r#"<project><component name="DataSourceManagerImpl">
+        <data-source name="One" uuid="one"><jdbc-url>jdbc:sqlite:$PROJECT_DIR$/one.db</jdbc-url></data-source>
+        <data-source name="Two" uuid="two"><jdbc-url>jdbc:sqlite:$PROJECT_DIR$/two.db</jdbc-url></data-source>
+        </component></project>"#;
+    let path = rig.project().join(".idea/dataSources.xml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, xml).unwrap();
+    let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    for expected in [2, 1] {
+        rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.project_setup(window, cx)));
+        rig.until("inventory", |cx| chooser.read_with(cx, |c, _| c.is_open()));
+        rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.set_query("Data sources", window, cx)));
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.pick(window, cx)));
+        rig.until("pending imports", |cx| {
+            chooser.read_with(cx, |c, _| c.is_open() && c.title() == "Import Data Sources")
+        });
+        assert_eq!(chooser.read_with(&rig.cx, |c, _| c.labels()).len(), expected);
+        if expected == 2 {
+            rig.cx.update(|window, cx| {
+                chooser.update(cx, |c, cx| {
+                    c.tick_selected(cx);
+                    c.pick(window, cx)
+                })
+            });
+            rig.until("one imported source", |cx| panel.read_with(cx, |p, _| p.sources.len() == 1));
+        }
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), xml);
+}

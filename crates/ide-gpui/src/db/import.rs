@@ -181,19 +181,37 @@ fn parse(xml: &str, local: &str, root: &Path) -> Vec<DataSource> {
 type Ignored = HashMap<String, Vec<String>>;
 
 impl DatabasePanel {
+    /// Explicit project review re-reads XML and includes offers previously dismissed at startup.
+    pub(crate) async fn idea_candidates(
+        host: &ide_host::Host,
+        window: &str,
+        root: &Path,
+    ) -> ide_core::IdeResult<Option<Vec<DataSource>>> {
+        if host.remote_link().is_some() {
+            return Ok(None);
+        }
+        let root = root.to_owned();
+        let mut known: HashSet<String> = ops::db::db_sources(host, window)?.into_iter().map(|s| s.id).collect();
+        host.blocking(move || {
+            let dir = root.join(".idea");
+            let Ok(xml) = std::fs::read_to_string(dir.join("dataSources.xml")) else { return Ok(None) };
+            let local = std::fs::read_to_string(dir.join("dataSources.local.xml")).unwrap_or_default();
+            let mut found = parse(&xml, &local, &root);
+            found.retain(|s| known.insert(s.id.clone()));
+            Ok(Some(found))
+        })
+        .await
+    }
+
     /// Reads `.idea/dataSources.xml` of a trusted project and offers the sources the project does not have.
     pub fn offer_idea_sources(&mut self, cx: &mut Context<Self>) {
         let data = self.backend.dirs.data.clone();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let root = host.project(&w)?.root.clone();
-            let dir = root.join(".idea");
-            let Ok(xml) = std::fs::read_to_string(dir.join("dataSources.xml")) else { return Ok((root, Vec::new())) };
-            let local = std::fs::read_to_string(dir.join("dataSources.local.xml")).unwrap_or_default();
-            let mut found = parse(&xml, &local, &root);
-            let known: HashSet<String> = ops::db::db_sources(&host, &w)?.into_iter().map(|s| s.id).collect();
+            let mut found = Self::idea_candidates(&host, &w, &root).await?.unwrap_or_default();
             let ignored: Ignored = crate::session::ui_load(&data, IGNORED_KEY).unwrap_or_default();
             let ignored = ignored.get(&root.to_string_lossy().into_owned()).cloned().unwrap_or_default();
-            found.retain(|s| !known.contains(&s.id) && !ignored.contains(&s.id));
+            found.retain(|s| !ignored.contains(&s.id));
             Ok((root, found))
         });
         let generation = self.generation;
@@ -211,6 +229,8 @@ impl DatabasePanel {
     }
 
     fn offer(&mut self, root: PathBuf, found: Vec<DataSource>, cx: &mut Context<Self>) {
+        self.offered.clone_from(&found);
+        cx.notify();
         let names = found.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
         let text = locale::message(
             ".idea/dataSources.xml lists data sources this project doesn't have: {names}",
@@ -228,7 +248,16 @@ impl DatabasePanel {
                 })
                 .ok();
         };
-        let ignore = move |_: &mut Window, _: &mut App| {
+        let clear = cx.weak_entity();
+        let ignore = move |_: &mut Window, cx: &mut App| {
+            clear
+                .update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.offered.clear();
+                        cx.notify()
+                    }
+                })
+                .ok();
             let mut all: Ignored = crate::session::ui_load(&data, IGNORED_KEY).unwrap_or_default();
             all.entry(root.to_string_lossy().into_owned()).or_default().extend(ids.clone());
             crate::session::ui_store(&data, IGNORED_KEY, &all);
@@ -238,7 +267,44 @@ impl DatabasePanel {
         });
     }
 
+    pub(crate) fn pick_sources(
+        &mut self,
+        chooser: &Entity<crate::chooser::Chooser>,
+        sources: Vec<DataSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::chooser::{Item, Picked};
+        let generation = self.generation;
+        let items = sources.iter().map(|s| Item::new(s.name.clone()).detail(format!("{:?}", s.driver))).collect();
+        let weak = cx.weak_entity();
+        chooser.update(cx, |c, cx| {
+            c.show(
+                "Import Data Sources",
+                "Tab to select, Enter to import",
+                items,
+                false,
+                move |picked, _, cx| {
+                    if let Picked::Many(indices) = picked
+                        && !indices.is_empty()
+                    {
+                        weak.update(cx, |this, cx| {
+                            if this.generation == generation {
+                                this.import(indices.into_iter().map(|i| sources[i].clone()).collect(), cx);
+                            }
+                        })
+                        .ok();
+                    }
+                },
+                window,
+                cx,
+            );
+            c.set_multiple(true, cx);
+        });
+    }
+
     fn import(&mut self, found: Vec<DataSource>, cx: &mut Context<Self>) {
+        let imported: HashSet<_> = found.iter().map(|s| s.id.clone()).collect();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
             let mut sources = ops::db::db_sources(&host, &w)?;
             let known: HashSet<String> = sources.iter().map(|s| s.id.clone()).collect();
@@ -250,7 +316,11 @@ impl DatabasePanel {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 _ if this.generation != generation => {}
-                Ok(()) => this.load(cx),
+                Ok(()) => {
+                    this.offered.retain(|s| !imported.contains(&s.id));
+                    cx.notify();
+                    this.load(cx)
+                }
                 Err(e) => this.overlay.clone().update(cx, |o, cx| o.notify(Level::Error, e.message, cx)),
             })
             .ok();

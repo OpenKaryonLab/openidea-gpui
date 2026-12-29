@@ -731,6 +731,13 @@ impl Render for DatabasePanel {
             .flex_col()
             .text_size(metrics::fs_ui())
             .text_color(p.fg)
+            .when(!self.offered.is_empty(), |d| {
+                d.child(
+                    Button::new("db-review-import").small().label("Review project data sources").on_click(
+                        |_, window, cx| window.dispatch_action(Box::new(crate::project_setup::ProjectSetup), cx),
+                    ),
+                )
+            })
             .child(toolbar)
             .when_some(self.error.clone(), |d, e| {
                 d.child(div().debug_selector(|| "db-error".into()).px_3().py_1().text_color(p.danger).child(e))

@@ -221,6 +221,7 @@ pub mod postfixscan;
 pub mod postfixtypes;
 pub mod problems;
 pub mod profiler;
+pub mod project_setup;
 pub mod prompt;
 pub mod publishorder;
 pub mod pullup;
