@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, TestAppContext,
+    VisualTestContext, WindowOptions,
+};
 use ide_gpui::backend::{Backend, Dirs};
 use ide_gpui::workspace::Workspace;
 use std::path::{Path, PathBuf};
@@ -29,7 +32,8 @@ impl Rig {
                 let log = self.ws.read_with(&self.cx, |w, cx| {
                     w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>()
                 });
-                panic!("timed out waiting for {what}; the IDE said {log:?}");
+                let window = covered(&mut self.cx, &self.ws);
+                panic!("timed out waiting for {what}; the IDE said {log:?}; {window}");
             }
             self.cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(5));
@@ -59,6 +63,49 @@ impl Rig {
         let ws = self.ws.clone();
         self.until("trust", |cx| ws.read_with(cx, |w, _| w.project().is_some_and(|p| p.trusted)));
     }
+}
+
+/// The state of the window that decides whether a click arrives.
+pub fn covered(cx: &mut VisualTestContext, ws: &Entity<Workspace>) -> String {
+    let over = cx.update(|window, cx| ws.update(cx, |w, cx| w.covered_by(window, cx)));
+    cx.update(|window, _| {
+        format!("over the window: {over:?}, active {}, {:?}", window.is_window_active(), window.viewport_size())
+    })
+}
+
+/// Where `selector` is once two frames in a row agree: a list that follows its end, for one, is laid out in one frame
+/// and scrolled in the next, and a click at the first place misses.
+pub fn settled(cx: &mut VisualTestContext, selector: &'static str) -> Option<Bounds<Pixels>> {
+    let mut last = None;
+    for frame in 0..20 {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let now = cx.debug_bounds(selector);
+        if frame > 0 && now == last {
+            break;
+        }
+        last = now;
+    }
+    last
+}
+
+/// Presses `button` on `selector` and releases it where the element is by then: what is laid out again while it is
+/// pressed can move from under the pointer, and that is no click. The output of a failed test shows the places.
+pub fn press(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+    button: MouseButton,
+    modifiers: Modifiers,
+    click_count: usize,
+) {
+    let place = settled(cx, selector).unwrap_or_else(|| panic!("{selector} is not on screen"));
+    let position = place.center();
+    cx.simulate_event(MouseDownEvent { position, button, modifiers, click_count, first_mouse: false });
+    let now = cx.debug_bounds(selector);
+    println!("{button:?} {click_count} on {selector} at {place:?}, then {now:?}");
+    let position = now.map_or(position, |b| b.center());
+    cx.simulate_event(MouseUpEvent { position, button, modifiers, click_count });
 }
 
 pub fn rig(cx: &mut TestAppContext) -> Rig {

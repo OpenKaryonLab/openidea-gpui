@@ -102,7 +102,8 @@ fn rig(cx: &mut TestAppContext, base: &Path, files: &[(&str, &str)]) -> Rig {
             std::fs::write(project.join(name), text).unwrap();
         }
     }
-    let project = project.canonicalize().unwrap();
+    // As the host spells the project: `std` gives a `\\?\` path on Windows.
+    let project = dunce::canonicalize(project).unwrap();
     let (start, dirs) = (project.clone(), Dirs::under(base));
     ide_gpui::trust::record_restricted(&Dirs::under(base).data, &project);
     let (handle, ws) = cx.update(|cx| {

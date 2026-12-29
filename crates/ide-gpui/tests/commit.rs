@@ -3,15 +3,30 @@
 mod common;
 
 use common::{Rig, git_cli, rig};
-use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext};
+use gpui_kit::{Entity, Modifiers, MouseButton, TestAppContext};
 use ide_gpui::git::{CommitPanel, Git, RepoState};
 use ide_gpui::workspace::ToolId;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn wait(rig: &mut Rig, git: &Entity<Git>, what: &str, mut done: impl FnMut(&Git) -> bool) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let git = git.clone();
-    rig.until(what, |cx| git.read_with(cx, |g, _| g.busy.is_none() && done(g)));
+    rig.until(what, |cx| {
+        git.read_with(cx, |g, _| {
+            let ready = g.busy.is_none() && done(g);
+            let sync = g.info.as_ref().map(|i| (i.ahead, i.behind));
+            let late = !ready && std::time::Instant::now() > end;
+            let changes: Vec<_> = g.changes.iter().map(|c| &c.rel_path).collect();
+            let shelves = g.shelves.len();
+            assert!(
+                !late,
+                "timed out waiting for {what}: busy {:?}, ahead and behind {sync:?}, changes {changes:?}, {shelves} shelves, {:?}",
+                g.busy, g.output
+            );
+            ready
+        })
+    });
 }
 
 /// A trusted project that is a repository with `a.txt` and `b.txt` committed.
@@ -34,7 +49,10 @@ pub fn repo(rig: &mut Rig) -> (Entity<Git>, PathBuf) {
     git_cli(&dir, &["add", "-A"]);
     git_cli(&dir, &["commit", "-m", "first"]);
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
-    wait(rig, &git, "a clean tree", |g| g.changes.is_empty() && g.branch_name().is_some());
+    // Not the state before the files, which has no commit: the commit window leaves a file it saw unversioned unticked.
+    wait(rig, &git, "a clean tree", |g| {
+        g.changes.is_empty() && g.info.as_ref().is_some_and(|i| i.head_commit.is_some())
+    });
     (git, dir)
 }
 
@@ -44,10 +62,7 @@ pub fn panel(rig: &mut Rig) -> Entity<CommitPanel> {
 }
 
 pub fn bounds(rig: &mut Rig, selector: &'static str) -> gpui_kit::Bounds<gpui_kit::Pixels> {
-    rig.cx.run_until_parked();
-    rig.cx.update(|window, _| window.refresh());
-    rig.cx.run_until_parked();
-    rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no element {selector}"))
+    common::settled(&mut rig.cx, selector).unwrap_or_else(|| panic!("no element {selector}"))
 }
 
 fn ticked(rig: &Rig, panel: &Entity<CommitPanel>, suffix: &str) -> Option<bool> {
@@ -62,7 +77,7 @@ fn changed(rig: &mut Rig) -> (Entity<Git>, PathBuf, Entity<CommitPanel>) {
     std::fs::write(dir.join("n.txt"), "new\n").unwrap();
     git_cli(&dir, &["add", "b.txt"]);
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
-    wait(rig, &git, "three changes", |g| g.changes.len() == 3);
+    wait(rig, &git, "three changes", |g| g.changes.len() == 3 && g.staged().len() == 1);
     let panel = panel(rig);
     rig.cx.run_until_parked();
     (git, dir, panel)
@@ -88,15 +103,12 @@ fn the_tree_has_groups_folders_and_ticks_that_choose_the_commit(cx: &mut TestApp
     assert_eq!(ticked(&rig, &panel, "n.txt"), Some(false), "an unversioned file is opt-in");
     assert_eq!(ticked(&rig, &panel, &c_txt), Some(false));
 
-    let at = bounds(&mut rig, "commit-collapse-all").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-collapse-all", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.visible().len()), 2, "only the two group rows are left");
-    let at = bounds(&mut rig, "commit-expand-all").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-expand-all", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
-    let at = bounds(&mut rig, "commit-file-b.txt-check").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-file-b.txt-check", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
     assert_eq!(ticked(&rig, &panel, "b.txt"), Some(false));
     // the ticks never touch the index
@@ -105,8 +117,7 @@ fn the_tree_has_groups_folders_and_ticks_that_choose_the_commit(cx: &mut TestApp
     rig.cx.update(|window, cx| {
         panel.update(cx, |p, cx| p.message().update(cx, |m, cx| m.set_value("take a", window, cx)))
     });
-    let at = bounds(&mut rig, "commit-button").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-button", MouseButton::Left, Modifiers::none(), 1);
     wait(&mut rig, &git, "the commit", |g| g.changes.len() == 3);
     assert_eq!(git_cli(&dir, &["show", "--name-only", "--format=%s", "HEAD"]).trim(), "take a\n\na.txt");
     assert_eq!(
@@ -120,28 +131,9 @@ fn the_tree_has_groups_folders_and_ticks_that_choose_the_commit(cx: &mut TestApp
 fn double_click_opens_the_diff_and_the_menu_rolls_back_after_asking(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir, panel) = changed(&mut rig);
-    let at = bounds(&mut rig, "commit-file-a.txt").center();
-    let down = |click_count| MouseDownEvent {
-        position: at,
-        button: MouseButton::Left,
-        modifiers: Modifiers::none(),
-        click_count,
-        first_mouse: false,
-    };
-    rig.cx.simulate_event(down(1));
-    rig.cx.simulate_event(MouseUpEvent {
-        position: at,
-        button: MouseButton::Left,
-        modifiers: Modifiers::none(),
-        click_count: 1,
-    });
-    rig.cx.simulate_event(down(2));
-    rig.cx.simulate_event(MouseUpEvent {
-        position: at,
-        button: MouseButton::Left,
-        modifiers: Modifiers::none(),
-        click_count: 2,
-    });
+    for click_count in [1, 2] {
+        common::press(&mut rig.cx, "commit-file-a.txt", MouseButton::Left, Modifiers::none(), click_count);
+    }
     let ws = rig.ws.clone();
     rig.until("the diff tab", |cx| {
         ws.read_with(cx, |w, cx| {
@@ -149,10 +141,8 @@ fn double_click_opens_the_diff_and_the_menu_rolls_back_after_asking(cx: &mut Tes
         })
     });
 
-    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    let at = bounds(&mut rig, "commit-menu-5").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-file-a.txt", MouseButton::Right, Modifiers::none(), 1);
+    common::press(&mut rig.cx, "commit-menu-5", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a changed\n", "nothing is lost before the answer");
     rig.cx.update(|window, cx| {
@@ -201,24 +191,19 @@ fn author_sign_off_hooks_history_and_commit_and_push(cx: &mut TestAppContext) {
     rig.cx.update(|window, cx| {
         panel.update(cx, |p, cx| p.message().update(cx, |m, cx| m.set_value("msg one", window, cx)))
     });
-    let at = bounds(&mut rig, "commit-options-button").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-options-button", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.update(|window, cx| {
         panel.update(cx, |p, cx| {
             p.message_author().update(cx, |a, cx| a.set_value("Other Person <o@example.com>", window, cx))
         })
     });
-    let at = bounds(&mut rig, "commit-sign-off").center();
-    rig.cx.simulate_click(at, Modifiers::none());
-    let at = bounds(&mut rig, "commit-push-button").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-sign-off", MouseButton::Left, Modifiers::none(), 1);
+    common::press(&mut rig.cx, "commit-push-button", MouseButton::Left, Modifiers::none(), 1);
     wait(&mut rig, &git, "the hook to refuse", |g| !g.output.is_empty());
     assert_eq!(git_cli(&dir, &["log", "--format=%s"]).trim(), "first", "a refusing hook stops the commit");
 
-    let at = bounds(&mut rig, "commit-hooks").center();
-    rig.cx.simulate_click(at, Modifiers::none());
-    let at = bounds(&mut rig, "commit-push-button").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-hooks", MouseButton::Left, Modifiers::none(), 1);
+    common::press(&mut rig.cx, "commit-push-button", MouseButton::Left, Modifiers::none(), 1);
     wait(&mut rig, &git, "the commit and the push", |g| {
         g.info.as_ref().is_some_and(|i| i.upstream.is_some() && i.ahead == 0) && g.history.len() == 1
     });
@@ -226,11 +211,9 @@ fn author_sign_off_hooks_history_and_commit_and_push(cx: &mut TestAppContext) {
     assert!(git_cli(&dir, &["log", "-1", "--format=%B"]).contains("Signed-off-by:"));
     assert_eq!(git_cli(&bare, &["log", "--format=%s", "-1", "--all"]).trim(), "msg one");
 
-    let at = bounds(&mut rig, "commit-history-button").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-history-button", MouseButton::Left, Modifiers::none(), 1);
     assert!(panel.read_with(&rig.cx, |p, _| p.history_open()));
-    let at = bounds(&mut rig, "commit-history-0").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-history-0", MouseButton::Left, Modifiers::none(), 1);
     assert_eq!(panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string()), "msg one");
 }
 
@@ -245,11 +228,9 @@ fn a_commit_whose_hook_never_returns_can_be_cancelled(cx: &mut TestAppContext) {
     rig.cx.update(|window, cx| {
         panel.update(cx, |p, cx| p.message().update(cx, |m, cx| m.set_value("msg one", window, cx)))
     });
-    let at = bounds(&mut rig, "commit-button").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-button", MouseButton::Left, Modifiers::none(), 1);
     rig.until("the hook to start", |_| started.exists());
-    let at = bounds(&mut rig, "commit-cancel").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-cancel", MouseButton::Left, Modifiers::none(), 1);
     wait(&mut rig, &git, "the commit to stop", |g| !g.committing() && g.output.is_empty());
     assert_eq!(git_cli(&dir, &["log", "--format=%s"]).trim(), "first", "nothing is committed");
     assert!(rig.cx.debug_bounds("commit-cancel").is_none(), "Cancel goes with the commit");
@@ -322,17 +303,15 @@ fn the_diff_tab_shows_words_modes_whitespace_folds_and_jumps(cx: &mut TestAppCon
         })
     });
     rig.until("the whitespace to be ignored", |cx| tab.read_with(cx, |t, _| !t.is_loading() && t.ignores_whitespace()));
-    assert_eq!(counts(&rig), (1, 1));
+    // Not the viewer's own list: the side-by-side editors, once they are in its place, leave it as it was.
+    assert_eq!(tab.read_with(&rig.cx, |t, _| t.marks().len()), 1);
 
-    let at = bounds(&mut rig, "diff-split").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "diff-split", MouseButton::Left, Modifiers::none(), 1);
     assert_eq!(tab.read_with(&rig.cx, |t, cx| t.state().read(cx).mode()), DiffMode::Split);
-    let at = bounds(&mut rig, "diff-unified").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "diff-unified", MouseButton::Left, Modifiers::none(), 1);
     assert_eq!(tab.read_with(&rig.cx, |t, cx| t.state().read(cx).mode()), DiffMode::Unified);
 
-    let at = bounds(&mut rig, "diff-fold").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "diff-fold", MouseButton::Left, Modifiers::none(), 1);
     assert_eq!(tab.read_with(&rig.cx, |t, cx| t.state().read(cx).context_lines()), None, "every line is shown");
 
     rig.cx.update(|_, cx| ide_gpui::keymap::bind(cx));
@@ -341,8 +320,7 @@ fn the_diff_tab_shows_words_modes_whitespace_folds_and_jumps(cx: &mut TestAppCon
         window.focus(&handle, cx)
     });
     rig.cx.simulate_keystrokes("ctrl-alt-shift-down");
-    let at = bounds(&mut rig, "diff-previous").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "diff-previous", MouseButton::Left, Modifiers::none(), 1);
     assert_eq!(tab.read_with(&rig.cx, |t, _| t.jumps), 2);
 
     // the overview lane: a mark per change, 12 px wide, and a click on a mark shows its line
@@ -350,8 +328,7 @@ fn the_diff_tab_shows_words_modes_whitespace_folds_and_jumps(cx: &mut TestAppCon
     assert_eq!(f32::from(lane.size.width), 12.);
     let marks = tab.read_with(&rig.cx, |t, _| t.marks().to_vec());
     assert_eq!(marks.len(), 1, "the whitespace change is ignored: {marks:?}");
-    let at = bounds(&mut rig, "diff-lane-mark-0").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "diff-lane-mark-0", MouseButton::Left, Modifiers::none(), 1);
     let shown = tab.read_with(&rig.cx, |t, cx| {
         let pos = gpui_kit::component::diff::DiffLinePosition::new(
             "a.txt",
@@ -363,8 +340,7 @@ fn the_diff_tab_shows_words_modes_whitespace_folds_and_jumps(cx: &mut TestAppCon
     assert!(shown);
 
     // closing the tab leaves the file and the index alone
-    let close = bounds(&mut rig, "diff-tab-close-0").center();
-    rig.cx.simulate_click(close, Modifiers::none());
+    common::press(&mut rig.cx, "diff-tab-close-0", MouseButton::Left, Modifiers::none(), 1);
     assert!(rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).diff_tab().is_none()));
     assert!(git_cli(&dir, &["diff", "--cached", "--name-only"]).trim().is_empty());
 }
@@ -441,8 +417,8 @@ fn the_push_dialog_lists_the_commits_and_pushes_only_on_its_button(cx: &mut Test
 
     rig.cx.simulate_keystrokes("cmd-shift-k");
     rig.until("the plan again", |cx| dialog.read_with(cx, |d, _| d.plan().is_some()));
-    let at = bounds(&mut rig, "push-dialog-run").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "push-dialog-run", MouseButton::Left, Modifiers::none(), 1);
+    assert_eq!(dialog.read_with(&rig.cx, |d, _| d.mode()), None, "Push closes the dialog");
     wait(&mut rig, &git, "the push", |g| g.info.as_ref().is_some_and(|i| i.ahead == 0));
     assert_eq!(git_cli(&bare, &["log", "--format=%s", "-1", "--all"]).trim(), "third");
     assert!(notice(&rig).is_some_and(|n| n.starts_with("Pushed 2 commits to ")), "{:?}", notice(&rig));
@@ -479,10 +455,8 @@ fn the_update_dialog_rebases_and_says_what_it_did(cx: &mut TestAppContext) {
         cx.run_until_parked();
         cx.debug_bounds("update-dialog-rebase").is_some()
     });
-    let at = bounds(&mut rig, "update-dialog-rebase").center();
-    rig.cx.simulate_click(at, Modifiers::none());
-    let at = bounds(&mut rig, "update-dialog-run").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "update-dialog-rebase", MouseButton::Left, Modifiers::none(), 1);
+    common::press(&mut rig.cx, "update-dialog-run", MouseButton::Left, Modifiers::none(), 1);
     wait(&mut rig, &git, "the update", |g| g.info.as_ref().is_some_and(|i| i.behind == 0));
     assert_eq!(git_cli(&dir, &["log", "--format=%s", "-2"]).trim(), "mine\ntheirs");
     assert!(git_cli(&dir, &["log", "--merges", "--format=%s"]).trim().is_empty(), "rebased, not merged");
@@ -645,8 +619,7 @@ fn closing_the_push_dialog_leaves_the_focus_in_the_workspace(cx: &mut TestAppCon
         rig.until("the plan", |cx| dialog.read_with(cx, |d, _| d.plan().is_some()));
         drop(gone);
         if by_button {
-            let at = bounds(&mut rig, "push-dialog-run").center();
-            rig.cx.simulate_click(at, Modifiers::none());
+            common::press(&mut rig.cx, "push-dialog-run", MouseButton::Left, Modifiers::none(), 1);
         } else {
             rig.cx.simulate_keystrokes("escape");
         }
@@ -700,9 +673,8 @@ fn the_branch_widget_shows_ahead_as_an_arrow_icon_and_not_as_text(cx: &mut TestA
     commit_file(&dir, "c1.txt", "1\n", "second");
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     wait(&mut rig, &git, "one commit ahead", |g| g.info.as_ref().is_some_and(|i| i.ahead == 1));
-    let at = bounds(&mut rig, "git-outgoing").center();
     assert!(rig.cx.debug_bounds("git-incoming").is_none());
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "git-outgoing", MouseButton::Left, Modifiers::none(), 1);
     wait(&mut rig, &git, "the outgoing commits", |g| g.log.len() == 1 && g.log[0].summary == "second");
     assert!(!rig.ws.read_with(&rig.cx, |w, cx| w.git_bar().read(cx).is_open()), "the marker does not open the popup");
 }
@@ -719,7 +691,7 @@ fn the_branch_popup_starts_with_the_actions_of_the_web_widget(cx: &mut TestAppCo
     }
     assert!(update.top() < push.top());
     let dialog = rig.ws.read_with(&rig.cx, |w, _| w.sync_dialog().clone());
-    rig.cx.simulate_click(push.center(), Modifiers::none());
+    common::press(&mut rig.cx, "git-act-push", MouseButton::Left, Modifiers::none(), 1);
     rig.until("the push dialog", |cx| dialog.read_with(cx, |d, _| d.mode().is_some()));
     drop(git);
 }
@@ -745,20 +717,16 @@ fn the_diff_tab_opens_side_by_side_with_icon_buttons(cx: &mut TestAppContext) {
 fn the_commit_toolbar_has_update_view_options_and_preview_diff(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (_git, _dir, panel) = changed(&mut rig);
-    let at = bounds(&mut rig, "commit-update").center();
     let dialog = rig.ws.read_with(&rig.cx, |w, _| w.sync_dialog().clone());
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-update", MouseButton::Left, Modifiers::none(), 1);
     rig.until("the update dialog", |cx| dialog.read_with(cx, |d, _| d.mode().is_some()));
     dialog.update(&mut rig.cx, |d, cx| d.close(cx));
-    let at = bounds(&mut rig, "commit-preview").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-preview", MouseButton::Left, Modifiers::none(), 1);
     assert!(panel.read_with(&rig.cx, |p, _| p.preview()));
-    let at = bounds(&mut rig, "commit-file-a.txt").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-file-a.txt", MouseButton::Left, Modifiers::none(), 1);
     let ws = rig.ws.clone();
     rig.until("the preview", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).diff_tab().is_some()));
-    let at = bounds(&mut rig, "commit-view-options").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-view-options", MouseButton::Left, Modifiers::none(), 1);
     assert!(panel.read_with(&rig.cx, |p, _| p.view_menu_open()));
 }
 
@@ -766,11 +734,8 @@ fn the_commit_toolbar_has_update_view_options_and_preview_diff(cx: &mut TestAppC
 fn delete_in_the_change_menu_asks_and_removes_the_file(cx: &mut TestAppContext) {
     let mut rig = rig(cx);
     let (git, dir, _panel) = changed(&mut rig);
-    let at = bounds(&mut rig, "commit-file-a.txt").center();
-    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    let at = bounds(&mut rig, "commit-menu-12").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-file-a.txt", MouseButton::Right, Modifiers::none(), 1);
+    common::press(&mut rig.cx, "commit-menu-12", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
     assert!(dir.join("a.txt").exists(), "nothing is deleted before the answer");
     rig.cx.update(|window, cx| {
@@ -794,11 +759,8 @@ fn delete_in_the_change_menu_stages_the_deletion_when_the_setting_says_so(cx: &m
         "\"silently\"".into(),
     )
     .unwrap();
-    let at = bounds(&mut rig, "commit-file-a.txt").center();
-    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    let at = bounds(&mut rig, "commit-menu-12").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-file-a.txt", MouseButton::Right, Modifiers::none(), 1);
+    common::press(&mut rig.cx, "commit-menu-12", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
     rig.cx.update(|window, cx| {
         let overlay = rig.ws.read(cx).overlay().clone();
@@ -818,11 +780,9 @@ fn ticking_amend_fills_the_message_with_the_last_commit_and_unticking_restores_t
     });
     let message =
         |cx: &mut gpui_kit::VisualTestContext| panel.read_with(cx, |p, cx| p.message().read(cx).value().to_string());
-    let at = bounds(&mut rig, "git-amend").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "git-amend", MouseButton::Left, Modifiers::none(), 1);
     rig.until("the last message", |cx| message(cx) == "the last one");
-    let at = bounds(&mut rig, "git-amend").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "git-amend", MouseButton::Left, Modifiers::none(), 1);
     assert_eq!(message(&mut rig.cx), "draft");
 }
 
@@ -836,14 +796,15 @@ fn amend_prefills_the_message_of_head_not_of_the_newest_commit_of_another_branch
     git_cli(&dir, &["checkout", "-q", "-"]);
     let message =
         |cx: &mut gpui_kit::VisualTestContext| panel.read_with(cx, |p, cx| p.message().read(cx).value().to_string());
-    let at = bounds(&mut rig, "git-amend").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "git-amend", MouseButton::Left, Modifiers::none(), 1);
     rig.until("the head message", |cx| !message(cx).is_empty());
     assert_eq!(message(&mut rig.cx), "head message");
 }
 
 fn answer(rig: &mut Rig, label: &'static str) {
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let offered = overlay.read_with(&rig.cx, |o, _| o.labels());
+    assert!(offered.contains(&label), "nothing asks for {label:?}, only {offered:?}");
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose(label, window, cx)));
     rig.cx.run_until_parked();
 }
@@ -857,39 +818,33 @@ fn the_stash_tab_stashes_applies_pops_and_drops(cx: &mut TestAppContext) {
     wait(&mut rig, &git, "a change", |g| g.changes.len() == 1);
     let panel = panel(&mut rig);
     for selector in ["commit-tab-stash", "stash-new"] {
-        let at = bounds(&mut rig, selector).center();
-        rig.cx.simulate_click(at, Modifiers::default());
+        common::press(&mut rig.cx, selector, MouseButton::Left, Modifiers::default(), 1);
     }
     answer(&mut rig, "Stash");
     wait(&mut rig, &git, "the stash", |g| g.stashes.len() == 1 && g.changes.is_empty());
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
     assert!(bounds(&mut rig, "commit-tab-stash").size.width > gpui_kit::px(0.));
 
-    let at = bounds(&mut rig, "stash-row-0").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "stash-row-0", MouseButton::Left, Modifiers::default(), 1);
     let stash = panel.read_with(&rig.cx, |p, _| p.stash().clone());
     rig.until("the stash's files", |cx| stash.read_with(cx, |s, _| s.files().len() == 1));
-    let at = bounds(&mut rig, "stash-file-0").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "stash-file-0", MouseButton::Left, Modifiers::default(), 1);
     let ws = rig.ws.clone();
     rig.until("the diff of the stash", |cx| cx.read(|cx| rig_has_diff(&ws, cx)));
 
-    let at = bounds(&mut rig, "stash-apply").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "stash-apply", MouseButton::Left, Modifiers::default(), 1);
     wait(&mut rig, &git, "applied", |g| g.changes.len() == 1);
     assert_eq!(git.read_with(&rig.cx, |g, _| g.stashes.len()), 1, "Apply keeps the stash");
     git_cli(&dir, &["checkout", "a.txt"]);
 
-    let at = bounds(&mut rig, "stash-pop").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "stash-pop", MouseButton::Left, Modifiers::default(), 1);
     wait(&mut rig, &git, "popped", |g| g.changes.len() == 1 && g.stashes.is_empty());
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a changed\n");
 
     git_cli(&dir, &["stash"]);
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     wait(&mut rig, &git, "stashed again", |g| g.stashes.len() == 1);
-    let at = bounds(&mut rig, "stash-drop").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "stash-drop", MouseButton::Left, Modifiers::default(), 1);
     answer(&mut rig, "Drop");
     wait(&mut rig, &git, "dropped", |g| g.stashes.is_empty());
     assert_eq!(git_cli(&dir, &["stash", "list"]), "");
@@ -909,32 +864,26 @@ fn the_shelf_tab_shelves_shows_unshelves_and_deletes(cx: &mut TestAppContext) {
     wait(&mut rig, &git, "a change", |g| g.changes.len() == 1);
     let panel = panel(&mut rig);
     rig.until("the change ticked", |cx| panel.read_with(cx, |p, _| p.checked().len() == 1));
-    let at = bounds(&mut rig, "commit-shelve").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "commit-shelve", MouseButton::Left, Modifiers::default(), 1);
     answer(&mut rig, "Shelve");
     wait(&mut rig, &git, "the shelf", |g| g.shelves.len() == 1 && !touches_a(g));
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
 
-    let at = bounds(&mut rig, "commit-tab-shelf").center();
-    rig.cx.simulate_click(at, Modifiers::default());
-    let at = bounds(&mut rig, "shelf-row-0").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "commit-tab-shelf", MouseButton::Left, Modifiers::default(), 1);
+    common::press(&mut rig.cx, "shelf-row-0", MouseButton::Left, Modifiers::default(), 1);
     let shelf = panel.read_with(&rig.cx, |p, _| p.shelf().clone());
     rig.until("the shelf's files", |cx| shelf.read_with(cx, |s, cx| s.files(cx).len() == 1));
-    let at = bounds(&mut rig, "shelf-file-0").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "shelf-file-0", MouseButton::Left, Modifiers::default(), 1);
     let ws = rig.ws.clone();
     rig.until("the diff of the shelf", |cx| cx.read(|cx| rig_has_diff(&ws, cx)));
 
-    let at = bounds(&mut rig, "shelf-pop").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "shelf-pop", MouseButton::Left, Modifiers::default(), 1);
     wait(&mut rig, &git, "unshelved", |g| touches_a(g) && g.shelves.is_empty());
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a changed\n");
 
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.shelve("again".into(), vec![dir.join("a.txt")], cx)));
     wait(&mut rig, &git, "shelved again", |g| g.shelves.len() == 1 && !touches_a(g));
-    let at = bounds(&mut rig, "shelf-delete").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "shelf-delete", MouseButton::Left, Modifiers::default(), 1);
     answer(&mut rig, "Delete");
     wait(&mut rig, &git, "deleted", |g| g.shelves.is_empty());
 }
@@ -994,15 +943,13 @@ fn a_conflicting_unshelve_keeps_the_shelf_and_rename_renames_it(cx: &mut TestApp
     git_cli(&dir, &["commit", "-qam", "other"]);
     let panel = panel(&mut rig);
     for selector in ["commit-tab-shelf", "shelf-pop"] {
-        let at = bounds(&mut rig, selector).center();
-        rig.cx.simulate_click(at, Modifiers::default());
+        common::press(&mut rig.cx, selector, MouseButton::Left, Modifiers::default(), 1);
     }
     wait(&mut rig, &git, "the attempt", |_| true);
     rig.until("the conflict", |cx| git.read_with(cx, |g, _| g.output.contains("conflicts")));
     assert_eq!(git.read_with(&rig.cx, |g, _| g.shelves.len()), 1, "the shelf stays");
 
-    let at = bounds(&mut rig, "shelf-rename").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "shelf-rename", MouseButton::Left, Modifiers::default(), 1);
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     let input = overlay.read_with(&rig.cx, |o, _| o.input().cloned()).unwrap();
     rig.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("renamed", window, cx)));
@@ -1036,15 +983,13 @@ fn show_history_lists_the_commits_of_the_file_and_selecting_one_opens_its_diff(c
     assert!(git.read_with(&rig.cx, |g, _| g.filter.is_empty()), "the Log keeps its filter");
     assert!(bounds(&mut rig, "git-tab-history-0").size.width > gpui_kit::px(0.));
 
-    let at = bounds(&mut rig, "git-history-row-0").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "git-history-row-0", MouseButton::Left, Modifiers::default(), 1);
     rig.until("the diff of the file", |cx| cx.read(|cx| rig_has_diff(&ws, cx)));
 
     rig.cx.dispatch_action(ide_gpui::menus::GitShowHistory);
     assert_eq!(git.read_with(&rig.cx, |g, _| g.histories.len()), 1, "the tab is focused, not opened twice");
 
-    let at = bounds(&mut rig, "git-tab-close-0").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "git-tab-close-0", MouseButton::Left, Modifiers::default(), 1);
     wait(&mut rig, &git, "the tab closed", |g| g.histories.is_empty() && g.history_shown.is_none());
 }
 
@@ -1276,8 +1221,7 @@ fn staging_area_separates_partial_changes_and_checks_and_commits_only_the_index(
     assert!(both[0].2 && !both[1].2);
 
     for (selector, count) in [("commit-file-n.txt-unstaged-action", 2), ("commit-file-n.txt-staged-action", 1)] {
-        let at = bounds(&mut rig, selector).center();
-        rig.cx.simulate_click(at, Modifiers::default());
+        common::press(&mut rig.cx, selector, MouseButton::Left, Modifiers::default(), 1);
         wait(&mut rig, &git, selector, |g| g.staged().len() == count);
     }
 
@@ -1313,8 +1257,7 @@ fn unstaging_a_staged_rename_also_unstages_its_old_name(cx: &mut TestAppContext)
     wait(&mut rig, &git, "a staged rename", |g| {
         g.staged().iter().any(|c| c.rel_path == "moved.txt" && c.renamed_from.as_deref() == Some("a.txt"))
     });
-    let at = bounds(&mut rig, "commit-file-moved.txt-staged-action").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "commit-file-moved.txt-staged-action", MouseButton::Left, Modifiers::default(), 1);
     wait(&mut rig, &git, "the rename unstaged", |g| !g.staged().iter().any(|c| c.rel_path == "moved.txt"));
     // A commit now must not delete a.txt without adding moved.txt.
     assert_eq!(git_cli(&dir, &["diff", "--cached", "--name-status"]), "");
@@ -1333,8 +1276,7 @@ fn unstage_during_another_git_operation_says_why_nothing_happened(cx: &mut TestA
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     wait(&mut rig, &git, "a staged file", |g| g.staged().iter().any(|c| c.rel_path == "a.txt"));
     rig.cx.update(|_, cx| git.update(cx, |g, _| g.busy = Some("Fetching\u{2026}".into())));
-    let at = bounds(&mut rig, "commit-file-a.txt-staged-action").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "commit-file-a.txt-staged-action", MouseButton::Left, Modifiers::default(), 1);
     let said = rig
         .ws
         .read_with(&rig.cx, |w, cx| w.overlay().read(cx).log().iter().map(|e| e.text.clone()).collect::<Vec<_>>());
@@ -1358,8 +1300,7 @@ fn unshelve_goes_to_the_changelist_that_was_named_and_adds_a_new_one(cx: &mut Te
     shelve_now(&mut rig, &git, vec![dir.join("a.txt")]);
     let _panel = panel(&mut rig);
     for selector in ["commit-tab-shelf", "shelf-unshelve-into"] {
-        let at = bounds(&mut rig, selector).center();
-        rig.cx.simulate_click(at, Modifiers::default());
+        common::press(&mut rig.cx, selector, MouseButton::Left, Modifiers::default(), 1);
     }
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.until("the question", |cx| overlay.read_with(cx, |o, _| o.is_open()));
@@ -1390,12 +1331,15 @@ fn unshelve_goes_to_the_changelist_that_was_named_and_adds_a_new_one(cx: &mut Te
 }
 
 fn drag(rig: &mut Rig, from: &'static str, to: &'static str) {
-    let (from, to) = (bounds(rig, from).center(), bounds(rig, to).center());
-    rig.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-    let near = from + gpui_kit::point(gpui_kit::px(6.), gpui_kit::px(3.));
+    let at = bounds(rig, from).center();
+    rig.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    let near = at + gpui_kit::point(gpui_kit::px(6.), gpui_kit::px(3.));
     rig.cx.simulate_mouse_move(near, MouseButton::Left, Modifiers::none());
-    rig.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    rig.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    // Where the target is now: the list can be laid out again while the row is pressed.
+    let target = rig.cx.debug_bounds(to).unwrap_or_else(|| panic!("no element {to}"));
+    println!("drag {from} at {at:?} to {to} at {target:?}");
+    rig.cx.simulate_mouse_move(target.center(), MouseButton::Left, Modifiers::none());
+    rig.cx.simulate_mouse_up(target.center(), MouseButton::Left, Modifiers::none());
     rig.cx.run_until_parked();
 }
 
@@ -1461,8 +1405,7 @@ fn reformat_wraps_the_body_of_the_message_as_one_undoable_edit(cx: &mut TestAppC
         })
     });
     let text = |rig: &Rig| panel.read_with(&rig.cx, |p, cx| p.message().read(cx).value().to_string());
-    let at = bounds(&mut rig, "commit-reformat").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "commit-reformat", MouseButton::Left, Modifiers::default(), 1);
     let wrapped = "Subject\n\nA body line that is\nmuch too long\n\nFixes: #12 stays on its line";
     assert_eq!(text(&rig), wrapped);
     rig.cx.simulate_keystrokes(common::UNDO);
@@ -1549,13 +1492,11 @@ fn the_menu_opens_the_selected_files_in_their_application(cx: &mut TestAppContex
     let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
     // SAFETY: only adds a folder in front; no other test of this file starts the opener.
     unsafe { std::env::set_var("PATH", std::env::join_paths(paths).unwrap()) };
-    let at = bounds(&mut rig, "commit-file-a.txt").center();
-    rig.cx.simulate_click(at, Modifiers::default());
-    rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    for button in [MouseButton::Left, MouseButton::Right] {
+        common::press(&mut rig.cx, "commit-file-a.txt", button, Modifiers::none(), 1);
+    }
     assert!(panel.read_with(&rig.cx, |p, _| p.menu_open()));
-    let at = bounds(&mut rig, "commit-menu-14").center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, "commit-menu-14", MouseButton::Left, Modifiers::default(), 1);
     if cfg!(windows) {
         // The shell opens it there.
         rig.cx.run_until_parked();
@@ -1678,8 +1619,7 @@ fn the_draft_amend_replaced_is_in_the_message_history_after_the_commit(cx: &mut 
     rig.cx.update(|window, cx| {
         panel.update(cx, |p, cx| p.message().update(cx, |m, cx| m.set_value("my draft", window, cx)))
     });
-    let at = bounds(&mut rig, "git-amend").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "git-amend", MouseButton::Left, Modifiers::none(), 1);
     let probe = panel.clone();
     rig.until("the last message", |cx| probe.read_with(cx, |p, cx| p.message().read(cx).value() == "first"));
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.commit(window, cx)));
@@ -1713,8 +1653,7 @@ fn the_commit_shortcuts_work_in_the_message_and_in_the_tree(cx: &mut TestAppCont
             p.message().update(cx, |m, cx| m.set_value("from the tree", window, cx));
         })
     });
-    let at = bounds(&mut rig, "commit-file-b.txt").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-file-b.txt", MouseButton::Left, Modifiers::none(), 1);
     rig.cx.run_until_parked();
     rig.cx.simulate_keystrokes("cmd-alt-enter");
     rig.until("the second commit", |_| subject(&dir) == "from the tree");
@@ -1736,20 +1675,18 @@ fn the_files_of_a_stash_are_grouped_by_directory(cx: &mut TestAppContext) {
     rig.cx.update(|_, cx| git.update(cx, |g, cx| g.refresh(cx)));
     wait(&mut rig, &git, "the stash", |g| g.stashes.len() == 1);
     let panel = panel(&mut rig);
-    let at = bounds(&mut rig, "commit-tab-stash").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "commit-tab-stash", MouseButton::Left, Modifiers::none(), 1);
     let stash = panel.read_with(&rig.cx, |p, _| p.stash().clone());
     rig.until("the stash's files", |cx| stash.read_with(cx, |s, _| s.files().len() == 3));
     bounds(&mut rig, "stash-file-2");
     assert!(rig.cx.debug_bounds("stash-dir-src/one").is_none(), "one list until the grouping is on");
 
-    let at = bounds(&mut rig, "stash-by-dir").center();
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "stash-by-dir", MouseButton::Left, Modifiers::none(), 1);
     let at = bounds(&mut rig, "stash-dir-src/one").center();
     let x = stash.read_with(&rig.cx, |s, _| s.files().iter().position(|f| f.path == "src/one/x.txt").unwrap());
     let x: &'static str = format!("stash-file-{x}").leak();
     assert!(bounds(&mut rig, x).top() > at.y, "the file is under its folder");
-    rig.cx.simulate_click(at, Modifiers::none());
+    common::press(&mut rig.cx, "stash-dir-src/one", MouseButton::Left, Modifiers::none(), 1);
     bounds(&mut rig, "stash-dir-src/one");
     assert!(rig.cx.debug_bounds(x).is_none(), "a closed folder hides its files");
 }
@@ -1770,8 +1707,7 @@ fn with_commit_plugin(cx: &mut TestAppContext) -> (Rig, Entity<Git>, PathBuf, En
 }
 
 fn click(rig: &mut Rig, selector: &'static str) {
-    let at = bounds(rig, selector).center();
-    rig.cx.simulate_click(at, Modifiers::default());
+    common::press(&mut rig.cx, selector, MouseButton::Left, Modifiers::default(), 1);
     rig.cx.run_until_parked();
 }
 

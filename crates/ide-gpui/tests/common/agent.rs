@@ -109,19 +109,15 @@ pub fn shown(cx: &mut VisualTestContext, selector: &str) -> bool {
 }
 
 pub fn right_click(cx: &mut VisualTestContext, selector: &str) {
-    refresh(cx);
     let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-    let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
-    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    crate::common::press(cx, selector, MouseButton::Right, Modifiers::none(), 1);
     cx.run_until_parked();
 }
 
 /// Puts the pointer over `selector`, so what shows on hover is drawn.
 pub fn hover(cx: &mut VisualTestContext, selector: &str) {
-    refresh(cx);
     let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-    let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    let at = crate::common::settled(cx, selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
     cx.simulate_mouse_move(at, None, Modifiers::default());
     cx.run_until_parked();
     refresh(cx);
@@ -132,10 +128,8 @@ pub fn click(cx: &mut VisualTestContext, selector: &str) {
 }
 
 pub fn click_with(cx: &mut VisualTestContext, selector: &str, modifiers: Modifiers) {
-    refresh(cx);
     let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
-    let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
-    cx.simulate_click(at, modifiers);
+    crate::common::press(cx, selector, MouseButton::Left, modifiers, 1);
     // The pointer leaves for the empty editor area, so no tooltip of what it clicked covers the next target.
     cx.simulate_mouse_move(point(px(300.), px(500.)), None, Modifiers::default());
     cx.run_until_parked();
@@ -199,7 +193,7 @@ impl AgentRig {
     }
 
     /// Clicks Send until the composer's text is taken (a late settings row can move the button under the pointer).
-    fn press_send(&mut self) {
+    pub fn press_send(&mut self) {
         self.click_until("agent-send", "the message taken", |p, cx| p.composer().read(cx).value().is_empty());
     }
 
@@ -258,7 +252,11 @@ impl AgentRig {
                 let notices = overlay
                     .read_with(&self.rig.cx, |o, _| o.balloons().iter().map(|b| b.text.clone()).collect::<Vec<_>>());
                 let error = self.read(|p, _| p.error.clone());
-                panic!("clicking {selector} did not give {what}; error {error:?}, notifications {notices:?}");
+                let window = crate::common::covered(&mut self.rig.cx, &self.rig.ws);
+                let at = self.rig.cx.debug_bounds(selector);
+                panic!(
+                    "clicking {selector} at {at:?} did not give {what}; error {error:?}, notifications {notices:?}; {window}"
+                );
             }
             // Hover can change the layout. Recheck the hit target before pressing the button,
             // and the result after draining events, before issuing a second click.
@@ -270,7 +268,7 @@ impl AgentRig {
                     return;
                 }
                 if self.rig.cx.debug_bounds(selector).is_some_and(|now| now.center() == at) {
-                    self.rig.cx.simulate_click(at, Modifiers::default());
+                    crate::common::press(&mut self.rig.cx, selector, MouseButton::Left, Modifiers::default(), 1);
                     self.rig.cx.simulate_mouse_move(point(px(300.), px(500.)), None, Modifiers::default());
                     self.rig.cx.run_until_parked();
                 }

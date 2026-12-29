@@ -442,7 +442,7 @@ fn a_finished_task_out_of_sight_asks_for_attention(cx: &mut TestAppContext) {
         overlay.read_with(&a.rig.cx, |o, _| o.balloons().iter().map(|b| b.text.clone()).collect::<Vec<_>>())
     };
     let badge = |a: &AgentRig| a.rig.ws.read_with(&a.rig.cx, |w, cx| w.badge(ToolId::Agent, cx));
-    assert!(balloons(&a).is_empty(), "a turn on the task on screen asks for nothing");
+    assert!(balloons(&a).is_empty(), "a turn on the task on screen asks for nothing: {:?}", balloons(&a));
     a.wait("the shown reply read", |p| p.task(&task).is_some_and(|t| !t.unread));
     assert_eq!(badge(&a), None);
 
@@ -478,6 +478,27 @@ fn a_finished_task_out_of_sight_asks_for_attention(cx: &mut TestAppContext) {
 
 fn said(a: &AgentRig, what: &str) -> bool {
     a.replies().iter().any(|r| r.contains(what))
+}
+
+#[gpui_kit::test]
+fn a_new_task_that_ends_before_it_is_shown_asks_for_nothing(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[("README.md", b"# demo\n")], false);
+    let (release, gate) = futures::channel::oneshot::channel();
+    a.update(|p, _, _| p.create_gate = Some(gate));
+    a.type_text("echo quick");
+    a.press_send();
+    a.wait("the turn's end", |p| p.tasks.first().is_some_and(|t| t.status == AgentStatus::Ready && t.unread));
+    a.rig.settle(std::time::Duration::from_millis(300));
+    let overlay = a.rig.ws.read_with(&a.rig.cx, |w, _| w.overlay().clone());
+    let balloons = |a: &AgentRig| {
+        overlay.read_with(&a.rig.cx, |o, _| o.balloons().iter().map(|b| b.text.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(a.read(|p, _| p.selected.clone()), None, "the call has not returned yet");
+    assert!(balloons(&a).is_empty(), "{:?}", balloons(&a));
+    release.send(()).unwrap();
+    a.wait("the task on screen", |p| p.selected.is_some());
+    a.wait("the reply read", |p| p.tasks.first().is_some_and(|t| !t.unread));
+    assert!(balloons(&a).is_empty(), "{:?}", balloons(&a));
 }
 
 #[gpui_kit::test]
@@ -580,6 +601,12 @@ fn the_composer_completes_sets_the_session_runs_commands_and_queues(cx: &mut Tes
     a.wait("the switch", |p| {
         p.selected_task()
             .is_some_and(|t| t.config.iter().any(|o| o.id == "ultracode" && o.current.as_deref() == Some("true")))
+    });
+    // Shown before the agent has it, as the model above.
+    let log = a.log.clone();
+    a.wait("the switch at the agent", |_| {
+        let sent = std::fs::read_to_string(&log).unwrap_or_default();
+        sent.lines().any(|l| l.contains("session/set_config_option") && l.contains("ultracode"))
     });
     assert_eq!(a.received("session/set_config_option").last().unwrap()["params"]["value"], true);
     a.type_keys("");
@@ -2741,6 +2768,20 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     // New Automation…: a manual one, in the project's own checkout.
     click(a.cx(), "agent-automations-new");
     a.wait("the form", |p| p.automations_page.as_ref().is_some_and(|g| g.form.is_some()));
+    // They move the form's buttons when they come in, so a click before that can miss.
+    let offers = |p: &AgentPanel| {
+        let form = p.automations_page.as_ref().unwrap().form.as_ref().unwrap();
+        form.catalog.as_ref().is_some_and(|c| c.config.iter().any(|o| o.id == "model"))
+    };
+    a.wait("the agent's settings", offers);
+    // An answer from before they were read, which comes late, does not take them away.
+    a.update(|p, _, cx| {
+        let form = p.automations_page.as_ref().unwrap().form.as_ref().unwrap();
+        let mut early = form.catalog.clone().unwrap();
+        (early.config, early.refreshing) = (Vec::new(), true);
+        p.automation_catalog_answered(&early, cx);
+    });
+    assert!(a.read(|p, _| offers(p)));
     rig::refresh(a.cx());
     click(a.cx(), "agent-automation-form-name");
     a.cx().simulate_input("Echo check");
@@ -2749,7 +2790,6 @@ fn automations_start_marked_tasks_and_session_schedules_send_later(cx: &mut Test
     click(a.cx(), "agent-automation-form-schedule-manual");
     click(a.cx(), "agent-automation-form-local");
     // The agent's model and effort are offered; its approval mode is not (Unattended permissions sets it).
-    a.wait("the agent's settings", |p| p.automations_page.as_ref().unwrap().form.as_ref().unwrap().catalog.is_some());
     rig::refresh(a.cx());
     assert!(rig::shown(a.cx(), "agent-automation-form-config-model"));
     assert!(rig::shown(a.cx(), "agent-automation-form-config-effort"));
@@ -2961,6 +3001,21 @@ fn an_older_provider_list_does_not_reset_the_picked_agent(cx: &mut TestAppContex
     });
     assert_eq!(a.read(|p, _| p.provider.clone()), picked);
     assert!(a.read(|p, _| !p.providers.is_empty()));
+}
+
+/// The schedules are read again on every change; an answer from before a schedule went must not bring it back.
+#[gpui_kit::test]
+fn an_older_list_of_schedules_does_not_replace_a_newer_one(cx: &mut TestAppContext) {
+    let mut a = agent_rig(cx, &[], false);
+    a.update(|p, _, cx| p.load_automations(cx));
+    a.wait("the automations", |p| p.automation_snapshot.is_some());
+    let stale = a.read(|p, _| p.automations_asked);
+    a.update(|p, _, cx| {
+        p.load_automations(cx);
+        p.automations_answered(stale, Err("overtaken".into()), cx);
+    });
+    a.rig.cx.run_until_parked();
+    assert!(a.read(|p, _| p.automation_snapshot.as_ref().is_some_and(Result::is_ok)));
 }
 
 /// Generate Commit Message with Agent: the scripted agent reads the changes in a throwaway task, its reply fills

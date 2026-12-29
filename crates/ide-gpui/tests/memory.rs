@@ -382,7 +382,7 @@ fn thread_dump_of_a_real_jvm_lists_every_thread_with_its_stack(cx: &mut TestAppC
     assert_eq!(rows(&rig), (vec![vec![worker]], Some(0)));
     assert!(rig.cx.debug_bounds("dump-thread-0").is_none());
     click(&mut rig, "dump-filter");
-    rig.cx.simulate_keystrokes("ctrl-a backspace");
+    rig.cx.simulate_keystrokes(if common::UNDO.starts_with("cmd-") { "cmd-a backspace" } else { "ctrl-a backspace" });
     rig.cx.run_until_parked();
     assert_eq!(rows(&rig).0.len(), names.len());
 

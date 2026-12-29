@@ -790,7 +790,11 @@ fn the_android_page_shows_the_sdk_and_follows_its_changes(cx: &mut TestAppContex
     }
     std::fs::create_dir_all(second.join("platform-tools")).unwrap();
     std::fs::write(second.join("platform-tools/adb").with_extension(std::env::consts::EXE_EXTENSION), "").unwrap();
-    let properties = |sdk: &Path| std::fs::write(root.join("local.properties"), format!("sdk.dir={}\n", sdk.display()));
+    // A backslash is an escape in a properties file.
+    let properties = |sdk: &Path| {
+        let dir = sdk.to_string_lossy().replace('\\', r"\\");
+        std::fs::write(root.join("local.properties"), format!("sdk.dir={dir}\n"))
+    };
     properties(&first).unwrap();
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let b = backend.clone();

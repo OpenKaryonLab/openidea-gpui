@@ -51,9 +51,24 @@ COMMANDS = [
 
 
 def log(message):
-    if LOG:
+    if not LOG:
+        return
+    line = json.dumps(message) + "\n"
+    if os.name != "nt":
         with open(LOG, "a") as f:
-            f.write(json.dumps(message) + "\n")
+            f.write(line)
+        return
+    # The agents of one test share the log, and appending is not atomic on Windows: one line replaced another.
+    import msvcrt
+    with open(LOG + ".lock", "a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            with open(LOG, "a") as f:
+                f.write(line)
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def send(message):

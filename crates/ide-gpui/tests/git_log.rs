@@ -195,7 +195,7 @@ fn a_worktree_copies_its_name_branch_and_path(cx: &mut TestAppContext) {
     wait(&mut rig, &git, "the worktrees", |g| g.worktrees.len() == 2);
     let at = git.read_with(&rig.cx, |g, _| g.worktrees.iter().position(|w| w.branch.as_deref() == Some("one")));
     assert_eq!(at, Some(1));
-    let path = dir.parent().unwrap().join("tree-one").canonicalize().unwrap();
+    let path = dunce::canonicalize(dir.parent().unwrap().join("tree-one")).unwrap();
     for (item, text) in [
         ("git-worktree-menu-0", "tree-one".to_owned()),
         ("git-worktree-menu-1", "one".to_owned()),

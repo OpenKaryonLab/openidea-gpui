@@ -361,7 +361,11 @@ fn a_logged_class_links_to_its_source_and_asks_when_several_match(cx: &mut TestA
 fn a_test_opens_its_source_once_the_scan_has_found_it(cx: &mut TestAppContext) {
     let report = br#"<testsuite name="cart"><testcase name="sums" file="/ci/work/src/cart.test.js" line="2">
         <failure message="expected 3"/></testcase></testsuite>"#;
-    let mut rig = common::rig_with(cx, &[("report.xml", report), ("src/cart.test.js", b"one\ntwo\n")]);
+    // The other files make a scan long enough to be paused.
+    let others: Vec<String> = (0..500).map(|n| format!("other/f{n}.js")).collect();
+    let mut files: Vec<(&str, &[u8])> = others.iter().map(|name| (name.as_str(), &b"x\n"[..])).collect();
+    files.extend([("report.xml", &report[..]), ("src/cart.test.js", b"one\ntwo\n")]);
+    let mut rig = common::rig_with(cx, &files);
     rig.trust();
     let run = run(&rig);
     let path = rig.project().join("report.xml");
@@ -372,26 +376,30 @@ fn a_test_opens_its_source_once_the_scan_has_found_it(cx: &mut TestAppContext) {
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     let index = backend.host.project(&backend.window).unwrap().index.clone();
     let settle = || assert!(index.wait_idle(std::time::Duration::from_secs(20)));
-    let pause = |on: bool| {
-        let tasks = (0..ide_core::TaskId::next().0).map(ide_core::TaskId);
-        tasks.rev().any(|id| index.scan_pause(id, Some(on)).is_some())
-    };
-    // A scan of so few files can end before it is paused: ask for another one.
-    let paused = (0..200).any(|_| {
+    let listed = || !index.files_named("cart.test.js").is_empty();
+    // A scan can end, or list the file, before it is paused: ask for another one then.
+    let paused = (0..200).find_map(|_| {
         settle();
         index.set_scope(Vec::new(), vec!["**/cart.test.js".into()]);
         settle();
-        assert!(index.files_named("cart.test.js").is_empty());
+        assert!(!listed());
+        // The scan's task is one of the next ones: other parts of the app may take some too.
+        let last = ide_core::TaskId::next().0;
         index.set_scope(Vec::new(), Vec::new());
-        while index.status().indexing {
-            if pause(true) {
-                return true;
+        while !listed() {
+            let scan =
+                (last + 1..last + 9).map(ide_core::TaskId).find(|id| index.scan_pause(*id, Some(true)).is_some());
+            let Some(scan) = scan else { continue };
+            // What the scan was already doing when it was paused.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if !listed() {
+                return Some(scan);
             }
+            index.scan_pause(scan, Some(false));
         }
-        false
+        None
     });
-    assert!(paused, "a scan to pause");
-    assert!(index.files_named("cart.test.js").is_empty());
+    let scan = paused.expect("a scan to pause");
 
     let row = rig.cx.debug_bounds("test-row-sums").expect("the failed test").center();
     rig.cx.simulate_event(gpui_kit::MouseDownEvent { position: row, click_count: 2, ..Default::default() });
@@ -399,7 +407,7 @@ fn a_test_opens_its_source_once_the_scan_has_found_it(cx: &mut TestAppContext) {
     // Long enough for a lookup that does not wait to have found nothing.
     std::thread::sleep(std::time::Duration::from_millis(300));
     rig.cx.run_until_parked();
-    pause(false);
+    index.scan_pause(scan, Some(false));
     let ws = rig.ws.clone();
     rig.until("the source", |cx| {
         ws.read_with(cx, |w, cx| {

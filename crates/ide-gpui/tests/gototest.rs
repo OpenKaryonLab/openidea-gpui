@@ -119,9 +119,13 @@ fn in_rust_the_key_reaches_the_tests_module_and_the_tests_folder(cx: &mut TestAp
     rig.until("the module line", |cx| state.read_with(cx, |s, _| s.cursor_position().line == 4));
 
     // An integration test in `tests/` named after the file: the only test, so it opens without a chooser.
+    let test = rig.project().join("tests").join("parse.rs");
+    let (backend, indexed) = (rig.ws.read_with(&rig.cx, |w, _| w.backend().clone()), test.clone());
+    rig.until("the test in the file index", |_| {
+        backend.host.project(&backend.window).is_ok_and(|p| p.index.files_named("parse.rs").contains(&indexed))
+    });
     open(&mut rig, "src/parse.rs");
     rig.cx.simulate_keystrokes("cmd-shift-t");
-    let test = rig.project().join("tests/parse.rs");
     wait_active(&mut rig, &test);
 
     // Create New Test… on a file without a module appends one to the buffer.

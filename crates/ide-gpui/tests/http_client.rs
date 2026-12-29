@@ -427,7 +427,8 @@ fn requests_move_to_a_new_file_after_what_breaks_is_confirmed(cx: &mut TestAppCo
     assert_eq!(text_of(&state, &rig.cx), "@host = http://a.test\n\n### flow\nrun #login\n");
     let moved = rig.project().join("api/b.http");
     let wanted = "@host = http://a.test\n\n### login\nGET {{host}}/login\n";
-    rig.until("the new file", |_| std::fs::read_to_string(&moved).is_ok_and(|t| t == wanted));
+    // A new file has the system line separator.
+    rig.until("the new file", |_| std::fs::read_to_string(&moved).is_ok_and(|t| t.replace("\r\n", "\n") == wanted));
 }
 
 #[gpui_kit::test]

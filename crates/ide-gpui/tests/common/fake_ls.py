@@ -8,6 +8,7 @@ import edit); hover answers fixed text, or a rust signature and docs on a `fn NA
 """
 import json
 import os
+import pathlib
 import re
 import sys
 import time
@@ -159,7 +160,7 @@ def handle(req):
             reply(req, {"changes": {main: [{"newText": "price", "range": {
                 "start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 16}}}]}})
     elif method == "java-analyzer/classFile":
-        reply(req, {"uri": "file://" + os.environ["FAKE_LS_CLASS"]})
+        reply(req, {"uri": pathlib.Path(os.environ["FAKE_LS_CLASS"]).as_uri()})
     elif method == "java-analyzer/projectClasspath":
         reply(req, {"classPaths": [os.environ["FAKE_LS_CLASSPATH"]], "modulePaths": []})
     elif method == "textDocument/didOpen":
@@ -350,7 +351,7 @@ def handle(req):
     elif method == "workspace/symbol":
         # As gopls: a name qualified as the query is.
         at = {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 7}}
-        loc = {"uri": "file://" + os.path.join(os.getcwd(), "store.fk"), "range": at}
+        loc = {"uri": pathlib.Path("store.fk").absolute().as_uri(), "range": at}
         found = [{"name": "store.Note", "kind": 23, "containerName": "example.com/store", "location": loc}]
         reply(req, found if params["query"] == "store.Note" else [])
     elif method in ("textDocument/definition", "textDocument/references"):

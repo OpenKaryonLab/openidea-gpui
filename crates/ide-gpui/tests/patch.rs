@@ -247,8 +247,10 @@ fn apply_uses_the_mappings_of_the_preview_for_a_moved_file(cx: &mut TestAppConte
         probe.read_with(cx, |d, _| !d.loading() && d.files().iter().any(|f| d.state(f) == "Applies"))
     });
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.apply(window, cx)));
+    // The file first: a status from before its commit lists it too.
+    let moved = dir.join("lib/moved.txt");
+    rig.until("the patched file", |_| std::fs::read_to_string(&moved).is_ok_and(|t| t == "two\n"));
     wait(&mut rig, &git, "the applied patch", |g| g.changes.iter().any(|c| c.rel_path == "lib/moved.txt"));
-    assert_eq!(std::fs::read_to_string(dir.join("lib/moved.txt")).unwrap(), "two\n");
 }
 
 #[gpui_kit::test]

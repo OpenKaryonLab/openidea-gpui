@@ -28,10 +28,9 @@ fn open(rig: &mut Rig) -> Entity<DocView> {
     rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap()
 }
 
-fn wait(rig: &mut Rig, what: &str, step: u64, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
-    let executor = rig.cx.executor();
-    rig.until(what, |cx| {
-        executor.advance_clock(Duration::from_millis(step));
+/// The clock runs as fast as the wall clock: a pass waits two seconds of it for the host to take the text.
+fn wait(rig: &mut Rig, what: &str, mut done: impl FnMut(&mut gpui_kit::VisualTestContext) -> bool) {
+    rig.until_clocked(what, |cx| {
         cx.update(|window, _| window.refresh());
         done(cx)
     });
@@ -61,14 +60,14 @@ fn lens_rows_show_usages_and_author_and_a_click_opens_the_usages(cx: &mut TestAp
     let view = open(&mut rig);
 
     let v = view.clone();
-    wait(&mut rig, "the lens rows", 100, |cx| rows(cx, &v).len() == 2);
+    wait(&mut rig, "the lens rows", |cx| rows(cx, &v).len() == 2);
     let found = rows(&rig.cx, &view);
     assert_eq!((found[0].0, found[0].1), (0, Some(1)));
     assert_eq!(found[1].0, 2);
     assert!(found[0].2.as_deref().is_some_and(|a| a.starts_with("Ann ")), "{:?}", found[0].2);
 
     let v = view.clone();
-    wait(&mut rig, "the painted lens", 100, |cx| v.read_with(cx, |v, _| v.lens.hits.borrow().len() == 4));
+    wait(&mut rig, "the painted lens", |cx| v.read_with(cx, |v, _| v.lens.hits.borrow().len() == 4));
     let (usages, text) = view.read_with(&rig.cx, |v, cx| {
         let hits = v.lens.hits.borrow();
         (hits[0].bounds, v.state.read(cx).range_to_bounds(&(0..0)).unwrap())
@@ -78,7 +77,7 @@ fn lens_rows_show_usages_and_author_and_a_click_opens_the_usages(cx: &mut TestAp
     let asked = rig.asked("textDocument/references");
     rig.cx.simulate_click(usages.center(), Modifiers::default());
     let ws = rig.ws.clone();
-    wait(&mut rig, "the usages", 100, |cx| {
+    wait(&mut rig, "the usages", |cx| {
         ws.read_with(cx, |w, _| {
             let (a, b) = w.open_tools();
             a == Some(ToolId::Search) || b == Some(ToolId::Search)
@@ -94,12 +93,17 @@ fn counts_wait_900_ms_after_an_edit_and_cover_only_what_is_in_view(cx: &mut Test
     let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes())]);
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the first pass", 100, |cx| !rows(cx, &v).is_empty());
+    wait(&mut rig, "the first pass", |cx| !rows(cx, &v).is_empty());
     let first = rows(&rig.cx, &view).len();
     assert!(first < 100, "{first} rows for 200 declarations");
     assert!(rig.asked("textDocument/references") < 100);
 
-    let asked = rig.asked("textDocument/references");
+    // The server becoming ready asks for the counts again: that pass is over once nothing is asked for a while.
+    let mut asked = 0;
+    while asked != rig.asked("textDocument/references") {
+        asked = rig.asked("textDocument/references");
+        rig.settle(Duration::from_millis(1200));
+    }
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {
         s.focus(window, cx);
@@ -117,7 +121,7 @@ fn counts_wait_900_ms_after_an_edit_and_cover_only_what_is_in_view(cx: &mut Test
             .filter(|l| l.starts_with("textDocument/references"))
             .count()
     };
-    wait(&mut rig, "the pass after the edit", 100, |_| count() > asked);
+    wait(&mut rig, "the pass after the edit", |_| count() > asked);
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
 
@@ -127,7 +131,7 @@ fn a_lens_scrolled_under_the_top_edge_is_cut_there(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes())]);
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the painted lens", 100, |cx| v.read_with(cx, |v, _| !v.lens.hits.borrow().is_empty()));
+    wait(&mut rig, "the painted lens", |cx| v.read_with(cx, |v, _| !v.lens.hits.borrow().is_empty()));
     let area = view.read_with(&rig.cx, |v, cx| v.state.read(cx).input_bounds());
     for _ in 0..24 {
         rig.cx.simulate_event(gpui_kit::ScrollEvent {
@@ -154,7 +158,7 @@ fn the_pinned_lines_painted_in_a_frame_follow_a_scroll_requested_in_it(cx: &mut 
     let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes())]);
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the lens rows", 100, |cx| !rows(cx, &v).is_empty());
+    wait(&mut rig, "the lens rows", |cx| !rows(cx, &v).is_empty());
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     let painted = |rig: &mut Rig| -> usize {
         ["sticky-number-0", "sticky-number-1"].iter().filter(|s| rig.cx.debug_bounds(s).is_some()).count()
@@ -192,7 +196,7 @@ fn a_server_becoming_ready_recounts_the_usages(cx: &mut TestAppContext) {
     std::fs::write(&empty, "").unwrap();
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the first count", 100, |cx| !rows(cx, &v).is_empty());
+    wait(&mut rig, "the first count", |cx| !rows(cx, &v).is_empty());
     assert_eq!(rows(&rig.cx, &view)[0].1, Some(0), "the server did not know the references yet");
 
     std::fs::remove_file(&empty).unwrap();
@@ -207,7 +211,7 @@ fn a_server_becoming_ready_recounts_the_usages(cx: &mut TestAppContext) {
     };
     rig.cx.update(|_, cx| events.update(cx, |_, cx| cx.emit(ide_gpui::backend::BackendEvent::Ide(ready))));
     let v = view.clone();
-    wait(&mut rig, "the recount", 100, |cx| rows(cx, &v)[0].1 == Some(1));
+    wait(&mut rig, "the recount", |cx| rows(cx, &v)[0].1 == Some(1));
     assert!(rig.asked("textDocument/references") > before);
 }
 
@@ -216,7 +220,7 @@ fn turning_usages_off_takes_the_counts_shown_away(cx: &mut TestAppContext) {
     let (mut rig, _) = rig_fake(cx, &[("a.fk", b"fn alpha() {}\n")]);
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the count", 100, |cx| rows(cx, &v).first().is_some_and(|r| r.1 == Some(1)));
+    wait(&mut rig, "the count", |cx| rows(cx, &v).first().is_some_and(|r| r.1 == Some(1)));
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     ide_host::ops::project::settings_set(
         &backend.host,
@@ -227,7 +231,7 @@ fn turning_usages_off_takes_the_counts_shown_away(cx: &mut TestAppContext) {
     )
     .unwrap();
     let v = view.clone();
-    wait(&mut rig, "no counts", 100, |cx| rows(cx, &v).iter().all(|r| r.1.is_none()));
+    wait(&mut rig, "no counts", |cx| rows(cx, &v).iter().all(|r| r.1.is_none()));
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
 
@@ -237,7 +241,7 @@ fn an_outline_that_arrives_after_the_first_pass_gets_its_counts(cx: &mut TestApp
     std::fs::write(format!("{}.slow_outline", log.display()), "").unwrap();
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the counts of a late outline", 100, |cx| rows(cx, &v).len() == 1);
+    wait(&mut rig, "the counts of a late outline", |cx| rows(cx, &v).len() == 1);
     assert_eq!(rows(&rig.cx, &view)[0].1, Some(1));
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }
@@ -247,7 +251,7 @@ fn an_unchanged_late_outline_does_not_ask_the_usages_again(cx: &mut TestAppConte
     let (mut rig, log) = rig_fake(cx, &[("a.fk", b"fn alpha() {}\n")]);
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the first count", 100, |cx| !rows(cx, &v).is_empty());
+    wait(&mut rig, "the first count", |cx| !rows(cx, &v).is_empty());
     std::fs::write(format!("{}.slow_outline", log.display()), "").unwrap();
     let state = view.read_with(&rig.cx, |v, _| v.state.clone());
     state.update_in(&mut rig.cx, |s, window, cx| {
@@ -256,7 +260,7 @@ fn an_unchanged_late_outline_does_not_ask_the_usages_again(cx: &mut TestAppConte
     });
     let before = rig.asked("textDocument/references");
     rig.cx.simulate_keystrokes("x");
-    wait(&mut rig, "the pass after the edit", 100, |_| rig_asked(&log) > before);
+    wait(&mut rig, "the pass after the edit", |_| rig_asked(&log) > before);
     for _ in 0..40 {
         rig.cx.executor().advance_clock(Duration::from_millis(100));
         rig.cx.run_until_parked();
@@ -271,7 +275,7 @@ fn a_count_the_server_could_not_give_is_asked_again(cx: &mut TestAppContext) {
     std::fs::write(format!("{}.refs_fail", log.display()), "").unwrap();
     let view = open(&mut rig);
     let v = view.clone();
-    wait(&mut rig, "the retried count", 500, |cx| rows(cx, &v).len() == 1);
+    wait(&mut rig, "the retried count", |cx| rows(cx, &v).len() == 1);
     assert_eq!(rows(&rig.cx, &view)[0].1, Some(1));
     assert!(rig.asked("textDocument/references") >= 2);
     rig.cx.executor().advance_clock(Duration::from_secs(1));
@@ -298,11 +302,11 @@ fn a_svelte_component_lists_its_usages_from_the_lens_above_it(cx: &mut TestAppCo
     rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).tabs().len() == 1));
     let view = rig.ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
     let title = "Show component usages";
-    wait(&mut rig, "the component's lens", 100, |cx| lens_at(&view, cx, 0, title).is_some());
+    wait(&mut rig, "the component's lens", |cx| lens_at(&view, cx, 0, title).is_some());
     let at = lens_at(&view, &rig.cx, 0, title).unwrap();
     rig.cx.simulate_click(at, Modifiers::default());
     let ws = rig.ws.clone();
-    wait(&mut rig, "the usages", 100, |cx| {
+    wait(&mut rig, "the usages", |cx| {
         ws.read_with(cx, |w, _| {
             let (a, b) = w.open_tools();
             a == Some(ToolId::Search) || b == Some(ToolId::Search)
@@ -365,7 +369,7 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
     ];
     let v = view.clone();
     let mut last = Vec::new();
-    wait(&mut rig, "the server's lenses", 100, |cx| {
+    wait(&mut rig, "the server's lenses", |cx| {
         let now = server_lenses(cx, &v);
         if now != last {
             println!("server lenses: {now:?}");
@@ -387,10 +391,10 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
         .detach()
     });
     let v = view.clone();
-    wait(&mut rig, "the painted lenses", 100, |cx| lens_at(&v, cx, 0, "2 implementations").is_some());
+    wait(&mut rig, "the painted lenses", |cx| lens_at(&v, cx, 0, "2 implementations").is_some());
     let at = lens_at(&view, &rig.cx, 0, "2 implementations").unwrap();
     rig.cx.simulate_click(at, Modifiers::default());
-    wait(&mut rig, "the implementations", 100, |_| !picked.borrow().is_empty());
+    wait(&mut rig, "the implementations", |_| !picked.borrow().is_empty());
     let (title, mut lines) = picked.borrow()[0].clone();
     lines.sort();
     assert_eq!((title.as_str(), lines), ("Implementations", vec![6, 14]));
@@ -414,11 +418,11 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
         s.set_cursor_position(gpui_kit::component::input::Position::new(29, 0), window, cx);
     });
     let v = view.clone();
-    wait(&mut rig, "the test's lenses painted", 100, |cx| lens_at(&v, cx, 27, "Debug").is_some());
+    wait(&mut rig, "the test's lenses painted", |cx| lens_at(&v, cx, 27, "Debug").is_some());
     for (title, kind) in [("Run Test", "run"), ("Debug", "debug")] {
         let at = lens_at(&view, &rig.cx, 27, title).expect("the test's lens is painted");
         rig.cx.simulate_click(at, Modifiers::default());
-        wait(&mut rig, title, 100, |_| started.borrow().iter().any(|(k, _)| *k == kind));
+        wait(&mut rig, title, |_| started.borrow().iter().any(|(k, _)| *k == kind));
     }
     let started = started.borrow().clone();
     assert_eq!(started, [("run", test.clone()), ("debug", test)]);
@@ -426,10 +430,10 @@ fn rust_analyzer_lenses_show_run_debug_and_implementations_and_code_vision_turns
     // View › Code Vision off: the rows go at once, and come back when it is on again.
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_code_vision(cx)));
     let v = view.clone();
-    wait(&mut rig, "no lenses", 100, |cx| v.read_with(cx, |v, _| v.lens.rows.borrow().is_empty() && !v.lens.on));
+    wait(&mut rig, "no lenses", |cx| v.read_with(cx, |v, _| v.lens.rows.borrow().is_empty() && !v.lens.on));
     rig.cx.update(|_, cx| rig.ws.update(cx, |w, cx| w.toggle_code_vision(cx)));
     let v = view.clone();
-    wait(&mut rig, "the lenses again", 100, |cx| {
+    wait(&mut rig, "the lenses again", |cx| {
         server_lenses(cx, &v).iter().any(|(l, t)| *l == 0 && t == "2 implementations")
     });
 }
@@ -441,15 +445,15 @@ fn a_class_shows_how_many_extend_it_until_the_part_is_turned_off(cx: &mut TestAp
     let hint = |cx: &mut gpui_kit::VisualTestContext| {
         view.read_with(cx, |v, _| v.lens.rows.borrow().iter().find_map(|r| r.inheritors.clone()))
     };
-    wait(&mut rig, "the hint", 100, |cx| hint(cx).as_deref() == Some("2 inheritors"));
+    wait(&mut rig, "the hint", |cx| hint(cx).as_deref() == Some("2 inheritors"));
     let picked = |cx: &gpui_kit::VisualTestContext, part| {
         view.read_with(cx, |v, _| v.lens.hits.borrow().iter().find(|h| h.part == part).map(|h| h.bounds.center()))
     };
-    wait(&mut rig, "the painted hint", 100, |cx| picked(cx, Part::Inheritors).is_some());
+    wait(&mut rig, "the painted hint", |cx| picked(cx, Part::Inheritors).is_some());
     let at = picked(&rig.cx, Part::Inheritors).unwrap();
     let asked = rig.asked("textDocument/implementation");
     rig.cx.simulate_click(at, Modifiers::default());
-    wait(&mut rig, "the implementations", 100, |_| common::asked_in(&log, "textDocument/implementation") > asked);
+    wait(&mut rig, "the implementations", |_| common::asked_in(&log, "textDocument/implementation") > asked);
     let backend = rig.ws.read_with(&rig.cx, |w, _| w.backend().clone());
     ide_host::ops::project::settings_set(
         &backend.host,
@@ -459,6 +463,6 @@ fn a_class_shows_how_many_extend_it_until_the_part_is_turned_off(cx: &mut TestAp
         "false".into(),
     )
     .unwrap();
-    wait(&mut rig, "no hint", 100, |cx| hint(cx).is_none());
+    wait(&mut rig, "no hint", |cx| hint(cx).is_none());
     rig.cx.executor().advance_clock(Duration::from_secs(1));
 }

@@ -216,7 +216,7 @@ fn a_ruby_statement_stays_in_its_branch(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn find_usages_in_file_selects_the_usages(cx: &mut TestAppContext) {
     let mut open = Open::new(cx, "a.txt", "one two\nt|wo twos\ntwo\n");
-    open.keys("ctrl-f7");
+    open.keys("cmd-f7");
     let state = open.state.clone();
     open.rig.until("the usage at the caret", |cx| state.read_with(cx, |s, _| s.selected_range() == (8..11)));
     open.act_on(ide_gpui::actions::FindNext);
@@ -281,10 +281,10 @@ fn markdown_styles_go_on_and_off(cx: &mut TestAppContext) {
         state.update(&mut open.rig.cx, |s, cx| s.set_selected_range(range, cx));
     };
     select(&mut open, 4..7);
-    assert_eq!(open.keys("ctrl-b").replace('|', ""), "one **two**\n");
+    assert_eq!(open.keys("cmd-b").replace('|', ""), "one **two**\n");
     assert_eq!(open.selected().1, "two");
-    assert_eq!(open.keys("ctrl-b").replace('|', ""), "one two\n");
-    assert_eq!(open.keys("ctrl-i").replace('|', ""), "one *two*\n");
+    assert_eq!(open.keys("cmd-b").replace('|', ""), "one two\n");
+    assert_eq!(open.keys("cmd-i").replace('|', ""), "one *two*\n");
 }
 
 #[gpui_kit::test]

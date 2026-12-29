@@ -392,10 +392,14 @@ fn a_plugin_hears_what_happens_in_the_window(cx: &mut TestAppContext) {
         "project-tree-expanded",
         "problems-changed",
     ];
-    for _ in 0..40 {
+    for n in 0..40 {
         rig.settle(std::time::Duration::from_millis(300));
+        // Its answer replaces a mark, so that a late one is waited for and not lost to the next.
+        let mark = format!("about: {n}");
+        run(&mut rig, "about", Some(&n.to_string()));
+        expect(&mut rig, &mark);
         run(&mut rig, "drain", None);
-        rig.settle(std::time::Duration::from_millis(100));
+        rig.until_clocked("the events", |cx| answer(&ws, cx).as_ref() != Some(&mark));
         heard.push_str(&answer(&ws, &rig.cx).unwrap_or_default());
         if wanted.iter().all(|w| heard.contains(w)) {
             return;
@@ -406,12 +410,9 @@ fn a_plugin_hears_what_happens_in_the_window(cx: &mut TestAppContext) {
 
 fn press(rig: &mut Rig, selector: &str, button: MouseButton) {
     let selector: &'static str = selector.to_owned().leak();
-    rig.cx.update(|window, _| window.refresh());
-    rig.cx.run_until_parked();
-    let at = rig.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
+    let at = common::settled(&mut rig.cx, selector).unwrap_or_else(|| panic!("{selector} is on screen")).center();
     rig.cx.simulate_mouse_move(at, None, Modifiers::none());
-    rig.cx.simulate_mouse_down(at, button, Modifiers::none());
-    rig.cx.simulate_mouse_up(at, button, Modifiers::none());
+    common::press(&mut rig.cx, selector, button, Modifiers::none(), 1);
     rig.cx.run_until_parked();
 }
 
@@ -961,15 +962,9 @@ fn a_plugin_colours_text_from_the_syntax_tree(cx: &mut TestAppContext) {
         })
     });
     rig.cx.simulate_input("  ");
-    rig.until("the colour", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        coloured(cx) == [Range { start: 2, end: 7 }]
-    });
+    rig.until_clocked("the colour", |cx| coloured(cx) == [Range { start: 2, end: 7 }]);
     rig.cx.simulate_input("/**/ ");
-    rig.until("the colour of the new tree", |cx| {
-        cx.executor().advance_clock(std::time::Duration::from_millis(50));
-        coloured(cx) == [Range { start: 2, end: 6 }]
-    });
+    rig.until_clocked("the colour of the new tree", |cx| coloured(cx) == [Range { start: 2, end: 6 }]);
 
     let other = open(&mut rig, "a.py");
     rig.settle(std::time::Duration::from_millis(300));
@@ -1674,6 +1669,10 @@ fn a_plugin_keeps_a_discussion_on_the_lines_of_its_diff(cx: &mut TestAppContext)
 
     // The same revision again is the same tab, what is being written in it included.
     write(&mut rig, &tab, Some(0), "Not sent");
+    // From another file: with the tab in front already, `open` would not wait for the command, which then came late.
+    let file = rig.project().join("a.txt");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("the file in front", |cx| ws.read_with(cx, |w, cx| w.editors().read(cx).front_view().is_none()));
     assert_eq!(open(&mut rig, 1), tab);
     assert!(tab.read_with(&rig.cx, |t, cx| t.has_unsent_comment(cx)));
 
@@ -1696,11 +1695,18 @@ fn a_plugin_keeps_a_discussion_on_the_lines_of_its_diff(cx: &mut TestAppContext)
     assert!(ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).extra(&key).is_none()));
     let weak = tab.downgrade();
     drop((tab, t));
-    rig.settle(std::time::Duration::from_millis(300));
-    assert!(weak.upgrade().is_none());
-    open(&mut rig, 1);
-    let again = ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).front_view()).unwrap();
-    assert_ne!(again, key, "the session of the closed tab is over");
+    rig.until("the tab to go", |_| weak.upgrade().is_none());
+    // The plugin is told on its own time; asked before that, it still has the session.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        rig.settle(std::time::Duration::from_millis(300));
+        drop(open(&mut rig, 1));
+        if ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).front_view()).unwrap() != key {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "the session of the closed tab is over");
+        close(&mut rig);
+    }
 }
 
 #[gpui_kit::test]

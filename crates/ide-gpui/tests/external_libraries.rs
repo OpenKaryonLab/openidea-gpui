@@ -226,7 +226,7 @@ fn a_library_class_opens_as_the_java_servers_source_of_it(cx: &mut TestAppContex
     let outside = tempfile::tempdir().unwrap();
     let archive = outside.path().join("lib-1.0.jar");
     jar(&archive, "org/demo/Greeter.class", "class");
-    let kept = outside.path().join("cache/Greeter.java");
+    let kept = dunce::canonicalize(outside.path()).unwrap().join("cache").join("Greeter.java");
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
     std::fs::write(&kept, "class Greeter {}").unwrap();
     let env = format!("FAKE_LS_CLASS = '{}'", kept.display());

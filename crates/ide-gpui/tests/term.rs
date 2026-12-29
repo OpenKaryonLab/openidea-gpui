@@ -815,7 +815,8 @@ fn cmd_f_in_the_terminal_finds_in_real_shell_output_and_escape_closes(cx: &mut T
     let panel = shown_panel(&mut rig);
     let view = view(&rig, &panel);
     type_line(&mut rig, &view, r"printf '%smarker\n%smarker\n%smarker\n' $((6*7)) $((6*7)) $((6*7))");
-    wait_text(&mut rig, &view, "42marker");
+    let v = view.clone();
+    rig.until("all three lines", |cx| v.read_with(cx, |v, _| v.text().matches("42marker").count() == 3));
     rig.cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
     rig.cx.simulate_keystrokes("cmd-f");
     let bar = panel.read_with(&rig.cx, |p, _| p.find_bar().cloned()).expect("the find bar opened");

@@ -56,7 +56,10 @@ fn keys_the_menu_does_not_handle_do_not_edit_the_text_behind_it(cx: &mut TestApp
     });
     let at = gpui_kit::point(code + gpui_kit::px(40.), row.center().y);
     rig.cx.simulate_keystrokes("cmd-a");
-    for keys in ["backspace", "delete", "cmd-x", "alt-backspace", "cmd-v", "pageup"] {
+    // Skip only shortcuts handled by the menu on this platform.
+    let handled = |keys: &&str| common::UNDO.starts_with("cmd-") && ["cmd-x", "cmd-v"].contains(keys);
+    let keys = ["backspace", "delete", "cmd-x", "alt-backspace", "cmd-backspace", "cmd-v", "pageup"];
+    for keys in keys.into_iter().filter(|k| !handled(k)) {
         rig.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         rig.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
         assert!(shown(&mut rig, "editor-menu-0").is_some(), "the menu is drawn");

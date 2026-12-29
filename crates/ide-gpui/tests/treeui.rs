@@ -304,7 +304,7 @@ fn a_new_rust_module_is_declared_in_the_parent_the_user_picks(cx: &mut TestAppCo
     rig.until("the module's tab", |r| active_is(r, "net.rs"));
     make(&mut rig, 1, "src/net/http");
     rig.until("the nested module", |r| r.project.join("src/net/http/mod.rs").is_file());
-    rig.until("its declaration", |r| read(r, "src/net.rs").ends_with("mod http;\n"));
+    rig.until("its declaration", |r| read(r, "src/net.rs").trim_end().ends_with("mod http;"));
 }
 
 #[gpui_kit::test]
