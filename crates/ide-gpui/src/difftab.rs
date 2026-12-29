@@ -1242,7 +1242,7 @@ impl DiffTab {
 
     /// Diffs the two sides on a background thread; `typed` is a newer text of the right side. A newer call drops
     /// what is still running, and the sides, the marks and the hunks change together when the answer lands.
-    /// While the editors are mounted a typed text skips the viewer's own file list, which they do not show.
+    /// While the editors are on screen a typed text skips the viewer's own file list, which they do not show.
     pub(super) fn rebuild_with(
         &mut self,
         typed: Option<String>,
@@ -1252,7 +1252,7 @@ impl DiffTab {
         let loaded = loaded.or_else(|| self.pending.clone());
         let Some((old, current)) = loaded.clone().or_else(|| self.sides.clone()) else { return };
         self.pending = loaded;
-        let edit_only = typed.is_some() && self.panes.is_some() && self.pending.is_none();
+        let edit_only = typed.is_some() && self.shown().is_some() && self.pending.is_none();
         let new = typed.unwrap_or(current);
         self.built += 1;
         let Options { ignore, highlight, .. } = self.options;

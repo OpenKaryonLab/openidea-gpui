@@ -815,6 +815,28 @@ fn typing_right_after_staging_diffs_against_the_new_index(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn the_unified_viewer_follows_an_edit_after_the_editors_were_shown(cx: &mut TestAppContext) {
+    use gpui_kit::component::diff::DiffMode;
+    let mut rig = rig(cx);
+    let (_git, _dir, a, tab) = editing(&mut rig);
+    rig.cx.update(|_, cx| tab.update(cx, |t, cx| t.set_mode(DiffMode::Unified, cx)));
+    loaded(&mut rig, &tab, "the unified diff");
+    let additions = |rig: &Rig| tab.read_with(&rig.cx, |t, cx| t.state().read(cx).files()[0].additions());
+    assert_eq!(additions(&rig), 1);
+    // Typed in the tab of the file, and not saved.
+    let tabs = rig.ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).tabs().to_vec());
+    let doc = tabs.iter().find(|t| t.read_with(&rig.cx, |t, _| t.path == a)).expect("the file is a tab").clone();
+    let state = doc.read_with(&rig.cx, |d, _| d.state.clone());
+    state.update_in(&mut rig.cx, |s, window, cx| {
+        let end = s.text().len();
+        s.set_selected_range(end..end, cx);
+        s.insert("ADDED\n", window, cx);
+    });
+    hunks_follow(&mut rig, &tab, 2);
+    assert_eq!(additions(&rig), 2, "the list on screen has the typed line");
+}
+
+#[gpui_kit::test]
 fn the_unified_viewer_hands_the_editor_back_to_the_tab(cx: &mut TestAppContext) {
     use gpui_kit::component::diff::DiffMode;
     let mut rig = rig(cx);
