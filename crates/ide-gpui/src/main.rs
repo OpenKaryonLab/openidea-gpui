@@ -81,18 +81,20 @@ fn main() {
         Claim::Primary(primary) => Some(primary),
         Claim::Alone => None,
     };
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    allocator::configure();
     #[cfg(target_os = "linux")]
     let rendering = ide_workspace::settings::SettingsStore::load(&dirs.config, None)
         .read_effective(|settings| settings.appearance.rendering_mode);
+    #[cfg(target_os = "linux")]
+    let economical = raster::limit_requested(rendering);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    allocator::configure(economical);
     #[cfg(target_os = "linux")]
     gpui_kit::software_rendering::configure(rendering != ide_core::settings::RenderingMode::Standard);
     ide_tools::drop_moved_venvs(&dirs.data.join("tools"));
     let refresh_shell_path = ide_host::shell_env::inherit_login_shell_path(IDENTITY);
     ide_tools::extend_process_path(&dirs.data);
     #[cfg(target_os = "linux")]
-    if raster::limit_requested(rendering) {
+    if economical {
         // SAFETY: like the PATH setup above, this precedes shell refresh and instance workers.
         unsafe { ide_core::process::limit_client_raster_threads() };
     }
