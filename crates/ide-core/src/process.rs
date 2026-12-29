@@ -123,21 +123,58 @@ pub fn prepare(cmd: &mut Command) -> &mut Command {
 
 #[cfg(windows)]
 fn compact_batch_path(cmd: &mut Command) {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Component, Prefix};
-
-    // Rust runs these files through cmd.exe, which drops inherited variables over this limit.
-    const CMD_ENV_LIMIT: usize = 8191;
     let extension = Path::new(cmd.get_program()).extension();
     if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) {
         return;
     }
+    prepare_windows_run_path(cmd);
+}
+
+#[cfg(windows)]
+pub fn prepare_windows_run_path(cmd: &mut Command) {
     let path = match cmd.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("PATH")) {
         Some((_, path)) => path.map(OsStr::to_owned),
         None => std::env::var_os("PATH"),
     };
-    let Some(path) = path.filter(|p| p.encode_wide().count() > CMD_ENV_LIMIT) else { return };
+    if let Some(compact) = path.as_deref().and_then(windows_run_path) {
+        cmd.env("PATH", compact);
+    }
+}
 
+#[cfg(windows)]
+static MANAGED_BINS: std::sync::OnceLock<std::collections::HashSet<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Record the local tool directories added at startup, including future installs.
+#[cfg(windows)]
+pub fn register_managed_bins(dirs: Vec<std::path::PathBuf>) {
+    let _ = MANAGED_BINS.set(
+        dirs.into_iter()
+            .filter(|dir| dir.is_absolute() && !dir.as_os_str().to_string_lossy().starts_with(r"\\"))
+            .collect(),
+    );
+}
+
+#[cfg(windows)]
+pub fn exceeds_windows_cmd_limit(path: &OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    path.encode_wide().count() > 8191
+}
+
+/// Leave room for npm's local bins without pruning user entries on short paths.
+/// Recheck managed directories so tools installed after startup appear immediately.
+#[cfg(windows)]
+pub fn windows_run_path(path: &OsStr) -> Option<OsString> {
+    use std::path::{Component, Prefix};
+    let compact = MANAGED_BINS.get().and_then(|bins| {
+        let mut seen = std::collections::HashSet::new();
+        let dirs =
+            std::env::split_paths(path).filter(|dir| seen.insert(dir.clone()) && (!bins.contains(dir) || dir.is_dir()));
+        std::env::join_paths(dirs).ok().filter(|v| v != path)
+    });
+    let candidate = compact.as_deref().unwrap_or(path);
+    if !exceeds_windows_cmd_limit(candidate) {
+        return compact;
+    }
     // Only folders on a local disk are judged; UNC and relative paths stay.
     let local = |dir: &Path| {
         dir.is_absolute()
@@ -161,9 +198,7 @@ fn compact_batch_path(cmd: &mut Command) {
                 })
             })
     };
-    if let Some(compact) = fit_path(&path, CMD_ENV_LIMIT, missing, without_programs) {
-        cmd.env("PATH", compact);
-    }
+    fit_path(candidate, 8191, missing, without_programs).or(compact)
 }
 
 #[cfg(any(windows, test))]

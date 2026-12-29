@@ -1333,6 +1333,10 @@ pub(crate) fn run_in_terminal(s: &Arc<Session>, args: &Value) -> Result<Value, S
             };
         }
     }
+    #[cfg(windows)]
+    if let Some(path) = cmd.get_env("PATH").and_then(ide_core::process::windows_run_path) {
+        cmd.env("PATH", path);
+    }
     let reader = pair.master.try_clone_reader().map_err(|e| format!("terminal of {program}: {e}"))?;
     let writer = pair.master.take_writer().map_err(|e| format!("terminal of {program}: {e}"))?;
     let writer = ide_core::input::InputWriter::new(
@@ -1986,7 +1990,7 @@ mod tests {
         assert_eq!(short_args["classPaths"].as_array().unwrap().len(), 1);
 
         let many: Vec<String> = (0..500)
-            .map(|i| format!(r"C:\Users\dev\.m2\repository\org\springframework\boot\dep-{i:04}\dep-{i:04}.jar"))
+            .map(|i| format!(r"C:\workspace\.m2\repository\org\springframework\boot\dep-{i:04}\dep-{i:04}.jar"))
             .collect();
         let mut long_args = serde_json::json!({
             "javaExec": r"E:\software\Java\jdk1.8.0_431\bin\java.exe",

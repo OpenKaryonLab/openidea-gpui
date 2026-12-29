@@ -835,6 +835,12 @@ impl AdapterLauncher for ProcessLauncher {
 
 const LLDB_SERVER: &str = "LLDB_USE_LLDB_SERVER";
 
+fn apply_adapter_env(cmd: &mut std::process::Command, spec: &AdapterSpec) {
+    cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
+    #[cfg(windows)]
+    ide_core::process::prepare_windows_run_path(cmd);
+}
+
 /// Whether lldb-dap starts with `LLDB_USE_LLDB_SERVER=0`: on Windows, unless the environment of the child
 /// (`inherited`: the user's, the project's) or the configuration's adapter environment already sets it.
 fn disables_lldb_server(adapter: &str, windows: bool, env: &[(String, String)], inherited: bool) -> bool {
@@ -871,8 +877,8 @@ async fn spawn_adapter(
     ) {
         cmd.env(LLDB_SERVER, "0");
     }
+    apply_adapter_env(cmd.as_std_mut(), spec);
     cmd.args(args)
-        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .stdin(if port.is_some() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1038,6 +1044,27 @@ mod tests {
         std::fs::write(dir.path().join("python.toml"), python).unwrap();
         let languages = LanguageRegistry::load(Some(dir.path())).unwrap();
         assert_eq!(find_config(&languages, "debugpy").unwrap().args[0], "-X");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_adapter_finds_runtime_when_missing_tool_dirs_overflow_path() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("Node Runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(runtime.join("test-runtime.cmd"), "@echo runtime found\r\n").unwrap();
+        let adapter = root.path().join("js-debug-adapter.cmd");
+        std::fs::write(&adapter, "@echo off\r\ncall test-runtime.cmd\r\n").unwrap();
+        let missing = (0..100).map(|i| root.path().join(format!("{}-{i}", "uninstalled".repeat(8))));
+        let path = std::env::join_paths(missing.chain([runtime])).unwrap();
+        assert!(ide_core::process::exceeds_windows_cmd_limit(&path));
+        let mut spec = resolve(&builtin("js-debug").unwrap(), root.path().to_owned());
+        spec.env.push(("Path".into(), path.into_string().unwrap()));
+        let mut cmd = std::process::Command::new(adapter);
+        apply_adapter_env(&mut cmd, &spec);
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "runtime found");
     }
 
     #[test]
