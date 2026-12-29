@@ -589,7 +589,11 @@ impl DocView {
         if let Some(provider) = &provider {
             provider.rust.set(language == "rust" && !info.read_only);
         }
-        let manifest = (provider.is_some() && !info.read_only && crate::manifest::is_manifest(&info.path)).then(|| {
+        let manifest = (provider.is_some()
+            && !info.read_only
+            && (crate::manifest::is_manifest(&info.path)
+                || info.path.file_name().is_some_and(|name| name == "Pipfile")))
+        .then(|| {
             crate::pydantic::track(info.path.to_path_buf(), crate::manifest::PRODUCER, intel.clone(), cx);
             crate::manifest::Check::default()
         });

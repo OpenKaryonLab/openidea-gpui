@@ -1242,12 +1242,10 @@ impl CompletionProvider for Provider {
         });
         let manifest = self.cargo_manifest.get().then(|| crate::manifest::units(&text.to_string(), offset));
         // A package.json completes the versions of a dependency's requirement from the npm registry.
-        let package_json = self
-            .view
-            .upgrade()
-            .filter(|_| !only_templates)
-            .filter(|v| v.read(cx).path.file_name().is_some_and(|n| n == "package.json"))
-            .map(|_| text.to_string());
+        let package_json = self.view.upgrade().filter(|_| !only_templates).and_then(|v| {
+            let name = v.read(cx).path.file_name()?;
+            (name == "package.json" || name == "Pipfile").then(|| (text.to_string(), name == "Pipfile"))
+        });
         // In a Docker Compose file, references complete from the file's own declarations, ahead of the server's keys;
         // `.editorconfig` has the properties the IDE knows.
         let own_rows = self
@@ -1361,13 +1359,18 @@ impl CompletionProvider for Provider {
                         return Ok((coordinate_items(&whole, pom, found), false));
                     }
                 }
-                if let Some(whole) = package_json {
+                if let Some((whole, pipfile)) = package_json {
                     let at = crate::manifest::units(&whole, offset);
                     let found = ide_host::ops::dependencies::dependency_versions(&host, &w, doc, Some(at), id).await;
                     if let Some(item) =
                         found.ok().into_iter().flatten().find(|i| i.dependency.from <= at && at <= i.dependency.to)
                     {
-                        return Ok((crate::manifest::version_list(&whole, at, &item), true));
+                        let list = if pipfile {
+                            crate::manifest::pipfile_list(&whole, at, &item)
+                        } else {
+                            crate::manifest::version_list(&whole, at, &item)
+                        };
+                        return Ok((list, true));
                     }
                 }
                 // A Cargo.toml completes crate names, versions and features from crates.io, in the host's order.

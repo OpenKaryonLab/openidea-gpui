@@ -16,6 +16,30 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 struct CratesIo;
+struct PypiVersions;
+impl DependencyVersionSource for PypiVersions {
+    fn id(&self) -> &'static str {
+        "pipfile-pypi"
+    }
+    fn cache_key(&self, name: &str) -> Option<String> {
+        pypi::project_url(name)?;
+        Some(format!("pipfile-pypi-{}", name.to_ascii_lowercase()))
+    }
+    fn fetch(&self, package: &str, cancel: &CancellationToken) -> IdeResult<Vec<String>> {
+        let url = pypi::project_url(package).ok_or_else(|| IdeError::invalid("invalid package name"))?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let body = ide_tools::Http::new(&path)?.https_only().get_text_limited_or_empty_on_404(
+            &url,
+            16 * 1024 * 1024,
+            cancel,
+        )?;
+        if body == "[]" {
+            return Ok(Vec::new());
+        }
+        Ok(pypi::parse_project(&body).ok_or_else(|| IdeError::internal("invalid PyPI response"))?.versions)
+    }
+}
+
 impl DependencyVersionSource for CratesIo {
     fn id(&self) -> &'static str {
         "crates-io"
@@ -332,6 +356,22 @@ pub async fn dependency_versions(
                 return Ok(Vec::new());
             }
             let name = snap.path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name == "Pipfile" {
+                project.require_trust()?;
+                let mut out = Vec::new();
+                for dependency in python::pipfile_versions(&snap.text) {
+                    if offset.is_some_and(|pos| pos < dependency.from || pos > dependency.to) {
+                        continue;
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(IdeError::cancelled());
+                    }
+                    let Ok(versions) = cache.versions(&PypiVersions, &dependency.package, &cancel) else { continue };
+                    let update = python::pipfile_update(&dependency.requirement, &versions);
+                    out.push(DependencyVersions { dependency, versions, update });
+                }
+                return Ok(out);
+            }
             if gradle::is_gradle_file(name) {
                 // Gradle scripts and version catalogs: Maven Central's versions of each plain coordinate.
                 let mut out = Vec::new();

@@ -195,6 +195,114 @@ fn pyproject(text: &str) -> Vec<ManifestDependency> {
 
 /// `[packages]` and `[dev-packages]` entries with a version (`"*"` or a specifier); the span is the
 /// package name. Entries from git, a path or an index are not named requirements and are skipped.
+fn pipfile_names_index(doc: &Document<String>) -> bool {
+    let mut pypi_names = Vec::new();
+    if let Some(item) = doc.get("source") {
+        let Some(sources) = item.as_array_of_tables() else { return true };
+        for source in sources.iter() {
+            let url = source.get("url").and_then(Item::as_str).unwrap_or_default().trim_end_matches('/');
+            let pypi = url.eq_ignore_ascii_case("https://pypi.org/simple")
+                || url.eq_ignore_ascii_case("https://pypi.python.org/simple");
+            if !pypi {
+                return true;
+            }
+            if let Some(name) = source.get("name").and_then(Item::as_str) {
+                pypi_names.push(name);
+            }
+        }
+    }
+    let is_pypi = |index: &str| {
+        index.eq_ignore_ascii_case("pypi") || pypi_names.iter().any(|name| name.eq_ignore_ascii_case(index))
+    };
+    ["packages", "dev-packages"].iter().any(|section| {
+        doc.get(section).and_then(Item::as_table_like).is_some_and(|packages| {
+            packages.iter().any(|(_, item)| {
+                item.as_table_like()
+                    .and_then(|table| table.get("index"))
+                    .is_some_and(|v| v.as_str().is_none_or(|index| !is_pypi(index)))
+            })
+        })
+    })
+}
+
+fn string_span(text: &str, item: &Item) -> Option<(u32, u32)> {
+    let span = item.span()?;
+    let raw = text.get(span.clone())?;
+    let delimiter = if raw.starts_with("\"\"\"") || raw.starts_with("'''") { 3 } else { 1 };
+    if raw.len() < delimiter * 2 {
+        return None;
+    }
+    Some((utf16(text, span.start + delimiter), utf16(text, span.end - delimiter)))
+}
+
+/// Only query the public registry for plain entries from an unambiguous PyPI manifest.
+/// Keep install diagnostics on package names, but edit just the version string.
+pub fn pipfile_versions(text: &str) -> Vec<ManifestDependency> {
+    let Ok(doc) = text.parse::<Document<String>>() else { return Vec::new() };
+    if pipfile_names_index(&doc) {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for section in ["packages", "dev-packages"] {
+        let Some(table) = doc.get(section).and_then(Item::as_table_like) else { continue };
+        for (name, entry) in table.iter() {
+            if super::pypi::project_url(name).is_none() {
+                continue;
+            }
+            let value = if let Some(fields) = entry.as_table_like() {
+                if fields.iter().any(|(key, _)| !matches!(key, "index" | "version" | "extras" | "markers")) {
+                    continue;
+                }
+                let Some(version) = fields.get("version") else { continue };
+                version
+            } else {
+                entry
+            };
+            let Some(spec) = value.as_str() else { continue };
+            if !spec.bytes().all(|b| b.is_ascii_alphanumeric() || b" .*!=~<>+-_".contains(&b)) {
+                continue;
+            }
+            let Some((from, to)) = string_span(text, value) else { continue };
+            result.push(ManifestDependency { package: name.into(), requirement: spec.into(), from, to });
+        }
+    }
+    result
+}
+
+/// Avoid changing the meaning of ranges or exclusions. Only suggest updating stable exact pins.
+pub fn pipfile_update(spec: &str, versions: &[String]) -> Option<super::DependencyUpdate> {
+    fn stable(v: &str) -> Option<Vec<u64>> {
+        let mut parts = v
+            .split('.')
+            .map(|s| if s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u64>().ok() } else { None })
+            .collect::<Option<Vec<_>>>()?;
+        while parts.last() == Some(&0) {
+            parts.pop();
+        }
+        Some(parts)
+    }
+    let current = stable(spec.strip_prefix("==")?)?;
+    let (version, latest) = versions.iter().filter_map(|s| Some((stable(s)?, s))).max_by(|a, b| a.0.cmp(&b.0))?;
+    (version > current).then(|| super::DependencyUpdate { latest: latest.clone(), replacement: format!("=={latest}") })
+}
+
+#[test]
+fn pipfile_versions_only_edit_public_specifiers() {
+    let text = "# 🐍\n[packages]\ndemo = {version='==1.0', extras=['x'], index='pypi'}\nlocal={path='.'}\n[dev-packages]\npytest='*'\n";
+    let items = pipfile_versions(text);
+    assert_eq!(items.len(), 2);
+    let at = &items[0];
+    let units: Vec<_> = text.encode_utf16().collect();
+    assert_eq!(String::from_utf16(&units[at.from as usize..at.to as usize]).unwrap(), "==1.0");
+    assert!(pipfile_versions(&text.replace("pypi", "custom")).is_empty());
+    assert!(pipfile_versions(&format!("[[source]]\nurl='https://example.org/simple'\n{text}")).is_empty());
+    let versions = ["2.0rc1", "1.10.0", "1.9.9"].map(String::from);
+    assert_eq!(pipfile_update("==1.9", &versions).unwrap().replacement, "==1.10.0");
+    for spec in ["*", ">=1.0", "==1.10", "==1.0.*", "!=2.0"] {
+        assert!(pipfile_update(spec, &versions).is_none());
+    }
+}
+
 fn pipfile(text: &str) -> Vec<ManifestDependency> {
     let Ok(doc) = text.parse::<Document<String>>() else { return Vec::new() };
     let mut out = Vec::new();

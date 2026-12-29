@@ -202,11 +202,12 @@ impl Check {
             // Offline registries and cancelled checks never interrupt editing; a failed check is asked again a few
             // times while the text stays the same (a new text starts a new check).
             let mut retry = RETRY;
+            let pipfile = path.file_name().is_some_and(|name| name == "Pipfile");
             let items = loop {
                 let ask = cx.update(|cx| {
                     provider.ask(&slot, text.len(), cx, move |host, w, id, doc| async move {
                         let found = ide_host::ops::dependencies::dependency_versions(&host, &w, doc, None, id).await?;
-                        Ok(outdated(found))
+                        Ok(outdated(found, pipfile))
                     })
                 });
                 match ask.await {
@@ -223,7 +224,12 @@ impl Check {
                     return;
                 }
                 let items = with_source(&text, items);
-                let found = diagnostics(&text, &items);
+                let mut found = diagnostics(&text, &items);
+                if path.file_name().is_some_and(|name| name == "Pipfile") {
+                    for diagnostic in &mut found {
+                        diagnostic.source = Some("PyPI".into());
+                    }
+                }
                 *provider.outdated.borrow_mut() = Checked { text, items };
                 intel.update(cx, |i, cx| i.publish(path, PRODUCER, found, cx));
             });
@@ -244,12 +250,13 @@ pub fn behind(requirement: &str, versions: &[String]) -> Option<(String, String)
     (triple(latest)? > wanted).then(|| (latest.clone(), requirement.replacen(caret, latest, 1)))
 }
 
-fn outdated(found: Vec<ide_workspace::dependencies::DependencyVersions>) -> Vec<Outdated> {
+fn outdated(found: Vec<ide_workspace::dependencies::DependencyVersions>, pipfile: bool) -> Vec<Outdated> {
     found
         .into_iter()
         .filter_map(|d| {
             let (latest, replacement) = match d.update {
                 Some(update) => (update.latest, update.replacement),
+                None if pipfile => return None,
                 None => behind(&d.dependency.requirement, &d.versions)?,
             };
             Some(Outdated {
@@ -305,12 +312,32 @@ pub fn version_list(
     offset: u32,
     item: &ide_workspace::dependencies::DependencyVersions,
 ) -> ide_lsp::types::CompletionList {
+    version_list_for(text, offset, item, false)
+}
+
+pub fn pipfile_list(
+    text: &str,
+    offset: u32,
+    item: &ide_workspace::dependencies::DependencyVersions,
+) -> ide_lsp::types::CompletionList {
+    version_list_for(text, offset, item, true)
+}
+
+fn version_list_for(
+    text: &str,
+    offset: u32,
+    item: &ide_workspace::dependencies::DependencyVersions,
+    pipfile: bool,
+) -> ide_lsp::types::CompletionList {
     let d = &item.dependency;
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let typed =
         String::from_utf16_lossy(&utf16[(d.from as usize).min(utf16.len())..(offset as usize).min(utf16.len())]);
-    let operator = typed.len() - typed.trim_start_matches(|c: char| c.is_whitespace() || "^~<>=".contains(c)).len();
+    let operator = typed.len()
+        - typed.trim_start_matches(|c: char| c.is_whitespace() || "^~<>=".contains(c) || (pipfile && c == '!')).len();
     let (prefix, filter) = typed.split_at(operator);
+    let prefix = if pipfile && prefix.trim().is_empty() { "==" } else { prefix };
+    let filter = if pipfile && filter == "*" { "" } else { filter };
     let range = ide_core::Range::new(pos_of(text, d.from), pos_of(text, d.to));
     let items = item
         .versions
@@ -345,6 +372,23 @@ pub fn version_list(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pipfile_completion_replaces_only_the_specifier() {
+        for (spec, want) in [("*", "==2.1"), (">=2", ">=2.1"), ("!=", "!=2.1")] {
+            let text = format!("[dev-packages]\ndemo = '{spec}'");
+            let dependency = ide_workspace::dependencies::python::pipfile_versions(&text).pop().unwrap();
+            let at = dependency.to;
+            let item = ide_workspace::dependencies::DependencyVersions {
+                dependency,
+                versions: vec!["2.1".into()],
+                update: None,
+            };
+            let list = super::pipfile_list(&text, at, &item);
+            assert_eq!(list.items[0].insert_text, want);
+            assert_eq!(list.items[0].replace_range.unwrap().start.col, 8);
+        }
+    }
+
     #[test]
     fn a_check_that_gave_up_runs_again_when_the_trust_changes() {
         let mut check = super::Check { seen: Some("[dependencies]\n".into()), ..Default::default() };
