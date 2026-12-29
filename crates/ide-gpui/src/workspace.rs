@@ -423,7 +423,32 @@ pub struct ProjectState {
     pub linked_worktree: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ChromePart {
+    Title,
+    Left,
+    Right,
+}
+
+struct WorkspaceChrome {
+    owner: WeakEntity<Workspace>,
+    part: ChromePart,
+}
+
+impl Render for WorkspaceChrome {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner
+            .update(cx, |ws, cx| match self.part {
+                ChromePart::Title => ws.render_title(window, cx),
+                ChromePart::Left => ws.render_left_strip(cx),
+                ChromePart::Right => ws.render_right_strip(cx),
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
 pub struct Workspace {
+    chrome: [Entity<WorkspaceChrome>; 3],
     focus: FocusHandle,
     /// The focus of each tool window as a whole, to tell which one the keyboard is in.
     tool_focus: HashMap<ToolId, FocusHandle>,
@@ -1367,7 +1392,11 @@ impl Workspace {
             }),
         ];
         let assistant = Backend::appearance(cx).map(|a| a.presentation_assistant).unwrap_or_default();
+        let owner = cx.weak_entity();
+        let chrome = [ChromePart::Title, ChromePart::Left, ChromePart::Right]
+            .map(|part| cx.new(|_| WorkspaceChrome { owner: owner.clone(), part }));
         let mut this = Self {
+            chrome,
             focus: cx.focus_handle(),
             tool_focus: ToolId::ALL.into_iter().map(|t| (t, cx.focus_handle())).collect(),
             hidden: Default::default(),
@@ -6789,6 +6818,124 @@ impl Focusable for Workspace {
     }
 }
 
+fn chrome_element<T: Render>(view: &Entity<T>, reuse: bool, style: StyleRefinement) -> AnyElement {
+    if reuse { view.clone().cached(style).into_any_element() } else { view.clone().into_any_element() }
+}
+
+impl Workspace {
+    fn render_title(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(project) = &self.project else { return div().into_any_element() };
+        let setting = cx.global::<theme::Setting>().clone();
+        let layout = toolbar::layout(setting.main_toolbar.as_ref());
+        let zone = |ids: &[String], cx: &mut Context<Self>| -> Vec<AnyElement> {
+            toolbar::known(ids).filter_map(|id| self.title_widget(id, cx)).collect()
+        };
+        let mut row = div().flex().flex_row().items_center().size_full().gap(px(4.)).px(px(10.));
+        if setting.show_main_toolbar {
+            row = row
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.gear = None;
+                        this.toolbar_menu = Some(e.position);
+                        cx.notify();
+                    }),
+                )
+                .children(zone(&layout.left, cx))
+                .child(div().flex_1())
+                .children(zone(&layout.center, cx))
+                .child(div().flex_1())
+                .children(zone(&layout.right, cx))
+                .child(
+                    self.title_button("title-gear", "settings", "IDE and Project Settings", cx)
+                        .debug_selector(|| "title-gear".into())
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                            // The submenu opens to the right of the menu: keep both inside the window.
+                            this.gear =
+                                if this.gear.is_some() { None } else { Some(e.position() - point(px(320.), px(0.))) };
+                            cx.notify();
+                        })),
+                );
+        }
+        let name = project.root.file_name().map(|n| n.to_string_lossy().into_owned());
+        div()
+            .w_full()
+            .flex_none()
+            .child(crate::titlebar::bar(window, name.as_deref(), cx).child(row))
+            .into_any_element()
+    }
+
+    fn stripe_shown(&self, tool: ToolId) -> bool {
+        self.pinned.contains(&tool) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(tool))
+    }
+
+    fn stripe_overflow(&self, tool: ToolId) -> bool {
+        !self.stripe_shown(tool) && (tool != ToolId::Ports || self.remote.is_some())
+    }
+
+    fn render_left_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let strip = |buttons: Vec<_>| div().flex().flex_col().gap(metrics::STRIPE_SPACING).children(buttons);
+        let tools = self.tools();
+        let mut top: Vec<_> = tools
+            .iter()
+            .copied()
+            .filter(|t| t.is_left() && self.stripe_shown(*t))
+            .map(|t| self.stripe_button(t, cx))
+            .collect();
+        if tools.iter().any(|t| self.stripe_overflow(*t)) {
+            top.push(
+                self.title_button("stripe-more", "more", "More Tool Windows", cx)
+                    .size(metrics::stripe_button())
+                    .debug_selector(|| "stripe-more".into())
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                        this.more = Some(e.position());
+                        cx.notify();
+                    })),
+            );
+        }
+        let low: Vec<_> = tools
+            .iter()
+            .copied()
+            .filter(|t| !t.is_left() && !t.is_right() && self.stripe_shown(*t))
+            .map(|t| self.stripe_button(t, cx))
+            .collect();
+        let left_strip = div()
+            .h_full()
+            .flex_none()
+            .w(metrics::stripe_width())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .pl(metrics::STRIPE_PAD)
+            .pr(metrics::island_gap())
+            .pt(metrics::STRIPE_TOP)
+            .pb(metrics::STRIPE_TOP)
+            .child(strip(top))
+            .child(strip(low));
+        left_strip.into_any_element()
+    }
+
+    fn render_right_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let strip = |buttons: Vec<_>| div().flex().flex_col().gap(metrics::STRIPE_SPACING).children(buttons);
+        let tools = self.tools();
+        let mut right_buttons = vec![self.notification_button(cx)];
+        right_buttons.extend(
+            tools.iter().copied().filter(|t| t.is_right() && self.stripe_shown(*t)).map(|t| self.stripe_button(t, cx)),
+        );
+        let right_strip = div()
+            .h_full()
+            .flex_none()
+            .w(metrics::stripe_width())
+            .flex()
+            .flex_col()
+            .pr(metrics::STRIPE_PAD)
+            .pl(metrics::island_gap())
+            .pt(metrics::STRIPE_TOP)
+            .child(strip(right_buttons));
+        right_strip.into_any_element()
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render = gpui_kit::frame_trace::stage("workspace");
@@ -7124,62 +7271,30 @@ impl Render for Workspace {
                 )
         });
         let lost = self.remote_banner(cx);
-        let setting = cx.global::<theme::Setting>().clone();
-        let layout = toolbar::layout(setting.main_toolbar.as_ref());
-        let zone = |ids: &[String], cx: &mut Context<Self>| -> Vec<AnyElement> {
-            toolbar::known(ids).filter_map(|id| self.title_widget(id, cx)).collect()
-        };
-        let mut row = div().flex().flex_row().items_center().size_full().gap(px(4.)).px(px(10.));
-        if setting.show_main_toolbar {
-            row = row
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                        this.gear = None;
-                        this.toolbar_menu = Some(e.position);
-                        cx.notify();
-                    }),
+        let reuse = !cx.has_active_drag()
+            && self.active_editor(cx).is_some_and(|doc| {
+                let view = doc.read(cx);
+                // The input notifies both the document and its gutter. The
+                // document notification then propagates to the area and workspace.
+                window.is_scroll_update(
+                    view.state.entity_id(),
+                    &[view.blame.entity_id(), doc.entity_id(), self.editors.entity_id(), cx.entity_id()],
                 )
-                .children(zone(&layout.left, cx))
-                .child(div().flex_1())
-                .children(zone(&layout.center, cx))
-                .child(div().flex_1())
-                .children(zone(&layout.right, cx))
-                .child(
-                    self.title_button("title-gear", "settings", "IDE and Project Settings", cx)
-                        .debug_selector(|| "title-gear".into())
-                        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                            // The submenu opens to the right of the menu: keep both inside the window.
-                            this.gear =
-                                if this.gear.is_some() { None } else { Some(e.position() - point(px(320.), px(0.))) };
-                            cx.notify();
-                        })),
-                );
-        }
-        let name = project.root.file_name().map(|n| n.to_string_lossy().into_owned());
-        let title = crate::titlebar::bar(window, name.as_deref(), cx).child(row);
-        let strip = |buttons: Vec<_>| div().flex().flex_col().gap(metrics::STRIPE_SPACING).children(buttons);
-        let shown = |t: &ToolId| {
-            self.pinned.contains(t) || [self.left, self.left_low, self.right, self.bottom].contains(&Some(*t))
-        };
-        let tools = self.tools();
-        let listed = |t: &ToolId| !shown(t) && (*t != ToolId::Ports || self.remote.is_some());
-        let more_tools: Vec<ToolId> = tools.iter().copied().filter(listed).collect();
-        let mut top: Vec<_> =
-            tools.iter().copied().filter(|t| t.is_left() && shown(t)).map(|t| self.stripe_button(t, cx)).collect();
-        if !more_tools.is_empty() {
-            top.push(
-                self.title_button("stripe-more", "more", "More Tool Windows", cx)
-                    .size(metrics::stripe_button())
-                    .debug_selector(|| "stripe-more".into())
-                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                        this.more = Some(e.position());
-                        cx.notify();
-                    })),
-            );
-        }
+            });
+        let show_status = cx.global::<theme::Setting>().show_status_bar;
+        // A non-scroll frame always renders live views. In particular a selection
+        // change can update the status text without notifying the bar directly.
+        let [title, left, right] = &self.chrome;
+        let stripe = || StyleRefinement::default().flex_none().w(metrics::stripe_width()).h_full();
+        let title =
+            chrome_element(title, reuse, StyleRefinement::default().flex_none().w_full().h(metrics::titlebar()));
+        let left_strip = chrome_element(left, reuse, stripe());
+        let right_strip = chrome_element(right, reuse, stripe());
         let me = cx.entity();
         let more_menu = self.more.map(|at| {
+            let tools = self.tools();
+            let listed = |t: &ToolId| self.stripe_overflow(*t);
+            let more_tools: Vec<ToolId> = tools.iter().copied().filter(listed).collect();
             let rows: Vec<_> = more_tools
                 .iter()
                 .map(|t| {
@@ -7429,37 +7544,7 @@ impl Render for Workspace {
             )
             .into_any_element()
         });
-        let low: Vec<_> = tools
-            .iter()
-            .copied()
-            .filter(|t| !t.is_left() && !t.is_right() && shown(t))
-            .map(|t| self.stripe_button(t, cx))
-            .collect();
-        let mut right_buttons = vec![self.notification_button(cx)];
-        right_buttons
-            .extend(tools.iter().copied().filter(|t| t.is_right() && shown(t)).map(|t| self.stripe_button(t, cx)));
-        let right_strip = div()
-            .flex_none()
-            .w(metrics::stripe_width())
-            .flex()
-            .flex_col()
-            .pr(metrics::STRIPE_PAD)
-            .pl(metrics::island_gap())
-            .pt(metrics::STRIPE_TOP)
-            .child(strip(right_buttons));
         let right = self.right.map(|t| div().size_full().pl(metrics::island_gap() / 2.).child(self.island(t, cx)));
-        let left_strip = div()
-            .flex_none()
-            .w(metrics::stripe_width())
-            .flex()
-            .flex_col()
-            .justify_between()
-            .pl(metrics::STRIPE_PAD)
-            .pr(metrics::island_gap())
-            .pt(metrics::STRIPE_TOP)
-            .pb(metrics::STRIPE_TOP)
-            .child(strip(top))
-            .child(strip(low));
         let half = metrics::island_gap() / 2.;
         let editors = div()
             .size_full()
@@ -7532,6 +7617,7 @@ impl Render for Workspace {
             }
         }
         if self.view_mode.hides_chrome() {
+            let name = project.root.file_name().map(|n| n.to_string_lossy().into_owned());
             // The layout state is left alone, so leaving the mode brings back what it hid.
             let columns =
                 self.backend.host.global_settings.read_effective(|s| s.editor.appearance.distraction_free_width);
@@ -7608,7 +7694,13 @@ impl Render for Workspace {
                     }))
                     .child(right_strip),
             )
-            .when(setting.show_status_bar, |d| d.child(self.status_bar.clone()))
+            .when(show_status, |d| {
+                d.child(chrome_element(
+                    &self.status_bar,
+                    reuse,
+                    StyleRefinement::default().flex_none().w_full().h(metrics::statusbar()),
+                ))
+            })
             .children(crate::look::background(&self.background_image(cx), window.viewport_size()))
             .children(more_menu)
             .children(gear_menu)

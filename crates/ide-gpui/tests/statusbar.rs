@@ -378,3 +378,40 @@ fn the_memory_indicator_is_shown_from_the_status_bar_menu_and_a_click_frees_memo
     });
     assert!(!bar.read_with(&rig.cx, |b, _| b.memory_shown()));
 }
+
+#[gpui_kit::test]
+fn scrolling_keeps_the_chrome_in_place_and_its_buttons_live(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point, px};
+
+    let text = "one two three\n".repeat(300);
+    let mut rig = rig_with(cx, &[("long.txt", text.as_bytes())]);
+    let file = rig.project().join("long.txt");
+    rig.cx.update(|window, cx| rig.ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    let ws = rig.ws.clone();
+    rig.until("the tab", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.run_until_parked();
+    let doc = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    let state = doc.read_with(&rig.cx, |v, _| v.state.clone());
+    let position = state.read_with(&rig.cx, |s, _| s.input_bounds().center());
+    let selectors = ["project-widget", "title-gear", "stripe-more", "status-bar", "status-indent"];
+    let bounds = |rig: &mut Rig| selectors.map(|id| rig.cx.debug_bounds(id).unwrap_or_else(|| panic!("no {id}")));
+    let original = bounds(&mut rig);
+
+    for _ in 0..5 {
+        rig.cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        rig.cx.run_until_parked();
+        assert_eq!(bounds(&mut rig), original);
+    }
+    assert!(state.read_with(&rig.cx, |s, _| s.scroll_offset().y) < px(0.));
+    click(&mut rig, "status-indent");
+    let bar = ws.read_with(&rig.cx, |w, _| w.status_bar().clone());
+    assert_eq!(bar.read_with(&rig.cx, |b, _| b.open_item()), Some(ide_gpui::statusbar::Item::Indent));
+    click(&mut rig, "indent-s-8");
+    assert_eq!(doc.read_with(&rig.cx, |v, _| v.indent.tab_size), 8);
+    click(&mut rig, "project-widget");
+    assert!(ws.read_with(&rig.cx, |w, cx| w.project_widget().read(cx).is_open()));
+}

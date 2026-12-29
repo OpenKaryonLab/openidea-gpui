@@ -49,6 +49,7 @@ pub fn project_colors(name: &str) -> (Hsla, Hsla) {
 pub fn bar(window: &Window, project: Option<&str>, cx: &App) -> gpui_kit::component::TitleBar {
     let lights = if cfg!(target_os = "macos") && !window.is_fullscreen() { LIGHTS / window.ui_zoom() } else { px(0.) };
     gpui_kit::component::TitleBar::new()
+        .w_full()
         .h(metrics::titlebar())
         .pl(lights)
         .pr(px(0.))

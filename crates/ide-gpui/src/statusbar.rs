@@ -1847,6 +1847,7 @@ impl Render for StatusBar {
         });
         div()
             .id("status-bar")
+            .w_full()
             .debug_selector(|| "status-bar".into())
             .on_mouse_down(
                 MouseButton::Right,
