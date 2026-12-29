@@ -93,10 +93,11 @@ fn a_sqlite_file_connects_runs_queries_keeps_errors_in_the_console_edits_cells_a
     // Export writes the result as CSV.
     run(&mut rig, &console, "select id, name from people order by id");
     click(&mut rig, "db-console-export", 1);
+    click(&mut rig, "save-csv", 1);
     let csv = rig.dir.path().join("people.csv");
     let target = csv.clone();
     rig.cx.simulate_new_path_selection(move |_| Some(target));
-    rig.until("the export", |_| csv.exists());
+    rig.until("the export", |_| std::fs::metadata(&csv).is_ok_and(|f| f.len() > 0));
     assert_eq!(std::fs::read_to_string(&csv).unwrap(), "id,name\n1,Ann\n2,\"Bob, Jr.\"\n");
 
     // Refresh shows the new table; a double-click opens it and a cell is edited in place.

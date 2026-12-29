@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 mod assist;
 mod details;
+mod export_options;
 mod file;
 mod filter;
 mod grid;
@@ -145,14 +146,15 @@ fn utf16(text: &str, byte: usize) -> u32 {
 const EXPORT_KEY: &str = "db-export-folder";
 
 /// The save dialog of Export to CSV, then the file write. The dialog starts in the folder of the last export.
-fn export(csv: String, name: String, backend: &Backend, window: &mut Window, cx: &mut App) {
+fn export(bytes: Vec<u8>, name: String, backend: &Backend, window: &mut Window, cx: &mut App) {
     let data = backend.dirs.data.clone();
     let last = crate::session::ui_load::<PathBuf>(&data, EXPORT_KEY).filter(|d| d.is_dir());
     let asked = cx.prompt_for_new_path(&last.unwrap_or_else(dirs_home), Some(&name));
     window
-        .spawn(cx, async move |_| {
+        .spawn(cx, async move |cx| {
             if let Ok(Ok(Some(path))) = asked.await {
-                match std::fs::write(&path, csv) {
+                let target = path.clone();
+                match cx.background_executor().spawn(async move { std::fs::write(target, bytes) }).await {
                     Ok(()) => crate::session::ui_store(&data, EXPORT_KEY, &path.parent()),
                     Err(e) => tracing::warn!("export to {}: {e}", path.display()),
                 }
@@ -174,6 +176,7 @@ pub struct Console {
     session: String,
     file: bool,
     pub transaction_open: bool,
+    export_options: export_options::Options,
     editor: Entity<TextareaState>,
     pub outcomes: Vec<StatementOutcome>,
     /// The run failed as a whole (the connection, not a statement).
@@ -232,6 +235,7 @@ impl Console {
             session,
             file,
             transaction_open: false,
+            export_options: Default::default(),
             editor,
             outcomes: Vec::new(),
             error: None,
@@ -434,13 +438,14 @@ impl Console {
         } else {
             "result.csv".to_owned()
         };
+        let options = self.export_options;
         let task = self.complete_rows(result, statement, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(r) => {
                     let columns: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
-                    export(to_csv(&columns, &r.rows), name, &this.backend, window, cx)
+                    export(options.bytes(&columns, &r.rows), name, &this.backend, window, cx)
                 }
                 Err(e) => {
                     this.error = Some(format!("Export failed: {}", e.message));
@@ -570,7 +575,10 @@ impl Render for Console {
                     .ghost()
                     .label("Export to CSV\u{2026}")
                     .disabled(self.result.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| this.export_csv(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.export_options.open = !this.export_options.open;
+                        cx.notify()
+                    })),
             );
         let messages = div()
             .debug_selector(|| "db-console-output".into())
@@ -625,6 +633,15 @@ impl Render for Console {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .when(self.export_options.open && self.result.is_some(), |d| {
+                d.child(export_options::bar(
+                    self.export_options,
+                    self.result.as_ref(),
+                    cx,
+                    |this| &mut this.export_options,
+                    |this, window, cx| this.export_csv(window, cx),
+                ))
+            })
             .when(!self.file, |d| {
                 d.child(
                     div()
@@ -650,6 +667,7 @@ impl Render for Console {
 pub struct TableView {
     backend: Backend,
     nav: relations::Navigation,
+    export_options: export_options::Options,
     refresh: u64,
     pub source: DataSource,
     pub schema: String,
@@ -700,6 +718,7 @@ impl TableView {
             column: None,
             parked: Vec::new(),
             nav: Default::default(),
+            export_options: Default::default(),
             refresh: 0,
             backend,
             source,
@@ -975,10 +994,9 @@ impl Render for TableView {
                     .ghost()
                     .label("Export to CSV\u{2026}")
                     .disabled(self.page.is_none())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(csv) = this.csv() {
-                            export(csv, format!("{}.csv", this.table), &this.backend, window, cx);
-                        }
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.export_options.open = !this.export_options.open;
+                        cx.notify()
                     })),
             );
         let own = self.nav.current.is_none() && !self.nav.diagram;
@@ -998,6 +1016,26 @@ impl Render for TableView {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
+            .when(self.export_options.open && self.page.is_some(), |d| {
+                d.child(export_options::bar(
+                    self.export_options,
+                    self.page.as_ref().map(|p| &p.result),
+                    cx,
+                    |this| &mut this.export_options,
+                    |this, window, cx| {
+                        if let Some(r) = this.page.as_ref().map(|p| &p.result) {
+                            let columns = r.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+                            export(
+                                this.export_options.bytes(&columns, &r.rows),
+                                format!("{}.csv", this.table),
+                                &this.backend,
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                ))
+            })
             .child(self.links(cx))
             .when(own, |d| d.child(self.filter_bar(cx)))
             .children(self.delete_question(cx))
