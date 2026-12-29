@@ -16,6 +16,8 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0", "Unicode-DFS-2016", "CDLA-Permissive-2.0", "OpenSSL",
 ]
+# notify uses xxhash-rust for file watching. Limit the exception to this release.
+exceptions = [{ name = "xxhash-rust", version = "=0.8.21", allow = ["BSL-1.0"] }]
 
 [bans]
 multiple-versions = "warn"
