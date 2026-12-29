@@ -4588,6 +4588,23 @@ fn moving_with_a_held_index_lock_in_the_ide_leaves_the_index_unchanged() {
 }
 
 #[test]
+fn moving_in_the_ide_waits_for_a_short_index_write() {
+    let fx = Fixture::new();
+    fx.write("old.txt", MOVE_TEXT);
+    fx.commit_all("base");
+    let lock = fx.path(".git/index.lock");
+    std::fs::write(&lock, b"another writer").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(lock).unwrap();
+    });
+    std::fs::rename(fx.path("old.txt"), fx.path("new.txt")).unwrap();
+    Backend::file_moved(&fx.repo(), &fx.path("old.txt"), &fx.path("new.txt")).unwrap();
+    writer.join().unwrap();
+    assert_eq!(fx.git(&["ls-files"]).trim(), "new.txt");
+}
+
+#[test]
 fn moving_with_a_split_index_in_the_ide_leaves_the_index_unchanged() {
     let fx = Fixture::new();
     fx.write("old.txt", MOVE_TEXT);

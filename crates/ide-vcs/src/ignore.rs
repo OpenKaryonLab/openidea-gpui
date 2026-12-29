@@ -107,8 +107,7 @@ impl Repo {
         // Hold the index lock across the second check and the write. Otherwise a concurrent
         // commit can turn an addition into a tracked file while Git waits for the lock.
         let index = self.gix()?.index_path();
-        let lock = gix::lock::File::acquire_to_update_resource(&index, gix::lock::acquire::Fail::Immediately, None, 0)
-            .map_err(crate::repo::gx)?;
+        let lock = crate::staged_text::lock_index(&index)?;
         let confirmed: HashSet<_> = confirmed.iter().collect();
         let paths = self
             .ignored_additions(ignore_file)?

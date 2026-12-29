@@ -452,6 +452,28 @@ fn ignored_additions_use_the_winning_rule_and_recheck_confirmation_before_the_fi
 }
 
 #[test]
+fn unstaging_ignored_additions_waits_for_a_short_index_write() {
+    let fx = Fixture::new();
+    fx.file("staged");
+    git(&fx.root, &["add", "-A"]);
+    let rules = fx.root.join(".gitignore");
+    std::fs::write(&rules, "staged\n").unwrap();
+    let repo = ide_vcs::Repo::discover(&fx.root).unwrap().unwrap();
+    repo.set_execution_allowed(true);
+    let offered = repo.ignored_additions(&rules).unwrap();
+    // A status run writes its refreshed index back under the same lock.
+    let lock = fx.root.join(".git/index.lock");
+    std::fs::write(&lock, "another writer").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(lock).unwrap();
+    });
+    repo.unstage_ignored_additions(&rules, &offered).unwrap();
+    writer.join().unwrap();
+    assert!(!git(&fx.root, &["ls-files"]).contains("staged"));
+}
+
+#[test]
 fn ignored_additions_reject_other_repositories_and_skip_in_progress_operations() {
     let fx = Fixture::new();
     fx.file("staged");
