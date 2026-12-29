@@ -105,11 +105,14 @@ impl TrustStore {
 
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
         let root = project_folder(path)?;
-        let decisions = self.decisions()?;
-        Ok(!decisions.restricted.contains(&root)
-            && (decisions.projects.contains(&root)
+        Ok(self.trusted_by(&self.decisions()?, &root))
+    }
+
+    fn trusted_by(&self, decisions: &TrustDecisions, root: &PathBuf) -> bool {
+        !decisions.restricted.contains(root)
+            && (decisions.projects.contains(root)
                 || decisions.locations.iter().any(|p| root.starts_with(p))
-                || self.inherited.lock().contains(&root)))
+                || self.inherited.lock().contains(root))
     }
 
     /// Nearest trusted root enclosing `path` (`projects`, `inherited`, then `locations`),
@@ -474,14 +477,40 @@ pub struct TrustStatus {
 impl TrustStore {
     pub fn status(&self, path: &Path) -> IdeResult<TrustStatus> {
         let root = project_folder(path)?;
-        let trusted = self.trusted(&root)?;
+        // Both answers from one state: a decision made between two reads would look like none.
         let state = self.decisions()?;
+        let trusted = self.trusted_by(&state, &root);
         Ok(TrustStatus { decided: trusted || state.restricted.contains(&root), root: root.into(), trusted })
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_project_stays_decided_while_its_decision_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let store = super::TrustStore::load(&tmp.path().join("config"), &tmp.path().join("data"));
+        store.decide(&project, false, false).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let undecided = std::thread::scope(|s| {
+            let asking = s.spawn(|| {
+                let mut undecided = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    undecided += usize::from(!store.status(&project).unwrap().decided);
+                }
+                undecided
+            });
+            for i in 0..1000 {
+                store.decide(&project, i % 2 == 0, false).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            asking.join().unwrap()
+        });
+        assert_eq!(undecided, 0);
+    }
 
     #[test]
     fn a_reload_never_brings_back_the_decision_before_the_last_one() {

@@ -5840,7 +5840,8 @@ impl Workspace {
                 return;
             }
             this.update_in(cx, |this, window, cx| {
-                if this.project.as_ref().is_none_or(|p| p.root != root) {
+                // Trusted while the answer was on its way: nothing is left to ask.
+                if this.project.as_ref().is_none_or(|p| p.root != root || p.trusted) {
                     return;
                 }
                 let question = cx.new(|cx| crate::trust::TrustQuestion::new(root.clone(), window, cx));
