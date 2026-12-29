@@ -623,6 +623,11 @@ pub(crate) fn table_select(
     sql
 }
 
+/// The table grid's applied filter and sort, without its page limit.
+pub fn table_query(driver: DbDriver, schema: &str, table: &str, filter: Option<&str>, sort: &[SortKey]) -> String {
+    table_select(&qualified(driver, schema, table), filter, sort, |name| quote_ident(driver, name))
+}
+
 /// One page of a table: `limit + 1` rows so the caller knows whether more exist.
 pub fn table_page(
     driver: DbDriver,
@@ -633,7 +638,7 @@ pub fn table_page(
     offset: u64,
     limit: u64,
 ) -> String {
-    let mut sql = table_select(&qualified(driver, schema, table), filter, sort, |name| quote_ident(driver, name));
+    let mut sql = table_query(driver, schema, table, filter, sort);
     if driver == DbDriver::SqlServer {
         if sort.is_empty() {
             sql.push_str(" ORDER BY (SELECT 1)");

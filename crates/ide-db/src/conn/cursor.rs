@@ -142,7 +142,7 @@ impl Cursors {
         cancel: &CancellationToken,
     ) -> IdeResult<Fetched> {
         let (reads, requests) = mpsc::channel(1);
-        tokio::spawn(serve(held, pool, key.statement.clone(), requests));
+        tokio::spawn(serve(held, pool, key.statement.clone(), requests, false));
         let id = self.register(key, skip, reads.clone());
         let fetched = match read(&reads, skip, max, cancel).await {
             Some(Ok(fetched)) => fetched,
@@ -208,12 +208,71 @@ impl Cursors {
     }
 }
 
+impl crate::DbManager {
+    /// Only offer a fresh read of a single SELECT. Reject ambiguous delimiters even inside
+    /// literals. The original, already loaded page remains available for other statements.
+    pub fn can_export_query(driver: crate::DbDriver, sql: &str) -> bool {
+        let mut sql = sql.trim();
+        sql = sql.strip_suffix(';').unwrap_or(sql);
+        matches!(driver, crate::DbDriver::Sqlite | crate::DbDriver::Postgres)
+            && !sql.contains(';')
+            && super::pg_read_only::leading_word(&mut sql).eq_ignore_ascii_case("SELECT")
+            && !sql.split_whitespace().any(|w| w.eq_ignore_ascii_case("into"))
+    }
+
+    /// A private, forward-only cursor. Wait for the consumer between batches. Never
+    /// reconnect or issue another SELECT if a cursor, producer or consumer fails.
+    pub async fn export_query<F, Fut>(
+        &self,
+        id: &str,
+        sql: String,
+        cancel: &CancellationToken,
+        mut consume: F,
+    ) -> IdeResult<usize>
+    where
+        F: FnMut(Vec<crate::ResultColumn>, Vec<Vec<Option<String>>>) -> Fut,
+        Fut: std::future::Future<Output = IdeResult<()>>,
+    {
+        let pool = self.connection_cancellable(id, cancel).await?.pool;
+        if !Self::can_export_query(pool.driver(), &sql) {
+            return Err(IdeError::invalid("Export all requires a single SQLite or PostgreSQL SELECT"));
+        }
+        let held = crate::cancellable(cancel, Held::acquire_own(&pool)).await?;
+        let (reads, requests) = mpsc::channel(1);
+        tokio::spawn(serve(held, pool, sql, requests, true));
+        let mut total = 0;
+        loop {
+            let (columns, rows, _, more, _) =
+                read(&reads, 0, 128, cancel).await.ok_or_else(|| IdeError::internal("Export stream interrupted"))??;
+            if cancel.is_cancelled() {
+                return Err(IdeError::cancelled());
+            }
+            total += rows.len();
+            consume(columns, rows).await?;
+            if cancel.is_cancelled() {
+                return Err(IdeError::cancelled());
+            }
+            if !more {
+                return Ok(total);
+            }
+        }
+    }
+}
+
 /// Owns `held` and the stream of `sql` on it, answering reads until the stream ends,
 /// nobody asks for [`IDLE`], or it is released (its channel closes).
-async fn serve(mut held: Held, pool: Arc<Pool>, sql: String, mut reads: mpsc::Receiver<Read>) {
+async fn serve(mut held: Held, pool: Arc<Pool>, sql: String, mut reads: mpsc::Receiver<Read>, export: bool) {
     let Some(first) = reads.recv().await else { return held.discard().await };
     let prepare = async {
         let owned = held.begin_read_only().await?;
+        if export && !owned {
+            let begin = match held {
+                Held::Sqlite(_) => "PRAGMA query_only = ON",
+                Held::Postgres(_) => "BEGIN READ ONLY",
+                _ => return Err(IdeError::invalid("This driver cannot stream an export")),
+            };
+            held.run_command(begin).await?;
+        }
         held.check_protected_statement(&sql).await?;
         Ok(owned)
     }
@@ -221,6 +280,9 @@ async fn serve(mut held: Held, pool: Arc<Pool>, sql: String, mut reads: mpsc::Re
     let owned = match prepare {
         Ok(owned) => owned,
         Err(error) => {
+            if export {
+                held.discard().await;
+            }
             let _ = first.reply.send(Err(error));
             return;
         }
@@ -292,8 +354,14 @@ async fn serve(mut held: Held, pool: Arc<Pool>, sql: String, mut reads: mpsc::Re
         _ => unreachable!("only the sqlx drivers keep cursors"),
     };
     if let Some((reply, fetched)) = last {
-        let _ = reply.send(held.finish_read_only(owned, Ok(fetched)).await);
-    } else if !reusable {
+        if export {
+            // No session state (including SQLite query_only) may return to the pool.
+            held.discard().await;
+            let _ = reply.send(Ok(fetched));
+        } else {
+            let _ = reply.send(held.finish_read_only(owned, Ok(fetched)).await);
+        }
+    } else if export || !reusable {
         held.discard().await;
     }
 }
@@ -337,6 +405,38 @@ mod tests {
         .await
         .unwrap();
         (tmp, db)
+    }
+
+    #[tokio::test]
+    async fn export_one_snapshot_in_order_with_bounded_batches() {
+        let (_dir, db) = manager().await;
+        let cancel = CancellationToken::new();
+        let mut next = 15000;
+        let sql = "SELECT (a.id-1)*15+b.id AS n FROM t a CROSS JOIN t b WHERE b.id<=15 ORDER BY n DESC";
+        let count = db
+            .export_query("s1", sql.into(), &cancel, |columns, rows| {
+                assert_eq!(columns[0].name, "n");
+                assert!(rows.len() <= 128);
+                for row in rows {
+                    assert_eq!(row[0].as_ref().unwrap(), &next.to_string());
+                    next -= 1;
+                }
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+        assert_eq!((next, count), (0, 15000));
+        for sql in ["UPDATE t SET id=0", "SELECT 1; DELETE FROM t", "SELECT * INTO u FROM t"] {
+            assert!(!DbManager::can_export_query(DbDriver::Sqlite, sql));
+        }
+        let result = db
+            .export_query("s1", QUERY.into(), &cancel, |_, _| {
+                cancel.cancel();
+                std::future::ready(Ok(()))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        db.execute("s1", "INSERT INTO t VALUES (1234, 'ok')", 0, &CancellationToken::new()).await.unwrap();
     }
 
     const QUERY: &str = "SELECT id, name FROM t ORDER BY id";
