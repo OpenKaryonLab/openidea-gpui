@@ -44,6 +44,7 @@ pub(crate) const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
 pub struct SyntaxHighlighter {
     language: SharedString,
     query: Option<Query>,
+    capture_labels: Vec<SharedString>,
     /// The full injections query. This is used to build injection layers during parsing.
     injections_query: Option<Arc<Query>>,
 
@@ -437,6 +438,7 @@ impl SyntaxHighlighter {
         Self {
             language,
             query: None,
+            capture_labels: Vec::new(),
             injections_query: None,
             locals_pattern_index: 0,
             highlights_pattern_index: 0,
@@ -546,6 +548,9 @@ impl SyntaxHighlighter {
 
         Ok(Self {
             language: config.name.clone(),
+            // Capture indices are stable for the lifetime of the query. Share
+            // their labels across all visible tokens and successive viewports.
+            capture_labels: query.capture_names().iter().map(|name| SharedString::from(name.to_string())).collect(),
             query: Some(query),
             injections_query,
 
@@ -1278,26 +1283,14 @@ impl SyntaxHighlighter {
             for cap in query_match.captures {
                 let node = cap.node;
 
-                let Some(highlight_name) = query.capture_names().get(cap.index as usize) else {
+                let Some(label) = self.capture_labels.get(cap.index as usize) else {
                     continue;
                 };
 
-                let node_range: Range<usize> = node.start_byte()..node.end_byte();
-                let highlight_name = SharedString::from(highlight_name.to_string());
-
-                // Merge near range and same highlight name
-                let last_item = highlights.last();
-                let last_range = last_item.map(|item| &item.range).unwrap_or(&(0..0));
-                let last_highlight_name = last_item.map(|item| item.name.clone());
-
-                if last_range == &node_range {
-                    // case:
-                    // last_range: 213..220, last_highlight_name: Some("property")
-                    // last_range: 213..220, last_highlight_name: Some("string")
-                    highlights.push(HighlightItem::new(node_range, last_highlight_name.unwrap_or(highlight_name)));
-                } else {
-                    highlights.push(HighlightItem::new(node_range, highlight_name));
-                }
+                // For multiple captures on the same node the first label wins.
+                let node_range = node.start_byte()..node.end_byte();
+                let label = highlights.last().filter(|item| item.range == node_range).map_or(label, |item| &item.name);
+                highlights.push(HighlightItem::new(node_range, label.clone()));
             }
         }
 
