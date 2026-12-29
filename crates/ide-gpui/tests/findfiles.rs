@@ -82,7 +82,7 @@ fn open_in_find_window_and_usages_make_tabs_and_excluded_rows_stay(cx: &mut Test
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Replace", window, cx)));
     let file = rig.project().join("a.txt");
-    rig.until("the replacement", move |_| std::fs::read_to_string(&file).unwrap() == "one pin\ntwo needle\n");
+    rig.until_clocked("the replacement", move |_| std::fs::read_to_string(&file).unwrap() == "one pin\ntwo needle\n");
     assert_eq!(std::fs::read_to_string(rig.project().join("sub/b.txt")).unwrap(), "needle\n");
     // The list is searched again after the replace and what was left out stays so; usages asked for before it has a result take its place.
     let p = main.clone();
@@ -123,7 +123,7 @@ fn usages_opened_while_a_replace_runs_stay(cx: &mut TestAppContext) {
         intel.update(cx, |i, cx| i.references("Usages of x".into(), places, cx));
     });
     let o = overlay.clone();
-    rig.until("the end of the replace", move |cx| {
+    rig.until_clocked("the end of the replace", move |cx| {
         o.read_with(cx, |o, _| o.notice().is_some_and(|(_, text)| text.starts_with("Replaced 1")))
     });
     let p = main.clone();
@@ -473,7 +473,7 @@ fn confirm_replace(rig: &mut Rig, panel: &Entity<SearchPanel>, notice: &'static 
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.replace_all(window, cx)));
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Replace", window, cx)));
-    rig.until(notice, move |cx| {
+    rig.until_clocked(notice, move |cx| {
         overlay.read_with(cx, |o, _| o.notice().is_some_and(|(_, text)| text.starts_with(notice)))
     });
     let p = panel.clone();
@@ -495,7 +495,7 @@ fn an_excluded_match_moved_by_a_replacement_stays_excluded(cx: &mut TestAppConte
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     rig.cx.update(|window, cx| panel.update(cx, |p, cx| p.replace_all(window, cx)));
     rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Replace", window, cx)));
-    rig.until("the second replacement", move |_| {
+    rig.until_clocked("the second replacement", move |_| {
         std::fs::read_to_string(&file).unwrap() == "x\npin one\nneedle two\nx\npin three\n"
     });
 }
@@ -531,4 +531,24 @@ fn a_popup_row_names_the_function_its_match_is_in(cx: &mut TestAppContext) {
     rig.cx.run_until_parked();
     assert!(rig.cx.debug_bounds("search-function-2").is_some(), "the row shows it");
     assert!(rig.cx.debug_bounds("search-function-1").is_none(), "a match outside any function has none");
+}
+
+#[gpui_kit::test]
+fn replace_in_files_has_one_undo_for_open_and_closed_files(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("a.txt", b"needle one\n"), ("b.txt", b"needle two\n")]);
+    let panel = replacing(&mut rig, "needle", "pin", 2);
+    confirm_replace(&mut rig, &panel, "Replaced 2 matches in 2 files");
+    let a = rig.project().join("a.txt");
+    let b = rig.project().join("b.txt");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "pin one\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "pin two\n");
+    let ws = rig.ws.clone();
+    rig.until_clocked("undo record", |cx| {
+        ws.read_with(cx, |w, cx| w.active_editor(cx).is_some_and(|d| d.read(cx).refactoring()))
+    });
+    rig.cx.simulate_keystrokes(common::UNDO);
+    rig.until_clocked("both originals", |_| {
+        std::fs::read_to_string(&a).is_ok_and(|v| v == "needle one\n")
+            && std::fs::read_to_string(&b).is_ok_and(|v| v == "needle two\n")
+    });
 }

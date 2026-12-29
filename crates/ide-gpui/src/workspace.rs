@@ -733,6 +733,8 @@ impl Workspace {
         });
         let search_panel = cx.new(|cx| SearchPanel::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
         let find_popup = cx.new(|cx| FindPopup::new(overlay.clone(), backend.clone(), intel.clone(), window, cx));
+        search_panel.update(cx, |p, _| p.workspace = Some(weak.clone()));
+        find_popup.read(cx).panel().clone().update(cx, |p, _| p.workspace = Some(weak.clone()));
         let chooser = cx.new(|cx| crate::chooser::Chooser::new(window, cx));
         let database = cx.new(|cx| crate::db::DatabasePanel::new(backend.clone(), overlay.clone(), cx));
         let remote_host = cx.new(|cx| crate::deploy::RemoteHostPanel::new(backend.clone(), cx));

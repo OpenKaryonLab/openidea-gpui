@@ -258,6 +258,7 @@ enum Row {
 }
 
 pub struct SearchPanel {
+    pub(crate) workspace: Option<WeakEntity<crate::workspace::Workspace>>,
     intel: Entity<Intel>,
     overlay: Entity<Overlay>,
     backend: Backend,
@@ -371,6 +372,7 @@ impl SearchPanel {
         let imports = crate::session::ui_load(&backend.dirs.data, "usages-imports").unwrap_or(true);
         let autoscroll = crate::session::ui_load(&backend.dirs.data, "usages-autoscroll").unwrap_or(false);
         Self {
+            workspace: None,
             intel,
             overlay,
             backend,
@@ -1416,6 +1418,105 @@ impl SearchPanel {
             self.groups.iter().enumerate().map(target).collect()
         };
         let preserve_case = self.preserve_case;
+        if let Some(workspace) = self.workspace.clone()
+            && self.backend.host.remote_link().is_none()
+            && let Ok(project) = self.backend.host.project(&self.backend.window)
+        {
+            let replaced = query.clone();
+            let origin = project.clone();
+            let task = self.backend.call_trusted(cx, move |host, w| async move {
+                if !std::sync::Arc::ptr_eq(&origin, &host.project(&w)?) {
+                    return Err(ide_core::IdeError::cancelled());
+                }
+                ops::search::commands::plan_replacement(&host, &w, query, with, preserve_case, targets, all).await
+            });
+            cx.spawn_in(window, async move |panel, cx| {
+                let plan = match task.await {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        panel
+                            .update(cx, |p, cx| p.overlay.update(cx, |o, cx| o.notify(Level::Error, error.message, cx)))
+                            .ok();
+                        return;
+                    }
+                };
+                let Some(ide_core::FileEdit::Edit { path, .. }) = plan.edit.files.first() else {
+                    panel
+                        .update_in(cx, |p, w, cx| p.finish_replace(replaced, Ok(()), Some(plan.summary), vec![], w, cx))
+                        .ok();
+                    return;
+                };
+                let first = path.to_path_buf();
+                workspace
+                    .update_in(cx, |ws, window, cx| {
+                        if !ws
+                            .backend
+                            .host
+                            .project(&ws.backend.window)
+                            .is_ok_and(|p| std::sync::Arc::ptr_eq(&p, &project))
+                        {
+                            return;
+                        }
+                        ws.open_file(first.clone(), None, window, cx);
+                        let timeout = panel.clone();
+                        ws.when_synced_or(
+                            first,
+                            window,
+                            cx,
+                            move |_, window, cx| {
+                                panel
+                                    .update(cx, |p, cx| {
+                                        let edit = plan.edit.clone();
+                                        let applied = edit
+                                            .files
+                                            .iter()
+                                            .filter_map(|f| match f {
+                                                ide_core::FileEdit::Edit { path, edits, .. } => {
+                                                    Some((path.to_path_buf(), edits.clone()))
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        let (project, summary, replaced) =
+                                            (project.clone(), plan.summary.clone(), replaced.clone());
+                                        let task = p.backend.call_trusted(cx, move |host, w| async move {
+                                            if !std::sync::Arc::ptr_eq(&project, &host.project(&w)?) {
+                                                return Err(ide_core::IdeError::cancelled());
+                                            }
+                                            ops::lsp::apply_workspace_edit(&host, &w, edit).await
+                                        });
+                                        cx.spawn_in(window, async move |panel, cx| {
+                                            let result = task.await;
+                                            panel
+                                                .update_in(cx, |p, w, cx| {
+                                                    p.finish_replace(replaced, result, Some(summary), applied, w, cx)
+                                                })
+                                                .ok();
+                                        })
+                                        .detach();
+                                    })
+                                    .ok();
+                            },
+                            move |cx| {
+                                timeout
+                                    .update(cx, |p, cx| {
+                                        p.overlay.update(cx, |o, cx| {
+                                            o.notify(
+                                                Level::Error,
+                                                "Could not open the first match. No files changed.",
+                                                cx,
+                                            )
+                                        })
+                                    })
+                                    .ok();
+                            },
+                        );
+                    })
+                    .ok();
+            })
+            .detach();
+            return;
+        }
         let replaced = query.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let call = self.backend.call_trusted(cx, move |host, w| async move {
@@ -1447,37 +1548,55 @@ impl SearchPanel {
             }
             let result: IdeResult<()> = call.await;
             this.update_in(cx, |this, window, cx| {
-                let skipped = summary.as_ref().map_or(0, |s| s.skipped);
-                let level = if skipped > 0 { Level::Warning } else { Level::Info };
-                let text = match (result, summary) {
-                    (Err(e), _) => format!("Replace failed: {}", e.message),
-                    (Ok(()), Some(s)) if s.skipped > 0 => format!(
-                        "Replaced {} matches in {} files, {} skipped because the file changed",
-                        s.replacements, s.files, s.skipped
-                    ),
-                    (Ok(()), Some(s)) => format!("Replaced {} matches in {} files", s.replacements, s.files),
-                    (Ok(()), None) => "Replace finished".into(),
-                };
-                this.overlay.update(cx, |o, cx| o.notify(level, text, cx));
-                let live = this.listed.as_ref();
-                if same(live, &replaced) || same(live, &this.query_for(cx)) {
-                    let mut carried = this.excluded_starts();
-                    for (path, edits) in applied {
-                        if let Some(positions) = carried.get_mut(&path) {
-                            *positions = moved(positions, &edits);
-                        }
-                    }
-                    this.start(window, cx);
-                    this.carried = carried;
-                }
-                // A list opened meanwhile (usages, another tab) stays. The replaced one then waits in a tab of its own
-                // and no longer matches the files: it asks for a new search before another replace.
-                let old = this.tabs.iter_mut().filter(|t| same(t.results.listed.as_ref(), &replaced));
-                old.for_each(|t| t.results.listed = None);
+                this.finish_replace(replaced, result, summary, applied, window, cx);
             })
             .ok();
         })
         .detach();
+    }
+    fn finish_replace(
+        &mut self,
+        replaced: SearchQuery,
+        result: IdeResult<()>,
+        summary: Option<ide_search::ReplaceSummary>,
+        applied: Vec<(PathBuf, Vec<TextEdit>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let applied = if result.is_err() { Vec::new() } else { applied };
+        let skipped = summary.as_ref().map_or(0, |s| s.skipped);
+        let level = if result.is_err() {
+            Level::Error
+        } else if skipped > 0 {
+            Level::Warning
+        } else {
+            Level::Info
+        };
+        let text = match (result, summary) {
+            (Err(e), _) => format!("Replace failed: {}", e.message),
+            (Ok(()), Some(s)) if s.skipped > 0 => format!(
+                "Replaced {} matches in {} files, {} skipped because the file changed",
+                s.replacements, s.files, s.skipped
+            ),
+            (Ok(()), Some(s)) => format!("Replaced {} matches in {} files", s.replacements, s.files),
+            (Ok(()), None) => "Replace finished".into(),
+        };
+        self.overlay.update(cx, |o, cx| o.notify(level, text, cx));
+        let live = self.listed.as_ref();
+        if same(live, &replaced) || same(live, &self.query_for(cx)) {
+            let mut carried = self.excluded_starts();
+            for (path, edits) in applied {
+                if let Some(positions) = carried.get_mut(&path) {
+                    *positions = moved(positions, &edits);
+                }
+            }
+            self.start(window, cx);
+            self.carried = carried;
+        }
+        // A list opened meanwhile (usages, another tab) stays. The replaced one then waits in a tab of its own
+        // and no longer matches the files: it asks for a new search before another replace.
+        let old = self.tabs.iter_mut().filter(|t| same(t.results.listed.as_ref(), &replaced));
+        old.for_each(|t| t.results.listed = None);
     }
 
     fn toggle(label: &'static str, on: bool, cx: &mut Context<Self>, flip: fn(&mut Self) -> &mut bool) -> Button {

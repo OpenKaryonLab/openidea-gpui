@@ -115,6 +115,83 @@ pub async fn replace_in_files(
     Ok(())
 }
 
+/// Collect the same edits as the streaming replace command, but don't apply them
+/// until the editor is ready to receive a single grouped undo record.
+pub struct ReplacementPlan {
+    pub edit: ide_core::WorkspaceEdit,
+    pub summary: ide_search::ReplaceSummary,
+}
+
+struct PlanHost<'a> {
+    project: &'a crate::Project,
+    edit: std::sync::Mutex<ide_core::WorkspaceEdit>,
+}
+
+impl ReplaceHost for PlanHost<'_> {
+    fn edit_file(
+        &self,
+        path: &Path,
+        compute: &mut dyn FnMut(&str) -> IdeResult<Vec<TextEdit>>,
+        applied: &mut Vec<TextEdit>,
+    ) -> IdeResult<bool> {
+        use ide_core::{FileEdit, WorkspaceEdit};
+        // Fingerprint before reading. An edit arriving during planning must
+        // invalidate the plan even if its position still looks plausible.
+        let mut one = WorkspaceEdit {
+            files: vec![FileEdit::Edit { path: path.into(), edits: vec![], version: None }],
+            ..Default::default()
+        };
+        self.project.documents.prepare_workspace_edit(&mut one)?;
+        let changes = compute(&self.project.text_of(path)?)?;
+        if !changes.is_empty() {
+            let mut plan = self.edit.lock().unwrap();
+            plan.files.push(FileEdit::Edit { path: path.into(), edits: changes.clone(), version: None });
+            plan.preconditions.extend(one.preconditions);
+            *applied = changes;
+        }
+        Ok(false)
+    }
+}
+
+pub async fn plan_replacement(
+    host: &Host,
+    window: &str,
+    query: SearchQuery,
+    replacement: String,
+    preserve_case: bool,
+    targets: Vec<ReplaceTarget>,
+    all_in_scope: bool,
+) -> IdeResult<ReplacementPlan> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    tokio::task::spawn_blocking(move || {
+        let cancel = &project.closed;
+        let targets = if all_in_scope { scope_targets(&project, &syntax, &query, targets, cancel)? } else { targets };
+        let planner = PlanHost { project: &project, edit: Default::default() };
+        let literals = |path: &Path, text: &str| super::literals_of(&project, &syntax, path, text);
+        let summary = ide_search::replace_files_in_context(
+            &planner,
+            &query,
+            &replacement,
+            preserve_case,
+            &targets,
+            Some(&literals),
+            &|path| closed_matches(&project, &syntax, &query, path, cancel),
+            cancel,
+            &|_| {},
+        )?;
+        if summary.cancelled {
+            return Err(ide_core::IdeError::cancelled());
+        }
+        if summary.failed > 0 {
+            return Err(ide_core::IdeError::invalid("Cannot prepare every file. No replacements were applied."));
+        }
+        Ok(ReplacementPlan { edit: planner.edit.into_inner().unwrap(), summary })
+    })
+    .await
+    .map_err(|e| ide_core::IdeError::internal(e.to_string()))?
+}
+
 /// What the search reports in `path` as a closed file: it reads the bytes on disk, the text of a
 /// document only once that is open (the preview of the results opens it). Nothing with unsaved
 /// changes, which the bytes don't have.
