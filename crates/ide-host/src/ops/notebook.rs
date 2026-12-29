@@ -1,5 +1,6 @@
 //! Native notebook operations shared by desktop IPC and the remote dispatcher.
 use crate::Host;
+use crate::notebook::NotebookEditResult;
 pub use crate::notebook::NotebookOutputEvent;
 use crate::ops::Channel;
 use ide_command::command;
@@ -38,6 +39,19 @@ pub async fn notebook_edit(
     version: u32,
     edit: NotebookEdit,
 ) -> IdeResult<NotebookSnapshot> {
+    // Preserve the full reply for existing RPC clients.
+    let notebooks = host.project(window)?.notebooks.clone();
+    host.blocking(move || notebooks.edit_snapshot(&id, version, edit)).await
+}
+
+/// The desktop already holds the outputs. A source change only needs a revision receipt.
+pub async fn edit_local(
+    host: &Host,
+    window: &str,
+    id: String,
+    version: u32,
+    edit: NotebookEdit,
+) -> IdeResult<NotebookEditResult> {
     let notebooks = host.project(window)?.notebooks.clone();
     host.blocking(move || notebooks.edit(&id, version, edit)).await
 }

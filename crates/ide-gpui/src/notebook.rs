@@ -18,8 +18,7 @@ use gpui_kit::*;
 use ide_core::error::ErrorKind;
 use ide_core::event::IdeEvent;
 use ide_core::{IdeResult, Pos, RequestId};
-use ide_host::Host;
-use ide_host::notebook::NotebookVariable;
+use ide_host::notebook::{NotebookEditResult, NotebookVariable};
 use ide_host::ops;
 use ide_notebook::{NotebookEdit, NotebookSnapshot};
 use serde_json::Value;
@@ -172,16 +171,6 @@ fn clock(time: Duration) -> String {
     let s = time.as_secs();
     let clock = format!("{:02}:{:02}", s / 60 % 60, s % 60);
     if s >= 3600 { format!("{}:{clock}", s / 3600) } else { clock }
-}
-
-/// Sends the changed sources `edits` against the live version, then returns the notebook as it stands.
-async fn send_edits(host: &Host, window: &str, id: &str, edits: Vec<(String, String)>) -> IdeResult<NotebookSnapshot> {
-    let mut snapshot = ops::notebook::notebook_get(host, window, id.to_owned())?;
-    for (cell, source) in edits {
-        let edit = NotebookEdit::SetSource { cell, source };
-        snapshot = ops::notebook::notebook_edit(host, window, id.to_owned(), snapshot.version, edit).await?;
-    }
-    Ok(snapshot)
 }
 
 /// Shown below a cell whose output passed the kernel's limit.
@@ -577,36 +566,72 @@ impl NotebookView {
                         }
                         return None;
                     }
+                    let base = this.snapshot.as_ref()?.version;
+                    let notebook = id.clone();
                     let sent = edits.clone();
                     let task = this.backend.call(cx, move |host, w| async move {
-                        let snapshot = send_edits(&host, &w, &id, edits).await?;
-                        match after {
-                            After::Save => ops::notebook::notebook_save(&host, &w, id).await,
-                            After::Edit(edit) => {
-                                ops::notebook::notebook_edit(&host, &w, id, snapshot.version, edit).await
-                            }
-                            After::Restart => ops::notebook::notebook_restart(&host, &w, id).await,
-                            After::Send | After::Flush => Ok(snapshot),
+                        let mut version = base;
+                        let mut latest = None;
+                        let mut refresh = false;
+                        for (cell, source) in edits {
+                            let edit = NotebookEdit::SetSource { cell, source };
+                            let reply = ops::notebook::edit_local(&host, &w, id.clone(), version, edit).await?;
+                            // A kernel event can change the outputs between two source edits.
+                            refresh |= reply.version() != version.saturating_add(1);
+                            version = reply.version();
+                            latest = Some(reply);
                         }
+                        let snapshot = match after {
+                            After::Save => ops::notebook::notebook_save(&host, &w, id).await?,
+                            After::Edit(edit) => ops::notebook::notebook_edit(&host, &w, id, version, edit).await?,
+                            After::Restart => ops::notebook::notebook_restart(&host, &w, id).await?,
+                            After::Send | After::Flush => {
+                                if !refresh && let Some(reply) = latest {
+                                    return Ok(reply);
+                                }
+                                ops::notebook::notebook_get(&host, &w, id)?
+                            }
+                        };
+                        Ok(NotebookEditResult::Snapshot(snapshot))
                     });
-                    Some((task, sent))
+                    Some((task, sent, notebook, base))
                 })
                 .ok()
                 .flatten();
-            let Some((task, sent)) = started else {
+            let Some((task, sent, notebook, base)) = started else {
                 done.send(None).ok();
                 return;
             };
             let result = task.await;
             this.update(cx, |this, cx| {
                 match &result {
-                    Ok(snapshot) => {
+                    Ok(reply) => {
+                        if this.id().as_deref() != Some(&notebook) {
+                            return;
+                        }
+                        if let NotebookEditResult::Ack(ack) = reply
+                            && let Some(snapshot) = &mut this.snapshot
+                            && snapshot.version == base
+                        {
+                            snapshot.version = ack.version;
+                            snapshot.dirty = ack.dirty;
+                            snapshot.can_undo = ack.can_undo;
+                            snapshot.can_redo = ack.can_redo;
+                            for (id, text) in &sent {
+                                if let Some(cell) = snapshot.cells.iter_mut().find(|c| &c.id == id) {
+                                    cell.source.clone_from(text);
+                                }
+                            }
+                        }
                         for (cell, text) in sent {
                             if this.editors.contains_key(&cell) {
                                 this.sent.insert(cell, text);
                             }
                         }
-                        if source_only && !this.is_older(snapshot) {
+                        if source_only
+                            && let NotebookEditResult::Snapshot(snapshot) = reply
+                            && !this.is_older(snapshot)
+                        {
                             this.snapshot = Some(snapshot.clone());
                         }
                         if source_only {
@@ -623,7 +648,12 @@ impl NotebookView {
                 cx.notify();
             })
             .ok();
-            done.send(Some(result)).ok();
+            let reply = match result {
+                Ok(NotebookEditResult::Ack(_)) => None,
+                Ok(NotebookEditResult::Snapshot(snapshot)) => Some(Ok(snapshot)),
+                Err(error) => Some(Err(error)),
+            };
+            done.send(reply).ok();
         });
         self.tail = Some(link.shared());
         answer
