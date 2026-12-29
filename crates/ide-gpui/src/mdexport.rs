@@ -18,7 +18,8 @@ actions!(markdown_export, [ExportMarkdown]);
 /// Whether the action applies to `path`: MDX is a language of its own.
 pub fn applies(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
-    path.is_absolute() && matches!(extension.as_deref(), Some("md" | "markdown" | "mdown" | "mkd"))
+    ide_core::host_path::is_absolute_anywhere(path)
+        && matches!(extension.as_deref(), Some("md" | "markdown" | "mdown" | "mkd"))
 }
 
 /// The colours of a page, taken while the theme is at hand.
@@ -871,9 +872,14 @@ mod tests {
 
     #[test]
     fn only_markdown_files_are_exported() {
-        for (path, expected) in
-            [("/p/a.md", true), ("/p/a.MARKDOWN", true), ("/p/a.mdx", false), ("/p/a.txt", false), ("a.md", false)]
-        {
+        for (path, expected) in [
+            ("/p/a.md", true),
+            ("C:/p/a.md", true),
+            ("/p/a.MARKDOWN", true),
+            ("/p/a.mdx", false),
+            ("/p/a.txt", false),
+            ("a.md", false),
+        ] {
             assert_eq!(applies(Path::new(path)), expected, "{path}");
         }
     }
