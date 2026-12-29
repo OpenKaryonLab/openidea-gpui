@@ -2466,6 +2466,14 @@ impl DbManager {
         session.finish(commit).await
     }
 
+    /// Whether a statement left an explicit transaction in this editor's retained session.
+    pub async fn console_transaction_open(&self, id: &str, console: ConsoleId<'_>) -> bool {
+        match self.opened_connection(id) {
+            Some(connection) => connection.console_transactions.transaction_open(console).await,
+            None => false,
+        }
+    }
+
     /// Changes manual-commit mode for one PostgreSQL console. Returns whether it opened a new mode entry.
     pub async fn set_postgres_console_manual(&self, id: &str, console: ConsoleId<'_>, manual: bool) -> IdeResult<bool> {
         if self.source(id)?.driver != DbDriver::Postgres {

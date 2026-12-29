@@ -1205,6 +1205,28 @@ fn setup_lists_notebooks_without_writing_the_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_open_transaction_requires_a_decision_before_close(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(
+        cx,
+        &["create table data(v integer)", "insert into data values(10)", "begin", "update data set v=100 where v=10"],
+    );
+    assert!(console.read_with(&rig.cx, |c, _| c.transaction_open));
+    let area = rig.ws.read_with(&rig.cx, |w, _| w.editors().clone());
+    let key = console.read_with(&rig.cx, |c, _| ide_gpui::db::console_key(&c.source.id));
+    rig.cx.update(|window, cx| area.update(cx, |a, cx| a.close_extra_asking(&key, window, cx)));
+    assert!(area.read_with(&rig.cx, |a, _| a.extra(&key).is_some()));
+    let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Cancel", window, cx)));
+    assert!(console.read_with(&rig.cx, |c, _| c.transaction_open));
+    rig.cx.update(|window, cx| area.update(cx, |a, cx| a.close_extra_asking(&key, window, cx)));
+    rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Roll back", window, cx)));
+    rig.until("explicit rollback", |cx| console.read_with(cx, |c, _| !c.running));
+    assert!(!console.read_with(&rig.cx, |c, _| c.transaction_open));
+    run(&mut rig, &console, "select v from data");
+    assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("10".into()));
+}
+
+#[gpui_kit::test]
 fn explicit_setup_discovers_new_xml_but_only_imports_checked_rows(cx: &mut TestAppContext) {
     let mut rig = rig_with(cx, &[("one.db", b""), ("two.db", b"")]);
     rig.trust();

@@ -5866,6 +5866,38 @@ impl EditorArea {
         notebooks.filter(|n: &Entity<crate::notebook::NotebookView>| n.read(cx).is_dirty(cx)).collect()
     }
 
+    pub(crate) fn guarded_query(&self, id: Option<&str>, cx: &App) -> Option<Entity<crate::db::Console>> {
+        self.tabs
+            .iter()
+            .filter_map(|v| v.read(cx).sql_console.clone())
+            .chain(
+                self.extra_keys().into_iter().filter_map(|key| self.extra(&key)?.downcast::<crate::db::Console>().ok()),
+            )
+            .filter(|c| id.is_none_or(|id| c.read(cx).source.id == id))
+            .find(|c| c.read(cx).guard().is_some())
+    }
+
+    pub(crate) fn warn_query(
+        overlay: &Entity<Overlay>,
+        session: Entity<crate::db::Console>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(reason) = session.read(cx).guard() else { return };
+        let mut choices = vec![Choice::cancel()];
+        if session.read(cx).transaction_open && !session.read(cx).running && session.read(cx).unsafe_warning().is_none()
+        {
+            for (label, sql) in [("Roll back", "ROLLBACK"), ("Commit", "COMMIT")] {
+                let weak = session.downgrade();
+                choices.push(Choice::new(label, move |_, _, cx| {
+                    weak.update(cx, |console, cx| console.finish_explicit(sql, cx)).ok();
+                }));
+            }
+        }
+        let prompt = Prompt { title: "SQL session in use".into(), body: reason, input: None, choices };
+        overlay.update(cx, |o, cx| o.ask(prompt, window, cx));
+    }
+
     /// Files and notebooks with unsaved work.
     pub fn unsaved(&self, cx: &App) -> usize {
         self.dirty(cx).len() + self.dirty_notebooks(cx).len()
@@ -5997,6 +6029,13 @@ impl EditorArea {
 
     /// Closes an extra tab; a notebook with unsaved edits asks Save / Don't Save / Cancel first.
     pub fn close_extra_asking(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self
+            .extra(key)
+            .and_then(|v| v.downcast::<crate::db::Console>().ok())
+            .filter(|c| c.read(cx).guard().is_some())
+        {
+            return Self::warn_query(&self.overlay, session, window, cx);
+        }
         let diff = self.extra(key).and_then(|v| v.downcast::<DiffTab>().ok());
         if diff.is_some_and(|d| d.read(cx).has_unsent_comment(cx)) {
             let (area, key) = (cx.entity(), key.to_owned());
@@ -6068,6 +6107,14 @@ impl EditorArea {
     }
 
     pub fn close_extra(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self
+            .extra(key)
+            .and_then(|v| v.downcast::<crate::db::Console>().ok())
+            .is_some_and(|c| c.read(cx).guard().is_some())
+        {
+            return;
+        }
+
         let Some((gi, i)) = self.find_extra(key) else { return };
         let g = &mut self.groups[gi];
         g.extras.remove(i);
@@ -7014,6 +7061,9 @@ impl EditorArea {
             }
             return self.changed(cx);
         }
+        if let Some(session) = view.read(cx).sql_console.clone().filter(|c| c.read(cx).guard().is_some()) {
+            return Self::warn_query(&self.overlay, session, window, cx);
+        }
         if !view.read(cx).is_dirty() {
             return self.remove(view, window, cx);
         }
@@ -7087,6 +7137,11 @@ impl EditorArea {
     /// Drops the document and its backend document from every group, whatever it holds. A document a diff viewer
     /// still shows only leaves the groups: the host keeps it open for the viewer, which lets go of it later.
     pub fn remove(&mut self, view: &Entity<DocView>, _: &mut Window, cx: &mut Context<Self>) {
+        // Preview replacement and delayed saves can also remove a tab without a close action.
+        if view.read(cx).sql_console.as_ref().is_some_and(|c| c.read(cx).guard().is_some()) {
+            return;
+        }
+
         if self.claimed(view) {
             for id in self.groups.iter().map(|g| g.id).collect::<Vec<_>>() {
                 self.detach(view, id);

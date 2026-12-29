@@ -162,6 +162,10 @@ pub(super) struct ConsoleSession {
 }
 
 impl ConsoleSession {
+    pub(super) async fn transaction_open(&self) -> bool {
+        self.slot.lock().await.open.as_ref().is_some_and(|open| open.transaction)
+    }
+
     /// Runs `statement` on the console's connection; `None` when it has none and needs none.
     /// `pinned`: a script's, which every statement needs.
     #[allow(clippy::too_many_arguments)]

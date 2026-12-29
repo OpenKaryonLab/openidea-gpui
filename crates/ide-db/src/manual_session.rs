@@ -212,6 +212,14 @@ impl ConsoleTransactions {
             .await
     }
 
+    pub(super) async fn transaction_open(&self, console: ConsoleId<'_>) -> bool {
+        let session = self.auto.lock().get(&key(console)).cloned();
+        match session {
+            Some(s) => s.transaction_open().await,
+            None => false,
+        }
+    }
+
     pub(super) async fn release_auto(&self, console: ConsoleId<'_>) {
         let session = self.auto.lock().remove(&key(console));
         if let Some(session) = session {

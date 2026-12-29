@@ -173,6 +173,7 @@ pub struct Console {
     pub source: DataSource,
     session: String,
     file: bool,
+    pub transaction_open: bool,
     editor: Entity<TextareaState>,
     pub outcomes: Vec<StatementOutcome>,
     /// The run failed as a whole (the connection, not a statement).
@@ -230,6 +231,7 @@ impl Console {
             source,
             session,
             file,
+            transaction_open: false,
             editor,
             outcomes: Vec::new(),
             error: None,
@@ -347,25 +349,31 @@ impl Console {
         (self.running, self.request) = (true, Some(request));
         cx.notify();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
-            ops::db::db_execute(
+            let result = ops::db::db_execute(
                 &host,
                 &w,
                 request,
-                id,
+                id.clone(),
                 statements,
                 0,
                 PAGE,
                 None,
                 Some(CELL_LIMIT),
-                Some(console),
+                Some(console.clone()),
                 None,
             )
-            .await
+            .await;
+            let open = host.project(&w)?.db.console_transaction_open(&id, ide_db::ConsoleId::new(&w, &console)).await;
+            Ok((result, open))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 (this.running, this.request) = (false, None);
+                let result = result.and_then(|(outcomes, open)| {
+                    this.transaction_open = open;
+                    outcomes
+                });
                 match result {
                     Ok(outcomes) => {
                         let last = outcomes.iter().rev().find_map(|o| {
@@ -385,6 +393,25 @@ impl Console {
             .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn finish_explicit(&mut self, query: &str, cx: &mut Context<Self>) {
+        if self.transaction_open && !self.running && self.pending.is_none() {
+            self.run(ide_db::split::split(query, self.source.driver), cx)
+        }
+    }
+
+    pub(crate) fn guard(&self) -> Option<String> {
+        if self.running {
+            Some(format!("{} is running a query. Stop it or wait for the result.", self.source.name))
+        } else if self.transaction_open {
+            Some(format!(
+                "{} has an open transaction. Finish it before closing this session. The tab stays open to review the result.",
+                self.source.name
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn is_stoppable(&self) -> bool {
@@ -519,6 +546,20 @@ impl Render for Console {
                     .on_click(cx.listener(|this, _, _, _| this.stop())),
             )
             .child(div().text_color(p.fg_muted).child(self.source.name.clone()))
+            .when(self.transaction_open, |bar| {
+                bar.child(
+                    div().debug_selector(|| "sql-transaction".into()).text_color(p.warning).child("Transaction open"),
+                )
+                .children([("Commit", "COMMIT"), ("Roll back", "ROLLBACK")].into_iter().map(
+                    |(label, query)| {
+                        Button::new(label)
+                            .small()
+                            .label(label)
+                            .disabled(self.running || self.pending.is_some())
+                            .on_click(cx.listener(move |this, _, _, cx| this.finish_explicit(query, cx)))
+                    },
+                ))
+            })
             .child(div().flex_1())
             .child(Grid::coloring_button(&self.grid, "db-console-coloring", cx))
             .child(Grid::details_button(&self.grid, "db-console-details", cx))

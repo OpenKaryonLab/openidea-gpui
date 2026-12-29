@@ -112,6 +112,16 @@ fn sizes_known(driver: DbDriver) -> bool {
 }
 
 impl DatabasePanel {
+    fn close_source(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_source() else { return };
+        if let Some(ws) = crate::workspace::Workspace::of_window(window, cx)
+            && let Some(session) = ws.read(cx).editors().read(cx).guarded_query(Some(&id), cx)
+        {
+            return crate::editor::EditorArea::warn_query(&self.overlay, session, window, cx);
+        }
+        if remove { self.remove_selected(cx) } else { self.disconnect_selected(cx) }
+    }
+
     /// The selected nodes in the order of the tree.
     pub fn selection(&self) -> Vec<Node> {
         if self.tree.marked.is_empty() {
@@ -441,8 +451,8 @@ impl DatabasePanel {
                                 None => this.refresh(cx),
                             },
                             4 => this.toggle_sizes(cx),
-                            5 => this.disconnect_selected(cx),
-                            6 => this.remove_selected(cx),
+                            5 => this.close_source(false, window, cx),
+                            6 => this.close_source(true, window, cx),
                             7 => this.ask_drop(window, cx),
                             _ => this.tree.plugin.run(i - PLUGIN, window, cx),
                         }
@@ -639,7 +649,7 @@ impl Render for DatabasePanel {
             .when(source_selected, |d| {
                 d.child(
                     tool("db-remove", "minus", "Remove Data Source", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_selected(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.close_source(true, window, cx))),
                 )
             })
             .child(
@@ -652,7 +662,7 @@ impl Render for DatabasePanel {
             .when(self.selected_source().is_some_and(|id| self.connected.contains(&id)), |d| {
                 d.child(
                     tool("db-disconnect", "db-disconnect", "Disconnect", cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.disconnect_selected(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.close_source(false, window, cx))),
                 )
             });
         let rows = self.rows();

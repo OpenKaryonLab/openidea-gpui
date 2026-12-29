@@ -4832,6 +4832,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(session) = self.editors.read(cx).guarded_query(None, cx) {
+            return crate::editor::EditorArea::warn_query(&self.overlay, session, window, cx);
+        }
         let dirty = self.editors.read(cx).unsaved(cx);
         if dirty == 0 {
             return window.defer(cx, then);
@@ -4894,7 +4897,12 @@ impl Workspace {
 
     fn ask_next(mut queue: VecDeque<(AnyWindowHandle, WeakEntity<Workspace>)>, cx: &mut App) {
         while let Some((handle, ws)) = queue.pop_front() {
-            if ws.read_with(cx, |w, cx| w.editors.read(cx).unsaved(cx) == 0).unwrap_or(true) {
+            if ws
+                .read_with(cx, |w, cx| {
+                    w.editors.read(cx).unsaved(cx) == 0 && w.editors.read(cx).guarded_query(None, cx).is_none()
+                })
+                .unwrap_or(true)
+            {
                 continue;
             }
             handle
@@ -5328,7 +5336,10 @@ impl Workspace {
 
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_session(cx);
-        if self.editors.read(cx).unsaved(cx) == 0 && self.server_on_close(cx).is_none() {
+        if self.editors.read(cx).unsaved(cx) == 0
+            && self.editors.read(cx).guarded_query(None, cx).is_none()
+            && self.server_on_close(cx).is_none()
+        {
             return true;
         }
         self.close_window(window, cx);

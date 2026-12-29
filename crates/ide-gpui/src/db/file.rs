@@ -25,7 +25,7 @@ impl DocView {
                     .debug_selector(|| "sql-source".into())
                     .small()
                     .label(console.map_or_else(|| "Choose data source".to_owned(), |c| c.source.name.clone()))
-                    .disabled(busy)
+                    .disabled(busy || console.is_some_and(|c| c.transaction_open))
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ChooseSqlSource), cx)),
             )
             .child(
@@ -54,6 +54,9 @@ impl Workspace {
         let Some(doc) = self.active_editor(cx).filter(|d| d.read(cx).is_sql()) else { return };
         if execute && doc.read(cx).sql_console.is_some() {
             return doc.update(cx, |d, cx| d.execute_file_query(cx));
+        }
+        if let Some(reason) = doc.read(cx).sql_console.as_ref().and_then(|c| c.read(cx).guard()) {
+            return self.overlay().update(cx, |o, cx| o.notify(Level::Warning, reason, cx));
         }
         // The chooser and the connection both yield. Never run a different statement on return.
         let original = doc.read(cx);
@@ -108,11 +111,15 @@ impl Workspace {
                                             return;
                                         }
                                         doc.update(cx, |d, cx| {
+                                            if d.sql_console.as_ref().is_some_and(|c| c.read(cx).guard().is_some()) {
+                                                return;
+                                            }
                                             if d.sql_console.as_ref().is_none_or(|c| c.read(cx).source.id != source.id)
                                             {
-                                                d.sql_console = Some(
-                                                    cx.new(|cx| Console::session(backend, source, true, window, cx)),
-                                                );
+                                                let session =
+                                                    cx.new(|cx| Console::session(backend, source, true, window, cx));
+                                                cx.observe(&session, |_, _, cx| cx.notify()).detach();
+                                                d.sql_console = Some(session);
                                             }
                                             if execute
                                                 && edits == d.edits
