@@ -211,8 +211,7 @@ impl DebugPort {
 }
 
 /// The reason Debug Cell gives for a kernel without a debugger.
-pub(super) const CANNOT_DEBUG: &str =
-    "this kernel has no debugger: Debug Cell needs a Python kernel with ipykernel 6 or later and debugpy installed";
+pub(super) const CANNOT_DEBUG: &str = "The kernel did not advertise debugging support. For Python, update ipykernel and debugpy in the selected environment, then restart the kernel.";
 
 /// Whether a `kernel_info_reply` announces the debugger: `debugger: true` (ipykernel 6) or
 /// `"debugger"` among `supported_features` (ipykernel 7).

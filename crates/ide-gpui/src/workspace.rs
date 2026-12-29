@@ -2430,6 +2430,7 @@ impl Workspace {
         let key = crate::notebook::tab_key(&path);
         let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (backend, intel) = (self.backend.clone(), self.intel.clone());
+        let breakpoints = self.breakpoints.clone();
         let mut made = None;
         let view = self.editors.update(cx, |a, cx| {
             a.open_extra(
@@ -2437,8 +2438,9 @@ impl Workspace {
                 title,
                 "file-jupyter",
                 |cx| {
-                    let view =
-                        cx.new(|cx| crate::notebook::NotebookView::new(backend, intel, path.clone(), window, cx));
+                    let view = cx.new(|cx| {
+                        crate::notebook::NotebookView::new(backend, intel, breakpoints, path.clone(), window, cx)
+                    });
                     made = Some(view.clone());
                     view.into()
                 },

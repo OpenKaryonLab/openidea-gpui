@@ -1044,3 +1044,66 @@ fn cell_history_survives_focus_changes_and_saves(cx: &mut TestAppContext) {
     rig.until("undo text", |cx| editor.read_with(cx, |e, _| e.value() == "1 / 0"));
     assert_eq!(order(&view, &rig.cx), ["intro", "sum", "boom"]);
 }
+
+#[gpui_kit::test]
+fn debug_cell_stops_steps_and_leaves_the_kernel_available(cx: &mut TestAppContext) {
+    let Some(python) = python() else { return };
+    if !Command::new(&python).args(["-c", "import debugpy; from ipykernel.kernelapp import IPKernelApp; from ipykernel.ipkernel import IPythonKernel; k=IPythonKernel(); info=k.kernel_info; assert info.get('debugger') or 'debugger' in info.get('supported_features',[])"]).output().is_ok_and(|s| s.status.success()) {
+        eprintln!("skipped: the selected Python kernel does not advertise a debugger");
+        return;
+    }
+    let book = NOTEBOOK.replace("print(x + 1)", r#"x += 1\nprint(x)"#);
+    let mut rig = rig_with(cx, &[("debug cell.ipynb", book.as_bytes())]);
+    rig.trust();
+    let (path, view) = open_notebook(&mut rig, "debug cell.ipynb");
+    let debug = rig.ws.read_with(&rig.cx, |w, _| w.debugger().clone());
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.python = Some(python);
+            v.reveal("sum", Some(Pos::new(1, 0)), window, cx);
+        })
+    });
+    click(&mut rig, "nb-breakpoint");
+    let uri = PathBuf::from(ide_lsp::cell_uri(&path, "sum"));
+    assert!(rig.ws.read_with(&rig.cx, |w, cx| w.breakpoints().read(cx).in_file(&uri).iter().any(|b| b.line == 1)));
+    click(&mut rig, "nb-debug");
+    let started = std::time::Instant::now();
+    rig.until_clocked("cell breakpoint", |cx| {
+        let (running, error) = view.read_with(cx, |v, _| (v.running, v.error.clone()));
+        let (live, message, frames) =
+            debug.read_with(cx, |d, _| (d.is_live(), d.message().map(str::to_owned), d.frames()));
+        assert!(
+            running && started.elapsed() < Duration::from_secs(30),
+            "running={running} error={error:?}, debugger live={live} {message:?} frames={frames:?} expected={uri:?}"
+        );
+        debug.read_with(cx, |d, _| d.location() == Some((uri.clone(), 1)))
+    });
+    rig.until_clocked("cell local", |cx| {
+        debug.read_with(cx, |d, _| d.variable_rows().iter().any(|(_, name, value)| name == "x" && value.contains("41")))
+    });
+    debug.update(&mut rig.cx, |d, cx| d.step(ide_dap::StepKind::Over, cx));
+    rig.until_clocked("cell step", |cx| debug.read_with(cx, |d, _| d.location() == Some((uri.clone(), 2))));
+    debug.update(&mut rig.cx, |d, cx| d.resume(cx));
+    rig.until_clocked("debug cell finished", |cx| {
+        !view.read_with(cx, |v, _| v.running) && !debug.read_with(cx, |d, _| d.is_live())
+    });
+    assert!(cell_outputs(&view, "sum", &rig.cx).contains(&Output::Text { text: "42\n".into(), error: false }));
+    rig.cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reveal("sum", None, window, cx);
+        })
+    });
+    click(&mut rig, "nb-debug");
+    rig.until_clocked("second breakpoint", |cx| debug.read_with(cx, |d, _| d.is_stopped()));
+    click(&mut rig, "nb-interrupt");
+    rig.until_clocked("interrupted", |cx| {
+        !view.read_with(cx, |v, _| v.running) && !debug.read_with(cx, |d, _| d.is_live())
+    });
+    set_text(&view, "boom", "print(x)", &mut rig);
+    rig.cx.update(|window, cx| view.update(cx, |v, cx| v.run(vec!["boom".into()], window, cx)));
+    rig.until_clocked("same kernel", |cx| {
+        cell_outputs(&view, "boom", cx)
+            .iter()
+            .any(|o| matches!(o,Output::Text{text,error:false} if text.trim()=="41"||text.trim()=="42"))
+    });
+}

@@ -33,6 +33,7 @@ actions!(
     notebook,
     [
         RunCell,
+        DebugCell,
         RunCellAndSelectBelow,
         RunAllCells,
         RunAboveCells,
@@ -192,6 +193,8 @@ pub enum NotebookEvent {
 impl EventEmitter<NotebookEvent> for NotebookView {}
 
 pub struct NotebookView {
+    breakpoints: Entity<crate::breakpoints::Breakpoints>,
+    debug_cancel: Option<ide_core::CancellationToken>,
     backend: Backend,
     pub path: PathBuf,
     pub snapshot: Option<NotebookSnapshot>,
@@ -233,11 +236,15 @@ impl NotebookView {
     pub fn new(
         backend: Backend,
         intel: Entity<Intel>,
+        breakpoints: Entity<crate::breakpoints::Breakpoints>,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.on_release(|this: &mut Self, cx| {
+            if let Some(cancel) = this.debug_cancel.take() {
+                cancel.cancel();
+            }
             if let Some(id) = this.snapshot.as_ref().map(|s| s.id.clone()) {
                 this.backend
                     .call(cx, move |host, w| async move { ops::notebook::notebook_close(&host, &w, id).await })
@@ -261,6 +268,8 @@ impl NotebookView {
                 }
                 _ => {}
             }),
+            breakpoints,
+            debug_cancel: None,
             backend,
             path,
             snapshot: None,
@@ -767,8 +776,27 @@ impl NotebookView {
         self.run(cells, window, cx);
     }
 
-    /// Runs `cells` on the kernel (starting it when none runs); outputs show while they come.
+    fn breakpoint_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(cell) = self.selected_code() else { return };
+        let Some(editor) = self.editor(&cell) else { return };
+        let e = editor.read(cx);
+        let line = lsp::pos_at(e.text(), e.cursor()).line;
+        let path = PathBuf::from(ide_lsp::cell_uri(&self.snapshot.as_ref().unwrap().path, &cell));
+        self.breakpoints.update(cx, |b, cx| b.toggle(&path, line, cx));
+        cx.notify();
+    }
+
+    pub fn debug_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.selected_code() else { return };
+        self.run_cells(vec![cell], true, window, cx);
+    }
+
+    /// Run the selected cells after the host has acknowledged pending source changes.
     pub fn run(&mut self, cells: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_cells(cells, false, window, cx);
+    }
+
+    fn run_cells(&mut self, cells: Vec<String>, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id() else { return };
         if self.running || cells.is_empty() {
             return;
@@ -788,6 +816,20 @@ impl NotebookView {
         let take_cut = move || std::mem::take(&mut *taken.lock().unwrap());
         let take_last_cut = take_cut.clone();
         let flushed = self.enqueue(After::Flush, cx);
+        let debugging = debug.then(|| {
+            let (send, ready) = oneshot::channel();
+            self.breakpoints.update(cx, |b, cx| {
+                b.when_flushed(
+                    move |result, _| {
+                        let _ = send.send(result);
+                    },
+                    cx,
+                )
+            });
+            let cancel = ide_core::CancellationToken::new();
+            self.debug_cancel = Some(cancel.clone());
+            (ready, cancel, format!("Debug Cell · {}", self.path.file_name().unwrap_or_default().to_string_lossy()))
+        });
         // Outputs stream in: the notebook is read again after each burst of them.
         self._events = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.next().await {
@@ -834,7 +876,38 @@ impl NotebookView {
                                 }
                                 tx.unbounded_send(event).ok();
                             });
-                            ops::notebook::notebook_execute(&host, &w, id, cells, python, request, channel).await
+                            let session = if let Some((ready, cancel, name)) = debugging {
+                                ready
+                                    .await
+                                    .map_err(|_| ide_core::IdeError::cancelled())?
+                                    .map_err(ide_core::IdeError::unavailable)?;
+                                if cancel.is_cancelled() {
+                                    return Err(ide_core::IdeError::cancelled());
+                                }
+                                let session = ops::notebook::notebook_debug_start(
+                                    &host,
+                                    &w,
+                                    id.clone(),
+                                    python.clone(),
+                                    name,
+                                    true,
+                                )
+                                .await?;
+                                if cancel.is_cancelled() {
+                                    let _ = ops::debug::debug_stop(&host, session).await;
+                                    return Err(ide_core::IdeError::cancelled());
+                                }
+                                Some(session)
+                            } else {
+                                None
+                            };
+                            let result =
+                                ops::notebook::notebook_execute(&host, &w, id, cells, python, request, channel).await;
+                            if let Some(session) = session {
+                                // Only detach this cell's adapter. The live kernel belongs to the notebook.
+                                let _ = ops::debug::debug_stop(&host, session).await;
+                            }
+                            result
                         })
                     }) else {
                         return;
@@ -844,6 +917,7 @@ impl NotebookView {
             };
             this.update_in(cx, |this, window, cx| {
                 this.running = false;
+                this.debug_cancel = None;
                 this.request = None;
                 this.queued.clear();
                 this.executing = None;
@@ -903,6 +977,9 @@ impl NotebookView {
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.debug_cancel {
+            cancel.cancel();
+        }
         let Some(id) = self.id().filter(|_| self.running) else { return };
         self.backend
             .call(cx, move |host, w| async move { ops::notebook::notebook_interrupt(&host, &w, id).await })
@@ -1085,6 +1162,24 @@ impl NotebookView {
         };
         let id = cell.id.clone();
         let on_menu = cell.id.clone();
+        let lines = if code {
+            self.snapshot
+                .as_ref()
+                .map(|snap| {
+                    let uri = PathBuf::from(ide_lsp::cell_uri(&snap.path, &cell.id));
+                    self.breakpoints
+                        .read(cx)
+                        .in_file(&uri)
+                        .iter()
+                        .filter(|b| b.enabled)
+                        .map(|b| (b.line + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let editor = self.editors.get(&cell.id).cloned();
         let view = cx.weak_entity();
         let outputs: Vec<AnyElement> =
@@ -1131,7 +1226,8 @@ impl NotebookView {
                     .font_family(theme::CODE_FONT)
                     .text_size(metrics::fs_small())
                     .text_color(p.fg_muted)
-                    .child(prompt),
+                    .child(prompt)
+                    .when(!lines.is_empty(), |d| d.child(div().text_color(p.danger).child(format!("● {lines}")))),
             )
             .child(
                 div()
@@ -1242,6 +1338,24 @@ impl Render for NotebookView {
                     .tooltip("Run the selected cell (Ctrl+Enter)")
                     .disabled(!can_run)
                     .on_click(cx.listener(|this, _, window, cx| this.run_selected(window, cx))),
+            )
+            .child(
+                Button::new("nb-debug")
+                    .debug_selector(|| "nb-debug".into())
+                    .small()
+                    .label("Debug Cell")
+                    .tooltip("Debug the selected code cell with its kernel")
+                    .disabled(!can_run)
+                    .on_click(cx.listener(|this, _, window, cx| this.debug_cell(window, cx))),
+            )
+            .child(
+                Button::new("nb-breakpoint")
+                    .debug_selector(|| "nb-breakpoint".into())
+                    .small()
+                    .label("Breakpoint")
+                    .tooltip("Toggle a breakpoint at the caret")
+                    .disabled(self.selected_code().is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.breakpoint_at_cursor(cx))),
             )
             .child(
                 Button::new("nb-run-all")
@@ -1377,6 +1491,8 @@ impl Render for NotebookView {
                     this.history(true, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &DebugCell, window, cx| this.debug_cell(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::debug::ToggleBreakpoint, _, cx| this.breakpoint_at_cursor(cx)))
             .on_action(cx.listener(|this, _: &RunCell, window, cx| this.run_selected(window, cx)))
             .on_action(cx.listener(|this, _: &RunCellAndSelectBelow, window, cx| this.run_and_select_below(window, cx)))
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| this.run_all(window, cx)))

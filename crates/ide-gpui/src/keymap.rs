@@ -826,6 +826,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "Configure Current File Analysis\u{2026}",
         ),
         a::<RearrangeCode>("Code", "code.rearrange", "Rearrange Code"),
+        a::<crate::notebook::DebugCell>("Debugger", "notebook.debugCell", "Debug Cell"),
         a::<crate::notebook::RunCellAndSelectBelow>(
             "Code",
             "notebook.runCellAndSelectBelow",
