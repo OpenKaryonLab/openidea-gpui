@@ -1067,6 +1067,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "agents.exportMarkdown",
             "Export Conversation as Markdown\u{2026}",
         ),
+        a::<crate::editor::ToggleHeader>("View", "csv.toggleHeader", "Toggle First Row as Header"),
         a::<crate::db::ChooseSqlSource>("Tools", "db.chooseSqlSource", "Choose SQL Data Source"),
         a::<crate::db::ExecuteQuery>("Tools", "db.executeQuery", "Execute"),
         a::<crate::db::StopQuery>("Tools", "db.stopQuery", "Stop Query"),

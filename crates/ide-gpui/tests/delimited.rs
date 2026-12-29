@@ -215,3 +215,24 @@ fn a_csv_the_grid_cannot_read_stays_editable_as_text_with_its_bytes(cx: &mut Tes
     rig.cx.run_until_parked();
     assert_eq!(save(&mut rig, "bad.csv", bad), "# id,note\r\n1,\"unclosed\n2,x\r\n");
 }
+
+#[gpui_kit::test]
+fn first_record_as_header_is_a_view_preference(cx: &mut TestAppContext) {
+    let source = b"id,team,value\r\n1,\"East, West\",\r\n2,West,14\r\n";
+    let mut rig = rig_with(cx, &[("table.csv", source)]);
+    open_data(&mut rig, "table.csv");
+    assert!(shown(&mut rig, "data-cell-2-2"));
+    let before = text(&rig);
+    click(&mut rig, "delimited-header", 1);
+    assert!(!shown(&mut rig, "data-cell-2-2"));
+    assert_eq!(text(&rig), before);
+    edit_cell(&mut rig, 0, 1, "new");
+    assert!(text(&rig).contains("1,\"new\","));
+    assert!(text(&rig).starts_with("id,team,value"));
+    rig.cx.simulate_keystrokes(UNDO);
+    rig.cx.run_until_parked();
+    assert_eq!(text(&rig), before);
+    assert_eq!(std::fs::read(rig.project().join("table.csv")).unwrap(), source);
+    click(&mut rig, "delimited-header", 1);
+    assert!(shown(&mut rig, "data-cell-2-2"));
+}

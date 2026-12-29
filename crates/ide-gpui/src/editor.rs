@@ -1,6 +1,7 @@
 //! Editor tabs. One tab is one backend document; [`DocSync`] keeps its text and the editor's in step.
 
 mod delimited;
+pub use delimited::ToggleHeader;
 
 use crate::backend::{Backend, BackendEvent};
 use crate::breakpoints::{Breakpoints, RowEdit};
@@ -4711,6 +4712,7 @@ impl Render for DocView {
             .map(|d| crate::recorder::observe(d, cx))
             .map(|d| crate::actions::attach(d, cx))
             .when(self.is_sql(), |d| d.child(self.sql_bar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleHeader, _, cx| this.toggle_header(cx)))
             .children(delimited_bar)
             .children(delimited_grid)
             .when(show_text, |d| {

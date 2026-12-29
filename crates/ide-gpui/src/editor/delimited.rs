@@ -13,6 +13,7 @@ type Parsed = Rc<Result<Table, &'static str>>;
 #[derive(Default)]
 pub(super) struct State {
     data: bool,
+    header: bool,
     row: usize,
     col: usize,
     page: usize,
@@ -38,7 +39,9 @@ fn pref(path: &Path) -> String {
 impl State {
     pub fn load(path: &Path, dir: &Path) -> Self {
         let data = separator(path).is_some() && crate::session::ui_load(dir, &pref(path)).unwrap_or(false);
-        Self { data, ..Default::default() }
+        let header = separator(path).is_some()
+            && crate::session::ui_load(dir, &format!("{}-header", pref(path))).unwrap_or(false);
+        Self { data, header, ..Default::default() }
     }
 }
 
@@ -66,7 +69,21 @@ fn visible(scrolled: f32, viewport: f32, lead: f32, size: f32, count: usize) -> 
     first.min(count)..last.min(count)
 }
 
+actions!(delimited, [ToggleHeader]);
 impl DocView {
+    pub(super) fn toggle_header(&mut self, cx: &mut Context<Self>) {
+        if separator(&self.path).is_none() {
+            return;
+        }
+        let state = &mut self.delimited;
+        state.header = !state.header;
+        state.row = 0;
+        state.page = 0;
+        state.scroll.set_offset(point(px(0.), px(0.)));
+        crate::session::ui_store(&self.backend.dirs.data, &format!("{}-header", pref(&self.path)), &state.header);
+        cx.notify();
+    }
+
     fn table(&mut self, sep: char, cx: &App) -> Parsed {
         let version = (self.edit_count(), self.state.read(cx).text().len());
         match &self.delimited.parsed {
@@ -101,8 +118,9 @@ impl DocView {
         let Some(sep) = separator(&self.path) else { return };
         let before = self.text(cx);
         let Ok(mut grid) = Table::parse(&before, sep) else { return };
-        let (r, c) = (self.delimited.row, self.delimited.col);
-        if r >= grid.rows.len() || c >= grid.rows[0].len() {
+        let (r, c) =
+            ((self.delimited.row + usize::from(self.delimited.header)).min(grid.rows.len() - 1), self.delimited.col);
+        if c >= grid.rows[0].len() {
             return;
         }
         edit(&mut grid, r, c);
@@ -120,14 +138,14 @@ impl DocView {
         let Some(sep) = separator(&self.path) else { return };
         let before = self.text(cx);
         let Ok(grid) = Table::parse(&before, sep) else { return };
-        let (r, c) = (self.delimited.row, self.delimited.col);
+        let (r, c) = (self.delimited.row + usize::from(self.delimited.header), self.delimited.col);
         if r >= grid.rows.len() || c >= grid.rows[0].len() {
             return;
         }
         let view = cx.entity();
         let prompt = Prompt {
             title: "Edit cell".into(),
-            body: format!("Row {}, column {}", r + 1, c + 1),
+            body: format!("Row {}, column {}", self.delimited.row + 1, c + 1),
             input: None,
             choices: vec![
                 Choice::new("Apply", move |text, window, cx| {
@@ -188,11 +206,24 @@ impl DocView {
                 );
             }
         };
-        let nr = grid.rows.len();
+        let offset_rows = usize::from(self.delimited.header);
+        let nr = grid.rows.len() - offset_rows;
+        bar = bar
+            .child(
+                Button::new("delimited-header")
+                    .debug_selector(|| "delimited-header".into())
+                    .small()
+                    .ghost()
+                    .label("First row as header")
+                    .selected(self.delimited.header)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_header(cx))),
+            )
+            .child(div().text_color(p.fg_muted).child(format!("{nr} rows")));
+
         let nc = grid.rows[0].len();
-        self.delimited.row = self.delimited.row.min(nr - 1);
+        self.delimited.row = self.delimited.row.min(nr.saturating_sub(1));
         self.delimited.col = self.delimited.col.min(nc - 1);
-        self.delimited.page = self.delimited.page.min((nr - 1) / PAGE);
+        self.delimited.page = self.delimited.page.min(nr.saturating_sub(1) / PAGE);
         let start = self.delimited.page * PAGE;
         if !self.read_only {
             for action in ["Edit cell", "+ Row", "− Row", "+ Column", "− Column"] {
@@ -201,7 +232,7 @@ impl DocView {
                         .small()
                         .ghost()
                         .label(action)
-                        .disabled(action == "− Column" && nc == 1)
+                        .disabled(action == "− Column" && nc == 1 || nr == 0 && matches!(action, "Edit cell" | "− Row"))
                         .on_click(cx.listener(move |this, _, window, cx| match action {
                             "Edit cell" => this.edit_field(window, cx),
                             "+ Row" => this.change_grid(window, cx, |t, r, _| t.insert(r)),
@@ -252,7 +283,11 @@ impl DocView {
                     cell()
                         .id(("data-column", c))
                         .debug_selector(move || format!("data-column-{c}"))
-                        .child(format!("Column {}", c + 1))
+                        .child(if self.delimited.header && !grid.value(0, c).is_empty() {
+                            grid.value(0, c).replace(['\r', '\n'], " ")
+                        } else {
+                            format!("Column {}", c + 1)
+                        })
                         .drag_over::<Drag>(move |d, _, _, _| d.border_color(p.accent))
                         .on_drag(Drag { doc, from: c }, |d, _, _, cx| cx.new(|_| d.clone()))
                         .on_drop(cx.listener(move |this, d: &Drag, window, cx| {
@@ -286,7 +321,7 @@ impl DocView {
                             .id(("data-cell", r * nc + c))
                             .debug_selector(move || format!("data-cell-{r}-{c}"))
                             .when((r, c) == (self.delimited.row, self.delimited.col), |d| d.bg(p.selected))
-                            .child(grid.value(r, c).replace(['\r', '\n'], " ↵ "))
+                            .child(grid.value(r + offset_rows, c).replace(['\r', '\n'], " ↵ "))
                             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                                 this.delimited.row = r;
                                 this.delimited.col = c;
