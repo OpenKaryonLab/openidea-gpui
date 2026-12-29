@@ -2222,7 +2222,8 @@ impl Run {
             // The paths of the results are relative to the folder the run works in.
             let cwd = testtree::run_dir(config.cwd.as_deref(), root.as_deref());
             let (feed, wake) = testtree::Shared::in_dir(&config, cwd.as_deref());
-            let rerun_of = job.cargo_rerun.as_ref().map_or(&config, |r| &r.original).clone();
+            let rerun_of = testtree::node_rerun_base(&config, root.as_deref())
+                .unwrap_or_else(|| job.cargo_rerun.as_ref().map_or(&config, |r| &r.original).clone());
             let (of, data) = (rerun_of.clone(), self.backend.dirs.data.clone());
             let panel = cx.new(|cx| TestPanel::new(feed.clone(), wake, of, data, cx));
             let sub = cx.subscribe(&panel, move |this, panel, event: &TestEvt, cx| match event {

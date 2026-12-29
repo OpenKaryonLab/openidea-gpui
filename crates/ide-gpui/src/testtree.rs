@@ -604,7 +604,10 @@ pub fn framework_of(config: &RunConfig) -> Option<Framework> {
         // A script can itself live under a pytest directory or accept a runner name.
         let executable = config.command.rsplit(['/', '\\']).next().unwrap_or_default();
         let pytest = matches!(executable, "pytest" | "pytest.exe")
-            || config.args.iter().take_while(|a| a.starts_with('-') && *a != "--" && *a != "-c")
+            || config
+                .args
+                .iter()
+                .take_while(|a| a.starts_with('-') && *a != "--" && *a != "-c")
                 .position(|a| a == "-m")
                 .is_some_and(|i| config.args.get(i + 1).is_some_and(|module| module == "pytest"));
         let django = config.args.windows(2).any(|w| w[0].ends_with("manage.py") && w[1] == "test");
@@ -2498,9 +2501,47 @@ fn append_script_args(command: &str, args: &[String], extra: Vec<String>) -> Vec
     out
 }
 
-/// node:test: the failed files narrow the run, the names go through `NODE_OPTIONS` (`jsrecords::with_name_pattern`).
+/// A bare node --test package script can rerun through Node directly. Keep wrappers, lifecycle
+/// hooks, custom options and other runners on their original command.
+pub(crate) fn node_rerun_base(config: &RunConfig, root: Option<&Path>) -> Option<RunConfig> {
+    if config.extras.test_runner.as_deref() != Some("node-test")
+        || config.command != "npm"
+        || config.args.len() != 2
+        || config.args[0] != "run"
+    {
+        return None;
+    }
+    let dir = run_dir(config.cwd.as_deref(), root)?;
+    let path = dir.join("package.json");
+    if path.metadata().ok()?.len() > 1024 * 1024 {
+        return None;
+    }
+    let pkg: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let scripts = pkg["scripts"].as_object()?;
+    let name = &config.args[1];
+    if scripts.contains_key(&format!("pre{name}"))
+        || scripts.contains_key(&format!("post{name}"))
+        || scripts.get(name)?.as_str()?.trim() != "node --test"
+    {
+        return None;
+    }
+    Some(RunConfig { command: "node".into(), kind: "node".into(), args: vec!["--test".into()], ..config.clone() })
+}
+
+/// Node 20 accepts name filters only on the command line and matches the leaf test name.
 fn rerun_node_test(config: &RunConfig, failed: &[&Vec<String>]) -> Option<RunConfig> {
     let (files, names) = files_and_names(failed)?;
+    if config.command == "node" && config.args.iter().any(|a| a == "--test") {
+        let leaves = unique(failed.iter().filter(|p| p.len() > 1).map(|p| p.last().unwrap().clone()));
+        let mut args = drop_flag(&config.args, &["--test-name-pattern"]);
+        let at = args.iter().position(|a| a == "--test")? + 1;
+        args.retain(|a| !files.contains(a));
+        if !leaves.is_empty() {
+            args.insert(at, format!("--test-name-pattern=^(?:{})$", any_of(&leaves)));
+        }
+        args.extend(files);
+        return Some(RunConfig { args, ..config.clone() });
+    }
     let mut env = config.env.clone();
     if !names.is_empty() {
         jsrecords::with_name_pattern(&mut env, &format!("^(?:{})$", any_of(&names)));
@@ -4631,6 +4672,18 @@ test_a.py::test_skip PASSED                                              [100%]
         assert_eq!(own(&r, &["test/a.js", "inventory", "counts"]), Some(Status::Passed));
         assert_eq!((r.counts().passed, r.counts().failed, r.counts().skipped), (1, 2, 1));
 
+        let tmp = tempfile::tempdir().unwrap();
+        let package = tmp.path().join("package.json");
+        std::fs::write(&package, r#"{"scripts":{"test":"node --test"}}"#).unwrap();
+        let direct = node_rerun_base(&script, Some(tmp.path())).unwrap();
+        let filtered = rerun_failed(&direct, &r.failed_paths()).unwrap();
+        assert_eq!(
+            filtered.args,
+            ["--test", r#"--test-name-pattern=^(?:refuses "more" \(x\)|loads)$"#, "test/a.js", "test/b.js"]
+        );
+        assert_eq!(rerun_failed(&filtered, &r.failed_paths()).unwrap().args, filtered.args);
+        std::fs::write(package, r#"{"scripts":{"test":"node --test","pretest":"echo prepare"}}"#).unwrap();
+        assert!(node_rerun_base(&script, Some(tmp.path())).is_none());
         let node = rerun_failed(&script, &r.failed_paths()).unwrap();
         assert_eq!(node.args, ["run", "test", "--", "test/a.js", "test/b.js"]);
         assert_eq!(

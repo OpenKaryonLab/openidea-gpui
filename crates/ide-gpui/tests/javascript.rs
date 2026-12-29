@@ -46,7 +46,11 @@ fn a_missing_javascript_debugger_offers_install_and_retry(cx: &mut TestAppContex
     debugger.read_with(&rig.cx, |d, _| {
         let missing = d.missing().unwrap_or_else(|| panic!("expected an install offer, got {:?}", d.message()));
         assert_eq!(missing.tool, "js-debug");
-        assert!(missing.can_install && missing.note.contains("retry"));
+        if has("curl") {
+            assert!(missing.can_install && missing.note.contains("retry"));
+        } else {
+            assert!(!missing.can_install && missing.note.contains("curl"), "{}", missing.note);
+        }
         assert!(!missing.installing && missing.progress.is_none() && d.sessions().is_empty());
     });
 }
@@ -72,7 +76,11 @@ fn a_finished_js_debug_install_retries_the_offered_configuration_only_in_its_pro
         debugger.read_with(cx, |d, _| {
             d.is_live()
                 || d.message().is_none()
-                    && d.missing().is_some_and(|m| m.error.is_none() && !m.installing && m.note.contains("retry"))
+                    && d.missing().is_some_and(|m| {
+                        m.error.is_none()
+                            && !m.installing
+                            && (m.note.contains("retry") || (!m.can_install && m.note.contains("curl")))
+                    })
         })
     };
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
@@ -302,13 +310,16 @@ fn node_test_results_fill_the_tree_and_rerun_failed_runs_only_the_failed_test(cx
     let r = run.clone();
     rig.until("the rerun", |cx| r.read_with(cx, |r, _| r.exit_code(tab).is_some_and(|c| c.is_some())));
     let config = run.read_with(&rig.cx, |r, _| r.tab_config(tab).cloned().unwrap());
-    assert_eq!(config.args, ["run", "test", "--", "test/inventory.test.js"]);
-    assert!(
-        config.env["NODE_OPTIONS"]
-            .ends_with(r#"--test-name-pattern="^(?:inventory intentionally fails \\(set OPENIDEA_FAIL=1\\))$""#),
-        "{:?}",
-        config.env
+    assert_eq!(config.command, "node");
+    assert_eq!(
+        config.args,
+        [
+            "--test",
+            r#"--test-name-pattern=^(?:intentionally fails \(set OPENIDEA_FAIL=1\))$"#,
+            "test/inventory.test.js"
+        ]
     );
+    assert!(!config.env["NODE_OPTIONS"].contains("--test-name-pattern"));
     let panel = tree(&rig, &run, tab);
     let p = panel.clone();
     rig.until("the rerun's tree", |cx| p.read_with(cx, |p, _| p.counts().failed == 1));

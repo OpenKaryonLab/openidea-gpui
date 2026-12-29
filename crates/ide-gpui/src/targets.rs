@@ -1771,11 +1771,15 @@ fn js_test_config(target: &Target, file: &Path, rel: &str) -> Option<RunConfig> 
     let path = file.strip_prefix(&dir).ok()?.to_string_lossy().replace('\\', "/");
     let name = file.file_name()?.to_string_lossy();
     let typecheck = name.contains(".test-d.") || name.contains(".spec-d.");
-    let mut env = BTreeMap::new();
+    let env = BTreeMap::new();
     let (command, args, test_runner) = match runner {
         JsTestRunner::NodeTest => {
-            crate::jsrecords::with_name_pattern(&mut env, &js_name_pattern(target, " "));
-            ("node", vec!["--test".to_owned(), path], "node-test")
+            let mut item = target.clone();
+            if let Some(name) = item.path.pop() {
+                item.path = vec![name];
+            }
+            let filter = format!("--test-name-pattern={}", js_name_pattern(&item, " "));
+            ("node", vec!["--test".to_owned(), filter, path], "node-test")
         }
         JsTestRunner::Mocha => {
             ("npx", vec!["mocha".to_owned(), path, "--grep".into(), js_name_pattern(target, " ")], "mocha")
@@ -4097,12 +4101,13 @@ end
         };
 
         let node = run("unit/test/a.js", 1);
-        assert_eq!((node.command.as_str(), node.args.clone()), ("node", vec!["--test".to_owned(), "test/a.js".into()]));
+        assert_eq!(node.command, "node");
+        assert_eq!(node.args, ["--test", "--test-name-pattern=^ships .*$", "test/a.js"]);
         assert_eq!(node.cwd.as_ref().unwrap().0, dir.path().join("unit"));
-        assert_eq!(node.env["NODE_OPTIONS"], r#"--test-name-pattern="^inventory ships .*$""#);
+        assert!(!node.env.contains_key("NODE_OPTIONS"));
         assert_eq!(node.extras.test_runner.as_deref(), Some("node-test"));
         let suite = run("unit/test/a.js", 0);
-        assert_eq!(suite.env["NODE_OPTIONS"], r#"--test-name-pattern="^inventory""#);
+        assert_eq!(suite.args[1], "--test-name-pattern=^inventory");
 
         let mocha = run("specs/test/b.spec.js", 1);
         assert_eq!(mocha.command, "npx");
