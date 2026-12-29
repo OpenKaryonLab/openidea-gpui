@@ -118,6 +118,7 @@ fn ctrl_shortcuts() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-z", gpui_kit::component::input::Redo, Some("Notebook")),
         KeyBinding::new("ctrl-y", gpui_kit::component::input::Redo, Some("Notebook")),
         KeyBinding::new("ctrl-enter", crate::db::ExecuteQuery, Some("DbConsole")),
+        KeyBinding::new("ctrl-enter", crate::db::ExecuteQuery, Some("SqlEditor > Input")),
         KeyBinding::new("ctrl-enter", crate::agent::SendPrompt, Some("AgentComposer || AgentQuestion")),
         KeyBinding::new("ctrl-enter", crate::git::CommitChanges, Some("CommitTree")),
         KeyBinding::new("ctrl-enter", crate::git::CommitChanges, Some("CommitMessage > Input")),
@@ -181,6 +182,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-z", gpui_kit::component::input::Undo, Some("Notebook")),
         KeyBinding::new("cmd-shift-z", gpui_kit::component::input::Redo, Some("Notebook")),
         KeyBinding::new("cmd-enter", crate::db::ExecuteQuery, Some("DbConsole")),
+        KeyBinding::new("cmd-enter", crate::db::ExecuteQuery, Some("SqlEditor > Input")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f2", crate::db::StopQuery, Some("DbConsole")),
         KeyBinding::new("cmd-f2", crate::db::StopQuery, Some("DbConsole")),
@@ -1064,6 +1066,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
             "agents.exportMarkdown",
             "Export Conversation as Markdown\u{2026}",
         ),
+        a::<crate::db::ChooseSqlSource>("Tools", "db.chooseSqlSource", "Choose SQL Data Source"),
         a::<crate::db::ExecuteQuery>("Tools", "db.executeQuery", "Execute"),
         a::<crate::db::StopQuery>("Tools", "db.stopQuery", "Stop Query"),
         a::<crate::db::ExpandColumnList>("Tools", "db.expandColumnList", "Expand Column List"),

@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 mod assist;
 mod details;
+mod file;
 mod filter;
 mod grid;
 mod heatmap;
@@ -45,6 +46,7 @@ actions!(
     [
         ViewDatabase,
         ExecuteQuery,
+        ChooseSqlSource,
         StopQuery,
         AddSqliteSource,
         AddRow,
@@ -169,6 +171,8 @@ fn dirs_home() -> PathBuf {
 pub struct Console {
     backend: Backend,
     pub source: DataSource,
+    session: String,
+    file: bool,
     editor: Entity<TextareaState>,
     pub outcomes: Vec<StatementOutcome>,
     /// The run failed as a whole (the connection, not a statement).
@@ -189,6 +193,11 @@ pub struct Console {
 
 impl Console {
     pub fn new(backend: Backend, source: DataSource, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::session(backend, source, false, window, cx)
+    }
+
+    fn session(backend: Backend, source: DataSource, file: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = if file { format!("sql-file-{:?}", cx.entity_id()) } else { console_key(&source.id) };
         let editor =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("SQL: Ctrl+Enter runs the statement at the caret"));
         let grid = cx.new(|cx| Grid::new(backend.clone(), source.driver, false, cx));
@@ -208,7 +217,7 @@ impl Console {
         cx.on_release(|this, cx| {
             this.stop();
             let id = this.source.id.clone();
-            let console = console_key(&id);
+            let console = this.session.clone();
             this.backend
                 .call_trusted(cx, move |host, w| async move {
                     ops::db::db_release_console(&host, &w, console, Some(id)).await
@@ -219,6 +228,8 @@ impl Console {
         let mut this = Self {
             backend,
             source,
+            session,
+            file,
             editor,
             outcomes: Vec::new(),
             error: None,
@@ -270,9 +281,22 @@ impl Console {
         let editor = self.editor.read(cx);
         let text = editor.value().to_string();
         let (range, _) = editor.selections().into_iter().next().unwrap_or((0..0, false));
+        self.execute_range(text, range, cx);
+    }
+
+    fn execute_range(&mut self, text: String, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        if self.running || self.pending.is_some() {
+            return;
+        }
         let (from, to) = (utf16(&text, range.start), utf16(&text, range.end));
         let id = self.source.id.clone();
         self.running = true;
+        if self.file {
+            self.outcomes.clear();
+            self.result = None;
+            self.result_statement = None;
+            self.grid.update(cx, |g, cx| g.set(None, cx));
+        }
         (self.error, self.pending) = (None, None);
         cx.notify();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
@@ -318,7 +342,7 @@ impl Console {
 
     fn run(&mut self, statements: Vec<SqlStatement>, cx: &mut Context<Self>) {
         let id = self.source.id.clone();
-        let console = console_key(&id);
+        let console = self.session.clone();
         let request = RequestId::next();
         (self.running, self.request) = (true, Some(request));
         cx.notify();
@@ -412,7 +436,7 @@ impl Console {
             return Task::ready(Ok(result));
         }
         let id = self.source.id.clone();
-        let console = console_key(&id);
+        let console = self.session.clone();
         self.backend.call_trusted(cx, move |host, w| async move {
             let rows: std::collections::BTreeSet<u32> = result.truncated.iter().map(|t| t.row).collect();
             for row in rows {
@@ -478,15 +502,17 @@ impl Render for Console {
             .py_1()
             .border_b_1()
             .border_color(p.border)
-            .child(
-                Button::new("db-console-run")
-                    .debug_selector(|| "db-console-run".into())
-                    .small()
-                    .primary()
-                    .label(if self.running { "Running\u{2026}" } else { "Execute" })
-                    .disabled(self.running)
-                    .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
-            )
+            .when(!self.file, |bar| {
+                bar.child(
+                    Button::new("db-console-run")
+                        .debug_selector(|| "db-console-run".into())
+                        .small()
+                        .primary()
+                        .label(if self.running { "Running\u{2026}" } else { "Execute" })
+                        .disabled(self.running)
+                        .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
+                )
+            })
             .child(
                 grid::tool_button("db-console-stop", "stop", "Stop", cx)
                     .when(self.request.is_none(), |d| d.opacity(0.4).cursor_default())
@@ -558,18 +584,20 @@ impl Render for Console {
             .bg(p.island)
             .text_color(p.fg)
             .child(toolbar)
-            .child(
-                div()
-                    .debug_selector(|| "db-console-editor".into())
-                    .h(px(160.))
-                    .flex_none()
-                    .p_2()
-                    .drag_over::<ColumnDrag>(|d, _, _, _| d.opacity(0.8))
-                    .on_drop(cx.listener(|this, columns: &ColumnDrag, window, cx| {
-                        this.drop_columns(columns, window.mouse_position(), window, cx)
-                    }))
-                    .child(Textarea::new(&self.editor).h_full()),
-            )
+            .when(!self.file, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "db-console-editor".into())
+                        .h(px(160.))
+                        .flex_none()
+                        .p_2()
+                        .drag_over::<ColumnDrag>(|d, _, _, _| d.opacity(0.8))
+                        .on_drop(cx.listener(|this, columns: &ColumnDrag, window, cx| {
+                            this.drop_columns(columns, window.mouse_position(), window, cx)
+                        }))
+                        .child(Textarea::new(&self.editor).h_full()),
+                )
+            })
             .child(div().border_t_1().border_color(p.border).child(messages))
             .child(div().flex_1().min_h_0().border_t_1().border_color(p.border).child(self.grid.clone()))
     }

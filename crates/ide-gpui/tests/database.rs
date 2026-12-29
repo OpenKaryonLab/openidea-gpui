@@ -1169,3 +1169,23 @@ fn the_status_bar_shows_the_path_of_the_table_in_front(cx: &mut TestAppContext) 
     click(&mut rig, "crumb-2", 1);
     assert_eq!(panel.read_with(&rig.cx, |p, _| p.selected.clone()), Some(Node::Table(id, "main".into(), "n".into())));
 }
+
+#[gpui_kit::test]
+fn a_file_runs_its_selection_without_replacing_the_console(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(cx, &["select 7"]);
+    let path = rig.project().join("query.sql");
+    std::fs::write(&path, "select 12 as mean_value; select 14 as mean_value;").unwrap();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path, None, window, cx)));
+    rig.until("SQL file", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    let doc = ws.read_with(&rig.cx, |w, cx| w.active_editor(cx)).unwrap();
+    rig.cx.simulate_keystrokes("ctrl-a ctrl-enter");
+    rig.until("choose a source", |cx| ws.read_with(cx, |w, cx| w.chooser().read(cx).is_open()));
+    rig.cx.simulate_keystrokes("enter");
+    rig.until("query results", |cx| {
+        doc.read_with(cx, |d, cx| d.sql_console.as_ref().is_some_and(|c| c.read(cx).outcomes.len() == 2))
+    });
+    let file = doc.read_with(&rig.cx, |d, _| d.sql_console.clone()).unwrap();
+    assert_eq!(file.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("14".into()));
+    assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("7".into()));
+}

@@ -7127,6 +7127,10 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| this.find_in_files(false, window, cx)))
             .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| this.find_in_files(true, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::db::ExecuteQuery, window, cx| this.file_query(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::db::ChooseSqlSource, window, cx| this.file_query(false, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.browse(window, cx)))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, window, cx| this.browse_new_window(window, cx)))
             .on_action(cx.listener(|this, _: &crate::resbundle::NewResourceBundle, _, cx| {

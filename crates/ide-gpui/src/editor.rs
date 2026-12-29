@@ -204,6 +204,7 @@ impl Highlighting {
 
 pub struct DocView {
     delimited: delimited::State,
+    pub sql_console: Option<Entity<crate::db::Console>>,
     pub blame: Entity<crate::blame::Blame>,
     pub path: PathBuf,
     /// The project folder the area was opened on: gutter runs name their file relative to it.
@@ -739,6 +740,7 @@ impl DocView {
             plugin_marks,
             tab_title: Default::default(),
             marker_tip: None,
+            sql_console: None,
             delimited: delimited::State::load(&info.path, &backend.dirs.data),
             path: info.path.to_path_buf(),
             root: None,
@@ -4381,6 +4383,7 @@ impl Render for DocView {
             .size_full()
             .flex()
             .flex_col()
+            .when(self.is_sql(), |d| d.key_context("SqlEditor"))
             .when(self.language == "python", |d| d.key_context("PythonEditor"))
             .when(self.language == "ruby", |d| d.key_context("RubyEditor"))
             .when(self.language == "rust", |d| d.key_context("RustEditor"))
@@ -4707,6 +4710,7 @@ impl Render for DocView {
             .children(find_bar)
             .map(|d| crate::recorder::observe(d, cx))
             .map(|d| crate::actions::attach(d, cx))
+            .when(self.is_sql(), |d| d.child(self.sql_bar(cx)))
             .children(delimited_bar)
             .children(delimited_grid)
             .when(show_text, |d| {
@@ -4767,6 +4771,7 @@ impl Render for DocView {
                         ),
                 )
             })
+            .when_some(self.sql_console.clone(), |d, console| d.child(div().h(relative(0.38)).min_h_0().child(console)))
             .children(rename_hint)
             .children(crumbs)
     }
