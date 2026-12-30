@@ -984,6 +984,7 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(true, crate::rainbow::ToggleMethodSeparators, |this, window, cx| this.toggle_editor_look(2, window, cx));
     on!(true, ToggleCompactMode, |this, window, cx| this.toggle_compact_mode(window, cx));
     on!(project == Some(true), crate::study::NewStudy, |this, window, cx| this.new_study(window, cx));
+    on!(project == Some(true), crate::study::OpenRecords, |this, window, cx| this.choose_records(window, cx));
     on!(
         ws.active_editor(cx).is_some_and(|d| crate::study::is_dot(&d.read(cx).path)),
         crate::study::PreviewDot,
@@ -1345,6 +1346,7 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("New Study from Template", crate::study::NewStudy),
                 MenuItem::action("Preview Scientific Records", crate::study::PreviewRecords),
+                MenuItem::action("Open Scientific Data File…", crate::study::OpenRecords),
                 MenuItem::action("Preview DOT Pipeline", crate::study::PreviewDot),
                 MenuItem::action("Project Structure and Setup", crate::project_setup::ProjectSetup),
                 MenuItem::action("Import JetBrains Settings…", ImportJetBrainsSettings),

@@ -8,7 +8,9 @@ use crate::{
 use gpui_kit::component::{Sizable as _, button::Button};
 use gpui_kit::*;
 use std::path::Path;
-actions!(study, [NewStudy, PreviewDot, PreviewRecords]);
+mod pages;
+mod stream;
+actions!(study, [NewStudy, PreviewDot, PreviewRecords, OpenRecords]);
 
 pub fn is_dot(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dot") || e.eq_ignore_ascii_case("gv"))
@@ -419,7 +421,7 @@ mod tests {
     }
 }
 
-// Only inspect the open buffer on an explicit request. Never pass paths or text to a shell.
+// Keep the in-memory snapshot for unsaved and remote buffers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Records {
     Fasta,
@@ -431,7 +433,7 @@ fn format_of(path: &Path) -> Option<Records> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "fa" | "fasta" | "faa" | "fna" => Some(Records::Fasta),
         "fq" | "fastq" => Some(Records::Fastq),
-        "bed" | "vcf" | "gff" | "gff3" | "gtf" | "tsv" => Some(Records::Table),
+        "bed" | "vcf" | "gff" | "gff3" | "gtf" | "tsv" | "tab" => Some(Records::Table),
         _ => None,
     }
 }
@@ -560,6 +562,12 @@ impl Workspace {
         let Some(doc) = self.active_editor(cx) else { return };
         let d = doc.read(cx);
         let Some(kind) = format_of(&d.path) else { return };
+        if !d.is_dirty()
+            && self.backend.host.remote_link().is_none()
+            && self.project().is_some_and(|p| p.trusted && d.path.starts_with(&p.root))
+        {
+            return self.open_pages(d.path.clone(), cx);
+        }
         let text = d.state.read(cx).text();
         let partial = text.len() > SAMPLE;
         let mut end = text.len().min(SAMPLE);
