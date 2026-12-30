@@ -8,6 +8,7 @@ use crate::{
 use gpui_kit::component::{Sizable as _, button::Button};
 use gpui_kit::*;
 use std::path::Path;
+mod dot;
 mod pages;
 mod stream;
 actions!(study, [NewStudy, PreviewDot, PreviewRecords, OpenRecords]);
@@ -150,23 +151,37 @@ impl Workspace {
         if !is_dot(&d.path) {
             return;
         }
-        let result = if d.state.read(cx).text().len() > 65536 {
-            Err("Preview supports up to 64 KiB")
-        } else {
-            Graph::parse(&d.text(cx))
-        };
-        let key = format!("dot-{:?}", doc.entity_id());
+        if d.state.read(cx).text().len() > 4_000_000 {
+            return self.overlay().update(cx, |o, cx| o.notify(Level::Warning, "DOT file exceeds 4 MB", cx));
+        }
+        let text = d.text(cx);
+        let id = doc.entity_id();
+        let key = format!("dot-{id:?}");
         let title = format!("{} · Diagram", d.path.file_name().unwrap_or_default().to_string_lossy());
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { Graph::parse(&text) }).await;
+            this.update(cx, |this, cx| {
+                if this.active_editor(cx).is_none_or(|active| active.entity_id() != id) {
+                    return;
+                }
+                this.show_graph(&key, title, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_graph(&mut self, key: &str, title: String, result: Result<Graph, &'static str>, cx: &mut Context<Self>) {
         match result {
             Ok(graph) => self.editors().update(cx, |area, cx| {
-                if let Some(view) = area.extra(&key).and_then(|v| v.downcast::<Graph>().ok()) {
+                if let Some(view) = area.extra(key).and_then(|v| v.downcast::<Graph>().ok()) {
                     view.update(cx, |g, cx| {
                         *g = graph;
                         cx.notify()
                     });
-                    area.open_extra_beside(&key, title, "db-table", |_| view.into(), cx);
+                    area.open_extra_beside(key, title, "db-table", |_| view.into(), cx);
                 } else {
-                    area.open_extra_beside(&key, title, "db-table", |cx| cx.new(|_| graph).into(), cx)
+                    area.open_extra_beside(key, title, "db-table", |cx| cx.new(|_| graph).into(), cx)
                 }
             }),
             Err(why) => self.overlay().update(cx, |o, cx| o.notify(Level::Warning, why, cx)),
@@ -176,170 +191,39 @@ impl Workspace {
 
 #[derive(Default)]
 struct Graph {
+    zoom: i8,
     names: Vec<String>,
     edges: Vec<(usize, usize)>,
     levels: Vec<usize>,
 }
 const SIMPLE: &str = "Preview supports simple digraph pipelines with node names and -> edges";
-// Split only outside quoted text. Labels can contain separators, URL-like text,
-// and escaped quotes. There is deliberately no HTML or external resource loader.
-fn statements(body: &str) -> Result<Vec<&str>, &'static str> {
-    let mut parts = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let mut start = 0;
-        let mut quote = false;
-        let mut escaped = false;
-        for (i, c) in line.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match c {
-                '\\' if quote => escaped = true,
-                '"' => quote = !quote,
-                ';' if !quote => {
-                    parts.push(line[start..i].trim());
-                    start = i + 1;
-                }
-                '/' if !quote && line[i..].starts_with("//") => {
-                    parts.push(line[start..i].trim());
-                    start = line.len();
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if quote {
-            return Err(SIMPLE);
-        }
-        parts.push(line[start..].trim());
-    }
-    parts.retain(|p| !p.is_empty());
-    Ok(parts)
-}
-
-fn node_label(attrs: &str) -> Result<String, &'static str> {
-    let value = attrs
-        .trim()
-        .strip_suffix(']')
-        .and_then(|a| a.trim().strip_prefix("label"))
-        .and_then(|a| a.trim().strip_prefix('='))
-        .map(str::trim)
-        .ok_or(SIMPLE)?;
-    let value = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or(SIMPLE)?;
-    let mut text = String::new();
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(c @ ('"' | '\\')) => text.push(c),
-                _ => return Err(SIMPLE),
-            },
-            '"' => return Err(SIMPLE),
-            c => text.push(c),
-        }
-    }
-    if text.is_empty() || text.len() > 128 || text.chars().any(char::is_control) {
-        return Err(SIMPLE);
-    }
-    Ok(text)
-}
-
-impl Graph {
-    fn parse(s: &str) -> Result<Self, &'static str> {
-        let (prefix, body) = s.trim().strip_suffix('}').and_then(|v| v.split_once('{')).ok_or(SIMPLE)?;
-        let mut words = prefix.split_whitespace();
-        if words.next() != Some("digraph") || words.count() > 1 {
-            return Err(SIMPLE);
-        }
-        let mut g = Graph::default();
-        let mut labels = std::collections::HashMap::new();
-        for st in statements(body)? {
-            let (st, label) = if let Some((head, attrs)) = st.split_once('[') {
-                if head.contains("->") {
-                    return Err("Only node labels are supported");
-                }
-                (head.trim(), Some(node_label(attrs)?))
-            } else {
-                (st, None)
-            };
-            let mut last = None;
-            for name in st.split("->").map(str::trim) {
-                let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(name);
-                if name.is_empty()
-                    || name.len() > 96
-                    || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '-'))
-                {
-                    return Err(SIMPLE);
-                }
-                let i = if let Some(i) = g.names.iter().position(|v| v == name) {
-                    i
-                } else {
-                    if g.names.len() >= 128 {
-                        return Err("Preview supports up to 128 nodes");
-                    }
-                    g.names.push(name.to_owned());
-                    g.names.len() - 1
-                };
-                if let Some(from) = last {
-                    if g.edges.len() >= 256 {
-                        return Err("Preview supports up to 256 edges");
-                    }
-                    g.edges.push((from, i))
-                }
-                last = Some(i);
-            }
-            if let (Some(i), Some(label)) = (last, label) {
-                labels.insert(i, label);
-            }
-        }
-        for (i, label) in labels {
-            g.names[i] = label;
-        }
-        if g.names.is_empty() {
-            return Err(SIMPLE);
-        }
-        g.levels = vec![0; g.names.len()];
-        for _ in 0..g.names.len() {
-            let mut changed = false;
-            for &(a, b) in &g.edges {
-                if g.levels[b] <= g.levels[a] {
-                    g.levels[b] = g.levels[a] + 1;
-                    changed = true
-                }
-            }
-            if !changed {
-                return Ok(g);
-            }
-        }
-        Err("Pipeline preview requires an acyclic graph")
-    }
-}
-
 impl Render for Graph {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = *theme::palette(cx);
         let mut nodes = div().relative().flex_none();
         let mut ports = Vec::new();
         let mut lanes = vec![0; self.names.len()];
-        let width = 156.;
+        let scale = 1.25_f32.powi(i32::from(self.zoom));
+        let width = 156. * scale;
         for (i, name) in self.names.iter().enumerate() {
             let level = self.levels[i];
-            let x = 16. + lanes[level] as f32 * (width + 16.);
+            let x = 16. + lanes[level] as f32 * (width + 16. * scale);
             lanes[level] += 1;
-            let y = 12. + level as f32 * 84.;
+            let y = 12. + level as f32 * 84. * scale;
+            let tip = name.clone();
             ports.push((x + width / 2., y));
             nodes = nodes.child(
                 div()
                     .absolute()
+                    .id(("node", i))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .text_size(px(13. * scale))
                     .left(px(x))
                     .top(px(y))
                     .w(px(width))
-                    .h(px(36.))
+                    .h(px(36. * scale))
                     .rounded_md()
                     .border_1()
                     .border_color(p.border)
@@ -359,9 +243,9 @@ impl Render for Graph {
                     let (x, y) = ports[a];
                     let (tx, ty) = ports[b];
                     let mut line = PathBuilder::stroke(px(1.5));
-                    line.move_to(at(x, y + 36.));
-                    line.line_to(at(x, y + 48.));
-                    line.line_to(at(tx, ty - 12.));
+                    line.move_to(at(x, y + 36. * scale));
+                    line.line_to(at(x, y + 48. * scale));
+                    line.line_to(at(tx, ty - 12. * scale));
                     line.line_to(at(tx, ty));
                     line.move_to(at(tx - 5., ty - 6.));
                     line.line_to(at(tx, ty));
@@ -374,17 +258,39 @@ impl Render for Graph {
         )
         .absolute()
         .size_full();
-        let w = 32. + lanes.iter().max().copied().unwrap_or(1) as f32 * (width + 16.);
-        let h = 84. * (1 + self.levels.iter().max().copied().unwrap_or(0)) as f32;
+        let w = 32. + lanes.iter().max().copied().unwrap_or(1) as f32 * (width + 16. * scale);
+        let h = 24. + 84. * scale * (1 + self.levels.iter().max().copied().unwrap_or(0)) as f32;
+        let control = |id: &'static str, label: &'static str, delta: i8| {
+            Button::new(id).small().label(label).on_click(cx.listener(move |this, _, _, cx| {
+                this.zoom = if delta == 0 { 0 } else { (this.zoom + delta).clamp(-4, 4) };
+                cx.notify();
+            }))
+        };
+        let toolbar = div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .p_2()
+            .child(control("zoom-less", "−", -1))
+            .child(control("zoom-default", "Actual size", 0))
+            .child(control("zoom-more", "+", 1))
+            .child(format!("{:.0}% · {} nodes · {} edges", scale * 100., self.names.len(), self.edges.len()));
         div()
-            .id("study-graph")
             .debug_selector(|| "study-graph".into())
             .size_full()
-            .overflow_scroll()
+            .flex()
+            .flex_col()
             .bg(p.island)
             .text_color(p.fg)
-            .child(div().p_2().child(format!("Snapshot · {} nodes · {} edges", self.names.len(), self.edges.len())))
-            .child(nodes.w(px(w)).h(px(h)).child(lines))
+            .child(toolbar)
+            .child(
+                div()
+                    .id("study-graph")
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_scroll()
+                    .child(nodes.w(px(w)).h(px(h)).child(lines)),
+            )
     }
 }
 
@@ -405,7 +311,7 @@ mod tests {
         .unwrap();
         assert_eq!(g.names, ["One; // literal", "Two \"quoted\""]);
         assert_eq!(g.edges, [(0, 1)]);
-        for s in ["a [image=\"foo\"]", "a [label=<b>]", "a [label=\"open]", "a -> b [label=\"edge\"]"] {
+        for s in ["a [image=\"foo\"]", "a [label=<b>]", "a [label=\"open]"] {
             assert!(Graph::parse(&format!("digraph {{ {s} }}")).is_err());
         }
     }
