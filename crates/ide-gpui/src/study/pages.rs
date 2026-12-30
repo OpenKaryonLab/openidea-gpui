@@ -184,7 +184,13 @@ impl Workspace {
                 |cx| {
                     cx.new(|cx| {
                         let mut pages = Pages {
-                            path, reader: None, stop: None, rows: Vec::new(), more: false, offset: 0, error: None,
+                            path,
+                            reader: None,
+                            stop: None,
+                            rows: Vec::new(),
+                            more: false,
+                            offset: 0,
+                            error: None,
                         };
                         pages.load(0, cx);
                         pages
