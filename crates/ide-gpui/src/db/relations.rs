@@ -130,7 +130,7 @@ impl TableView {
     }
 
     fn visit(&mut self, to: Destination, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.loading || self.keep_drafts(cx) {
             return;
         }
         if let Some(page) = self.page.take() {

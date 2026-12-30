@@ -89,7 +89,7 @@ impl TableView {
 
     /// Reads the rows again with what the two fields hold.
     pub fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        if self.nav.current.is_some() {
+        if self.nav.current.is_some() || self.keep_drafts(cx) {
             return;
         }
         match ide_db::assist::order_by(&self.text_of(Field::OrderBy, cx), self.source.driver) {

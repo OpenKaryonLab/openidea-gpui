@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 mod assist;
+mod batch;
 mod details;
 mod explain;
 mod export_options;
@@ -728,6 +729,7 @@ pub struct TableView {
     column: Option<String>,
     /// The added rows, while the grid shows related rows of another table.
     parked: Vec<Vec<rows::NewCell>>,
+    batch: batch::Batch,
 }
 
 impl TableView {
@@ -761,6 +763,7 @@ impl TableView {
             filter,
             column: None,
             parked: Vec::new(),
+            batch: Default::default(),
             nav: Default::default(),
             export_options: Default::default(),
             export_job: Default::default(),
@@ -794,6 +797,9 @@ impl TableView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.keep_drafts(cx) {
+            return;
+        }
         let id = self.source.id.clone();
         let relations::Destination { name: (schema, table), key } = self.target();
         self.loading = true;
@@ -879,6 +885,11 @@ impl TableView {
     pub fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rows) = self.deleting.take() else { return };
         self.grid.update(cx, |g, cx| g.focus(window, cx));
+        if self.batch.enabled {
+            self.batch.removed.extend(rows);
+            cx.notify();
+            return;
+        }
         let edits = rows.map(|r| DbRowEdit::Delete { key: self.key(r) }).collect();
         self.write(edits, false, cx);
     }
@@ -939,6 +950,15 @@ impl TableView {
             return;
         }
         let Some(page) = &self.page else { return };
+        if self.batch.enabled {
+            if self.grid.read(cx).rows[row] == page.result.rows[row] {
+                self.batch.changed.remove(&row);
+            } else {
+                self.batch.changed.insert(row);
+            }
+            cx.notify();
+            return;
+        }
         let column = page.result.columns[col].name.clone();
         let edit = DbRowEdit::Update { key: self.key(row), values: vec![CellValue { column, value: value.clone() }] };
         if let Some(page) = &mut self.page {
@@ -1023,8 +1043,11 @@ impl Render for TableView {
                     .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
             )
             .when_some(count, |d, c| d.child(div().text_color(p.fg_muted).child(c)))
+            .when(self.writable() || self.batch.enabled, |d| d.child(self.batch_toggle(cx)))
             .child(div().text_color(p.fg_muted).child(if self.nav.current.is_some() || self.source.read_only {
                 "Read only"
+            } else if self.batch.enabled {
+                "Enter stages"
             } else {
                 "Double-click a cell to edit it; Enter saves"
             }))
@@ -1094,6 +1117,7 @@ impl Render for TableView {
             .child(self.links(cx))
             .when(own, |d| d.child(self.filter_bar(cx)))
             .children(self.delete_question(cx))
+            .children(self.batch_review(cx))
             .when(self.nav.current.is_some() && self.page.as_ref().is_some_and(|p| p.result.rows.is_empty()), |d| {
                 d.child(div().p_2().child("No matching rows"))
             })

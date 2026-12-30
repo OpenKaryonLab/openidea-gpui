@@ -129,6 +129,9 @@ impl Grid {
 
     /// Pastes into the current added row: a copied INSERT fills the columns it names, any other text the current cell.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if !self.editable {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
         let (Some((row, col)), Some(target)) = (self.selected, &self.target) else { return };
         if self.anchor.is_some() || row < self.first_added() {
@@ -297,11 +300,22 @@ impl TableView {
     /// Submit: writes the added rows, all or none.
     pub fn submit(&mut self, cx: &mut Context<Self>) {
         let grid = self.grid.read(cx);
-        if !self.writable() || grid.added() == 0 || grid.is_editing() {
+        if !self.writable() || !self.has_edits(cx) || grid.is_editing() || self.deleting.is_some() {
             return;
         }
-        let edits = grid
-            .added_rows()
+        let edits = match self.pending_edits(cx) {
+            Ok(edits) => edits,
+            Err(message) => {
+                self.error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        self.write(edits, true, cx);
+    }
+
+    pub(super) fn inserts(grid: &Grid) -> Vec<DbRowEdit> {
+        grid.added_rows()
             .into_iter()
             .map(|row| DbRowEdit::Insert {
                 values: grid
@@ -311,12 +325,24 @@ impl TableView {
                     .filter_map(|(column, value)| Some(CellValue { column: column.clone(), value: value? }))
                     .collect(),
             })
-            .collect();
-        self.write(edits, true, cx);
+            .collect()
     }
 
     /// Revert: takes the added rows away.
     pub fn revert(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
+        if self.batch.enabled {
+            self.batch.clear();
+            self.error = None;
+            self.deleting = None;
+            if let Some(page) = &self.page {
+                self.grid.update(cx, |g, cx| g.set(Some(&page.result), cx));
+            }
+            cx.notify();
+            return;
+        }
         self.grid.update(cx, |g, cx| g.drop_added(0..=usize::MAX, cx));
     }
 
@@ -324,6 +350,8 @@ impl TableView {
     pub(super) fn write(&mut self, edits: Vec<DbRowEdit>, submitted: bool, cx: &mut Context<Self>) {
         let (id, schema, table) = (self.source.id.clone(), self.schema.clone(), self.table.clone());
         self.loading = true;
+        self.batch.saving = true;
+        self.grid.update(cx, |g, _| g.editable = false);
         self.error = None;
         cx.notify();
         let task = self.backend.call_trusted(cx, move |host, w| async move {
@@ -333,6 +361,8 @@ impl TableView {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.loading = false;
+                this.batch.saving = false;
+                this.grid.update(cx, |g, _| g.editable = true);
                 match result {
                     Ok(_) => {
                         if submitted {
@@ -351,7 +381,7 @@ impl TableView {
 
     /// Submit and Revert, while rows wait to be written.
     pub(super) fn pending_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        (self.grid.read(cx).added() > 0).then(|| {
+        self.has_edits(cx).then(|| {
             div()
                 .flex()
                 .gap_2()
@@ -361,7 +391,7 @@ impl TableView {
                         .small()
                         .primary()
                         .label(locale::text("Submit"))
-                        .disabled(!self.writable())
+                        .disabled(!self.writable() || self.grid.read(cx).is_editing() || self.deleting.is_some())
                         .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                 )
                 .child(

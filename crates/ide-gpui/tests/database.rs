@@ -1046,6 +1046,56 @@ const COPY: &str = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" };
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" };
 
 #[gpui_kit::test]
+fn batch_review_rolls_back_both_rows_on_an_unrelated_column_conflict(cx: &mut TestAppContext) {
+    let (mut rig, panel, console) = prepared(cx, &NUMBERS);
+    let id = source_id(&rig, &panel);
+    let table = open_table(&mut rig, &panel, &id, "n");
+    click(&mut rig, "db-batch", 1);
+    let grid = table.read_with(&rig.cx, |t, _| t.grid().clone());
+    for row in 0..2 {
+        rig.cx.update(|window, cx| {
+            grid.update(cx, |g, cx| {
+                g.edit(row, 2, window, cx);
+                g.commit(Some("draft".into()), window, cx);
+            })
+        });
+    }
+    assert!(on_screen(&mut rig, "db-review"));
+    let query = |rig: &mut common::Rig, sql: &str| {
+        rig.cx.update(|window, cx| {
+            console.update(cx, |c, cx| {
+                c.set_text(sql, window, cx);
+                c.execute(cx);
+            })
+        });
+        rig.until("the other writer", |cx| console.read_with(cx, |c, _| !c.running));
+        assert!(console.read_with(&rig.cx, |c, _| c.outcomes[0].error.is_none()));
+    };
+    query(&mut rig, "UPDATE n SET v=51 WHERE id=2");
+    click(&mut rig, "db-submit", 1);
+    loaded(&mut rig, &table);
+    assert!(on_screen(&mut rig, "db-table-error"));
+    assert_eq!(rows_of(&rig, &table)[0][2].as_deref(), Some("draft"));
+    query(&mut rig, "SELECT t FROM n WHERE id=1");
+    assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("a".into()));
+    click(&mut rig, "db-revert", 1);
+    assert!(!on_screen(&mut rig, "db-review"));
+    assert_eq!(rows_of(&rig, &table)[0][2].as_deref(), Some("a"));
+    query(&mut rig, "UPDATE n SET v=50 WHERE id=2");
+    click(&mut rig, "db-cell-0-1", 1);
+    click(&mut rig, "db-delete-rows", 1);
+    click(&mut rig, "db-delete-confirm", 1);
+    click(&mut rig, "db-add-row", 1);
+    click(&mut rig, "db-submit", 1);
+    loaded(&mut rig, &table);
+    assert!(!on_screen(&mut rig, "db-review"));
+    let rows = rows_of(&rig, &table);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][0].as_deref(), Some("2"));
+    assert_eq!(rows[2][0].as_deref(), Some("4"));
+}
+
+#[gpui_kit::test]
 fn added_and_duplicated_rows_are_written_together_by_submit(cx: &mut TestAppContext) {
     let (mut rig, panel, _) = prepared(cx, &NUMBERS);
     let id = source_id(&rig, &panel);
