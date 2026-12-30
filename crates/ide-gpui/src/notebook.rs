@@ -5,7 +5,6 @@ use crate::backend::{Backend, BackendEvent};
 use crate::lsp::cells::CellProvider;
 use crate::lsp::{self, Intel, IntelEvent};
 use crate::theme::{self, metrics};
-use base64::Engine as _;
 use futures::channel::mpsc::unbounded;
 use futures::channel::oneshot;
 use futures::future::Shared;
@@ -28,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod cells;
+mod rich;
 
 actions!(
     notebook,
@@ -81,11 +81,18 @@ enum After {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     /// A stream (`stderr` when `error`), a result or a display as text.
-    Text { text: String, error: bool },
+    Text {
+        text: String,
+        error: bool,
+    },
     /// An exception: its traceback without terminal colours.
-    Error { name: String, value: String, traceback: String },
-    /// A PNG image.
-    Image(Vec<u8>),
+    Error {
+        name: String,
+        value: String,
+        traceback: String,
+    },
+    Picture(Arc<Image>),
+    Html(String),
 }
 
 /// The text of a MIME value: a string, or the lines of an array.
@@ -139,10 +146,8 @@ pub fn outputs(raw: &[Value]) -> Vec<Output> {
             }
             "execute_result" | "display_data" => {
                 let data = &o["data"];
-                if let Some(png) = data.get("image/png").map(mime_text)
-                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(png.replace(['\n', '\r'], ""))
-                {
-                    return Some(Output::Image(bytes));
+                if let Some(preview) = rich::preview(data) {
+                    return Some(preview);
                 }
                 let text = data
                     .get("text/plain")
@@ -198,6 +203,8 @@ pub struct NotebookView {
     backend: Backend,
     pub path: PathBuf,
     pub snapshot: Option<NotebookSnapshot>,
+    previews: HashMap<String, Vec<Output>>,
+    preview_task: Option<Task<()>>,
     editors: HashMap<String, Entity<EditorState>>,
     intel: Entity<Intel>,
     /// The last change made to the host: the next one waits for it.
@@ -273,6 +280,8 @@ impl NotebookView {
             backend,
             path,
             snapshot: None,
+            previews: HashMap::new(),
+            preview_task: None,
             editors: HashMap::new(),
             _intel: cx.subscribe(&intel, |this, _, event: &IntelEvent, cx| {
                 if let IntelEvent::Diagnostics(path, _) = event
@@ -347,6 +356,39 @@ impl NotebookView {
         .detach();
     }
 
+    fn refresh_previews(&mut self, snapshot: &NotebookSnapshot, cx: &mut Context<Self>) {
+        let old: HashMap<_, _> = self.snapshot.iter().flat_map(|s| &s.cells).map(|c| (&c.id, &c.outputs)).collect();
+        let mut keep = HashMap::new();
+        let mut todo = Vec::new();
+        for cell in snapshot.cells.iter().filter(|c| !c.outputs.is_empty()) {
+            if old.get(&cell.id) == Some(&&cell.outputs)
+                && let Some(previous) = self.previews.remove(&cell.id)
+            {
+                keep.insert(cell.id.clone(), previous);
+            } else {
+                todo.push((cell.id.clone(), cell.outputs.clone()));
+            }
+        }
+        self.previews = keep;
+        // Drop the previous task so a late reply cannot replace newer output.
+        self.preview_task = None;
+        if todo.is_empty() {
+            return;
+        }
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_spawn(
+                    async move { todo.into_iter().map(|(id, raw)| (id, outputs(&raw))).collect::<Vec<_>>() },
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                this.previews.extend(ready);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     /// Takes the host's notebook: new cells get an editor, and an editor without local edits follows its source.
     fn apply(&mut self, snapshot: NotebookSnapshot, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_older(&snapshot) {
@@ -375,6 +417,7 @@ impl NotebookView {
         if self.selected.as_ref().is_none_or(|s| !snapshot.cells.iter().any(|c| c.id == *s)) {
             self.selected = snapshot.cells.iter().find(|c| c.cell_type == "code").map(|c| c.id.clone());
         }
+        self.refresh_previews(&snapshot, cx);
         self.snapshot = Some(snapshot);
         for cell in self.editors.keys().filter(|c| !self.diags.contains_key(*c)).cloned().collect::<Vec<_>>() {
             self.show_diags(&cell, cx);
@@ -651,6 +694,7 @@ impl NotebookView {
                             && let NotebookEditResult::Snapshot(snapshot) = reply
                             && !this.is_older(snapshot)
                         {
+                            this.refresh_previews(snapshot, cx);
                             this.snapshot = Some(snapshot.clone());
                         }
                         if source_only {
@@ -1182,8 +1226,14 @@ impl NotebookView {
         };
         let editor = self.editors.get(&cell.id).cloned();
         let view = cx.weak_entity();
-        let outputs: Vec<AnyElement> =
-            outputs(&cell.outputs).into_iter().enumerate().map(|(i, o)| output(&cell.id, i, o, cx)).collect();
+        let outputs: Vec<AnyElement> = self
+            .previews
+            .get(&cell.id)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, o)| output(&cell.id, i, o, cx))
+            .collect();
         let has_outputs = !outputs.is_empty();
         let truncated = self.truncated.contains(&cell.id).then(|| {
             div()
@@ -1280,16 +1330,16 @@ fn cell_height(editor: &Entity<EditorState>, cx: &App) -> Pixels {
     crate::viewopts::code_line_height() * rows as f32 + Size::Small.input_py() * 2.
 }
 
-fn output(cell: &str, i: usize, out: Output, cx: &App) -> AnyElement {
+fn output(cell: &str, i: usize, out: &Output, cx: &App) -> AnyElement {
     let p = *theme::palette(cx);
     let selector = format!("nb-out-{cell}-{i}");
     let el = match out {
         Output::Text { text, error } => div()
-            .when(error, |d| d.text_color(p.danger))
+            .when(*error, |d| d.text_color(p.danger))
             .children(text.trim_end_matches('\n').lines().map(|l| div().child(l.to_owned())).collect::<Vec<_>>())
             .into_any_element(),
         Output::Error { name, value, traceback } => {
-            let text = if traceback.trim().is_empty() { format!("{name}: {value}") } else { traceback };
+            let text = if traceback.trim().is_empty() { format!("{name}: {value}") } else { traceback.clone() };
             div()
                 .p_1()
                 .rounded(metrics::control_radius())
@@ -1298,10 +1348,12 @@ fn output(cell: &str, i: usize, out: Output, cx: &App) -> AnyElement {
                 .children(text.lines().map(|l| div().child(l.to_owned())).collect::<Vec<_>>())
                 .into_any_element()
         }
-        Output::Image(bytes) => img(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
-            .max_w(px(640.))
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
+        Output::Html(html) => {
+            gpui_kit::component::text::TextView::html(SharedString::from(selector.clone()), html.clone())
+                .selectable(true)
+                .into_any_element()
+        }
+        Output::Picture(image) => img(image.clone()).max_w(px(640.)).object_fit(ObjectFit::Contain).into_any_element(),
     };
     div().debug_selector(move || selector).child(el).into_any_element()
 }
@@ -1450,7 +1502,7 @@ impl Render for NotebookView {
             None => div().into_any_element(),
             Some(snapshot) => {
                 let cells: Vec<AnyElement> =
-                    snapshot.cells.clone().iter().enumerate().map(|(i, c)| self.cell(i, c, cx)).collect();
+                    snapshot.cells.iter().enumerate().map(|(i, c)| self.cell(i, c, cx)).collect();
                 div()
                     .id("nb-cells")
                     .flex_1()
@@ -1698,13 +1750,13 @@ mod tests {
                 Output::Text { text: "42\n".into(), error: false },
                 Output::Text { text: "warn".into(), error: true },
                 Output::Text { text: "41".into(), error: false },
-                Output::Text { text: "[text/html]".into(), error: false },
+                Output::Html("<b>x</b>".into()),
                 Output::Error {
                     name: "ZeroDivisionError".into(),
                     value: "division by zero".into(),
                     traceback: "Traceback\nZeroDivisionError: division by zero".into(),
                 },
-                Output::Image(vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']),
+                Output::Text { text: "<Figure>".into(), error: false },
             ]
         );
     }

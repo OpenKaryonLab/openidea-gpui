@@ -71,6 +71,8 @@ ide-build.workspace = true
 # The size of a picture in the image diff, from its header.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 imagesize = "0.15"
+html5ever = "0.27"
+resvg = "0.49"
 lsp-types.workspace = true
 markdown = "1.0.0"
 semver = "1"
