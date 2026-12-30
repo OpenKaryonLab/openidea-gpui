@@ -416,6 +416,32 @@ fn workflow_params(c: &RunConfig, name: &str, mode: &str) -> Option<Params> {
     ]))
 }
 
+static SCIENCE_CONTAINER: Type = Type {
+    id: "science-container",
+    label: "Scientific Container",
+    owns_cwd: false,
+    defaults: &[("runtime", "docker"), ("tool", "python3"), ("args", "analysis.py")],
+    fields: &[
+        sel(
+            "runtime",
+            "Local runtime",
+            &[("docker", "Docker"), ("podman", "Podman"), ("apptainer", "Apptainer"), ("singularity", "Singularity")],
+        ),
+        f("executable", "Runtime executable override"),
+        req("image", "Existing image or local SIF"),
+        req("tool", "Executable inside image"),
+        f("args", "Arguments in /workspace"),
+        check("readOnly", "Mount working directory read-only"),
+    ],
+    line: |q| {
+        let exe = p(q, "executable").trim();
+        let mut args = vec![p(q, "image").trim().to_owned(), p(q, "tool").trim().to_owned()];
+        args.extend(words(q, "args"));
+        line(if exe.is_empty() { p(q, "runtime") } else { exe }, args)
+    },
+    from: |_| None,
+};
+
 static NEXTFLOW: Type = Type {
     id: "nextflow",
     label: "Nextflow",
@@ -2212,6 +2238,7 @@ pub static TYPES: &[&Type] = &[
     &R_SCRIPT,
     &NEXTFLOW,
     &SNAKEMAKE,
+    &SCIENCE_CONTAINER,
     &GO,
     &APPLICATION,
     &JAR,

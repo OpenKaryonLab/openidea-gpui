@@ -19,6 +19,7 @@ pub mod python_path;
 mod renv;
 pub mod ruby_preload;
 pub mod ruby_reporter;
+pub mod science;
 pub mod scope;
 pub mod simulator;
 pub mod solution;

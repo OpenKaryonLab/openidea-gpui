@@ -558,6 +558,15 @@ impl ProcessManager {
             return Err(IdeError::invalid("input cannot be redirected from a file when emulating a terminal"));
         }
         let mut env = launch_env(root, config)?;
+        let container = if config.kind == "science-container" {
+            if options.plugin_authorized || approved.is_some() || crate::external::is_plugin_owned(config) {
+                return Err(IdeError::invalid("Scientific containers require a local user configuration"));
+            }
+            Some(crate::science::prepare(config, &cwd, &mut env.vars)?)
+        } else {
+            None
+        };
+        let config = container.as_ref().map_or(config, |(prepared, _)| prepared);
         let python = crate::is_python_kind(&config.kind);
         let conda = options.conda.as_ref().filter(|_| python);
         if python {
@@ -596,7 +605,9 @@ impl ProcessManager {
             Some(file) => tee_output(&resolve_cwd(root, Some(Path::new(file))), on_output)?,
             None => on_output,
         };
-        let stop = if let Some(direct) = options.direct_stop.clone() {
+        let stop = if let Some(direct) =
+            options.direct_stop.clone().or_else(|| container.as_ref().and_then(|(_, stop)| stop.clone()))
+        {
             Some(StopCommand { kind: StopKind::Direct(direct), cwd: cwd.clone(), env: env.clone() })
         } else {
             extras.stop_command.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(|line| StopCommand {
@@ -1954,6 +1965,40 @@ mod tests {
             debug_adapter: None,
             allow_parallel: false,
             extras: Default::default(),
+        }
+    }
+
+    #[test]
+    fn science_containers_use_only_local_images_and_literal_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let mut c = bare_config(BTreeMap::from([("LABEL".into(), "one, two".into())]));
+        c.kind = "science-container".into();
+        c.args = vec!["local:v1".into(), "Rscript".into(), root.join("file name.R").display().to_string(), "$x".into()];
+        for runtime in ["docker", "podman"] {
+            c.extras.params.insert("runtime".into(), runtime.into());
+            c.command = runtime.into();
+            let (run, stop) = crate::science::prepare(&c, &root, &mut c.env.clone()).unwrap();
+            assert!(run.args.iter().any(|a| a == "--pull=never"));
+            assert_eq!(stop.unwrap().args.last(), run.args.get(5));
+            assert!(run.args.ends_with(&["local:v1".into(), "/workspace/file name.R".into(), "$x".into()]));
+            assert!(!run.args.iter().any(|a| a.contains("one, two")));
+        }
+        c.args[0] = "--help".into();
+        assert!(crate::science::invalid_image(&c).is_some());
+        c.args[0] = "demo.sif".into();
+        for runtime in ["apptainer", "singularity"] {
+            c.extras.params.insert("runtime".into(), runtime.into());
+            c.command = runtime.into();
+            if cfg!(windows) {
+                continue;
+            }
+            std::fs::write(root.join("demo.sif"), b"fixture").unwrap();
+            let mut env = c.env.clone();
+            let (run, stop) = crate::science::prepare(&c, &root, &mut env).unwrap();
+            assert!(stop.is_none());
+            assert_eq!(run.args[1], "--no-eval");
+            assert_eq!(env[&format!("{}ENV_LABEL", runtime.to_ascii_uppercase())], "one, two");
         }
     }
 

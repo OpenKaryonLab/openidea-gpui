@@ -5186,6 +5186,14 @@ impl ConfigForm {
                     errors.insert("interpreterOptions", "Remove --vanilla and --no-init-file to load renv".to_owned());
                 }
             }
+            if config.kind == "science-container" {
+                if config.extras.target.as_deref().is_some_and(|t| !t.is_empty()) {
+                    errors.insert("runtime", "Select Local machine for container runs".to_owned());
+                }
+                if let Some(reason) = ide_run::science::invalid_image(&config) {
+                    errors.insert("image", reason.to_owned());
+                }
+            }
             if config.kind == "android" {
                 for (key, error) in runtypes::android_errors(&config.extras.params) {
                     errors.entry(key).or_insert_with(|| error.to_owned());

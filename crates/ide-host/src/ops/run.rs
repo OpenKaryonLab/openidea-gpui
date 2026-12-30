@@ -500,6 +500,11 @@ async fn start_inner(
         add_java_agents(&mut config, &on_output, None);
     }
     // Settings › Run Targets: over SSH, or in a container.
+    if config.kind == "science-container"
+        && (plugin_authorized || config.extras.target.as_deref().is_some_and(|t| !t.is_empty()))
+    {
+        return Err(IdeError::invalid("Scientific containers require a local user configuration"));
+    }
     if config.kind == "tomcat" && config.extras.target.as_deref().is_some_and(|t| !t.is_empty()) {
         return Err(IdeError::invalid("Tomcat Local requires the local machine"));
     }
