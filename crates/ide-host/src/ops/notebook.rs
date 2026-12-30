@@ -101,6 +101,14 @@ pub async fn notebook_restart(host: &Host, window: &str, id: String) -> IdeResul
 }
 
 #[command(trust = always)]
+pub async fn notebook_stop_kernel(host: &Host, window: &str, id: String) -> IdeResult<NotebookSnapshot> {
+    let notebooks = host.project(window)?.notebooks.clone();
+    tokio::spawn(async move { notebooks.stop_kernel(&id).await })
+        .await
+        .map_err(|error| IdeError::internal(error.to_string()))?
+}
+
+#[command(trust = always)]
 pub async fn notebook_close(host: &Host, window: &str, id: String) -> IdeResult<()> {
     let notebooks = host.project(window)?.notebooks.clone();
     tokio::spawn(async move { notebooks.close(&id).await })
@@ -300,6 +308,7 @@ ide_command::domain!(
     notebook_reload_external,
     notebook_restart,
     notebook_save,
+    notebook_stop_kernel,
     notebook_undo,
     notebook_variables,
 );

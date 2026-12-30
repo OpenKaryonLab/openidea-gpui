@@ -138,6 +138,12 @@ pub trait NotebookObserver: Send + Sync {
     fn closed(&self, path: &Path);
 }
 
+enum Transition {
+    Restart,
+    Reload,
+    Stop,
+}
+
 impl NotebookService {
     pub fn new(runtime_dir: PathBuf, sink: SharedSink) -> Arc<Self> {
         let registry = Arc::new(Mutex::new(Registry::default()));
@@ -330,6 +336,14 @@ impl NotebookService {
     }
 
     pub async fn reload(&self, id: &str, restart: bool) -> IdeResult<NotebookSnapshot> {
+        self.transition(id, if restart { Transition::Restart } else { Transition::Reload }).await
+    }
+
+    pub(crate) async fn stop_kernel(&self, id: &str) -> IdeResult<NotebookSnapshot> {
+        self.transition(id, Transition::Stop).await
+    }
+
+    async fn transition(&self, id: &str, action: Transition) -> IdeResult<NotebookSnapshot> {
         let document = self.resolve(id)?;
         let _control = document.control.lock().await;
         let batch = invalidate(&document)?;
@@ -339,11 +353,15 @@ impl NotebookService {
             if document.state.lock().closed {
                 return Err(IdeError::cancelled());
             }
-            if restart {
+            if matches!(action, Transition::Restart) {
                 self.kernels.restart(&document.path).await?;
                 snapshot(&document)
             } else {
                 self.kernels.shutdown_kernel(&document.path).await?;
+                if matches!(action, Transition::Stop) {
+                    document.state.lock().kernel_status = None;
+                    return snapshot(&document);
+                }
                 let mut state = document.state.lock();
                 let snapshot = state.document.reload()?;
                 self.changed(&document.path, &state.document);
@@ -990,6 +1008,17 @@ mod tests {
             .is_none()
         );
         assert_eq!(service.get(&initial.id).unwrap().version, deleted.version());
+    }
+
+    #[tokio::test]
+    async fn changing_kernel_keeps_unsaved_cells_and_their_undo_history() {
+        let (_dir, service, initial) = fixture();
+        let edit = NotebookEdit::SetSource { cell: initial.cells[0].id.clone(), source: "unsaved".into() };
+        service.edit(&initial.id, initial.version, edit).unwrap();
+        let stopped = service.stop_kernel(&initial.id).await.unwrap();
+        assert_eq!(stopped.cells[0].source, "unsaved");
+        assert!(stopped.dirty && stopped.can_undo);
+        assert_eq!(service.stop_kernel(&initial.id).await.unwrap().version, stopped.version);
     }
 
     #[tokio::test]

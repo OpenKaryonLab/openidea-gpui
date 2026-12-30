@@ -207,6 +207,24 @@ fn open_dirty_notebook(rig: &mut common::Rig) -> (std::path::PathBuf, Entity<Not
     (path, view)
 }
 
+#[gpui_kit::test]
+fn selecting_a_local_kernel_keeps_unsaved_cells_and_does_not_run_them(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("sums.ipynb", NOTEBOOK.as_bytes())]);
+    rig.trust();
+    let (path, view) = open_dirty_notebook(&mut rig);
+    click(&mut rig, "nb-kernel");
+    click(&mut rig, "nb-local");
+    rig.cx.simulate_keystrokes("v e n v");
+    click(&mut rig, "nb-use-local");
+    rig.until("the selected interpreter", |cx| view.read_with(cx, |v, _| v.python.as_deref() == Some("venv")));
+    assert!(view.read_with(&rig.cx, |v, cx| v.is_dirty(cx) && !v.running));
+    click(&mut rig, "nb-kernel");
+    click(&mut rig, "nb-default");
+    rig.until("the project interpreter", |cx| view.read_with(cx, |v, _| v.python.is_none()));
+    assert!(view.read_with(&rig.cx, |v, cx| v.editor("sum").unwrap().read(cx).value().to_string() == "x = 7"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), NOTEBOOK);
+}
+
 fn prompt(rig: &common::Rig) -> Option<String> {
     let overlay = rig.ws.read_with(&rig.cx, |w, _| w.overlay().clone());
     overlay.read_with(&rig.cx, |o, _| o.title().map(str::to_owned))

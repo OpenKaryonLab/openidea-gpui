@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod cells;
+mod picker;
 mod rich;
 
 actions!(
@@ -43,6 +44,7 @@ actions!(
         MergeCellBelow,
         InterruptKernel,
         RestartKernel,
+        SelectKernel,
         ShowJupyterVariables
     ]
 );
@@ -75,6 +77,7 @@ enum After {
         window: AnyWindowHandle,
     },
     Restart,
+    StopKernel,
 }
 
 /// One output of a cell, as it is shown.
@@ -229,6 +232,7 @@ pub struct NotebookView {
     pub error: Option<String>,
     /// The interpreter the kernel runs on; the project's when `None`.
     pub python: Option<String>,
+    picker: Option<picker::Picker>,
     request: Option<RequestId>,
     flush: Option<Task<()>>,
     _events: Option<Task<()>>,
@@ -305,6 +309,7 @@ impl NotebookView {
             truncated: HashSet::new(),
             error: None,
             python: None,
+            picker: None,
             request: None,
             flush: None,
             _events: None,
@@ -616,7 +621,9 @@ impl NotebookView {
                     let idle = match &after {
                         After::Send => edits.is_empty() || this.running,
                         After::Flush => edits.is_empty(),
-                        After::Save | After::Edit(..) | After::History { .. } | After::Restart => false,
+                        After::Save | After::Edit(..) | After::History { .. } | After::Restart | After::StopKernel => {
+                            false
+                        }
                     };
                     if idle {
                         if matches!(after, After::Send) && !this.running {
@@ -647,6 +654,7 @@ impl NotebookView {
                             After::History { redo: false, .. } => ops::notebook::notebook_undo(&host, &w, id).await?,
                             After::Edit(edit, _) => ops::notebook::notebook_edit(&host, &w, id, version, edit).await?,
                             After::Restart => ops::notebook::notebook_restart(&host, &w, id).await?,
+                            After::StopKernel => ops::notebook::notebook_stop_kernel(&host, &w, id).await?,
                             After::Send | After::Flush => {
                                 if !refresh && let Some(reply) = latest {
                                     return Ok(reply);
@@ -842,7 +850,7 @@ impl NotebookView {
 
     fn run_cells(&mut self, cells: Vec<String>, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id() else { return };
-        if self.running || cells.is_empty() {
+        if self.running || self.picker.is_some() || cells.is_empty() {
             return;
         }
         self.flush = None;
@@ -1032,6 +1040,9 @@ impl NotebookView {
 
     /// Restart Kernel: the kernel starts afresh and its variables are gone.
     pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() {
+            return;
+        }
         let Some(id) = self.id() else { return };
         drop(self.enqueue(After::Flush, cx));
         let done = self.enqueue(After::Restart, cx);
@@ -1370,7 +1381,7 @@ impl Render for NotebookView {
         let _ = window;
         let loaded = self.snapshot.is_some();
         let running = self.running;
-        let can_run = loaded && !running && self.selected_code().is_some();
+        let can_run = loaded && !running && self.picker.is_none() && self.selected_code().is_some();
         let toolbar = div()
             .flex()
             .flex_row()
@@ -1414,7 +1425,7 @@ impl Render for NotebookView {
                     .debug_selector(|| "nb-run-all".into())
                     .small()
                     .label("Run All")
-                    .disabled(!loaded || running)
+                    .disabled(!loaded || running || self.picker.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.run_all(window, cx))),
             )
             .child(
@@ -1431,7 +1442,7 @@ impl Render for NotebookView {
                     .debug_selector(|| "nb-restart".into())
                     .small()
                     .label("Restart Kernel")
-                    .disabled(!loaded)
+                    .disabled(!loaded || self.picker.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.restart(window, cx))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(p.border))
@@ -1490,10 +1501,13 @@ impl Render for NotebookView {
             )
             .child(div().flex_1())
             .child(
-                div()
-                    .text_size(metrics::fs_small())
-                    .text_color(p.fg_muted)
-                    .child(self.python.clone().unwrap_or_else(|| "Project interpreter".into())),
+                Button::new("nb-kernel")
+                    .debug_selector(|| "nb-kernel".into())
+                    .small()
+                    .label(self.python.clone().unwrap_or_else(|| "Project interpreter".into()))
+                    .tooltip("Select a local interpreter or Jupyter server")
+                    .disabled(!loaded || running)
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_picker(w, cx))),
             );
         let body: AnyElement = match &self.snapshot {
             None if self.error.is_none() => {
@@ -1532,13 +1546,13 @@ impl Render for NotebookView {
             .text_color(p.fg)
             .on_action(cx.listener(|this, _: &crate::workspace::Save, window, cx| this.save(window, cx)))
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Undo, window, cx| {
-                if !this.running {
+                if !this.running && this.picker.is_none() {
                     cx.stop_propagation();
                     this.history(false, window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Redo, window, cx| {
-                if !this.running {
+                if !this.running && this.picker.is_none() {
                     cx.stop_propagation();
                     this.history(true, window, cx);
                 }
@@ -1555,6 +1569,7 @@ impl Render for NotebookView {
             .on_action(cx.listener(|this, _: &MergeCellBelow, window, cx| this.merge_cell(true, window, cx)))
             .on_action(cx.listener(|this, _: &InterruptKernel, _, cx| this.interrupt(cx)))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| this.restart(window, cx)))
+            .on_action(cx.listener(|this, _: &SelectKernel, window, cx| this.toggle_picker(window, cx)))
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 let focused = this.editors.values().find(|e| e.read(cx).focus_handle(cx).is_focused(window)).cloned();
                 if focused.is_some_and(|e| crate::lsp::cells::accept_on_tab(&e, window, cx)) {
@@ -1562,6 +1577,7 @@ impl Render for NotebookView {
                 }
             }))
             .child(toolbar)
+            .children(self.kernel_panel(cx))
             .children(self.error.clone().or_else(|| self.send_error.clone()).map(|e| {
                 div()
                     .debug_selector(|| "nb-error".into())
