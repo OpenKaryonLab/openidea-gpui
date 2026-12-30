@@ -981,8 +981,18 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                 }
             }),
-            // Observe the blink cursor to repaint the view when it changes.
-            cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
+            // OpenIDEA: blinking outside the viewport changes no painted caret.
+            cx.observe(&blink_cursor, |input, _, cx| {
+                let visible = input.last_layout.as_ref().is_none_or(|layout| {
+                    input.selections.iter().any(|selection| {
+                        let caret = selection.cursor_offset();
+                        layout.visible_range_offset.start <= caret && caret <= layout.visible_range_offset.end
+                    })
+                });
+                if visible {
+                    cx.notify();
+                }
+            }),
             // Blink the cursor when the window is active, pause when it's not.
             cx.observe_window_activation(window, |input, window, cx| {
                 if !window.is_window_active() {
@@ -1318,7 +1328,10 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// OpenIDEA: [`Self::syntax_styles`] under the semantic colours, in order and without overlaps, as the text is
     /// painted; for a copy of the text in the editor's colours.
-    pub fn painted_styles(&self, range: &std::ops::Range<usize>) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+    pub fn painted_styles(
+        &self,
+        range: &std::ops::Range<usize>,
+    ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
         let language = match &self.mode {
             LayoutMode::CodeEditor { language, .. } => language.name(),
             _ => gpui::SharedString::default(),
