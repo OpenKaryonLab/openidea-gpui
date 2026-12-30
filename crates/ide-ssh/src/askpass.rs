@@ -224,6 +224,8 @@ pub type AuthPrompt = Arc<dyn Fn(String, bool) -> crate::session::PromptAnswer +
 pub struct AskpassServer {
     #[cfg(target_os = "linux")]
     _scoped: tokio::sync::oneshot::Sender<()>,
+    listener_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
     port: u16,
     token: String,
     exe: std::path::PathBuf,
@@ -255,40 +257,41 @@ impl AskpassServer {
         let port = listener.local_addr()?.port();
         #[cfg(target_os = "linux")]
         let scoped = linux::start(port, &exe)?;
-        let mut helpers = tempfile::Builder::new();
-        helpers.prefix("openidea-askpass-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            helpers.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let helpers = helpers.tempdir()?;
-        let git_helper = helpers.path().join("git-askpass");
-        std::fs::write(&git_helper, b"#!/bin/sh\nexec \"$OPENIDEA_ASKPASS_EXE\" --openidea-git-askpass \"$1\"\n")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&git_helper, std::fs::Permissions::from_mode(0o700))?;
-        }
         let token = random_token();
         let pending: Pending = Arc::default();
         let next = Arc::new(AtomicU64::new(1));
         let (t, p, n) = (token.clone(), pending.clone(), next.clone());
         let prompts = on_prompt.clone();
-        std::thread::Builder::new()
+        listener.set_nonblocking(true)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let listener_thread = std::thread::Builder::new()
             .name("askpass".into())
             .spawn(move || {
-                let next = n;
-                for stream in listener.incoming().flatten() {
-                    let id = next.fetch_add(1, Ordering::Relaxed);
-                    let (t, p, on_prompt) = (t.clone(), p.clone(), on_prompt.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("askpass-prompt".into())
-                        .spawn(move || serve(stream, id, &t, &p, on_prompt.as_ref()));
-                }
+                runtime.block_on(async {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = &mut stopped => break,
+                            next = listener.accept() => next,
+                        };
+                        let Ok((socket, _)) = accepted else { break };
+                        let Ok(stream) = socket.into_std() else { continue };
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let id = n.fetch_add(1, Ordering::Relaxed);
+                        let (t, p, on_prompt) = (t.clone(), p.clone(), on_prompt.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("askpass-prompt".into())
+                            .spawn(move || serve(stream, id, &t, &p, on_prompt.as_ref()));
+                    }
+                });
             })
             .map_err(|e| IdeError::internal(format!("askpass: {e}")))?;
         Ok(Self {
+            listener_stop: Some(stop),
+            listener_thread: Some(listener_thread),
             port,
             token,
             exe,
@@ -359,6 +362,16 @@ impl AskpassServer {
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
             ("GIT_ASKPASS".into(), self.helpers.path().join("git-askpass").to_string_lossy().into_owned()),
         ]
+    }
+}
+
+impl Drop for AskpassServer {
+    fn drop(&mut self) {
+        drop(self.listener_stop.take());
+        if let Some(thread) = self.listener_thread.take() {
+            let _ = thread.join();
+        }
+        self.pending.lock().clear();
     }
 }
 
@@ -708,6 +721,15 @@ mod tests {
             assert!(out.status.success());
             assert_eq!(out.stdout, expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn dropping_the_server_releases_its_listening_port() {
+        let server = AskpassServer::start("helper".into(), Arc::new(|_| {})).unwrap();
+        let port = server.port;
+        drop(server);
+        let rebound = TcpListener::bind(("127.0.0.1", port));
+        assert!(rebound.is_ok(), "askpass listener outlived its owner: {rebound:?}");
     }
 
     #[test]
