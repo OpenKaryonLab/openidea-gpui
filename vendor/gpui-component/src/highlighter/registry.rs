@@ -586,9 +586,35 @@ impl gpui_base::input::HighlightStyleResolver for HighlightTheme {
 /// factory over the statically linked grammar.
 pub type LanguageParserFactory = Arc<dyn Fn() -> Result<(tree_sitter::Parser, tree_sitter::Language)> + Send + Sync>;
 
+// OpenIDEA: prepare unused highlight queries only when their grammar is requested.
+struct DeferredGrammar {
+    config: std::sync::OnceLock<GrammarConfig>,
+    build: Box<dyn Fn() -> GrammarConfig + Send + Sync>,
+}
+
+#[derive(Clone)]
+enum RegisteredGrammar {
+    Ready(GrammarConfig),
+    Deferred(Arc<DeferredGrammar>),
+}
+
+impl RegisteredGrammar {
+    fn deferred(build: impl Fn() -> GrammarConfig + Send + Sync + 'static) -> Self {
+        Self::Deferred(Arc::new(DeferredGrammar { config: std::sync::OnceLock::new(), build: Box::new(build) }))
+    }
+
+    fn config(&self) -> GrammarConfig {
+        match self {
+            Self::Ready(config) => config.clone(),
+            Self::Deferred(grammar) => grammar.config.get_or_init(|| (grammar.build)()).clone(),
+        }
+    }
+}
+
 /// Registry for code highlighter languages.
+#[derive(Default)]
 pub struct LanguageRegistry {
-    languages: Mutex<HashMap<SharedString, GrammarConfig>>,
+    languages: Mutex<HashMap<SharedString, RegisteredGrammar>>,
     parser_factories: Mutex<HashMap<SharedString, LanguageParserFactory>>,
     /// Bumped by every registration; see [`Self::generation`].
     generation: AtomicU64,
@@ -599,7 +625,9 @@ impl LanguageRegistry {
     pub fn singleton() -> &'static LazyLock<LanguageRegistry> {
         static INSTANCE: LazyLock<LanguageRegistry> = LazyLock::new(|| LanguageRegistry {
             languages: Mutex::new(
-                languages::Language::all().map(|language| (language.name().into(), language.config())).collect(),
+                languages::Language::all()
+                    .map(|language| (language.name().into(), RegisteredGrammar::deferred(move || language.config())))
+                    .collect(),
             ),
             parser_factories: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
@@ -609,7 +637,28 @@ impl LanguageRegistry {
 
     /// Registers a new language configuration to the registry.
     pub fn register(&self, lang: &str, config: &GrammarConfig) {
-        self.languages.lock().unwrap().insert(lang.to_string().into(), config.clone());
+        self.languages.lock().unwrap().insert(lang.to_string().into(), RegisteredGrammar::Ready(config.clone()));
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Registers resources prepared once, on the first lookup. The name is listed immediately.
+    /// A later registration replaces this one, just as with an eagerly prepared configuration.
+    pub fn register_lazy(&self, lang: &str, build: impl Fn() -> GrammarConfig + Send + Sync + 'static) {
+        self.languages.lock().unwrap().insert(lang.to_string().into(), RegisteredGrammar::deferred(build));
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lazily transforms the previous registration, resolving it only when this name is requested.
+    /// The update runs once without holding the registry lock.
+    pub fn update_lazy(
+        &self,
+        lang: &str,
+        update: impl Fn(Option<GrammarConfig>) -> GrammarConfig + Send + Sync + 'static,
+    ) {
+        let mut languages = self.languages.lock().unwrap();
+        let previous = languages.remove(lang);
+        let grammar = RegisteredGrammar::deferred(move || update(previous.as_ref().map(RegisteredGrammar::config)));
+        languages.insert(lang.to_string().into(), grammar);
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -677,10 +726,14 @@ impl LanguageRegistry {
 
     /// Returns the language configuration for the given language name.
     pub fn language(&self, name: &str) -> Option<GrammarConfig> {
-        let languages = self.languages.lock().unwrap();
-        languages.get(name).cloned().or_else(|| {
-            languages::Language::from_name(name).and_then(|language| languages.get(language.name()).cloned())
-        })
+        let grammar = {
+            let languages = self.languages.lock().unwrap();
+            languages.get(name).cloned().or_else(|| {
+                languages::Language::from_name(name).and_then(|language| languages.get(language.name()).cloned())
+            })
+        };
+        // A factory may look up an injected language or register another grammar.
+        grammar.map(|grammar| grammar.config())
     }
 }
 
