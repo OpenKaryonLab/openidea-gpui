@@ -1504,8 +1504,20 @@ impl Render for NotebookView {
                 Button::new("nb-kernel")
                     .debug_selector(|| "nb-kernel".into())
                     .small()
-                    .label(self.python.clone().unwrap_or_else(|| "Project interpreter".into()))
-                    .tooltip("Select a local interpreter or Jupyter server")
+                    .label(self.python.as_deref().map_or_else(
+                        || "Project interpreter".to_string(),
+                        |s| {
+                            let skip = s.chars().count().saturating_sub(25);
+                            if skip > 0 {
+                                format!("…{}", s.chars().skip(skip).collect::<String>())
+                            } else {
+                                s.to_string()
+                            }
+                        },
+                    ))
+                    .tooltip(
+                        self.python.clone().unwrap_or_else(|| "Select a local interpreter or Jupyter server".into()),
+                    )
                     .disabled(!loaded || running)
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_picker(w, cx))),
             );

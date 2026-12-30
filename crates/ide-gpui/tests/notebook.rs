@@ -31,8 +31,11 @@ const NOTEBOOK: &str = r##"{
 
 fn python() -> Option<String> {
     let python = std::env::var("OPENIDEA_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
-    let ok = Command::new(&python).args(["-c", "import ipykernel"]).output().is_ok_and(|o| o.status.success());
-    ok.then_some(python)
+    // Notebook targets interpret relative paths against the project, even when
+    // the test runner found Python on PATH. Keep virtual environment symlinks.
+    let out = Command::new(&python).args(["-c", "import ipykernel, sys; print(sys.executable)"]).output().ok()?;
+    let path = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && Path::new(&path).is_absolute()).then_some(path)
 }
 
 fn cell_outputs(view: &Entity<NotebookView>, cell: &str, cx: &gpui_kit::VisualTestContext) -> Vec<Output> {
