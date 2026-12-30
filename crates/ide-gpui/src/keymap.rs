@@ -1079,6 +1079,7 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::db::ShowDiagram>("Tools", "db.showDiagram", "Show Table Diagram"),
         a::<crate::db::ChooseSqlSource>("Tools", "db.chooseSqlSource", "Choose SQL Data Source"),
         a::<crate::db::ExecuteQuery>("Tools", "db.executeQuery", "Execute"),
+        a::<crate::db::ExplainQuery>("Tools", "db.explainQuery", "Explain SQL Query"),
         a::<crate::db::StopQuery>("Tools", "db.stopQuery", "Stop Query"),
         a::<crate::db::ExpandColumnList>("Tools", "db.expandColumnList", "Expand Column List"),
         a::<crate::db::AddRow>("Tools", "db.addRow", "Add Row"),

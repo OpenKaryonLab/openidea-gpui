@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 mod assist;
 mod details;
+mod explain;
 mod export_options;
 mod file;
 mod filter;
@@ -47,6 +48,7 @@ actions!(
     [
         ViewDatabase,
         ExecuteQuery,
+        ExplainQuery,
         ChooseSqlSource,
         StopQuery,
         AddSqliteSource,
@@ -193,6 +195,7 @@ pub struct Console {
     export_job: export_options::Job,
     editor: Entity<TextareaState>,
     pub outcomes: Vec<StatementOutcome>,
+    plan: Vec<ide_db::PlanNode>,
     /// The run failed as a whole (the connection, not a statement).
     pub error: Option<String>,
     pub running: bool,
@@ -253,6 +256,7 @@ impl Console {
             export_job: Default::default(),
             editor,
             outcomes: Vec::new(),
+            plan: Vec::new(),
             error: None,
             running: false,
             request: None,
@@ -310,6 +314,7 @@ impl Console {
             return;
         }
         let (from, to) = (utf16(&text, range.start), utf16(&text, range.end));
+        self.plan.clear();
         let id = self.source.id.clone();
         self.running = true;
         if self.file {
@@ -564,6 +569,17 @@ impl Render for Console {
                         .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
                 )
             })
+            .when(!self.file && explain::supported(&self.source), |bar| {
+                bar.child(
+                    Button::new("db-explain")
+                        .debug_selector(|| "db-explain".into())
+                        .small()
+                        .label("Explain")
+                        .tooltip("Show the query plan without running the statement")
+                        .disabled(self.running || self.pending.is_some())
+                        .on_click(cx.listener(|this, _, _, cx| this.explain(cx))),
+                )
+            })
             .child(
                 grid::tool_button("db-console-stop", "stop", "Stop", cx)
                     .when(self.request.is_none(), |d| d.opacity(0.4).cursor_default())
@@ -644,6 +660,7 @@ impl Render for Console {
             .key_context("DbConsole")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ExecuteQuery, _, cx| this.execute(cx)))
+            .on_action(cx.listener(|this, _: &ExplainQuery, _, cx| this.explain(cx)))
             .on_action(cx.listener(|this, _: &StopQuery, _, _| this.stop()))
             .on_action(cx.listener(|this, _: &ExpandColumnList, window, cx| this.expand_columns(window, cx)))
             .size_full()
@@ -682,6 +699,7 @@ impl Render for Console {
                 )
             })
             .child(div().border_t_1().border_color(p.border).child(messages))
+            .when(!self.plan.is_empty(), |d| d.child(self.plan_view(cx)))
             .child(div().flex_1().min_h_0().border_t_1().border_color(p.border).child(self.grid.clone()))
     }
 }

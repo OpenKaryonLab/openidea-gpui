@@ -38,6 +38,15 @@ impl DocView {
                     .disabled(busy)
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ExecuteQuery), cx)),
             )
+            .child(
+                Button::new("sql-explain")
+                    .debug_selector(|| "sql-explain".into())
+                    .small()
+                    .label("Explain")
+                    .tooltip("Choose a supported source to show a query plan")
+                    .disabled(busy || console.is_none_or(|c| !explain::supported(&c.source)))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ExplainQuery), cx)),
+            )
     }
 
     fn execute_file_query(&self, cx: &mut Context<Self>) {
@@ -50,6 +59,16 @@ impl DocView {
 }
 
 impl Workspace {
+    pub(crate) fn explain_file_query(&self, cx: &mut Context<Self>) {
+        let Some(doc) = self.active_editor(cx) else { return };
+        let editor = doc.read(cx);
+        let Some(console) = editor.sql_console.clone() else { return };
+        let state = editor.state.read(cx);
+        let text = state.value().to_string();
+        let range = state.selected_range();
+        console.update(cx, |c, cx| c.explain_range(text, range, cx));
+    }
+
     pub(crate) fn file_query(&mut self, execute: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.active_editor(cx).filter(|d| d.read(cx).is_sql()) else { return };
         if execute && doc.read(cx).sql_console.is_some() {

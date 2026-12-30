@@ -7152,6 +7152,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FindInFiles, window, cx| this.find_in_files(false, window, cx)))
             .on_action(cx.listener(|this, _: &ReplaceInFiles, window, cx| this.find_in_files(true, window, cx)))
             .on_action(cx.listener(|this, _: &crate::db::ExecuteQuery, window, cx| this.file_query(true, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::db::ExplainQuery, _, cx| this.explain_file_query(cx)))
             .on_action(
                 cx.listener(|this, _: &crate::db::ChooseSqlSource, window, cx| this.file_query(false, window, cx)),
             )

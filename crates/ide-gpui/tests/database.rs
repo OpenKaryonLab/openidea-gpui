@@ -570,6 +570,21 @@ const NUMBERS: [&str; 2] = [
 ];
 
 #[gpui_kit::test]
+fn explaining_a_select_keeps_the_previous_grid_and_rejects_writes(cx: &mut TestAppContext) {
+    let (mut rig, _, console) = prepared(cx, &NUMBERS);
+    run(&mut rig, &console, "SELECT 42");
+    for sql in ["SELECT * FROM n WHERE id=2", "DELETE FROM n"] {
+        rig.cx.update(|window, cx| console.update(cx, |c, cx| c.set_text(sql, window, cx)));
+        click(&mut rig, "db-explain", 1);
+        rig.until("query plan", |cx| console.read_with(cx, |c, _| !c.running));
+        assert_eq!(on_screen(&mut rig, "db-plan"), sql.starts_with("SELECT"));
+        assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("42".into()));
+    }
+    run(&mut rig, &console, "SELECT count(*) FROM n");
+    assert_eq!(console.read_with(&rig.cx, |c, _| c.result().unwrap().rows[0][0].clone()), Some("3".into()));
+}
+
+#[gpui_kit::test]
 fn row_stripes_and_table_color_mapping_are_picked_from_the_grid(cx: &mut TestAppContext) {
     let (mut rig, panel, _) = prepared(cx, &NUMBERS);
     let id = source_id(&rig, &panel);
