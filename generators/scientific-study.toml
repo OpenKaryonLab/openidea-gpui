@@ -1,0 +1,130 @@
+id = "scientific-study"
+name = "Scientific Study"
+group = "Science"
+new-folder = true
+icon = "project-python"
+description = "Start a study with notes, a data folder and an unexecuted notebook. Examples are optional."
+
+[[fields]]
+id = "example"
+label = "Contents"
+type = "choice"
+options = [
+    { value = "empty", label = "Blank study" },
+    { value = "flow", label = "Nextflow example" },
+    { value = "snake", label = "Snakemake example" },
+    { value = "counts", label = "R table example" },
+]
+default = "empty"
+
+[[files]]
+path = "README.md"
+content = '''
+# Research notes
+
+## Question
+
+## Data sources
+
+Record the source and terms of use in data/README.md.
+
+## Methods
+
+Choose a local interpreter before running analysis.ipynb. Review scripts and configure a working directory before starting a run.
+
+## Results
+
+## Limitations
+'''
+
+[[files]]
+path = "data/README.md"
+content = '''
+# Input data
+
+Document the origin, version and column definitions of each data file here.
+Any example values supplied with this folder are synthetic.
+'''
+
+[[files]]
+path = ".gitignore"
+content = '''
+.venv/
+.Rhistory
+.RData
+.ipynb_checkpoints/
+.nextflow*
+.snakemake/
+work/
+results/
+'''
+
+[[files]]
+path = "analysis.ipynb"
+content = '''
+{
+  "cells": [
+    {"cell_type":"markdown","id":"intro","metadata":{},"source":["# Study notes"]},
+    {"cell_type":"code","id":"data","metadata":{},"execution_count":null,"outputs":[],"source":[]}
+  ],
+  "metadata":{"kernelspec":{"display_name":"Python 3","language":"python","name":"python3"}},
+  "nbformat":4,
+  "nbformat_minor":5
+}
+'''
+
+[[files]]
+path = "data/observations.tsv"
+when = { example = ["flow", "snake", "counts"] }
+content = '''
+id	value
+A	4
+B	2
+C	6
+'''
+
+[[files]]
+path = "main.nf"
+when = { example = "flow" }
+content = '''
+nextflow.enable.dsl=2
+
+workflow {
+    Channel.fromPath('data/observations.tsv', checkIfExists: true)
+        .splitCsv(header: true, sep: '\t')
+        .count()
+        .view()
+}
+'''
+
+[[files]]
+path = "Snakefile"
+when = { example = "snake" }
+content = '''
+rule summary:
+    input: "data/observations.tsv"
+    output: "results/count.txt"
+    run:
+        with open(input[0]) as data, open(output[0], "w") as report:
+            next(data)
+            print(sum(1 for line in data if line.strip()), file=report)
+'''
+
+[[files]]
+path = "analysis.R"
+when = { example = "counts" }
+content = '''
+data <- read.delim("data/observations.tsv")
+print(summary(data$value))
+barplot(data$value, names.arg = data$id)
+'''
+
+[[files]]
+path = "pipeline.dot"
+when = { example = ["flow", "snake", "counts"] }
+content = '''
+digraph study {
+    input [label="observations.tsv"];
+    input -> summary;
+}
+'''

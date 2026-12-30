@@ -500,6 +500,9 @@ pub(crate) fn create_with_owner(
         std::fs::create_dir_all(&location)?;
     }
     let target = location.join(&folder);
+    if def.new_folder && target.symlink_metadata().is_ok() {
+        return Err(IdeError::invalid("Choose a new project folder"));
+    }
     if target_taken(&target) {
         return Err(IdeError::invalid(format!("{} already exists and is not empty", target.display())));
     }
@@ -557,6 +560,9 @@ pub(crate) fn create_with_owner(
     // The `after` steps run in the project's own folder: a virtual environment or an installed tool
     // records its absolute path (`bin/activate`, script shebangs), which the staging folder would leave stale.
     let was_empty_folder = target.exists();
+    if def.new_folder && was_empty_folder {
+        return Err(IdeError::invalid("The project folder already exists"));
+    }
     if was_empty_folder {
         std::fs::remove_dir(&target)?;
     }

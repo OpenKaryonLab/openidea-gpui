@@ -24,6 +24,7 @@ pub(crate) const SOURCES: &[(&str, &str)] = generators![
     "scala",
     // Python
     "python",
+    "scientific-study",
     "django",
     "fastapi",
     "flask",

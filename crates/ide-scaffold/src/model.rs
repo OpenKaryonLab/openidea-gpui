@@ -40,6 +40,9 @@ pub(crate) struct Def {
     /// Offer "Create Git repository".
     #[serde(default = "yes")]
     pub git: bool,
+    /// Require a fresh directory, even if an existing folder looks empty.
+    #[serde(default)]
+    pub new_folder: bool,
     #[serde(default)]
     pub requires: Vec<RequireDef>,
     #[serde(default)]
