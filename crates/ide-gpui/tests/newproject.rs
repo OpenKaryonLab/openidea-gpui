@@ -220,3 +220,98 @@ fn installed_dotnet_templates_replace_the_fixed_ones(cx: &mut TestAppContext) {
     rig.cx.update(|window, cx| dialog.update(cx, |d, cx| d.select_id("empty", window, cx)));
     assert!(!sent(&rig).keys().any(|k| k.starts_with("opt:")));
 }
+
+#[gpui_kit::test]
+fn setup_lists_notebooks_without_writing_the_project(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("results/chart.ipynb", b"{}"), (".venv/no.ipynb", b"{}"), ("readme.md", b"hi")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.project_setup(window, cx)));
+    let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    rig.until("setup", |cx| chooser.read_with(cx, |c, _| c.is_open()));
+    let labels = chooser.read_with(&rig.cx, |c, _| c.labels());
+    assert!(labels.iter().any(|s| s.ends_with("chart.ipynb")));
+    assert!(!labels.iter().any(|s| s.contains("no.ipynb")));
+    assert!(!rig.project().join(".idea/dataSources.xml").exists());
+}
+
+#[gpui_kit::test]
+fn local_study_view_exports_all_matching_rows_and_opens_job_history_offline(cx: &mut TestAppContext) {
+    let data = b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\ndemo\t1\t.\tN\t.\t.\tPASS\t.\n";
+    let mut rig = rig_with(cx, &[("sample.vcf", data)]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    let chosen = rig.project().join("sample.vcf");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.choose_inspector(true, window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+    rig.until("initial table", |cx| cx.debug_bounds("inspect-row-0").is_some());
+    click(&mut rig, "vcf-save".into());
+    let target = rig.project().join("result.vcf");
+    let output = target.clone();
+    rig.cx.simulate_new_path_selection(move |_| Some(output));
+    rig.until("published selection", |_| target.is_file());
+    assert_eq!(std::fs::read(&target).unwrap(), data);
+    let close = |rig: &mut common::Rig| {
+        rig.cx.dispatch_action(ide_gpui::workspace::CloseTab);
+        rig.cx.run_until_parked();
+        assert!(ws.read_with(&rig.cx, |w, cx| w.editors().read(cx).front_extra().is_none()));
+    };
+    close(&mut rig);
+    let reference = rig.project().join("demo.fa");
+    std::fs::write(&reference, b">demo\nNNNN\n").unwrap();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.choose_inspector(false, window, cx)));
+    rig.cx.run_until_parked();
+    rig.cx.simulate_path_prompt_response(move |_| Some(vec![reference]));
+    rig.until("coordinate input", |cx| cx.debug_bounds("inspect-apply").is_some());
+    assert!(!rig.project().join("demo.fa.fai").exists());
+    close(&mut rig);
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.slurm_jobs(window, cx)));
+    rig.until("offline job manager", |cx| cx.debug_bounds("slurm-panel").is_some());
+    close(&mut rig);
+}
+
+#[gpui_kit::test]
+fn study_preview_is_local_and_never_overwrites_a_folder(cx: &mut TestAppContext) {
+    let mut rig = rig_with(cx, &[("flow.dot", b"digraph { a -> b; }")]);
+    rig.trust();
+    let ws = rig.ws.clone();
+    let file = rig.project().join("flow.dot");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(file, None, window, cx)));
+    rig.until("DOT", |cx| ws.read_with(cx, |w, cx| w.active_editor(cx).is_some()));
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.preview_dot(window, cx)));
+    rig.until("graph", |cx| cx.debug_bounds("study-graph").is_some());
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.new_study(window, cx)));
+    let chooser = ws.read_with(&rig.cx, |w, _| w.chooser().clone());
+    assert!(chooser.read_with(&rig.cx, |c, _| c.is_open()));
+    let folder = rig.project().join("study");
+    assert!(!folder.exists());
+    let overlay = ws.read_with(&rig.cx, |w, _| w.overlay().clone());
+    let create = |rig: &mut common::Rig| {
+        rig.cx.update(|window, cx| chooser.update(cx, |c, cx| c.pick(window, cx)));
+        rig.cx.run_until_parked();
+        rig.cx.update(|window, cx| overlay.update(cx, |o, cx| o.choose("Create", window, cx)));
+    };
+    create(&mut rig);
+    let note = folder.join("README.md");
+    rig.until("notes", |_| std::fs::read_to_string(&note).is_ok_and(|s| s.contains("## Question")));
+    let existing = folder.join("keep.txt");
+    std::fs::write(&existing, "original").unwrap();
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.new_study(window, cx)));
+    create(&mut rig);
+    rig.cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+}
+
+#[gpui_kit::test]
+fn preview_scientific_records_without_modifying_input(cx: &mut TestAppContext) {
+    let input = b">example\nABC\n";
+    let mut rig = rig_with(cx, &[("data.fa", input)]);
+    let ws = rig.ws.clone();
+    let path = rig.project().join("data.fa");
+    rig.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_file(path.clone(), None, window, cx)));
+    rig.until("preview action", |cx| cx.debug_bounds("preview-records").is_some());
+    click(&mut rig, "preview-records".into());
+    rig.until("record table", |cx| cx.debug_bounds("record-view").is_some());
+    assert_eq!(std::fs::read(path).unwrap(), input);
+}
