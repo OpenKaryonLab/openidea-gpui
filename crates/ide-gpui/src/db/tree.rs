@@ -625,36 +625,27 @@ impl Render for DatabasePanel {
         let toolbar = div()
             .flex()
             .flex_row()
+            .flex_wrap()
+            .flex_shrink_0()
             .items_center()
             .gap_1()
             .px_2()
             .py_1()
             .child(
-                tool("db-add-sqlite", "plus", "Add SQLite Data Source\u{2026}", cx)
+                tool("db-add-sqlite", "db-sqlite", "Add SQLite Data Source\u{2026}", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.ask_sqlite(window, cx))),
             )
             .child(
-                Button::new("db-add-duckdb")
-                    .debug_selector(|| "db-add-duckdb".into())
-                    .small()
-                    .ghost()
-                    .label("+ DuckDB")
+                tool("db-add-duckdb", "db-database", "Open DuckDB File (Read-Only)…", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.ask_duckdb(window, cx))),
             )
             .child(
-                Button::new("db-network")
-                    .debug_selector(|| "db-network".into())
-                    .small()
-                    .ghost()
-                    .label("+ Network")
+                tool("db-network", "toolwindow-remote-host", "Add PostgreSQL or MySQL Data Source…", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.show_network(false, window, cx))),
             )
             .when(editable, |d| {
                 d.child(
-                    Button::new("db-edit-source")
-                        .small()
-                        .ghost()
-                        .label("Edit")
+                    tool("db-edit-source", "settings", "Edit Data Source…", cx)
                         .on_click(cx.listener(|this, _, window, cx| this.show_network(true, window, cx))),
                 )
             })
@@ -777,7 +768,7 @@ impl Render for DatabasePanel {
                             div()
                                 .p_3()
                                 .text_color(p.fg_muted)
-                                .child("Add a SQLite file with + or use Network for PostgreSQL and MySQL."),
+                                .child("Open SQLite or DuckDB, or connect to a PostgreSQL or MySQL server."),
                         )
                     }),
             )
