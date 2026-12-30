@@ -143,6 +143,20 @@ optimizations. Add KARYOFORGE_FULL_REDRAW=1 for a full-render reference.
 KARYOFORGE_TRACE_ROWS=1 emits layout hit/miss and capture/replay events to
 stderr without the text itself. Leave this unset for timed runs.
 
+### Software driver discovery in small guests
+
+In automatic economical rendering on a guest with two to four CPUs and only
+the known virtual SVGA render device, an installed lavapipe manifest allows the
+client to select the matching software Vulkan drivers. This avoids loading
+unrelated hardware driver libraries. Other graphics configurations keep their
+ordinary driver discovery.
+
+The selection is limited to the client. Terminals, language servers and run
+targets receive the original shell setting. Explicit Vulkan driver paths and
+loader selection or disable filters take priority. Set
+`VK_LOADER_DRIVERS_SELECT=*` before starting the IDE to keep all drivers
+available for comparison. Missing or invalid manifests leave discovery unchanged.
+
 ### Optional client memory limit for glibc arenas
 
 On Linux with glibc, try `KARYOFORGE_GPUI_LOW_MEMORY=1 ./karyoforge-gpui`

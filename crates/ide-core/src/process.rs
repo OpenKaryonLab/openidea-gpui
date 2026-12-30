@@ -1215,6 +1215,35 @@ fn apply_changes(
 
 #[cfg(target_os = "linux")]
 static CLIENT_MESA_LIMIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static CLIENT_VULKAN_FILTER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Select a known software driver for the desktop client without restricting its children.
+///
+/// # Safety
+/// Call only at single-threaded startup, before any worker can read the process environment.
+#[cfg(target_os = "linux")]
+pub unsafe fn select_client_vulkan_driver(manifest: &OsStr) {
+    if vulkan_overridden(|name| std::env::var_os(name).is_some()) {
+        return;
+    }
+    // SAFETY: the caller guarantees single-threaded startup.
+    unsafe { std::env::set_var("VK_LOADER_DRIVERS_SELECT", manifest) };
+    let _ = CLIENT_VULKAN_FILTER.set(());
+}
+
+#[cfg(target_os = "linux")]
+fn vulkan_overridden(has: impl Fn(&str) -> bool) -> bool {
+    [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+    ]
+    .iter()
+    .any(|name| has(name))
+}
 
 /// Limit software rasterization in the desktop client without adding a limit to the host profile.
 ///
@@ -1232,7 +1261,15 @@ pub unsafe fn limit_client_raster_threads() {
 
 #[cfg(target_os = "linux")]
 fn restore_mesa_env(changes: &mut Vec<(OsString, Option<OsString>)>, login: Option<&[(OsString, OsString)]>) {
-    let name = "LP_NUM_THREADS";
+    restore_client_renderer_var("LP_NUM_THREADS", changes, login);
+}
+
+#[cfg(target_os = "linux")]
+fn restore_client_renderer_var(
+    name: &str,
+    changes: &mut Vec<(OsString, Option<OsString>)>,
+    login: Option<&[(OsString, OsString)]>,
+) {
     let value = login.and_then(|vars| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()));
     changes.push((name.into(), value));
 }
@@ -1246,6 +1283,15 @@ fn child_env_changes(dir: Option<&Path>) -> Vec<(OsString, Option<OsString>)> {
     if CLIENT_MESA_LIMIT.get().is_some() {
         let login = login_env();
         restore_mesa_env(&mut changes, login.as_ref().map(|vars| vars.as_slice()));
+    }
+    #[cfg(target_os = "linux")]
+    if CLIENT_VULKAN_FILTER.get().is_some() {
+        let login = login_env();
+        restore_client_renderer_var(
+            "VK_LOADER_DRIVERS_SELECT",
+            &mut changes,
+            login.as_ref().map(|vars| vars.as_slice()),
+        );
     }
     let overlay = env_overlay();
     changes.retain(|(k, _)| !overlay.iter().any(|(o, _)| same_key(o, k)));
@@ -1638,6 +1684,29 @@ fn append_path_entries(path: &OsStr, extra: &OsStr) -> OsString {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn client_vulkan_selection_yields_to_manual_drivers_and_is_restored_for_children() {
+        for key in [
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_ADD_DRIVER_FILES",
+            "VK_LOADER_DRIVERS_SELECT",
+            "VK_LOADER_DRIVERS_DISABLE",
+        ] {
+            assert!(vulkan_overridden(|name| name == key));
+        }
+        assert!(!vulkan_overridden(|_| false));
+        let key = "VK_LOADER_DRIVERS_SELECT";
+        let mut fixes = Vec::new();
+        restore_client_renderer_var(key, &mut fixes, None);
+        assert_eq!(fixes, vec![(key.into(), None)]);
+        fixes.clear();
+        let login = vec![(key.into(), "*other*".into())];
+        restore_client_renderer_var(key, &mut fixes, Some(&login));
+        assert_eq!(fixes, vec![(key.into(), Some("*other*".into()))]);
+    }
+
     use super::*;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

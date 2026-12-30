@@ -97,6 +97,10 @@ fn main() {
     if economical {
         // SAFETY: like the PATH setup above, this precedes shell refresh and instance workers.
         unsafe { ide_core::process::limit_client_raster_threads() };
+        if let Some(driver) = raster::software_driver_requested() {
+            // SAFETY: renderer configuration still precedes every worker.
+            unsafe { ide_core::process::select_client_vulkan_driver(std::ffi::OsStr::new(&driver)) };
+        }
     }
     if let Some(refresh) = refresh_shell_path {
         refresh();
