@@ -74,7 +74,7 @@ pub use cache::{MAX_CACHED_TREES, SyntaxCache, SyntaxCacheStats};
 pub use cargo_specification::cargo_specification;
 pub use configuration::ConfigurationKey;
 pub use csharp_types::CsharpType;
-pub use editor::{EditorGrammar, editor_grammars};
+pub use editor::{EditorGrammar, editor_grammar, editor_grammar_names, editor_grammars};
 pub use external::{ExternalFold, ExternalSymbol, ExternalSyntax, ExternalToken, set_external_syntax};
 pub use go_layout::{FieldOrder, FieldOrderUse, StructLayout};
 pub use go_signature::GoFunction;

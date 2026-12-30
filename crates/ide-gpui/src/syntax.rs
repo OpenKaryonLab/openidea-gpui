@@ -16,19 +16,22 @@ pub fn register_grammars() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let registry = LanguageRegistry::singleton();
-        for g in ide_language::editor_grammars() {
-            // The kit knows some grammars without a query that colours them (C#, Swift, CMake, Protobuf, GraphQL).
-            if registry.language(g.name).is_none_or(|own| own.highlights.is_empty()) {
-                registry.register(
-                    g.name,
-                    &GrammarConfig::new(g.name, g.language, Vec::new(), &g.highlights, g.injections, ""),
-                );
-            }
+        for name in ide_language::editor_grammar_names() {
+            registry.update_lazy(name, move |own| {
+                // Keep the kit's queries; some bundled grammars ship without one.
+                own.filter(|own| !own.highlights.is_empty()).unwrap_or_else(|| {
+                    let g = ide_language::editor_grammar(name).expect("bundled grammar");
+                    GrammarConfig::new(g.name, g.language, Vec::new(), &g.highlights, g.injections, "")
+                })
+            });
         }
         // Before the grammar's own patterns: the first one of a node names its colour.
-        if let Some(mut php) = registry.language("php") {
-            php.highlights = format!("{PHP_ROLES}\n{}", php.highlights).into();
-            registry.register("php", &php);
+        if registry.languages().iter().any(|name| name == "php") {
+            registry.update_lazy("php", |own| {
+                let mut php = own.expect("registered PHP grammar");
+                php.highlights = format!("{PHP_ROLES}\n{}", php.highlights).into();
+                php
+            });
         }
         // The strings after `language=` comments.
         set_injection_finder(InjectionFinder {

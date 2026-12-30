@@ -43,7 +43,9 @@ pub use syntax::{DeprecatedKind, KotlinDeprecated, KotlinReplacement, ReceiverKi
 pub use syntax::{
     DocstringStyle, PythonImport, cargo_specification, python_doc_url, python_docstring, python_import_of,
 };
-pub use syntax::{EditorGrammar, ScriptTest, editor_grammars, merge_script_tests};
+pub use syntax::{
+    EditorGrammar, ScriptTest, editor_grammar, editor_grammar_names, editor_grammars, merge_script_tests,
+};
 pub use syntax::{FieldOrder, FieldOrderUse, GoFunction, PhpClass, PhpGenerator, PhpProperty, StructLayout};
 pub use syntax::{INJECTED_LANGUAGES, comment_injections, heading_anchor, takes_language_comments};
 pub use syntax::{

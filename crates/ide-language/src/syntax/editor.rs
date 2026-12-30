@@ -24,29 +24,41 @@ pub struct EditorGrammar {
 
 /// Every bundled grammar with a highlight query.
 pub fn editor_grammars() -> impl Iterator<Item = EditorGrammar> {
-    SPECS.iter().filter_map(|spec| {
-        let own = spec.highlights.as_ref()?;
-        let highlights = match spec.name {
-            // The editor keeps the match that ends first: the name alone would win over `let f x`, which ends at `x`.
-            "ocaml" | "ocaml_interface" => {
-                let variables = "(value_path (value_name) @variable)\n(type_variable) @variable";
-                editor_query(&own.query.replace("[(value_name) (type_variable)] @variable", variables), own.first_wins)
-            }
-            // `(const (_) @constant)` matches before the pattern of the literal inside, wherever it stands.
-            "fsharp" | "fsharp_signature" => editor_query(
-                &own.query.replace("(const\n  [\n   (_) @constant\n", "(const\n  [\n").replace(" @spell", ""),
-                own.first_wins,
-            ),
-            _ => editor_query(own.query, own.first_wins),
-        };
-        let injections = match spec.name {
-            "cfml" => include_str!("../../queries/cfml/injections.scm"),
-            "dockerfile" => tree_sitter_containerfile::INJECTIONS_QUERY,
-            "perl" => ts_parser_perl::INJECTIONS_QUERY,
-            _ => "",
-        };
-        Some(EditorGrammar { name: spec.name, language: Language::new(spec.language), highlights, injections })
-    })
+    SPECS.iter().filter_map(editor_grammar_from)
+}
+
+/// Names of bundled grammars without converting their highlight queries.
+pub fn editor_grammar_names() -> impl Iterator<Item = &'static str> {
+    SPECS.iter().filter(|spec| spec.highlights.is_some()).map(|spec| spec.name)
+}
+
+/// Converts only the requested grammar's highlight query for the editor.
+pub fn editor_grammar(name: &str) -> Option<EditorGrammar> {
+    SPECS.iter().find(|spec| spec.name == name).and_then(editor_grammar_from)
+}
+
+fn editor_grammar_from(spec: &super::grammars::Spec) -> Option<EditorGrammar> {
+    let own = spec.highlights.as_ref()?;
+    let highlights = match spec.name {
+        // The editor keeps the match that ends first: the name alone would win over `let f x`, which ends at `x`.
+        "ocaml" | "ocaml_interface" => {
+            let variables = "(value_path (value_name) @variable)\n(type_variable) @variable";
+            editor_query(&own.query.replace("[(value_name) (type_variable)] @variable", variables), own.first_wins)
+        }
+        // `(const (_) @constant)` matches before the pattern of the literal inside, wherever it stands.
+        "fsharp" | "fsharp_signature" => editor_query(
+            &own.query.replace("(const\n  [\n   (_) @constant\n", "(const\n  [\n").replace(" @spell", ""),
+            own.first_wins,
+        ),
+        _ => editor_query(own.query, own.first_wins),
+    };
+    let injections = match spec.name {
+        "cfml" => include_str!("../../queries/cfml/injections.scm"),
+        "dockerfile" => tree_sitter_containerfile::INJECTIONS_QUERY,
+        "perl" => ts_parser_perl::INJECTIONS_QUERY,
+        _ => "",
+    };
+    Some(EditorGrammar { name: spec.name, language: Language::new(spec.language), highlights, injections })
 }
 
 /// The editor's highlight name of a paint.
@@ -252,6 +264,21 @@ mod tests {
         let got = editor_query(query, false);
         let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(squeeze(&got), squeeze(expect));
+    }
+
+    #[test]
+    fn individual_grammars_match_the_catalogue() {
+        let names: Vec<_> = editor_grammar_names().collect();
+        let all: Vec<_> = editor_grammars().collect();
+        assert_eq!(names, all.iter().map(|g| g.name).collect::<Vec<_>>());
+        for expected in all {
+            let actual = editor_grammar(expected.name).unwrap();
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.language, expected.language);
+            assert_eq!(actual.highlights, expected.highlights);
+            assert_eq!(actual.injections, expected.injections);
+        }
+        assert!(editor_grammar("__not_a_grammar__").is_none());
     }
 
     #[test]
