@@ -119,7 +119,7 @@ pub struct Core {
     /// The plugins of every window; `None` when the host could not start.
     plugins: Option<Arc<ide_host::plugins::PluginHost>>,
     runtime: Arc<tokio::runtime::Runtime>,
-    labels: Mutex<BTreeSet<Arc<str>>>,
+    labels: Arc<Mutex<BTreeSet<Arc<str>>>>,
     /// A quit that waits for the host is under way: the app-quit hook must not repeat it.
     quitting: AtomicBool,
     /// Serves the credential prompts of `ssh` and `git` (`IdeEvent::Askpass`); `None` when it could not start.
@@ -163,6 +163,7 @@ impl Core {
             crate::android::attach::close_all();
             crate::daemons::stop_owned();
             core.host.web.remove_html();
+            drop(core);
             done.send(()).ok();
         });
         finished.await.ok();
@@ -235,7 +236,12 @@ fn stamp(path: Option<&std::path::Path>) -> FileStamp {
 
 /// A hand edit of a `settings.toml` (the app's or the project's) reaches the window as `SettingsChanged`;
 /// polled, as no file watch covers the config folder or a gitignored `.openidea/`.
-async fn watch_settings(core: Arc<Core>, host: Arc<Host>, label: Arc<str>, tx: UnboundedSender<Tagged>) {
+async fn watch_settings(
+    labels: Arc<Mutex<BTreeSet<Arc<str>>>>,
+    host: Arc<Host>,
+    label: Arc<str>,
+    tx: UnboundedSender<Tagged>,
+) {
     let stamps = |project: Option<&Arc<ide_host::Project>>| {
         (
             stamp(host.global_settings.file(ide_workspace::SettingsScope::Global)),
@@ -249,7 +255,7 @@ async fn watch_settings(core: Arc<Core>, host: Arc<Host>, label: Arc<str>, tx: U
     let mut last = effective(host.project(&label).ok().as_ref());
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if !core.labels.lock().is_ok_and(|l| l.contains(&label)) {
+        if !labels.lock().is_ok_and(|l| l.contains(&label)) {
             return;
         }
         let project = host.project(&label).ok();
@@ -280,7 +286,7 @@ async fn watch_settings(core: Arc<Core>, host: Arc<Host>, label: Arc<str>, tx: U
             continue;
         }
         let before = std::mem::replace(&mut last, after);
-        ide_host::ops::project::apply_file_edit(&core.host, &label, &before, &last);
+        ide_host::ops::project::apply_file_edit(&host, &label, &before, &last);
         if let Some(p) = project {
             let documents = p.clone();
             tokio::task::spawn_blocking(move || documents.documents.reload_properties());
@@ -370,7 +376,7 @@ impl Backend {
             host,
             plugins,
             runtime,
-            labels: Mutex::default(),
+            labels: Arc::default(),
             quitting: AtomicBool::new(false),
             askpass,
         });
@@ -531,7 +537,7 @@ impl Backend {
         if let Ok(mut labels) = core.labels.lock() {
             labels.insert(label.clone());
         }
-        core.runtime.spawn(watch_settings(core.clone(), host.clone(), label.clone(), tx.clone()));
+        core.runtime.spawn(watch_settings(core.labels.clone(), host.clone(), label.clone(), tx.clone()));
         let backend =
             Backend { host, recent, dirs, window: label, events, core, store, tx, library_roots: Arc::default() };
         if !backend.is_remote() {
@@ -640,10 +646,10 @@ impl Backend {
         }
         self.host.close_project_detached(&self.window);
         // The window's servers are gone, so the daemons they started idle: stop ours unless another window still builds.
-        let (host, core) = (self.host.clone(), self.core.clone());
+        let (host, labels) = (self.host.clone(), self.core.labels.clone());
         self.core.runtime.spawn(async move {
             host.wait_closes().await;
-            let others = core.labels.lock().map(|l| l.clone()).unwrap_or_default();
+            let others = labels.lock().map(|l| l.clone()).unwrap_or_default();
             if !others.iter().any(|l| host.project(l).is_ok_and(|p| is_gradle(&p.root))) {
                 crate::daemons::stop_owned();
             }
