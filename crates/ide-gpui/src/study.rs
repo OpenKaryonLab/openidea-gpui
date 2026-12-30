@@ -389,6 +389,8 @@ impl Render for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::prelude::v1::test;
+
     #[test]
     fn labels_do_not_change_edges_or_activate_links() {
         let g = Graph::parse(
@@ -588,6 +590,8 @@ impl Workspace {
 #[cfg(test)]
 mod record_tests {
     use super::*;
+    use core::prelude::v1::test;
+
     #[test]
     fn bounded_record_samples_never_count_partial_records() {
         let r = RecordView::parse(Records::Fasta, ">one\r\nAB\nC\n>two\nDE\n", true).unwrap();

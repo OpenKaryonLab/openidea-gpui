@@ -262,7 +262,8 @@ pub(super) fn bar<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Options, to_csv};
+
     #[test]
     fn encoding_null_and_spreadsheet_options_do_not_change_plain_csv() {
         let headings = vec!["name".into(), "value".into(), "note".into()];
