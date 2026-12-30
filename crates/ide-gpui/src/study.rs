@@ -10,8 +10,9 @@ use gpui_kit::*;
 use std::path::Path;
 mod dot;
 mod pages;
+mod slurm;
 mod stream;
-actions!(study, [NewStudy, PreviewDot, PreviewRecords, OpenRecords]);
+actions!(study, [NewStudy, PreviewDot, PreviewRecords, OpenRecords, SlurmJobs]);
 
 pub fn is_dot(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dot") || e.eq_ignore_ascii_case("gv"))
