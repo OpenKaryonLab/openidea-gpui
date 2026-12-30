@@ -983,13 +983,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             }),
             // OpenIDEA: blinking outside the viewport changes no painted caret.
             cx.observe(&blink_cursor, |input, _, cx| {
-                let visible = input.last_layout.as_ref().is_none_or(|layout| {
-                    input.selections.iter().any(|selection| {
-                        let caret = selection.cursor_offset();
-                        layout.visible_range_offset.start <= caret && caret <= layout.visible_range_offset.end
-                    })
-                });
-                if visible {
+                if input.has_visible_caret() {
                     cx.notify();
                 }
             }),
@@ -4193,10 +4187,22 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.clamp_offset_to_visible_forward(offset)
     }
 
+    fn has_visible_caret(&self) -> bool {
+        // Masked layouts use display offsets, not the document's byte offsets.
+        self.masked || self.last_layout.as_ref().is_none_or(|layout| {
+            self.selections.iter().any(|selection| {
+                let caret = selection.cursor_offset();
+                layout.visible_range_offset.start <= caret && caret <= layout.visible_range_offset.end
+            })
+        })
+    }
+
     /// Returns the true to let InputElement to render cursor, when Input is focused and current BlinkCursor is visible.
     pub(crate) fn show_cursor(&self, window: &Window, cx: &App) -> bool {
         (self.focus_handle.is_focused(window) || M::is_context_menu_open(self, cx))
             && !self.disabled
+            // Reading an entity while painting makes it a window dependency.
+            && self.has_visible_caret()
             && self.blink_cursor.read(cx).visible()
             && window.is_window_active()
     }

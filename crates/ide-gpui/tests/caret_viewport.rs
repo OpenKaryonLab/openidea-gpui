@@ -1,4 +1,4 @@
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, VisualTestContext,
     Window, div, point, px, size,
@@ -18,13 +18,7 @@ fn offscreen_carets_do_not_repaint_while_visible_primary_and_secondary_carets_bl
     cx.update(gpui_kit::init);
     let mut editor = None;
     let window = cx.open_window(size(px(240.), px(140.)), |window, cx| {
-        let state = cx.new(|cx| {
-            EditorState::new(window, cx).default_value(
-                "row
-"
-                .repeat(300),
-            )
-        });
+        let state = cx.new(|cx| EditorState::new(window, cx).default_value("row\n".repeat(300)));
         editor = Some(state.clone());
         Harness(state)
     });
@@ -46,8 +40,10 @@ fn offscreen_carets_do_not_repaint_while_visible_primary_and_secondary_carets_bl
     };
 
     let before = changes.get();
+    let wakes = cx.frame_wake_count();
     tick(&mut cx);
     assert!(changes.get() > before, "the visible caret must blink");
+    assert!(cx.frame_wake_count() > wakes, "a visible caret must invalidate its rendered window");
     cx.update(|window, cx| {
         editor.update(cx, |state, cx| state.set_scroll_offset(point(px(0.), -(height * 50.)), cx));
         window.draw(cx).clear(cx);
@@ -56,8 +52,10 @@ fn offscreen_carets_do_not_repaint_while_visible_primary_and_secondary_carets_bl
     });
     cx.run_until_parked();
     let before = changes.get();
+    let wakes = cx.frame_wake_count();
     tick(&mut cx);
     assert_eq!(changes.get(), before, "an offscreen caret must not invalidate the editor");
+    assert_eq!(cx.frame_wake_count(), wakes, "an offscreen blink must not wake the rendered window");
 
     cx.update(|window, cx| {
         editor.update(cx, |state, cx| state.set_selections(&[(0..0, false), (208..208, false)], cx));
@@ -70,8 +68,10 @@ fn offscreen_carets_do_not_repaint_while_visible_primary_and_secondary_carets_bl
     });
     cx.run_until_parked();
     let before = changes.get();
+    let wakes = cx.frame_wake_count();
     tick(&mut cx);
     assert!(changes.get() > before, "a visible secondary caret must still blink");
+    assert!(cx.frame_wake_count() > wakes, "a visible secondary caret must invalidate its rendered window");
 
     cx.update(|window, cx| {
         editor.update(cx, |state, cx| state.set_scroll_offset(point(px(0.), px(0.)), cx));
@@ -79,6 +79,43 @@ fn offscreen_carets_do_not_repaint_while_visible_primary_and_secondary_carets_bl
     });
     cx.run_until_parked();
     let before = changes.get();
+    let wakes = cx.frame_wake_count();
     tick(&mut cx);
     assert!(changes.get() > before, "scrolling back must restore caret updates");
+    assert!(cx.frame_wake_count() > wakes, "scrolling back must restore rendered caret updates");
+}
+
+struct PasswordHarness(Entity<InputState>);
+
+impl Render for PasswordHarness {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(Input::new(&self.0))
+    }
+}
+
+#[gpui_kit::test]
+fn masked_non_ascii_carets_keep_blinking(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut input = None;
+    let window = cx.open_window(size(px(240.), px(140.)), |window, cx| {
+        let state = cx.new(|cx| InputState::new(window, cx).default_value("\u{1f9ec}".repeat(4)).masked(true));
+        input = Some(state.clone());
+        PasswordHarness(state)
+    });
+    let input = input.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selections(&[(16..16, false)], cx);
+        });
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    let changes = Rc::new(Cell::new(0));
+    let seen = changes.clone();
+    let _observe = cx.update(|_, cx| cx.observe(&input, move |_, _| seen.set(seen.get() + 1)));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(changes.get() > 0, "document and masked display byte offsets differ, but the caret is visible");
 }

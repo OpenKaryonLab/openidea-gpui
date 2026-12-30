@@ -1096,6 +1096,11 @@ impl VisualTestContext {
         self.background_executor.run_until_parked();
     }
 
+    /// Counts frame wakes from entity invalidations for this test window.
+    pub fn frame_wake_count(&self) -> usize {
+        self.cx.test_window(self.window).frame_wake_count()
+    }
+
     /// Simulates the user blurring the window.
     pub fn deactivate_window(&mut self) {
         if Some(self.window) == self.test_platform.active_window() {

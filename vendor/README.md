@@ -28,7 +28,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 
 | file | what | why |
 |---|---|---|
-| input/base/state.rs | notify blink changes when any caret is within the laid-out range | avoid empty redraws during scrolling while preserving visible carets |
+| input/base/state.rs | notify and track blink state only while a caret can be painted; keep masked layouts conservative | avoid empty redraws during scrolling while preserving visible and masked carets |
 | input/base/element.rs | use existing byte offsets and unmasked line lengths, skip unneeded wrap lookups | reduce work in highlighting and layout on scroll |
 | input/base/row_cache.rs, input state, element, inline line and gpui-pre/src/text_system.rs | cache exact styled rows by text, runs, tab stops, size and font generation | share expanded layouts on vertical code editor scroll |
 | `src/input/editor/lsp/completions.rs`, `gpui-component/src/input/popovers/{completion_menu,caret_anchored}.rs` | `CompletionMenuOptions::kind_icon` (the host draws the kind icon, the Lucide ones were not served); no empty documentation panel; the popup is shifted left to fit the window instead of squeezed | completion popup look (B28) |
@@ -82,6 +82,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 
 | file | what | why |
 |---|---|---|
+| `src/app/test_context.rs` | `VisualTestContext::frame_wake_count` exposes the test window's existing counter | regression checks cover window invalidation as well as widget notifications |
 | src/frame_trace.rs, window.rs and gpui-base input/base/element.rs | opt-in inclusive frame and editor timings | separate main-thread work from driver waits in the Linux pilot |
 | src/window/editor_row.rs, window.rs, platform.rs, scene.rs | replay immutable row glyphs with the current draw order | avoid repeated atlas lookups when shifting visible text |
 | `src/scene.rs`, `src/path_winding.rs` | compare ordered primitives and expose painted bounds | invalidate both old and new pixels during software rendering |
