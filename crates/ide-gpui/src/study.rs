@@ -9,10 +9,11 @@ use gpui_kit::component::{Sizable as _, button::Button};
 use gpui_kit::*;
 use std::path::Path;
 mod dot;
+mod inspector;
 mod pages;
 mod slurm;
 mod stream;
-actions!(study, [NewStudy, PreviewDot, PreviewRecords, OpenRecords, SlurmJobs]);
+actions!(study, [NewStudy, PreviewDot, PreviewRecords, OpenRecords, SlurmJobs, GenomeBrowser, VariantFilter]);
 
 pub fn is_dot(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dot") || e.eq_ignore_ascii_case("gv"))

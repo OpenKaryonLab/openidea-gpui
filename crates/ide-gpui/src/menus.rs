@@ -986,6 +986,9 @@ pub fn attach(mut root: Div, ws: &Workspace, cx: &Context<Workspace>) -> Div {
     on!(project == Some(true), crate::study::NewStudy, |this, window, cx| this.new_study(window, cx));
     on!(project == Some(true), crate::study::OpenRecords, |this, window, cx| this.choose_records(window, cx));
     on!(project == Some(true), crate::study::SlurmJobs, |this, window, cx| this.slurm_jobs(window, cx));
+    on!(project == Some(true), crate::study::GenomeBrowser, |this, window, cx| this
+        .choose_inspector(false, window, cx));
+    on!(project == Some(true), crate::study::VariantFilter, |this, window, cx| this.choose_inspector(true, window, cx));
     on!(
         ws.active_editor(cx).is_some_and(|d| crate::study::is_dot(&d.read(cx).path)),
         crate::study::PreviewDot,
@@ -1349,6 +1352,8 @@ pub fn menus() -> Vec<Menu> {
                 MenuItem::action("Preview Scientific Records", crate::study::PreviewRecords),
                 MenuItem::action("Open Scientific Data File…", crate::study::OpenRecords),
                 MenuItem::action("Slurm Jobs", crate::study::SlurmJobs),
+                MenuItem::action("Genome Browser…", crate::study::GenomeBrowser),
+                MenuItem::action("Variant Filter…", crate::study::VariantFilter),
                 MenuItem::action("Preview DOT Pipeline", crate::study::PreviewDot),
                 MenuItem::action("Project Structure and Setup", crate::project_setup::ProjectSetup),
                 MenuItem::action("Import JetBrains Settings…", ImportJetBrainsSettings),

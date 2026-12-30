@@ -695,6 +695,8 @@ pub fn keymap_actions() -> Vec<KeymapAction> {
         a::<crate::study::PreviewRecords>("View", "study.previewRecords", "Preview Scientific Records"),
         a::<crate::study::OpenRecords>("File", "study.openRecords", "Open Scientific Data File"),
         a::<crate::study::SlurmJobs>("Tools", "study.slurmJobs", "Slurm Jobs"),
+        a::<crate::study::GenomeBrowser>("Tools", "study.genome", "Genome Browser"),
+        a::<crate::study::VariantFilter>("Tools", "study.variants", "Variant Filter"),
         a::<crate::study::PreviewDot>("View", "study.previewDot", "Preview DOT Pipeline"),
         a::<crate::study::NewStudy>("File", "study.new", "New Study from Template"),
         a::<crate::project_setup::ProjectSetup>("File", "file.projectSetup", "Project Structure and Setup"),
