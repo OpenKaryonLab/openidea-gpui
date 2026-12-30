@@ -51,8 +51,20 @@ const TEMPLATES: [(&str, &str, &str); 6] = [
 ];
 
 fn folder(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 96 && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    let upper = name.to_ascii_uppercase();
+    !name.is_empty()
+        && name.len() <= 96
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        && !matches!(upper.as_str(), "CON" | "NUL" | "PRN" | "AUX")
+        && !matches!(upper.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9'])
 }
+
+const STUDIES: [(&str, &str); 4] = [
+    ("Blank study with notebook", "empty"),
+    ("Study with a Nextflow example", "flow"),
+    ("Study with a Snakemake example", "snake"),
+    ("Study with an R table example", "counts"),
+];
 
 impl Workspace {
     pub fn new_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -63,8 +75,11 @@ impl Workspace {
                 .update(cx, |o, cx| o.notify(Level::Info, "Open a local project to create a study", cx));
         }
         let root = p.root.clone();
-        let items =
-            TEMPLATES.iter().map(|(label, file, _)| Item::new(*label).detail(format!("New folder / {file}"))).collect();
+        let items = TEMPLATES
+            .iter()
+            .map(|(label, file, _)| Item::new(*label).detail(format!("New folder / {file}")))
+            .chain(STUDIES.iter().map(|(label, _)| Item::new(*label).detail("README, data folder and notebook")))
+            .collect();
         let weak = cx.weak_entity();
         self.chooser().update(cx, |c, cx| {
             c.show(
@@ -74,11 +89,18 @@ impl Workspace {
                 false,
                 move |picked, window, cx| {
                     let Picked::Item(i) = picked else { return };
-                    let (label, file, content) = TEMPLATES[i];
+                    let (label,file,content,example)=if let Some(&(label,file,content))=TEMPLATES.get(i){
+                        (label,file,content,None)
+                    } else {
+                        let (label,example)=STUDIES[i-TEMPLATES.len()];
+                        (label,"README.md","",Some(example))
+                    };
                     let (target, root) = (weak.clone(), root.clone());
                     let prompt = Prompt {
                         title: label.into(),
-                        body: format!("Create {file} in a new project subfolder. Choose its name."),
+                        body: if example.is_some() {
+                            "Create a new study folder, including notes, data and an unexecuted notebook. Choose its name.".into()
+                        } else {format!("Create {file} in a new project subfolder. Choose its name.")},
                         input: Some("study".into()),
                         choices: vec![
                             Choice::new("Create", move |value, window, cx| {
@@ -97,12 +119,22 @@ impl Workspace {
                                         if !ws.project().is_some_and(|p| p.root == root && p.trusted) {
                                             return;
                                         }
-                                        let dir = root.join(name);
+                                        let dir = root.join(&name);
                                         let task = ws.backend.call_trusted(cx, move |host, w| async move {
                                             if host.project_root(&w)? != root {
                                                 return Err(ide_core::IdeError::invalid("The project changed"));
                                             }
                                             let path = dir.join(file);
+                                            if let Some(example)=example {
+                                                return host.blocking(move || {
+                                                    let request=ide_scaffold::CreateRequest {
+                                                        generator:"scientific-study".into(),location:root.into(),name,git:false,
+                                                        values:[("example".to_string(),example.to_string())].into(),tool_dirs:Vec::new(),
+                                                    };
+                                                    let dir=ide_scaffold::create(&request,&ide_core::CancellationToken::new(),&|_|{})?;
+                                                    Ok(dir.join("README.md"))
+                                                }).await;
+                                            }
                                             host.blocking(move || {
                                                 std::fs::create_dir(dir)
                                                     .map_err(|e| ide_core::IdeError::invalid(e.to_string()))
@@ -325,6 +357,8 @@ mod tests {
         assert!(Graph::parse("digraph { a -> }").is_err());
         assert!(folder("notes_2"));
         assert!(!folder("../x"));
+        assert!(!folder("com1"));
+        assert!(!folder("NUL"));
     }
 }
 

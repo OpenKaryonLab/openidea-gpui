@@ -43,6 +43,7 @@ fn notebooks(root: &Path) -> Vec<PathBuf> {
 }
 
 enum Step {
+    Study,
     Python,
     Runs,
     Database,
@@ -98,6 +99,7 @@ impl Workspace {
                 };
                 rows.push((Item::new(label).detail(detail), Step::Database));
                 rows.push((Item::new("Preview JetBrains settings").detail("settings.zip"), Step::Settings));
+                rows.push((Item::new("Scientific study").detail("Blank project or example files"), Step::Study));
                 for path in books {
                     rows.push((
                         Item::new(path.strip_prefix(&root).unwrap_or(&path).display().to_string()).detail("Notebook"),
@@ -119,6 +121,7 @@ impl Workspace {
                                     return;
                                 }
                                 match &steps[i] {
+                                    Step::Study => ws.new_study(window, cx),
                                     Step::Python => {
                                         window.dispatch_action(Box::new(crate::python::ConfigurePythonInterpreter), cx)
                                     }
