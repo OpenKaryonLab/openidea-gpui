@@ -111,6 +111,8 @@ fn sizes_known(driver: DbDriver) -> bool {
     matches!(driver, DbDriver::Postgres | DbDriver::Mysql)
 }
 
+mod duck;
+
 impl DatabasePanel {
     fn close_source(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected_source() else { return };
@@ -630,6 +632,14 @@ impl Render for DatabasePanel {
             .child(
                 tool("db-add-sqlite", "plus", "Add SQLite Data Source\u{2026}", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.ask_sqlite(window, cx))),
+            )
+            .child(
+                Button::new("db-add-duckdb")
+                    .debug_selector(|| "db-add-duckdb".into())
+                    .small()
+                    .ghost()
+                    .label("+ DuckDB")
+                    .on_click(cx.listener(|this, _, window, cx| this.ask_duckdb(window, cx))),
             )
             .child(
                 Button::new("db-network")
