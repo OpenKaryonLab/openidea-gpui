@@ -504,6 +504,9 @@ async fn start_inner(
         return Err(IdeError::invalid("Tomcat Local requires the local machine"));
     }
     if let Some(id) = config.extras.target.as_deref().filter(|t| !t.is_empty()) {
+        if config.kind == "r" && config.extras.params.get("renvProject").is_some_and(|s| !s.trim().is_empty()) {
+            return Err(IdeError::invalid("Choose a local target for renv"));
+        }
         let settings = project.settings.effective();
         if id.starts_with("plugin-target:") {
             let plugins =

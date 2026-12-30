@@ -396,6 +396,37 @@ static GO: Type = Type {
     },
 };
 
+static R_SCRIPT: Type = Type {
+    id: "r",
+    label: "R Script",
+    owns_cwd: false,
+    defaults: &[("command", "Rscript"), ("script", "main.R")],
+    fields: &[
+        req("command", "Rscript executable"),
+        f("interpreterOptions", "Interpreter options"),
+        req("script", "R script"),
+        f("args", "Arguments"),
+        f("renvProject", "renv project"),
+    ],
+    line: |q| {
+        let mut args = words(q, "interpreterOptions");
+        if !p(q, "renvProject").trim().is_empty() {
+            args.extend(["--no-environ".into(), "--no-site-file".into()]);
+        }
+        let script = p(q, "script").trim();
+        args.push(if script.starts_with('-') { format!("./{script}") } else { script.to_owned() });
+        args.extend(words(q, "args"));
+        line(p(q, "command").trim(), args)
+    },
+    from: |c| {
+        let (script, args) = c.args.split_first()?;
+        if !name_of(&c.command).eq_ignore_ascii_case("Rscript") || script.starts_with('-') {
+            return None;
+        }
+        Some(params(&[("command", c.command.clone()), ("script", script.clone()), ("args", join_args(args))]))
+    },
+};
+
 static PYTHON: Type = Type {
     id: "python",
     label: "Python",
@@ -2118,7 +2149,7 @@ static UNITY_CONSOLE: Type = Type {
     from: |_| Some(Params::new()),
 };
 
-pub static TYPES: [&Type; 30 + cfg!(target_os = "macos") as usize] = [
+pub static TYPES: &[&Type] = &[
     #[cfg(target_os = "macos")]
     &XCODE,
     &SHELL,
@@ -2128,6 +2159,7 @@ pub static TYPES: [&Type; 30 + cfg!(target_os = "macos") as usize] = [
     &NODE,
     &PYTHON,
     &PYTEST,
+    &R_SCRIPT,
     &GO,
     &APPLICATION,
     &JAR,
@@ -2297,6 +2329,32 @@ mod tests {
             allow_parallel: false,
             extras: Default::default(),
         }
+    }
+
+    #[test]
+    fn r_scripts_use_distinct_arguments_and_preserve_older_commands() {
+        let ty = type_for("r").unwrap();
+        let mut saved = config("r", "Rscript", &["old script.R", "one two"]);
+        let mut q = ty.form_params(&saved).unwrap();
+        assert_eq!(q["script"], "old script.R");
+        q.insert("renvProject".into(), "lib dir".into());
+        q.insert("command".into(), "/R tools/Rscript".into());
+        q.insert("interpreterOptions".into(), "--verbose".into());
+        q.insert("args".into(), r#""a b" -e "print(2)""#.into());
+        saved = ty.apply(saved, q.clone());
+        assert_eq!(saved.command, "/R tools/Rscript");
+        assert_eq!(
+            saved.args,
+            ["--verbose", "--no-environ", "--no-site-file", "old script.R", "a b", "-e", "print(2)"]
+        );
+        assert_eq!(ty.form_params(&saved), Some(q));
+        assert!(ty.form_params(&config("r", "Rscript", &["-e", "1"])).is_none());
+        let mut plain = ty.new_params();
+        assert_eq!((ty.line)(&plain).args, ["main.R"]);
+        plain.insert("script".into(), "-e".into());
+        assert_eq!((ty.line)(&plain).args, ["./-e"]);
+        plain.remove("script");
+        assert_eq!(ty.missing(&plain)[0].key, "script");
     }
 
     #[test]
@@ -3183,7 +3241,7 @@ esac
     /// cmd runs the Stop on Windows: `\` stays single, as the path is written there.
     #[test]
     fn the_windows_android_stop_is_a_cmd_line_with_the_path_as_written() {
-        let adb = r"C:\Users\me\AppData\Local\Android\Sdk\platform-tools\adb.exe";
+        let adb = r"C:\Tools\Android SDK\platform-tools\adb.exe";
         assert_eq!(
             android_stop_with(adb, "com.example.app", true).unwrap(),
             format!("\"{adb}\" shell am force-stop com.example.app")

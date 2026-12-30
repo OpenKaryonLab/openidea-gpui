@@ -4512,7 +4512,7 @@ fn reports_label(tab: Option<&RunTab>, cx: &App) -> &'static str {
     if memcheck { "Memcheck" } else { "Sanitizers" }
 }
 
-const KINDS: [&str; 21 + cfg!(target_os = "macos") as usize] = [
+const KINDS: &[&str] = &[
     #[cfg(target_os = "macos")]
     "xcode",
     "flutter",
@@ -4524,6 +4524,7 @@ const KINDS: [&str; 21 + cfg!(target_os = "macos") as usize] = [
     "node-attach",
     "python",
     "pytest",
+    "r",
     "go",
     "application",
     "jar-application",
@@ -5175,6 +5176,16 @@ impl ConfigForm {
             for field in ty.missing(&config.extras.params) {
                 errors.insert(field.key, format!("{} is required", field.label));
             }
+            if config.kind == "r" && config.extras.params.get("renvProject").is_some_and(|s| !s.trim().is_empty()) {
+                if config.extras.target.as_deref().is_some_and(|t| !t.is_empty()) {
+                    errors.insert("renvProject", "Choose a local target for renv".to_owned());
+                }
+                if config.extras.params.get("interpreterOptions").is_some_and(|s| {
+                    ide_run::import::split_args(s).iter().any(|a| matches!(a.as_str(), "--vanilla" | "--no-init-file"))
+                }) {
+                    errors.insert("interpreterOptions", "Remove --vanilla and --no-init-file to load renv".to_owned());
+                }
+            }
             if config.kind == "android" {
                 for (key, error) in runtypes::android_errors(&config.extras.params) {
                     errors.entry(key).or_insert_with(|| error.to_owned());
@@ -5479,10 +5490,14 @@ impl Render for ConfigForm {
         let env_files_row = browse_row("Env files", &self.env_files, Browse::EnvFiles, cx);
         let stdin_row = browse_row("Redirect input", &self.stdin_file, Browse::Stdin, cx);
         let kinds = KINDS.iter().filter(|&&k| !self.template || k != "compound").map(|&k| {
-            chip(format!("cfg-kind-{k}"), if k == "xcode" { "Xcode App" } else { k }, self.kind == k)
-                .when(self.base.is_none() || self.template, |d| {
-                    d.on_click(cx.listener(move |this, _, window, cx| this.set_kind(k, window, cx)))
-                })
+            let label = match k {
+                "xcode" => "Xcode App",
+                "r" => "R Script",
+                _ => k,
+            };
+            chip(format!("cfg-kind-{k}"), label, self.kind == k).when(self.base.is_none() || self.template, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| this.set_kind(k, window, cx)))
+            })
         });
         let steps = self.before_launch.iter().enumerate().map(|(i, t)| {
             div()

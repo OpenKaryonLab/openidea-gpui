@@ -32,7 +32,6 @@ pub fn kind_label(kind: &str) -> String {
         "kotlinc" => "Kotlin Single File",
         "native" => "Native Executable",
         "php" => "PHP",
-        "r" => "R",
         "scala-cli" => "Scala CLI",
         "kotlin" => "Kotlin Script",
         "" => "Other",

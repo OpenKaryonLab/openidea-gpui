@@ -567,6 +567,9 @@ impl ProcessManager {
                 crate::python_path::activate_conda(&mut env.vars, &conda.prefix, !env.clear, user_set)?;
             }
         }
+        if config.kind == "r" {
+            crate::renv::prepare(config, &cwd, &mut env.vars)?;
+        }
         if let Some(plots) = &options.plots {
             let inherit_in = (!env.clear).then_some(cwd.as_path());
             if crate::is_python_kind(&config.kind) {
@@ -1951,6 +1954,70 @@ mod tests {
             debug_adapter: None,
             allow_parallel: false,
             extras: Default::default(),
+        }
+    }
+
+    #[test]
+    fn renv_requires_a_lock_and_an_enabled_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = bare_config(BTreeMap::new());
+        c.kind = "r".into();
+        let mut env = BTreeMap::new();
+        crate::renv::prepare(&c, dir.path(), &mut env).unwrap();
+        assert!(env.is_empty());
+        c.extras.params.insert("renvProject".into(), ".".into());
+        assert!(crate::renv::prepare(&c, dir.path(), &mut env).unwrap_err().message.contains("renv.lock"));
+        std::fs::write(dir.path().join("renv.lock"), "{}").unwrap();
+        for flag in ["--vanilla", "--no-init-file"] {
+            c.extras.params.insert("interpreterOptions".into(), flag.into());
+            assert!(crate::renv::prepare(&c, dir.path(), &mut env).is_err());
+        }
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Rscript with renv and PNG support"]
+    fn renv_and_plots_share_the_profile_and_keep_script_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let dir = cwd.join("project one's");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("renv.lock"), r#"{"R":{"Version":"4.5.0","Repositories":[]},"Packages":{}}"#).unwrap();
+        std::fs::write(cwd.join(".Rprofile"), "stop('unexpected profile')").unwrap();
+        std::fs::write(
+            cwd.join("script one.R"),
+            r#"
+            stopifnot(identical(commandArgs(TRUE), c("-e", "two words")))
+            stopifnot(normalizePath(renv::project()) == normalizePath("project one's"))
+            stopifnot(!nzchar(Sys.getenv("KARYOFORGE_RENV_PROJECT")))
+            if (Sys.getenv("TEST_PLOTS") == "yes") plot(1:4)
+        "#,
+        )
+        .unwrap();
+        let mut c = bare_config(BTreeMap::new());
+        c.kind = "r".into();
+        c.extras.params.insert("renvProject".into(), "project one's".into());
+        let plots = crate::plots::Plots { backend: cwd.join("backend"), dir: cwd.join("plots") };
+        crate::plots::install(&plots.backend).unwrap();
+        std::fs::create_dir(&plots.dir).unwrap();
+        for enabled in [false, true] {
+            let mut env = BTreeMap::new();
+            crate::renv::prepare(&c, cwd, &mut env).unwrap();
+            if enabled {
+                crate::plots::add_r(&mut env, &plots, None);
+            }
+            let output = Command::new("Rscript")
+                .args(["--no-environ", "--no-site-file", "script one.R", "-e", "two words"])
+                .current_dir(cwd)
+                .envs(env)
+                .env("HOME", cwd)
+                .env("R_USER", cwd)
+                .env("RENV_CONFIG_SANDBOX_ENABLED", "FALSE")
+                .env("TEST_PLOTS", if enabled { "yes" } else { "no" })
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(std::fs::read_dir(&plots.dir).unwrap().count(), usize::from(enabled));
         }
     }
 
