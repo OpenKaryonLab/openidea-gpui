@@ -396,6 +396,56 @@ static GO: Type = Type {
     },
 };
 
+fn workflow_line(q: &Params, mode: &str) -> Line {
+    let mut args = words(q, "options");
+    args.push(mode.to_owned());
+    let file = p(q, "script").trim();
+    args.push(if file.starts_with('-') { format!("./{file}") } else { file.to_owned() });
+    args.extend(words(q, "args"));
+    line(p(q, "command").trim(), args)
+}
+
+fn workflow_params(c: &RunConfig, name: &str, mode: &str) -> Option<Params> {
+    if name_of(&c.command) != name || c.args.first()?.as_str() != mode {
+        return None;
+    }
+    Some(params(&[
+        ("command", c.command.clone()),
+        ("script", c.args.get(1)?.clone()),
+        ("args", join_args(&c.args[2..])),
+    ]))
+}
+
+static NEXTFLOW: Type = Type {
+    id: "nextflow",
+    label: "Nextflow",
+    owns_cwd: false,
+    defaults: &[("command", "nextflow"), ("script", "main.nf")],
+    fields: &[
+        req("command", "Nextflow executable"),
+        f("options", "Launcher options"),
+        req("script", "Workflow script"),
+        f("args", "Arguments"),
+    ],
+    line: |q| workflow_line(q, "run"),
+    from: |c| workflow_params(c, "nextflow", "run"),
+};
+
+static SNAKEMAKE: Type = Type {
+    id: "snakemake",
+    label: "Snakemake",
+    owns_cwd: false,
+    defaults: &[("command", "snakemake"), ("script", "Snakefile"), ("args", "--cores 1")],
+    fields: &[
+        req("command", "Snakemake executable"),
+        f("options", "Launcher options"),
+        req("script", "Workflow script"),
+        f("args", "Arguments"),
+    ],
+    line: |q| workflow_line(q, "--snakefile"),
+    from: |c| workflow_params(c, "snakemake", "--snakefile"),
+};
+
 static R_SCRIPT: Type = Type {
     id: "r",
     label: "R Script",
@@ -2160,6 +2210,8 @@ pub static TYPES: &[&Type] = &[
     &PYTHON,
     &PYTEST,
     &R_SCRIPT,
+    &NEXTFLOW,
+    &SNAKEMAKE,
     &GO,
     &APPLICATION,
     &JAR,
@@ -2328,6 +2380,28 @@ mod tests {
             debug_adapter: None,
             allow_parallel: false,
             extras: Default::default(),
+        }
+    }
+
+    #[test]
+    fn workflow_forms_preserve_launcher_and_script_arguments() {
+        for (kind, mode) in [("nextflow", "run"), ("snakemake", "--snakefile")] {
+            let ty = type_for(kind).unwrap();
+            let mut q = ty.new_params();
+            let defaults = (ty.line)(&q);
+            if kind == "snakemake" {
+                assert_eq!(defaults.args, ["--snakefile", "Snakefile", "--cores", "1"]);
+            } else {
+                assert_eq!(defaults.args, ["run", "main.nf"]);
+            }
+            q.insert("command".into(), format!("/tools dir/{kind}"));
+            q.insert("script".into(), "data dir/flow".into());
+            q.insert("options".into(), "--flag".into());
+            q.insert("args".into(), r#"--label "two words""#.into());
+            let saved = ty.apply(config(kind, kind, &[]), q.clone());
+            assert_eq!(saved.args, ["--flag", mode, "data dir/flow", "--label", "two words"]);
+            assert_eq!(ty.form_params(&saved), Some(q));
+            assert!(ty.form_params(&config(kind, kind, &["--help"])).is_none());
         }
     }
 
