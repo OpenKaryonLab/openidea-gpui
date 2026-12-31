@@ -2895,7 +2895,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
-            let line_text: String = display_text.slice_line(buffer_line).into();
+            let line_text: std::borrow::Cow<'_, str> = display_text.slice_line(buffer_line).into();
             let line_item = state.display_map.line(buffer_line).expect("line should exists in wrapper");
 
             debug_assert_eq!(line_item.len(), line_text.len());
@@ -3014,6 +3014,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     wrapped_lines.push(InputLine::inline(line_text[range.clone()].to_string().into(), fragments));
                     continue;
                 }
+                let text = &line_text[range.clone()];
+                if row_count == 1
+                    && bg_segments.is_empty()
+                    && let Some(cache) = cache.as_ref()
+                    && let Some((line, runs)) = cache.lookup(buffer_line, text, font_size, tab_stop, |runs| {
+                        run_index.matches(run_offset, range, runs)
+                    })
+                {
+                    line_has_background |= has_background(runs);
+                    wrapped_lines.push(InputLine::from(line));
+                    continue;
+                }
                 let line_runs = run_index.runs_for_range(run_offset, range);
                 let line_runs = if bg_segments.is_empty() {
                     line_runs
@@ -3025,7 +3037,6 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     )
                 };
 
-                let text = &line_text[range.clone()];
                 let line_runs = align_runs_to_char_boundaries(text, &line_runs).unwrap_or(line_runs);
                 line_has_background |= has_background(&line_runs);
                 let shape =
@@ -4470,6 +4481,38 @@ impl<'a> RunIndex<'a> {
             })
             .collect();
         Self { runs, starts }
+    }
+
+    // A cached row already has UTF-8 aligned runs. Comparing the clipped
+    // input exactly permits a hit without allocating a temporary run vector.
+    // Any mismatch (including a split character) takes the normal path.
+    fn matches(&self, line_offset: usize, range: &Range<usize>, cached: &[TextRun]) -> bool {
+        let start = line_offset + range.start;
+        let end = line_offset + range.end;
+        let first = self.starts.partition_point(|&s| s <= start).saturating_sub(1);
+        let mut cached = cached.iter();
+        for (run, &at) in self.runs[first..].iter().zip(&self.starts[first..]) {
+            if at >= end {
+                break;
+            }
+            let len = (at + run.len).min(end).saturating_sub(at.max(start));
+            if len == 0 {
+                continue;
+            }
+            let Some(old) = cached.next() else { return false };
+            // Only the two boundary runs may need a different length.
+            let clipped;
+            let current = if len == run.len {
+                run
+            } else {
+                clipped = TextRun { len, ..run.clone() };
+                &clipped
+            };
+            if old != current {
+                return false;
+            }
+        }
+        cached.next().is_none()
     }
 
     /// Same as [`runs_for_range`] over all the runs.
@@ -8374,6 +8417,23 @@ mod tests {
     }
 
     #[test]
+    fn cached_runs_require_the_same_boundaries_and_style() {
+        let text = "aλ🎉";
+        let runs = [TextRun { len: 2, ..Default::default() }, TextRun { len: 5, ..Default::default() }];
+        let range = 0..text.len();
+        let aligned = align_runs_to_char_boundaries(text, &runs).unwrap();
+        assert!(!RunIndex::new(&runs).matches(0, &range, &aligned));
+        let index = RunIndex::new(&aligned);
+        assert!(index.matches(0, &range, &aligned));
+        let mut changed = aligned.clone();
+        changed[0].font = gpui::font("Other");
+        assert!(!index.matches(0, &range, &changed));
+        changed[0] = TextRun { color: gpui::red(), ..aligned[0].clone() };
+        assert!(!index.matches(0, &range, &changed));
+        assert!(!index.matches(0, &range, &runs));
+    }
+
+    #[test]
     fn indexed_runs_match_a_scan_from_the_first_run() {
         let lens = [3, 0, 1, 5, 0, 0, 1, 12, 7, 0, 2];
         let runs: Vec<TextRun> = lens
@@ -8393,6 +8453,14 @@ mod tests {
         for line_offset in 0..=total {
             for start in 0..=total + 2 {
                 for end in start..=total + 2 {
+                    let clipped = runs_for_range(&runs, line_offset, &(start..end));
+                    assert!(index.matches(line_offset, &(start..end), &clipped));
+                    if let Some((last, rest)) = clipped.split_last() {
+                        assert!(!index.matches(line_offset, &(start..end), rest));
+                        let mut changed = clipped.clone();
+                        changed.last_mut().unwrap().background_color = Some(last.color);
+                        assert!(!index.matches(line_offset, &(start..end), &changed));
+                    }
                     assert_eq!(
                         lens(index.runs_for_range(line_offset, &(start..end))),
                         lens(runs_for_range(&runs, line_offset, &(start..end))),

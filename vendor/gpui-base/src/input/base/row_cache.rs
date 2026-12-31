@@ -3,6 +3,9 @@ use super::tab_stops::expand_tabs;
 use gpui::{EditorRow, Pixels, ShapedLine, TextRun, WindowTextSystem};
 use std::rc::{Rc, Weak};
 
+static TRACE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("KARYOFORGE_TRACE_ROWS").is_some());
+
 const SLOTS: usize = 96;
 const MAX_BYTES: usize = 512;
 const MAX_RUNS: usize = 32;
@@ -33,6 +36,24 @@ impl RowCache {
         }
     }
 
+    pub(super) fn lookup(
+        &self,
+        row: usize,
+        text: &str,
+        size: Pixels,
+        tab: Pixels,
+        matches: impl FnOnce(&[TextRun]) -> bool,
+    ) -> Option<(Rc<EditorRow>, &[TextRun])> {
+        let old = self.slots[row % SLOTS].as_ref()?;
+        if old.row != row || old.size != size || old.tab != tab || &*old.line.text != text || !matches(&old.runs) {
+            return None;
+        }
+        if *TRACE {
+            eprintln!("editor-layout hit");
+        }
+        Some((old.line.clone(), &old.runs))
+    }
+
     pub(super) fn get_or_shape(
         &mut self,
         row: usize,
@@ -42,21 +63,10 @@ impl RowCache {
         runs: Vec<TextRun>,
         shape: impl FnOnce(&[TextRun]) -> ShapedLine,
     ) -> Rc<EditorRow> {
-        static TRACE: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("KARYOFORGE_TRACE_ROWS").is_some());
-        let slot = &mut self.slots[row % SLOTS];
-        if let Some(old) = slot
-            && old.row == row
-            && old.size == size
-            && old.tab == tab
-            && &*old.line.text == text
-            && old.runs == runs
-        {
-            if *TRACE {
-                eprintln!("editor-layout hit");
-            }
-            return old.line.clone();
+        if let Some((line, _)) = self.lookup(row, text, size, tab, |old| old == runs) {
+            return line;
         }
+        let slot = &mut self.slots[row % SLOTS];
         if *TRACE {
             eprintln!("editor-layout miss");
         }
