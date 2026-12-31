@@ -94,6 +94,7 @@ pub struct Lens {
     seen: Option<(Range<usize>, u64)>,
     /// The text revision and the declarations the latest pass was asked with.
     asked: RefCell<Option<(u64, Vec<TargetKey>)>>,
+    pending: crate::debounce::Debounce,
     task: Option<Task<()>>,
 }
 
@@ -359,6 +360,7 @@ fn vision(view: &DocView) -> ide_core::editor_settings::InlayHintsSettings {
 }
 
 fn clear(view: &mut DocView, cx: &mut Context<DocView>) {
+    view.lens.pending = Default::default();
     view.lens.task = None;
     if !view.lens.rows.borrow().is_empty() {
         view.lens.rows.borrow_mut().clear();
@@ -376,11 +378,21 @@ pub fn later(view: &mut DocView, delay: Duration, cx: &mut Context<DocView>) {
     if !settings.code_vision {
         return clear(view, cx);
     }
+    // Cancel an obsolete pass immediately, but do not submit a new platform
+    // timer for every visible row change. Read settings and targets at delivery.
+    if !delay.is_zero() {
+        view.lens.task = None;
+        view.lens.pending.schedule(delay, cx, |this, cx| {
+            this.update(cx, |v, cx| later(v, Duration::ZERO, cx)).ok();
+        });
+        return;
+    }
+    view.lens.pending = Default::default();
     let (usages, author) = (settings.code_vision_usages, settings.code_vision_author);
     let inheritors = settings.code_vision_inheritors;
     let task = fetch(
         cx,
-        delay,
+        Duration::ZERO,
         false,
         move |v, cx| {
             let rev = v.decor.rev;

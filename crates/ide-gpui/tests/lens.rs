@@ -126,6 +126,34 @@ fn counts_wait_900_ms_after_an_edit_and_cover_only_what_is_in_view(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn scrolling_defers_counts_until_the_last_viewport_settles(cx: &mut TestAppContext) {
+    let text: String = (0..400).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes())]);
+    let view = open(&mut rig);
+    wait(&mut rig, "the first counts", |cx| !rows(cx, &view).is_empty());
+    let mut before = 0;
+    while before != rig.asked("textDocument/references") {
+        before = rig.asked("textDocument/references");
+        rig.settle(Duration::from_millis(1200));
+    }
+    let state = view.read_with(&rig.cx, |v, _| v.state.clone());
+    for y in [-2400., -4000., -6400.] {
+        state.update_in(&mut rig.cx, |s, _, cx| s.set_scroll_y_f64(y, cx));
+        rig.cx.update(|window, cx| window.draw(cx).clear(cx));
+        rig.cx.run_until_parked();
+        rig.cx.executor().advance_clock(Duration::from_millis(500));
+        rig.cx.run_until_parked();
+    }
+    let last = state.read_with(&rig.cx, |s, _| s.visible_row_range().unwrap());
+    assert!(last.start > 100, "{last:?}");
+    assert_eq!(rig.asked("textDocument/references"), before);
+    wait(&mut rig, "counts for the last viewport", |cx| {
+        rows(cx, &view).iter().any(|(row, count, _)| last.contains(&(*row as usize)) && count.is_some())
+    });
+    assert!(rig.asked("textDocument/references") > before);
+}
+
+#[gpui_kit::test]
 fn a_lens_scrolled_under_the_top_edge_is_cut_there(cx: &mut TestAppContext) {
     let text: String = (0..60).map(|i| format!("fn f{i}() {{}}\n")).collect();
     let (mut rig, _) = rig_fake(cx, &[("a.fk", text.as_bytes())]);
