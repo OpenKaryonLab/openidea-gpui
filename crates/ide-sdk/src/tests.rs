@@ -1522,6 +1522,9 @@ fn lightweight_python_scopes_allocator_defaults_to_the_builtin_ty_server() {
     let mut servers = language_servers("python", &defs, &s);
     assert_eq!(servers[0].name, "ty");
     assert_eq!(servers[0].env.contains_key(KEY), std::env::var_os(KEY).is_none());
+    if let Some(config) = servers[0].env.get(KEY) {
+        assert!(config.split(',').any(|entry| entry == "thp:never"));
+    }
     assert!(servers[1].env.is_empty());
     assert!(defs[1].env.is_empty());
     assert!(language_servers("other", &defs, &s).iter().all(|c| c.env.is_empty()));

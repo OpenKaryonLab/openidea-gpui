@@ -2324,16 +2324,16 @@ pub fn language_servers(language: &str, defined: &[LanguageServerConfig], s: &Se
         #[cfg(target_os = "linux")]
         {
             // The Linux ty wheel uses prefixed jemalloc. Let it return transient
-            // indexing allocations while idle, without changing analysis or the IDE's environment.
+            // indexing allocations while idle and avoid retaining huge pages
+            // for sparsely populated arenas on hosts with THP enabled.
             const KEY: &str = "_RJEM_MALLOC_CONF";
             if out[0].command == "ty"
                 && s.language_servers.get("ty").is_none_or(|ls| ls.command.trim().is_empty())
                 && std::env::var_os(KEY).is_none()
             {
-                out[0]
-                    .env
-                    .entry(KEY.into())
-                    .or_insert_with(|| "narenas:1,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0".into());
+                out[0].env.entry(KEY.into()).or_insert_with(|| {
+                    "narenas:1,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,thp:never".into()
+                });
             }
         }
         for server in &mut out[1..] {
