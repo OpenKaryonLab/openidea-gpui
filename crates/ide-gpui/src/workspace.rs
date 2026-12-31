@@ -592,7 +592,7 @@ pub struct Workspace {
     mcp_queue: Vec<(u32, ide_core::event::McpUiRequest)>,
     /// The open editors the MCP server was last told, the report on its way, and the focused editor watched.
     mcp_reported: Option<String>,
-    mcp_report: Option<Task<()>>,
+    mcp_report: crate::debounce::Debounce,
     mcp_watch: Option<(EntityId, Subscription)>,
     /// The text tab used last: the view that showed it and the tab it belongs to.
     mcp_last_text: Option<(WeakEntity<DocView>, WeakEntity<DocView>)>,
@@ -1501,7 +1501,7 @@ impl Workspace {
             new_crate: None,
             export_html: None,
             mcp_reported: None,
-            mcp_report: None,
+            mcp_report: Default::default(),
             mcp_watch: None,
             mcp_last_text: None,
             whats_new_pending: false,
@@ -2151,10 +2151,10 @@ impl Workspace {
         if let Some(view) = area.active() {
             self.mcp_last_text = Some((view.downgrade(), area.tab_of(view, cx).downgrade()));
         }
-        self.mcp_report = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(300)).await;
-            this.update_in(cx, |this, window, cx| this.report_mcp_editors(window, cx)).ok();
-        }));
+        let handle = window.window_handle();
+        self.mcp_report.schedule(Duration::from_millis(300), cx, move |this, cx| {
+            handle.update(cx, |_, window, cx| this.update(cx, |w, cx| w.report_mcp_editors(window, cx)).ok()).ok();
+        });
     }
 
     /// The text tab used last, while an agent's tab is in front of it and it is still open.
@@ -2167,7 +2167,6 @@ impl Workspace {
     }
 
     fn report_mcp_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mcp_report = None;
         if !self.project().is_some_and(|p| p.trusted) {
             return;
         }

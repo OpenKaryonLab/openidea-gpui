@@ -46,6 +46,7 @@ pub mod customtype;
 pub mod daemons;
 pub mod db;
 pub mod dbgdata;
+mod debounce;
 pub mod debug;
 pub mod deco_ui;
 pub mod decor;
