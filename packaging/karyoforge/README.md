@@ -84,7 +84,10 @@ a retained BGRA texture and a compatible little-endian 32-bit X visual.
 Native Wayland keeps the ordinary swapchain. Full redraw overrides it.
 Exposure resends the full retained image. Unsupported scenes and detected
 readback or transport failures switch that window back to the swapchain.
-The readback waits for the device. Separate rectangles and large transfers
+The last region and readback copies share one queue submission. Earlier
+regions are submitted before the next writes to the instance buffer.
+An unchanged, exposed window only needs a copy. The readback still waits
+for the device. Separate rectangles and large transfers
 can become visible at different times. Use Standard if you see tearing.
 
 ### Checking a rendering change

@@ -426,7 +426,7 @@
          // The acquired texture is the authority on frame dimensions; the surface
          // configuration is only a request.
          let size = Size {
-@@ -1160,13 +1245,177 @@
+@@ -1160,13 +1245,180 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -483,24 +483,11 @@
 +            revision,
 +        );
 +        drop(_damage);
-+        let Some(history) = core.history.as_ref() else {
++        if core.history.is_none() {
 +            core.resources.queue.submit(std::iter::empty());
 +            anyhow::bail!("unsupported scene");
-+        };
-+        let view = history.view.clone();
-+        let texture = history.texture.clone();
-+        let result = (|| {
-+            if plan != [Redraw::Reuse; 2] {
-+                core.write_gamma();
-+                core.render_plan(scene, &view, size, wgpu::Color::TRANSPARENT, None, plan)?;
-+            }
-+            let regions = if expose {
-+                [Redraw::Full, Redraw::Reuse]
-+            } else {
-+                plan
-+            };
-+            core.read_regions(&texture, regions, &mut put)
-+        })();
++        }
++        let result = core.render_and_read(scene, size, plan, expose, &mut put);
 +        if result.is_err() {
 +            core.readback = None;
 +            core.packed = Vec::new();
@@ -512,12 +499,32 @@
 +}
 +
 +impl WgpuRendererCore {
-+    fn read_regions(
++    fn render_and_read(
 +        &mut self,
-+        texture: &wgpu::Texture,
-+        regions: [Redraw; 2],
++        scene: &Scene,
++        size: Size<DevicePixels>,
++        plan: [Redraw; 2],
++        expose: bool,
 +        put: &mut impl FnMut(u32, u32, u32, u32, &[u8]) -> Result<()>,
 +    ) -> Result<()> {
++        let history = self.history.as_ref().context("missing retained frame")?;
++        let texture = history.texture.clone();
++        let regions = if expose {
++            [Redraw::Full, Redraw::Reuse]
++        } else {
++            plan
++        };
++        // Finish the final region and copy its pixels in the same submission.
++        // Exposure may need a full copy without any drawing.
++        let mut encoder = if plan != [Redraw::Reuse; 2] {
++            let view = history.view.clone();
++            self.write_gamma();
++            self.encode_plan(scene, &view, size, wgpu::Color::TRANSPARENT, None, plan)?
++        } else if expose {
++            self.resources.device.create_command_encoder(&Default::default())
++        } else {
++            return Ok(());
++        };
 +        let _read = gpui::frame_trace::stage("readback");
 +        let mut spans = SmallVec::<[_; 2]>::new();
 +        let mut bytes = 0;
@@ -531,9 +538,6 @@
 +            spans.push((x, y, w, h, pitch, bytes));
 +            bytes += u64::from(pitch) * u64::from(h);
 +        }
-+        if bytes == 0 {
-+            return Ok(());
-+        }
 +        let device = &self.resources.device;
 +        if self.readback.as_ref().is_none_or(|b| b.size() < bytes) {
 +            self.readback = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -544,7 +548,6 @@
 +            }));
 +        }
 +        let buffer = self.readback.as_ref().unwrap();
-+        let mut encoder = device.create_command_encoder(&Default::default());
 +        for &(x, y, width, height, pitch, offset) in &spans {
 +            encoder.copy_texture_to_buffer(
 +                wgpu::TexelCopyTextureInfo {
@@ -566,7 +569,7 @@
 +                },
 +            );
 +        }
-+        let submission = self.resources.queue.submit([encoder.finish()]);
++        let submission = self.submit_frame(encoder);
 +        let slice = buffer.slice(..bytes);
 +        let (tx, rx) = std::sync::mpsc::channel();
 +        slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -605,7 +608,7 @@
      }
  }
  
-@@ -1282,18 +1531,25 @@
+@@ -1282,18 +1534,25 @@
                  globals_buffer,
                  globals_bind_group,
                  instance_data,
@@ -631,7 +634,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1589,7 @@
+@@ -1333,6 +1592,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -639,7 +642,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,8 +1602,17 @@
+@@ -1345,8 +1605,17 @@
              self.max_texture_size
          );
  
@@ -659,7 +662,7 @@
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
              grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-@@ -1359,12 +1625,6 @@
+@@ -1359,12 +1628,6 @@
              self.gamma_offset,
              bytemuck::bytes_of(&gamma_params),
          );
@@ -672,7 +675,7 @@
      }
  
      fn record_frame(
-@@ -1373,11 +1633,79 @@
+@@ -1373,11 +1636,86 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -687,10 +690,16 @@
 +            None => [Redraw::Full, Redraw::Reuse],
 +        };
 +        drop(_damage);
-+        self.render_plan(scene, frame_view, size, clear_color, frame, plan)
++        let encoder = self.encode_plan(scene, frame_view, size, clear_color, frame, plan)?;
++        Ok(self.submit_frame(encoder))
 +    }
 +
-+    fn render_plan(
++    fn submit_frame(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
++        let _submit = gpui::frame_trace::stage("submit");
++        self.resources.queue.submit([encoder.finish()])
++    }
++
++    fn encode_plan(
 +        &mut self,
 +        scene: &Scene,
 +        frame_view: &wgpu::TextureView,
@@ -698,8 +707,7 @@
 +        clear_color: wgpu::Color,
 +        frame: Option<&wgpu::Texture>,
 +        plan: [Redraw; 2],
-+    ) -> Result<wgpu::SubmissionIndex> {
-+        let mut submission = None;
++    ) -> Result<wgpu::CommandEncoder> {
 +        // Instance and uniform buffers are reused between regions. Submit
 +        // earlier regions before overwriting them, but append the final copy
 +        // to the last draw instead of waiting on a second queue submission.
@@ -715,13 +723,15 @@
 +                scene
 +            };
 +            drop(_filter);
-+            let output = if regions.peek().is_none() { frame } else { None };
-+            submission = Some(self.render_region(visible, frame_view, size, clear_color, redraw, output)?);
++            let last = regions.peek().is_none();
++            let output = if last { frame } else { None };
++            let encoder = self.encode_region(visible, frame_view, size, clear_color, redraw, output)?;
 +            clipped.clear();
 +            self.clipped = clipped;
-+        }
-+        if let Some(submission) = submission {
-+            return Ok(submission);
++            if last {
++                return Ok(encoder);
++            }
++            self.submit_frame(encoder);
 +        }
 +        // Even a completely unchanged frame needs a fresh swapchain image.
 +        if let (Some(history), Some(frame)) = (&self.history, frame) {
@@ -730,12 +740,12 @@
 +            encoder.copy_texture_to_texture(
 +                history.texture.as_image_copy(), frame.as_image_copy(), frame.size(),
 +            );
-+            return Ok(self.resources.queue.submit([encoder.finish()]));
++            return Ok(encoder);
 +        }
 +        anyhow::bail!("missing render submission")
 +    }
 +
-+    fn render_region(
++    fn encode_region(
 +        &mut self,
 +        scene: &Scene,
 +        frame_view: &wgpu::TextureView,
@@ -743,7 +753,7 @@
 +        clear_color: wgpu::Color,
 +        redraw: Redraw,
 +        output: Option<&wgpu::Texture>,
-+    ) -> Result<wgpu::SubmissionIndex> {
++    ) -> Result<wgpu::CommandEncoder> {
 +        let _upload = gpui::frame_trace::stage("upload");
          let mut instance_offset = 0;
 -        let instance_bindings = self
@@ -755,7 +765,7 @@
                  format!(
                      "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                      scene.paths.len(),
-@@ -1405,6 +1733,8 @@
+@@ -1405,6 +1743,8 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -764,7 +774,7 @@
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1423,14 +1753,27 @@
+@@ -1423,14 +1763,27 @@
                      label: Some("main_encoder"),
                  });
  
@@ -793,7 +803,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1788,9 @@
+@@ -1445,6 +1798,9 @@
                  }),
                  ..Default::default()
              });
@@ -803,10 +813,15 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,6 +1898,16 @@
+@@ -1552,11 +1908,15 @@
              }
          }
  
+-        let submission = self
+-            .resources()
+-            .queue
+-            .submit(std::iter::once(encoder.finish()));
+-        Ok(submission)
 +        if let (Some(shift), Some(history)) = (shift, &self.history) {
 +            shift.restore(&mut encoder, &history.texture, history.scratch.as_ref().unwrap());
 +        }
@@ -815,12 +830,11 @@
 +                history.texture.as_image_copy(), output.as_image_copy(), output.size(),
 +            );
 +        }
-+        drop(_encode);
-+        let _submit = gpui::frame_trace::stage("submit");
-         let submission = self
-             .resources()
-             .queue
-@@ -1820,20 +2176,57 @@
++        Ok(encoder)
+     }
+ 
+     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+@@ -1820,20 +2180,57 @@
              0
          };
  
@@ -885,7 +899,7 @@
      }
  
      fn instance_binding_resource(
-@@ -1857,6 +2250,15 @@
+@@ -1857,6 +2254,15 @@
          instances: &[T],
      ) -> Result<InstanceBinding> {
          let allocation = self.write_instance_data(instance_offset, instances)?;
@@ -901,7 +915,7 @@
          let resources = self.resources();
          let bind_group = resources
              .device
-@@ -1868,6 +2270,9 @@
+@@ -1868,6 +2274,9 @@
                      resource: self.instance_binding_resource(&allocation),
                  }],
              });
@@ -911,7 +925,7 @@
          Ok(InstanceBinding {
              bind_group,
              first_instance: allocation.first_instance,
-@@ -1897,39 +2302,54 @@
+@@ -1897,39 +2306,54 @@
          let curves = self.write_instance_data(instance_offset, &curve_data)?;
          let tiles = self.write_instance_data(instance_offset, &tile_data)?;
  
@@ -996,7 +1010,7 @@
          };
          Ok(PathTileBinding {
              tiles: InstanceBinding {
-@@ -2047,8 +2467,10 @@
+@@ -2047,8 +2471,10 @@
          // Bind groups created earlier in the frame keep the previous buffer or
          // texture alive, so allocations written before the grow remain valid;
          // only subsequent writes land in the new allocation.
@@ -1007,7 +1021,7 @@
          if uses_texture_instance_data {
              let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
              let (instance_data, actual_capacity) =
-@@ -2376,7 +2798,7 @@
+@@ -2376,7 +2802,7 @@
              .view
              .clone();
          self.core
@@ -1016,7 +1030,7 @@
          Ok(())
      }
  
-@@ -2575,6 +2997,7 @@
+@@ -2575,6 +3001,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -1024,10 +1038,12 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2615,6 +3038,200 @@
+@@ -2613,6 +3040,200 @@
+             corner_radii: Corners::default(),
+             border_widths: Edges::default(),
          }
-     }
- 
++    }
++
 +
 +    #[cfg(target_os = "linux")]
 +    #[test]
@@ -1220,12 +1236,10 @@
 +            cached.check_gpu_errors()?;
 +        }
 +        Ok(())
-+    }
-+
+     }
+ 
      /// Channels are compared with a small tolerance so the assertions hold across
-     /// drivers without pinning exact rasterizer output.
-     #[cfg(target_os = "linux")]
-@@ -2635,6 +3252,122 @@
+@@ -2635,6 +3256,180 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -1296,6 +1310,64 @@
 +            let actual = cached.read_image()?;
 +            cached.check_gpu_errors()?;
 +            assert!(actual == expected, "mismatched frame at row {first}");
++        }
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn retained_readback_matches_full_frames_and_exposure() -> anyhow::Result<()> {
++        let mut reference = WgpuHeadlessRenderer::new()?;
++        let mut cached = WgpuHeadlessRenderer::new()?;
++        let mut pixels = Vec::new();
++        // Both rectangles move, then only one, then neither. Re-expose a
++        // stationary window and finally grow the readback buffer.
++        for (i, (y, right)) in [(4., 1.), (9., 7.), (15., 7.), (15., 7.), (15., 7.), (5., 8.)]
++            .into_iter()
++            .enumerate()
++        {
++            let width = if i == 5 { 385 } else { 243 };
++            let size = device_size(width, 70);
++            let mut scene = Scene::default();
++            scene.insert_primitive(solid_quad(0., 0., width as f32, 70., gpui::blue()));
++            scene.insert_primitive(solid_quad(12., y, 42., 21., gpui::red()));
++            scene.insert_primitive(solid_quad(width as f32 - 10., right, 7., 13., gpui::green()));
++            scene.finish();
++            let expected = reference.render_scene_to_image(&scene, size)?;
++            let core = &mut cached.core;
++            let plan = damage::History::plan(
++                &mut core.history,
++                &core.resources.device,
++                wgpu::Extent3d { width: width as u32, height: 70, depth_or_array_layers: 1 },
++                core.target_format,
++                &scene,
++                core.atlas.flush_and_revision(),
++            );
++            let expose = i == 4;
++            pixels.resize(width as usize * 70 * 4, 0);
++            if expose {
++                pixels.fill(0);
++            }
++            let mut puts = 0;
++            let bgra = core.target_format == wgpu::TextureFormat::Bgra8Unorm;
++            core.render_and_read(&scene, size, plan, expose, &mut |x, y, w, h, data| {
++                puts += 1;
++                assert_eq!(data.len(), (w * h * 4) as usize);
++                for (line, row) in data.chunks_exact(w as usize * 4).enumerate() {
++                    let start = ((y as usize + line) * width as usize + x as usize) * 4;
++                    let dest = &mut pixels[start..start + row.len()];
++                    dest.copy_from_slice(row);
++                    if bgra {
++                        for pixel in dest.chunks_exact_mut(4) {
++                            pixel.swap(0, 2);
++                        }
++                    }
++                }
++                Ok(())
++            })?;
++            assert_eq!(puts, [1, 2, 1, 0, 1, 1][i]);
++            cached.check_gpu_errors()?;
++            assert!(&pixels == expected.as_raw(), "readback mismatch at frame {i}");
 +        }
 +        Ok(())
 +    }
