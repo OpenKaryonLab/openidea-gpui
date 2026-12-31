@@ -249,7 +249,84 @@
  use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
  use anyhow::{Context as _, Result};
  use bytemuck::{Pod, Zeroable};
-@@ -225,6 +228,10 @@
+@@ -12,6 +15,7 @@
+ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+ use smallvec::SmallVec;
+ use std::cell::RefCell;
++use std::collections::VecDeque;
+ use std::num::NonZeroU64;
+ use std::ops::Range;
+ use std::rc::Rc;
+@@ -161,6 +165,60 @@
+     first_instance: u32,
+ }
+ 
++// Only resource ranges belong in the key: uploaded contents and texture draw
++// indices change independently. A grow clears the cache before replacing data.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct InstanceRange {
++    offset: u64,
++    size: u64,
++}
++
++impl From<&InstanceAllocation> for InstanceRange {
++    fn from(allocation: &InstanceAllocation) -> Self {
++        Self {
++            offset: allocation.offset,
++            size: allocation.size,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum InstanceBindGroupKey {
++    Instances(Option<InstanceRange>),
++    PathTiles(Option<[InstanceRange; 3]>),
++}
++
++const MAX_CACHED_INSTANCE_BIND_GROUPS: usize = 32;
++
++#[derive(Default)]
++struct InstanceBindGroupCache {
++    entries: VecDeque<(InstanceBindGroupKey, wgpu::BindGroup)>,
++}
++
++impl InstanceBindGroupCache {
++    fn get(&mut self, key: InstanceBindGroupKey) -> Option<wgpu::BindGroup> {
++        let index = self
++            .entries
++            .iter()
++            .position(|(existing, _)| *existing == key)?;
++        let entry = self.entries.remove(index)?;
++        let group = entry.1.clone();
++        self.entries.push_back(entry);
++        Some(group)
++    }
++
++    fn insert(&mut self, key: InstanceBindGroupKey, group: wgpu::BindGroup) {
++        if self.entries.len() == MAX_CACHED_INSTANCE_BIND_GROUPS {
++            self.entries.pop_front();
++        }
++        self.entries.push_back((key, group));
++    }
++
++    fn clear(&mut self) {
++        self.entries.clear();
++    }
++}
++
+ struct InstanceBindings {
+     quads: InstanceBinding,
+     shadows: InstanceBinding,
+@@ -205,6 +263,7 @@
+     globals_buffer: wgpu::Buffer,
+     globals_bind_group: wgpu::BindGroup,
+     instance_data: InstanceData,
++    instance_bind_groups: InstanceBindGroupCache,
+ }
+ 
+ struct CachedTextureBindGroup {
+@@ -225,6 +284,10 @@
      dual_source_blending: bool,
      transient_attachments: bool,
      adapter_info: wgpu::AdapterInfo,
@@ -260,7 +337,7 @@
      depth_texture: Option<DepthTexture>,
      /// Read by the headless renderer to create its render target.
      #[cfg(all(
-@@ -469,7 +476,14 @@
+@@ -469,7 +532,14 @@
          }
  
          let surface_config = wgpu::SurfaceConfiguration {
@@ -276,7 +353,7 @@
              format: surface_format,
              color_space: wgpu::SurfaceColorSpace::Auto,
              width: clamped_width.max(1),
-@@ -478,7 +492,12 @@
+@@ -478,7 +548,12 @@
                  .preferred_present_mode
                  .filter(|mode| surface_caps.present_modes.contains(mode))
                  .unwrap_or(wgpu::PresentMode::Fifo),
@@ -290,7 +367,7 @@
              alpha_mode,
              view_formats: vec![],
          };
-@@ -1029,7 +1048,10 @@
+@@ -1029,7 +1104,10 @@
      pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
          self.is_bgr = is_bgr;
          if let Some(core) = self.core_mut() {
@@ -302,7 +379,7 @@
          }
      }
  
-@@ -1048,6 +1070,7 @@
+@@ -1048,6 +1126,7 @@
          let Some(core) = self.core_mut() else {
              return;
          };
@@ -310,7 +387,7 @@
          core.rebuild_pipelines(format, new_alpha_mode);
  
          if let RendererState::Ready { surface, core } = &self.state {
-@@ -1111,6 +1134,7 @@
+@@ -1111,6 +1190,7 @@
              self.device_errors
                  .observe_error(&mut self.observed_error_generation)
          }) {
@@ -318,7 +395,7 @@
              self.failed_frame_count += 1;
              log::error!(
                  "GPU error during frame (failure {} of 10): {error}",
-@@ -1130,6 +1154,7 @@
+@@ -1130,6 +1210,7 @@
              self.failed_frame_count = 0;
          }
  
@@ -326,7 +403,7 @@
          let frame = match surface.get_current_texture() {
              wgpu::CurrentSurfaceTexture::Success(frame) => frame,
              wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-@@ -1151,6 +1176,7 @@
+@@ -1151,6 +1232,7 @@
              }
          };
  
@@ -334,7 +411,7 @@
          // The acquired texture is the authority on frame dimensions; the surface
          // configuration is only a request.
          let size = Size {
-@@ -1160,13 +1186,177 @@
+@@ -1160,13 +1242,177 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -513,7 +590,15 @@
      }
  }
  
-@@ -1294,6 +1484,10 @@
+@@ -1282,6 +1528,7 @@
+                 globals_buffer,
+                 globals_bind_group,
+                 instance_data,
++                instance_bind_groups: InstanceBindGroupCache::default(),
+             },
+             atlas,
+             gamma_offset,
+@@ -1294,6 +1541,10 @@
              dual_source_blending,
              transient_attachments: context.supports_transient_attachments(),
              adapter_info: context.adapter.get_info(),
@@ -524,7 +609,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1527,7 @@
+@@ -1333,6 +1584,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -532,7 +617,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,8 +1540,17 @@
+@@ -1345,8 +1597,17 @@
              self.max_texture_size
          );
  
@@ -552,7 +637,7 @@
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
              grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-@@ -1359,12 +1563,6 @@
+@@ -1359,12 +1620,6 @@
              self.gamma_offset,
              bytemuck::bytes_of(&gamma_params),
          );
@@ -565,7 +650,7 @@
      }
  
      fn record_frame(
-@@ -1373,7 +1571,75 @@
+@@ -1373,7 +1628,75 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -641,7 +726,7 @@
          let mut instance_offset = 0;
          let instance_bindings = self
              .write_instances(scene, &mut instance_offset)
-@@ -1405,6 +1671,8 @@
+@@ -1405,6 +1728,8 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -650,7 +735,7 @@
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1423,14 +1691,27 @@
+@@ -1423,14 +1748,27 @@
                      label: Some("main_encoder"),
                  });
  
@@ -679,7 +764,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1726,9 @@
+@@ -1445,6 +1783,9 @@
                  }),
                  ..Default::default()
              });
@@ -689,7 +774,7 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,6 +1836,16 @@
+@@ -1552,6 +1893,16 @@
              }
          }
  
@@ -706,7 +791,126 @@
          let submission = self
              .resources()
              .queue
-@@ -2376,7 +2670,7 @@
+@@ -1857,6 +2208,15 @@
+         instances: &[T],
+     ) -> Result<InstanceBinding> {
+         let allocation = self.write_instance_data(instance_offset, instances)?;
++        let key = InstanceBindGroupKey::Instances(
++            (!self.uses_texture_instance_data).then(|| InstanceRange::from(&allocation)),
++        );
++        if let Some(bind_group) = self.resources_mut().instance_bind_groups.get(key) {
++            return Ok(InstanceBinding {
++                bind_group,
++                first_instance: allocation.first_instance,
++            });
++        }
+         let resources = self.resources();
+         let bind_group = resources
+             .device
+@@ -1868,6 +2228,9 @@
+                     resource: self.instance_binding_resource(&allocation),
+                 }],
+             });
++        self.resources_mut()
++            .instance_bind_groups
++            .insert(key, bind_group.clone());
+         Ok(InstanceBinding {
+             bind_group,
+             first_instance: allocation.first_instance,
+@@ -1897,39 +2260,54 @@
+         let curves = self.write_instance_data(instance_offset, &curve_data)?;
+         let tiles = self.write_instance_data(instance_offset, &tile_data)?;
+ 
+-        let resources = self.resources();
+-        let bind_group = if self.uses_texture_instance_data {
+-            resources
+-                .device
+-                .create_bind_group(&wgpu::BindGroupDescriptor {
+-                    label: Some("path_tiles_bind_group"),
+-                    layout: &resources.bind_group_layouts.path_tiles,
+-                    entries: &[wgpu::BindGroupEntry {
+-                        binding: 0,
+-                        resource: self.instance_binding_resource(&tiles),
+-                    }],
+-                })
++        let key = InstanceBindGroupKey::PathTiles((!self.uses_texture_instance_data).then(|| {
++            [
++                InstanceRange::from(&tiles),
++                InstanceRange::from(&curves),
++                InstanceRange::from(&paints),
++            ]
++        }));
++        let bind_group = if let Some(group) = self.resources_mut().instance_bind_groups.get(key) {
++            group
+         } else {
+-            resources
+-                .device
+-                .create_bind_group(&wgpu::BindGroupDescriptor {
+-                    label: Some("path_tiles_bind_group"),
+-                    layout: &resources.bind_group_layouts.path_tiles,
+-                    entries: &[
+-                        wgpu::BindGroupEntry {
++            let resources = self.resources();
++            let group = if self.uses_texture_instance_data {
++                resources
++                    .device
++                    .create_bind_group(&wgpu::BindGroupDescriptor {
++                        label: Some("path_tiles_bind_group"),
++                        layout: &resources.bind_group_layouts.path_tiles,
++                        entries: &[wgpu::BindGroupEntry {
+                             binding: 0,
+                             resource: self.instance_binding_resource(&tiles),
+-                        },
+-                        wgpu::BindGroupEntry {
+-                            binding: 1,
+-                            resource: self.instance_binding_resource(&curves),
+-                        },
+-                        wgpu::BindGroupEntry {
+-                            binding: 2,
+-                            resource: self.instance_binding_resource(&paints),
+-                        },
+-                    ],
+-                })
++                        }],
++                    })
++            } else {
++                resources
++                    .device
++                    .create_bind_group(&wgpu::BindGroupDescriptor {
++                        label: Some("path_tiles_bind_group"),
++                        layout: &resources.bind_group_layouts.path_tiles,
++                        entries: &[
++                            wgpu::BindGroupEntry {
++                                binding: 0,
++                                resource: self.instance_binding_resource(&tiles),
++                            },
++                            wgpu::BindGroupEntry {
++                                binding: 1,
++                                resource: self.instance_binding_resource(&curves),
++                            },
++                            wgpu::BindGroupEntry {
++                                binding: 2,
++                                resource: self.instance_binding_resource(&paints),
++                            },
++                        ],
++                    })
++            };
++            self.resources_mut()
++                .instance_bind_groups
++                .insert(key, group.clone());
++            group
+         };
+         Ok(PathTileBinding {
+             tiles: InstanceBinding {
+@@ -2049,6 +2427,7 @@
+         // only subsequent writes land in the new allocation.
+         let uses_texture_instance_data = self.uses_texture_instance_data;
+         let resources = self.resources_mut();
++        resources.instance_bind_groups.clear();
+         if uses_texture_instance_data {
+             let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
+             let (instance_data, actual_capacity) =
+@@ -2376,7 +2755,7 @@
              .view
              .clone();
          self.core
@@ -715,7 +919,7 @@
          Ok(())
      }
  
-@@ -2575,6 +2869,7 @@
+@@ -2575,6 +2954,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -723,7 +927,184 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2635,6 +2930,122 @@
+@@ -2613,6 +2993,176 @@
+             corner_radii: Corners::default(),
+             border_widths: Edges::default(),
+         }
++    }
++
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn instance_bind_groups_reuse_ranges_and_evict_least_recent() -> anyhow::Result<()> {
++        let mut renderer = WgpuHeadlessRenderer::new()?;
++        assert!(!renderer.core.uses_texture_instance_data);
++        let quad = solid_quad(0., 0., 8., 8., gpui::red());
++        let mut offset = 0;
++        let first = renderer
++            .core
++            .write_instance_binding("test", &mut offset, &[quad])?;
++        offset = 0;
++        let same = renderer
++            .core
++            .write_instance_binding("test", &mut offset, &[quad])?;
++        assert_eq!(first.bind_group, same.bind_group);
++        offset = 0;
++        let resized = renderer
++            .core
++            .write_instance_binding("test", &mut offset, &[quad, quad])?;
++        assert_ne!(first.bind_group, resized.bind_group);
++        let alignment = renderer.core.instance_data_alignment;
++        for i in 1..MAX_CACHED_INSTANCE_BIND_GROUPS as u64 {
++            offset = i * alignment;
++            renderer
++                .core
++                .write_instance_binding("test", &mut offset, &[quad])?;
++        }
++        // Range zero was evicted; touching the oldest remaining range protects it.
++        let key = InstanceBindGroupKey::Instances(Some(InstanceRange {
++            offset: alignment,
++            size: std::mem::size_of::<Quad>() as u64,
++        }));
++        let retained = renderer
++            .core
++            .resources
++            .instance_bind_groups
++            .get(key)
++            .unwrap();
++        offset = 0;
++        let recreated = renderer
++            .core
++            .write_instance_binding("test", &mut offset, &[quad])?;
++        assert_ne!(first.bind_group, recreated.bind_group);
++        let cache = &mut renderer.core.resources.instance_bind_groups;
++        assert_eq!(cache.entries.len(), MAX_CACHED_INSTANCE_BIND_GROUPS);
++        assert_eq!(cache.get(key).unwrap(), retained);
++
++        // Growing changes the resource even when the next range has the same key.
++        renderer
++            .core
++            .grow_instance_data(renderer.core.instance_data_capacity + 1)?;
++        assert!(
++            renderer
++                .core
++                .resources
++                .instance_bind_groups
++                .entries
++                .is_empty()
++        );
++        offset = 0;
++        let grown = renderer
++            .core
++            .write_instance_binding("test", &mut offset, &[quad])?;
++        assert_ne!(grown.bind_group, recreated.bind_group);
++        renderer.check_gpu_errors()?;
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn instance_bind_groups_preserve_pixels_after_upload_and_growth() -> anyhow::Result<()> {
++        for texture in [false, true] {
++            let mut reference = WgpuHeadlessRenderer::new()?;
++            let mut cached = WgpuHeadlessRenderer::new()?;
++            if texture {
++                for renderer in [&mut reference, &mut cached] {
++                    let core = &mut renderer.core;
++                    let resources = &mut core.resources;
++                    core.uses_texture_instance_data = true;
++                    core.instance_data_alignment = INSTANCE_TEXTURE_TEXEL_SIZE;
++                    resources.bind_group_layouts =
++                        WgpuRendererCore::create_bind_group_layouts(&resources.device, true);
++                    resources.pipelines = WgpuRendererCore::create_pipelines(
++                        &resources.device,
++                        &resources.bind_group_layouts,
++                        core.target_format,
++                        wgpu::CompositeAlphaMode::Opaque,
++                        core.dual_source_blending,
++                        true,
++                    );
++                    (resources.instance_data, core.instance_data_capacity) =
++                        WgpuRendererCore::create_instance_texture(
++                            &resources.device,
++                            2 * 1024 * 1024,
++                            core.max_texture_size,
++                        );
++                }
++            }
++            let size = device_size(128, 80);
++            for (step, count) in [1, 1, 3, 1, 3, 3, 2, 1].into_iter().enumerate() {
++                if step == 4 {
++                    for renderer in [&mut reference, &mut cached] {
++                        renderer
++                            .core
++                            .grow_instance_data(renderer.core.instance_data_capacity + 1)?;
++                        assert!(
++                            renderer
++                                .core
++                                .resources
++                                .instance_bind_groups
++                                .entries
++                                .is_empty()
++                        );
++                    }
++                }
++                let mut scene = Scene::default();
++                scene.insert_primitive(solid_quad(0., 0., 128., 80., gpui::blue()));
++                for i in 0..count {
++                    scene.insert_primitive(solid_quad(
++                        (step * 3 + i * 18) as f32,
++                        12.,
++                        10.,
++                        17.,
++                        gpui::red(),
++                    ));
++                }
++                for i in 0..count {
++                    use gpui::{PathBuilder, point, px, size};
++                    let mut path = PathBuilder::fill();
++                    path.move_to(point(px(76.), px(40. + i as f32 * 3.)));
++                    path.curve_to(
++                        point(px(112.), px(64.)),
++                        point(px(80. + step as f32), px(70.)),
++                    );
++                    path.line_to(point(px(92.), px(42.)));
++                    path.close();
++                    scene.insert_primitive(PaintedPath::new(
++                        path.build()?,
++                        1.,
++                        ContentMask {
++                            bounds: Bounds {
++                                origin: point(px(0.), px(0.)),
++                                size: size(px(128.), px(80.)),
++                            },
++                        },
++                        gpui::red().into(),
++                    ));
++                }
++                scene.finish();
++                reference.core.resources.instance_bind_groups.clear();
++                let expected = reference.render_scene_to_image(&scene, size)?;
++                let actual = cached.render_scene_to_image(&scene, size)?;
++                assert!(
++                    actual == expected,
++                    "cached bindings changed pixels: texture={texture}, step={step}"
++                );
++                assert_pixel(&actual, (step * 3 + 2) as u32, 15, RED);
++                assert_pixel(&actual, 126, 78, BLUE);
++                assert!(
++                    cached.core.resources.instance_bind_groups.entries.len()
++                        <= MAX_CACHED_INSTANCE_BIND_GROUPS
++                );
++            }
++            reference.check_gpu_errors()?;
++            cached.check_gpu_errors()?;
++        }
++        Ok(())
+     }
+ 
+     /// Channels are compared with a small tolerance so the assertions hold across
+@@ -2635,6 +3185,122 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
