@@ -264,7 +264,15 @@
  
  const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
  
-@@ -161,6 +166,60 @@
+@@ -74,6 +79,7 @@
+ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+ 
+ struct DepthTexture {
++    next_slice: u8,
+     texture: wgpu::Texture,
+     view: wgpu::TextureView,
+ }
+@@ -161,6 +167,60 @@
      first_instance: u32,
  }
  
@@ -325,7 +333,7 @@
  struct InstanceBindings {
      quads: InstanceBinding,
      shadows: InstanceBinding,
-@@ -205,6 +264,7 @@
+@@ -205,6 +265,7 @@
      globals_buffer: wgpu::Buffer,
      globals_bind_group: wgpu::BindGroup,
      instance_data: InstanceData,
@@ -333,7 +341,7 @@
  }
  
  struct CachedTextureBindGroup {
-@@ -219,12 +279,18 @@
+@@ -219,12 +280,18 @@
      instance_data_capacity: u64,
      max_instance_data_size: u64,
      instance_data_alignment: u64,
@@ -352,7 +360,7 @@
      depth_texture: Option<DepthTexture>,
      /// Read by the headless renderer to create its render target.
      #[cfg(all(
-@@ -469,7 +535,14 @@
+@@ -469,7 +536,14 @@
          }
  
          let surface_config = wgpu::SurfaceConfiguration {
@@ -368,7 +376,7 @@
              format: surface_format,
              color_space: wgpu::SurfaceColorSpace::Auto,
              width: clamped_width.max(1),
-@@ -478,7 +551,12 @@
+@@ -478,7 +552,12 @@
                  .preferred_present_mode
                  .filter(|mode| surface_caps.present_modes.contains(mode))
                  .unwrap_or(wgpu::PresentMode::Fifo),
@@ -382,7 +390,7 @@
              alpha_mode,
              view_formats: vec![],
          };
-@@ -1029,7 +1107,10 @@
+@@ -1029,7 +1108,10 @@
      pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
          self.is_bgr = is_bgr;
          if let Some(core) = self.core_mut() {
@@ -394,7 +402,7 @@
          }
      }
  
-@@ -1048,6 +1129,7 @@
+@@ -1048,6 +1130,7 @@
          let Some(core) = self.core_mut() else {
              return;
          };
@@ -402,7 +410,7 @@
          core.rebuild_pipelines(format, new_alpha_mode);
  
          if let RendererState::Ready { surface, core } = &self.state {
-@@ -1111,6 +1193,7 @@
+@@ -1111,6 +1194,7 @@
              self.device_errors
                  .observe_error(&mut self.observed_error_generation)
          }) {
@@ -410,7 +418,7 @@
              self.failed_frame_count += 1;
              log::error!(
                  "GPU error during frame (failure {} of 10): {error}",
-@@ -1130,6 +1213,7 @@
+@@ -1130,6 +1214,7 @@
              self.failed_frame_count = 0;
          }
  
@@ -418,7 +426,7 @@
          let frame = match surface.get_current_texture() {
              wgpu::CurrentSurfaceTexture::Success(frame) => frame,
              wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-@@ -1151,6 +1235,7 @@
+@@ -1151,6 +1236,7 @@
              }
          };
  
@@ -426,7 +434,7 @@
          // The acquired texture is the authority on frame dimensions; the surface
          // configuration is only a request.
          let size = Size {
-@@ -1160,13 +1245,205 @@
+@@ -1160,13 +1246,205 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -633,7 +641,7 @@
      }
  }
  
-@@ -1282,18 +1559,25 @@
+@@ -1282,18 +1560,25 @@
                  globals_buffer,
                  globals_bind_group,
                  instance_data,
@@ -659,7 +667,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1617,7 @@
+@@ -1333,6 +1618,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -667,7 +675,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,8 +1630,17 @@
+@@ -1345,8 +1631,17 @@
              self.max_texture_size
          );
  
@@ -687,7 +695,7 @@
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
              grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-@@ -1359,12 +1653,6 @@
+@@ -1359,12 +1654,6 @@
              self.gamma_offset,
              bytemuck::bytes_of(&gamma_params),
          );
@@ -700,7 +708,7 @@
      }
  
      fn record_frame(
-@@ -1373,11 +1661,86 @@
+@@ -1373,11 +1662,86 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -790,16 +798,44 @@
                  format!(
                      "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                      scene.paths.len(),
-@@ -1405,6 +1768,8 @@
+@@ -1405,32 +1769,59 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
 +        drop(_upload);
 +        let _encode = gpui::frame_trace::stage("encode");
          self.ensure_depth_texture(size);
-         let depth_view = &self
+-        let depth_view = &self
++        // A scissor limits drawing, but a depth clear touches the entire window
++        // on software Vulkan. Give each clipped pass a higher depth interval.
++        // With the Greater comparison, every new primitive passes against old
++        // pixels because the first quad lies strictly above the interval start.
++        // 8 slice bits + at most 15 quad bits fit exactly in Depth32Float.
++        let retain = self.retain_software_depth()
++            && matches!(redraw, Redraw::Clip(..))
++            && scene.quads.len() < 1 << 15;
++        let depth = self
              .depth_texture
-@@ -1423,14 +1788,27 @@
+-            .as_ref()
+-            .context("depth texture missing")?
+-            .view;
++            .as_mut()
++            .context("depth texture missing")?;
++        let slice = if retain { depth.next_slice } else { 0 };
++        depth.next_slice = if retain { slice.wrapping_add(1) } else { 0 };
++        let lower = f32::from(slice) / 256.;
++        let upper = if retain { lower + 1. / 256. } else { 1. };
++        let depth_view = &depth.view;
+         // Quads are written first, so their instance indices are their
+         // indices in `scene.quads` on both transports, which the quad depths
+         // rely on.
+         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
+ 
+         let mut encoder =
+-            self.resources()
++            self.resources
+                 .device
+                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                      label: Some("main_encoder"),
                  });
  
@@ -828,17 +864,56 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1823,9 @@
+@@ -1438,13 +1829,34 @@
+                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                     view: depth_view,
+                     depth_ops: Some(wgpu::Operations {
+-                        load: wgpu::LoadOp::Clear(0.0),
+-                        store: wgpu::StoreOp::Discard,
++                        load: if slice == 0 {
++                            wgpu::LoadOp::Clear(0.0)
++                        } else {
++                            wgpu::LoadOp::Load
++                        },
++                        store: if retain {
++                            wgpu::StoreOp::Store
++                        } else {
++                            wgpu::StoreOp::Discard
++                        },
+                     }),
+                     stencil_ops: None,
                  }),
                  ..Default::default()
              });
 +            if let Redraw::Clip(x, y, width, height) = redraw {
 +                pass.set_scissor_rect(x, y, width, height);
++                if retain {
++                    pass.set_viewport(
++                        0.,
++                        0.,
++                        size.width.0 as f32,
++                        size.height.0 as f32,
++                        lower,
++                        upper,
++                    );
++                }
 +            }
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,11 +1933,15 @@
+@@ -1462,9 +1874,9 @@
+                 // Quad shaders assign each quad its own depth.
+                 // In every other batch type, the depth is fixed to the position of the quad cursor.
+                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+-                    (0.0, 1.0)
++                    (lower, upper)
+                 } else {
+-                    let depth = quad_depth(quad_cursor, depth_scale);
++                    let depth = lower + (upper - lower) * quad_depth(quad_cursor, depth_scale);
+                     (depth, depth)
+                 };
+                 pass.set_viewport(
+@@ -1552,11 +1964,20 @@
              }
          }
  
@@ -856,10 +931,37 @@
 +            );
 +        }
 +        Ok(encoder)
++    }
++
++    fn retain_software_depth(&self) -> bool {
++        self.adapter_info.device_type == wgpu::DeviceType::Cpu
++            && self.adapter_info.backend == wgpu::Backend::Vulkan
      }
  
      fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
-@@ -1820,20 +2205,57 @@
+@@ -1568,7 +1989,7 @@
+         {
+             return;
+         }
+-        let usage = if self.transient_attachments {
++        let usage = if self.transient_attachments && !self.retain_software_depth() {
+             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
+         } else {
+             wgpu::TextureUsages::RENDER_ATTACHMENT
+@@ -1591,7 +2012,11 @@
+                 view_formats: &[],
+             });
+         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+-        self.depth_texture = Some(DepthTexture { texture, view });
++        self.depth_texture = Some(DepthTexture {
++            texture,
++            view,
++            next_slice: 0,
++        });
+     }
+ 
+     fn write_instances(
+@@ -1820,20 +2245,57 @@
              0
          };
  
@@ -924,7 +1026,7 @@
      }
  
      fn instance_binding_resource(
-@@ -1857,6 +2279,15 @@
+@@ -1857,6 +2319,15 @@
          instances: &[T],
      ) -> Result<InstanceBinding> {
          let allocation = self.write_instance_data(instance_offset, instances)?;
@@ -940,7 +1042,7 @@
          let resources = self.resources();
          let bind_group = resources
              .device
-@@ -1868,6 +2299,9 @@
+@@ -1868,6 +2339,9 @@
                      resource: self.instance_binding_resource(&allocation),
                  }],
              });
@@ -950,7 +1052,7 @@
          Ok(InstanceBinding {
              bind_group,
              first_instance: allocation.first_instance,
-@@ -1897,39 +2331,54 @@
+@@ -1897,39 +2371,54 @@
          let curves = self.write_instance_data(instance_offset, &curve_data)?;
          let tiles = self.write_instance_data(instance_offset, &tile_data)?;
  
@@ -1035,7 +1137,7 @@
          };
          Ok(PathTileBinding {
              tiles: InstanceBinding {
-@@ -2047,8 +2496,10 @@
+@@ -2047,8 +2536,10 @@
          // Bind groups created earlier in the frame keep the previous buffer or
          // texture alive, so allocations written before the grow remain valid;
          // only subsequent writes land in the new allocation.
@@ -1046,7 +1148,7 @@
          if uses_texture_instance_data {
              let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
              let (instance_data, actual_capacity) =
-@@ -2376,7 +2827,7 @@
+@@ -2376,7 +2867,7 @@
              .view
              .clone();
          self.core
@@ -1055,7 +1157,7 @@
          Ok(())
      }
  
-@@ -2575,6 +3026,7 @@
+@@ -2575,6 +3066,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -1063,7 +1165,7 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2615,6 +3067,200 @@
+@@ -2615,6 +3107,200 @@
          }
      }
  
@@ -1264,7 +1366,7 @@
      /// Channels are compared with a small tolerance so the assertions hold across
      /// drivers without pinning exact rasterizer output.
      #[cfg(target_os = "linux")]
-@@ -2635,6 +3281,225 @@
+@@ -2635,6 +3321,317 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -1382,6 +1484,98 @@
 +        );
 +        assert!(result.is_err());
 +        assert_eq!(calls, 2);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn clipped_depth_survives_wrap_and_resize() -> anyhow::Result<()> {
++        let mut reference = WgpuHeadlessRenderer::new()?;
++        let mut cached = WgpuHeadlessRenderer::new()?;
++        let mut pixels = Vec::new();
++        // Seed the last two slices after a clear to exercise wrap without
++        // hundreds of readbacks. Compare against freshly cleared full draws.
++        for i in 0..16 {
++            let width = if i < 9 { 243 } else { 279 };
++            let y = 4. + (i % 29) as f32;
++            let right = 1. + (i % 4) as f32;
++            let size = device_size(width, 70);
++            let mut scene = Scene::default();
++            scene.insert_primitive(solid_quad(0., 0., width as f32, 70., gpui::blue()));
++            scene.insert_primitive(solid_quad(12., y, 42., 21., gpui::red()));
++            scene.insert_primitive(solid_quad(
++                width as f32 - 10.,
++                right,
++                7.,
++                13.,
++                gpui::green(),
++            ));
++            for k in 0..(i % 11 + 1) {
++                let mut color = gpui::green();
++                color.a = if k % 4 == 0 { 1. } else { 0.37 };
++                scene.insert_primitive(solid_quad(10. + k as f32, y + 1.25, 30., 23., color));
++            }
++            if i == 12 {
++                scene.insert_primitive(solid_quad(0., 0., width as f32, 70., gpui::green()));
++            }
++            scene.finish();
++            let expected = reference.render_scene_to_image(&scene, size)?;
++            let core = &mut cached.core;
++            let plan = damage::History::plan(
++                &mut core.history,
++                &core.resources.device,
++                wgpu::Extent3d {
++                    width: width as u32,
++                    height: 70,
++                    depth_or_array_layers: 1,
++                },
++                core.target_format,
++                &scene,
++                core.atlas.flush_and_revision(),
++            );
++            if i == 2 && core.retain_software_depth() {
++                let depth = core.depth_texture.as_mut().unwrap();
++                assert_eq!(depth.next_slice, 2);
++                depth.next_slice = 254;
++            }
++            let expose = i == 4;
++            pixels.resize(width as usize * 70 * 4, 0);
++            if expose {
++                pixels.fill(0);
++            }
++            let mut puts = 0;
++            let bgra = core.target_format == wgpu::TextureFormat::Bgra8Unorm;
++            core.render_and_read(&scene, size, plan, expose, &mut |x, y, w, h, data| {
++                puts += 1;
++                assert_eq!(data.len(), (w * h * 4) as usize);
++                for (line, row) in data.chunks_exact(w as usize * 4).enumerate() {
++                    let start = ((y as usize + line) * width as usize + x as usize) * 4;
++                    let dest = &mut pixels[start..start + row.len()];
++                    dest.copy_from_slice(row);
++                    if bgra {
++                        for pixel in dest.chunks_exact_mut(4) {
++                            pixel.swap(0, 2);
++                        }
++                    }
++                }
++                Ok(())
++            })?;
++            assert!(puts >= 1);
++            if core.retain_software_depth() {
++                let next = core.depth_texture.as_ref().unwrap().next_slice;
++                match i {
++                    0 | 2 | 9 => assert_eq!(next, 0),
++                    3 => assert_eq!(next, 2),
++                    _ => {}
++                }
++            }
++
++            cached.check_gpu_errors()?;
++            assert!(
++                &pixels == expected.as_raw(),
++                "readback mismatch at frame {i}"
++            );
++        }
++        Ok(())
 +    }
 +
 +    #[cfg(target_os = "linux")]
