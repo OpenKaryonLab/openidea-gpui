@@ -1977,6 +1977,7 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
+                let pacing = crate::frame_trace::stage("pacing");
                 let power_state = handle
                     .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
                     .with_context(|| {
@@ -2071,8 +2072,10 @@ impl Window {
                     return;
                 }
 
+                drop(pacing);
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
+                    let _callbacks = crate::frame_trace::stage("callbacks");
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
@@ -2109,6 +2112,7 @@ impl Window {
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
                                 window.present();
+                                let _clear = crate::frame_trace::stage("arena_clear");
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2316,6 +2320,7 @@ impl Window {
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
+                let _input = crate::frame_trace::stage("input");
                 handle
                     .update(&mut cx, |_, window, cx| {
                         // OpenIDEA: only OS events carry OS positions; events GPUI makes itself are already zoomed.
@@ -6309,6 +6314,7 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        let _dispatch = crate::frame_trace::stage("dispatch");
         // A wheel packet must not mask a pending keystroke or an asynchronous
         // change to one of the same entities before the next draw.
         let already_dirty = self.invalidator.is_dirty();

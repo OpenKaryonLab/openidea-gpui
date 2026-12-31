@@ -117,6 +117,10 @@ For lower overhead, `KARYOFORGE_TRACE_FRAME=summary` skips per-view timers
 and emits one `kf-frame` line when platform drawing returns. Each field is
 `NAME=CALLS,WALL_NS,THREAD_CPU_NS`, summed across calls on the current thread
 since the last presentation, including any draws without a present.
+Input covers the platform callback and includes dispatch. Effects can run
+inside an input update, pacing, next-frame callbacks or other app updates.
+Do not add these inclusive totals together. Arena cleanup after presentation
+appears in the next summary, so use a multi-frame interval for arena_clear.
 The workspace, editor area, document and status bar scopes time their render
 methods only. The action scope is included in workspace time. For a single
 window profile, close other windows in the same process before recording.
