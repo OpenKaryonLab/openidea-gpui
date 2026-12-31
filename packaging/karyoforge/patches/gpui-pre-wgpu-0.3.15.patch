@@ -249,7 +249,7 @@
  use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
  use anyhow::{Context as _, Result};
  use bytemuck::{Pod, Zeroable};
-@@ -12,6 +15,7 @@
+@@ -12,12 +15,14 @@
  use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
  use smallvec::SmallVec;
  use std::cell::RefCell;
@@ -257,7 +257,14 @@
  use std::num::NonZeroU64;
  use std::ops::Range;
  use std::rc::Rc;
-@@ -161,6 +165,60 @@
+ use std::sync::Arc;
+ 
+ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
++const MAX_STAGED_INSTANCE_BYTES: usize = 128 * 1024;
+ 
+ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
+ 
+@@ -161,6 +166,60 @@
      first_instance: u32,
  }
  
@@ -318,7 +325,7 @@
  struct InstanceBindings {
      quads: InstanceBinding,
      shadows: InstanceBinding,
-@@ -205,6 +263,7 @@
+@@ -205,6 +264,7 @@
      globals_buffer: wgpu::Buffer,
      globals_bind_group: wgpu::BindGroup,
      instance_data: InstanceData,
@@ -326,7 +333,15 @@
  }
  
  struct CachedTextureBindGroup {
-@@ -225,6 +284,10 @@
+@@ -219,12 +279,18 @@
+     instance_data_capacity: u64,
+     max_instance_data_size: u64,
+     instance_data_alignment: u64,
++    instance_upload_offset: u64,
++    instance_upload: Vec<u8>,
+     uses_texture_instance_data: bool,
+     rendering_params: RenderingParameters,
+     is_bgr: bool,
      dual_source_blending: bool,
      transient_attachments: bool,
      adapter_info: wgpu::AdapterInfo,
@@ -337,7 +352,7 @@
      depth_texture: Option<DepthTexture>,
      /// Read by the headless renderer to create its render target.
      #[cfg(all(
-@@ -469,7 +532,14 @@
+@@ -469,7 +535,14 @@
          }
  
          let surface_config = wgpu::SurfaceConfiguration {
@@ -353,7 +368,7 @@
              format: surface_format,
              color_space: wgpu::SurfaceColorSpace::Auto,
              width: clamped_width.max(1),
-@@ -478,7 +548,12 @@
+@@ -478,7 +551,12 @@
                  .preferred_present_mode
                  .filter(|mode| surface_caps.present_modes.contains(mode))
                  .unwrap_or(wgpu::PresentMode::Fifo),
@@ -367,7 +382,7 @@
              alpha_mode,
              view_formats: vec![],
          };
-@@ -1029,7 +1104,10 @@
+@@ -1029,7 +1107,10 @@
      pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
          self.is_bgr = is_bgr;
          if let Some(core) = self.core_mut() {
@@ -379,7 +394,7 @@
          }
      }
  
-@@ -1048,6 +1126,7 @@
+@@ -1048,6 +1129,7 @@
          let Some(core) = self.core_mut() else {
              return;
          };
@@ -387,7 +402,7 @@
          core.rebuild_pipelines(format, new_alpha_mode);
  
          if let RendererState::Ready { surface, core } = &self.state {
-@@ -1111,6 +1190,7 @@
+@@ -1111,6 +1193,7 @@
              self.device_errors
                  .observe_error(&mut self.observed_error_generation)
          }) {
@@ -395,7 +410,7 @@
              self.failed_frame_count += 1;
              log::error!(
                  "GPU error during frame (failure {} of 10): {error}",
-@@ -1130,6 +1210,7 @@
+@@ -1130,6 +1213,7 @@
              self.failed_frame_count = 0;
          }
  
@@ -403,7 +418,7 @@
          let frame = match surface.get_current_texture() {
              wgpu::CurrentSurfaceTexture::Success(frame) => frame,
              wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-@@ -1151,6 +1232,7 @@
+@@ -1151,6 +1235,7 @@
              }
          };
  
@@ -411,7 +426,7 @@
          // The acquired texture is the authority on frame dimensions; the surface
          // configuration is only a request.
          let size = Size {
-@@ -1160,13 +1242,177 @@
+@@ -1160,13 +1245,177 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -590,7 +605,7 @@
      }
  }
  
-@@ -1282,6 +1528,7 @@
+@@ -1282,18 +1531,25 @@
                  globals_buffer,
                  globals_bind_group,
                  instance_data,
@@ -598,7 +613,14 @@
              },
              atlas,
              gamma_offset,
-@@ -1294,6 +1541,10 @@
+             instance_data_capacity,
+             max_instance_data_size,
+             instance_data_alignment,
++            instance_upload_offset: 0,
++            instance_upload: Vec::new(),
+             uses_texture_instance_data,
+             rendering_params,
+             is_bgr: false,
              dual_source_blending,
              transient_attachments: context.supports_transient_attachments(),
              adapter_info: context.adapter.get_info(),
@@ -609,7 +631,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1584,7 @@
+@@ -1333,6 +1589,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -617,7 +639,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,8 +1597,17 @@
+@@ -1345,8 +1602,17 @@
              self.max_texture_size
          );
  
@@ -637,7 +659,7 @@
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
              grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-@@ -1359,12 +1620,6 @@
+@@ -1359,12 +1625,6 @@
              self.gamma_offset,
              bytemuck::bytes_of(&gamma_params),
          );
@@ -650,7 +672,7 @@
      }
  
      fn record_frame(
-@@ -1373,7 +1628,75 @@
+@@ -1373,11 +1633,79 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -724,9 +746,16 @@
 +    ) -> Result<wgpu::SubmissionIndex> {
 +        let _upload = gpui::frame_trace::stage("upload");
          let mut instance_offset = 0;
-         let instance_bindings = self
-             .write_instances(scene, &mut instance_offset)
-@@ -1405,6 +1728,8 @@
+-        let instance_bindings = self
+-            .write_instances(scene, &mut instance_offset)
+-            .with_context(|| {
++        let instance_bindings = self.write_instances(scene, &mut instance_offset);
++        self.flush_instance_upload();
++        let instance_bindings = instance_bindings.with_context(|| {
+                 format!(
+                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+                     scene.paths.len(),
+@@ -1405,6 +1733,8 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -735,7 +764,7 @@
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1423,14 +1748,27 @@
+@@ -1423,14 +1753,27 @@
                      label: Some("main_encoder"),
                  });
  
@@ -764,7 +793,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1783,9 @@
+@@ -1445,6 +1788,9 @@
                  }),
                  ..Default::default()
              });
@@ -774,7 +803,7 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,6 +1893,16 @@
+@@ -1552,6 +1898,16 @@
              }
          }
  
@@ -791,7 +820,72 @@
          let submission = self
              .resources()
              .queue
-@@ -1857,6 +2208,15 @@
+@@ -1820,20 +2176,57 @@
+             0
+         };
+ 
+-        let resources = self.resources();
+         if !data.is_empty() {
+-            match &resources.instance_data {
+-                InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
+-                InstanceData::Texture { .. } => {
+-                    Self::write_instance_texture(resources, offset, data)
+-                }
+-            }
++            self.stage_instance_upload(offset, data);
+         }
+         Ok(InstanceAllocation {
+             offset,
+             size: (data.len() as u64).max(16),
+             first_instance,
+         })
++    }
++
++    fn upload_instance_bytes(&self, offset: u64, data: &[u8]) {
++        let resources = self.resources();
++        match &resources.instance_data {
++            InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
++            InstanceData::Texture { .. } => Self::write_instance_texture(resources, offset, data),
++        }
++    }
++
++    fn flush_instance_upload(&mut self) {
++        if !self.instance_upload.is_empty() {
++            self.upload_instance_bytes(self.instance_upload_offset, &self.instance_upload);
++            self.instance_upload.clear();
++        }
++    }
++
++    fn stage_instance_upload(&mut self, offset: u64, data: &[u8]) {
++        if data.len() > MAX_STAGED_INSTANCE_BYTES {
++            self.flush_instance_upload();
++            self.upload_instance_bytes(offset, data);
++            return;
++        }
++        if !self.instance_upload.is_empty() {
++            let start = self.instance_upload_offset;
++            let end = offset + data.len() as u64;
++            if offset < start + self.instance_upload.len() as u64
++                || end - start > MAX_STAGED_INSTANCE_BYTES as u64
++            {
++                self.flush_instance_upload();
++            }
++        }
++        if self.instance_upload.is_empty() {
++            self.instance_upload_offset = offset;
++        }
++        let gap = (offset - self.instance_upload_offset) as usize;
++        let length = gap + data.len();
++        if length > self.instance_upload.capacity() {
++            self.instance_upload
++                .reserve_exact(length - self.instance_upload.len());
++        }
++        self.instance_upload.resize(gap, 0);
++        self.instance_upload.extend_from_slice(data);
+     }
+ 
+     fn instance_binding_resource(
+@@ -1857,6 +2250,15 @@
          instances: &[T],
      ) -> Result<InstanceBinding> {
          let allocation = self.write_instance_data(instance_offset, instances)?;
@@ -807,7 +901,7 @@
          let resources = self.resources();
          let bind_group = resources
              .device
-@@ -1868,6 +2228,9 @@
+@@ -1868,6 +2270,9 @@
                      resource: self.instance_binding_resource(&allocation),
                  }],
              });
@@ -817,7 +911,7 @@
          Ok(InstanceBinding {
              bind_group,
              first_instance: allocation.first_instance,
-@@ -1897,39 +2260,54 @@
+@@ -1897,39 +2302,54 @@
          let curves = self.write_instance_data(instance_offset, &curve_data)?;
          let tiles = self.write_instance_data(instance_offset, &tile_data)?;
  
@@ -902,15 +996,18 @@
          };
          Ok(PathTileBinding {
              tiles: InstanceBinding {
-@@ -2049,6 +2427,7 @@
+@@ -2047,8 +2467,10 @@
+         // Bind groups created earlier in the frame keep the previous buffer or
+         // texture alive, so allocations written before the grow remain valid;
          // only subsequent writes land in the new allocation.
++        self.flush_instance_upload();
          let uses_texture_instance_data = self.uses_texture_instance_data;
          let resources = self.resources_mut();
 +        resources.instance_bind_groups.clear();
          if uses_texture_instance_data {
              let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
              let (instance_data, actual_capacity) =
-@@ -2376,7 +2755,7 @@
+@@ -2376,7 +2798,7 @@
              .view
              .clone();
          self.core
@@ -919,7 +1016,7 @@
          Ok(())
      }
  
-@@ -2575,6 +2954,7 @@
+@@ -2575,6 +2997,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -927,12 +1024,31 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2613,6 +2993,176 @@
-             corner_radii: Corners::default(),
-             border_widths: Edges::default(),
+@@ -2615,6 +3038,200 @@
          }
-+    }
+     }
+ 
 +
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn staged_instance_uploads_keep_a_fixed_cpu_memory_bound() -> anyhow::Result<()> {
++        let mut renderer = WgpuHeadlessRenderer::new()?;
++        let mut offset = 0;
++        for size in (1..=20).map(|i| i * 4096) {
++            let data = vec![0; size];
++            renderer.core.stage_instance_upload(offset, &data);
++            offset += size as u64 + 256;
++            assert!(renderer.core.instance_upload.len() <= MAX_STAGED_INSTANCE_BYTES);
++            assert!(renderer.core.instance_upload.capacity() <= MAX_STAGED_INSTANCE_BYTES);
++        }
++        let data = vec![0; MAX_STAGED_INSTANCE_BYTES + 4];
++        renderer.core.stage_instance_upload(offset, &data);
++        assert!(renderer.core.instance_upload.is_empty());
++        assert!(renderer.core.instance_upload.capacity() <= MAX_STAGED_INSTANCE_BYTES);
++        renderer.core.flush_instance_upload();
++        renderer.check_gpu_errors()?;
++        Ok(())
++    }
 +
 +    #[cfg(target_os = "linux")]
 +    #[test]
@@ -1032,6 +1148,9 @@
 +                        );
 +                }
 +            }
++            // Force replacement after the first array was staged, while its
++            // bind group is still needed by this frame.
++            cached.core.instance_data_capacity = 512;
 +            let size = device_size(128, 80);
 +            for (step, count) in [1, 1, 3, 1, 3, 3, 2, 1].into_iter().enumerate() {
 +                if step == 4 {
@@ -1101,10 +1220,12 @@
 +            cached.check_gpu_errors()?;
 +        }
 +        Ok(())
-     }
- 
++    }
++
      /// Channels are compared with a small tolerance so the assertions hold across
-@@ -2635,6 +3185,122 @@
+     /// drivers without pinning exact rasterizer output.
+     #[cfg(target_os = "linux")]
+@@ -2635,6 +3252,122 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
