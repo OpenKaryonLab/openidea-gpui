@@ -1,15 +1,126 @@
 --- a/src/linux/x11/client.rs
 +++ b/src/linux/x11/client.rs
-@@ -112,7 +112,7 @@
+@@ -112,13 +112,118 @@
  }
  
  enum RefreshState {
 -    Hidden {
 +    Parked {
          refresh_rate: Duration,
++        earliest: Option<Instant>,
      },
      PeriodicRefresh {
-@@ -419,5 +419,13 @@
+         refresh_rate: Duration,
+         event_loop_token: RegistrationToken,
+     },
++}
++
++impl RefreshState {
++    fn finish_frame(
++        &mut self,
++        token: RegistrationToken,
++        mut deadline: Instant,
++        now: Instant,
++        pending: bool,
++        dragging: &std::cell::Cell<bool>,
++    ) -> calloop::timer::TimeoutAction {
++        use calloop::timer::TimeoutAction;
++
++        // Processing the frame may have hidden or remapped the window.
++        let Self::PeriodicRefresh {
++            refresh_rate,
++            event_loop_token,
++        } = *self
++        else {
++            return TimeoutAction::Drop;
++        };
++        if event_loop_token != token {
++            return TimeoutAction::Drop;
++        }
++        if dragging.replace(false) && pending {
++            // Yield after an overrun without skipping another drag update.
++            return TimeoutAction::ToInstant(
++                (deadline + refresh_rate).max(now + Duration::from_millis(1)),
++            );
++        }
++        while deadline < now {
++            deadline += refresh_rate;
++        }
++        if pending {
++            TimeoutAction::ToInstant(deadline)
++        } else {
++            // Preserve pacing for a burst without waking just to check for work.
++            *self = Self::Parked {
++                refresh_rate,
++                earliest: Some(deadline),
++            };
++            TimeoutAction::Drop
++        }
++    }
++}
++
++#[cfg(test)]
++mod refresh_tests {
++    use super::*;
++    use calloop::timer::{TimeoutAction, Timer};
++
++    #[test]
++    fn quiet_frames_park_but_keep_the_next_deadline() {
++        let events = calloop::EventLoop::<()>::try_new().unwrap();
++        let token = events
++            .handle()
++            .insert_source(Timer::immediate(), |_, _, _| TimeoutAction::Drop)
++            .unwrap();
++        let rate = Duration::from_millis(16);
++        let start = Instant::now();
++        let mut state = RefreshState::PeriodicRefresh {
++            refresh_rate: rate,
++            event_loop_token: token,
++        };
++        let now = start + Duration::from_millis(23);
++        assert!(
++            matches!(state.finish_frame(token, start, now, true, &false.into()), TimeoutAction::ToInstant(at) if at == start + 2 * rate)
++        );
++        assert!(
++            matches!(state.finish_frame(token, start, now, true, &true.into()), TimeoutAction::ToInstant(at) if at == now + Duration::from_millis(1))
++        );
++        assert!(matches!(
++            state.finish_frame(token, start, now, false, &false.into()),
++            TimeoutAction::Drop
++        ));
++        assert!(
++            matches!(state, RefreshState::Parked { earliest: Some(at), .. } if at == start + 2 * rate)
++        );
++    }
++
++    #[test]
++    fn old_callbacks_leave_the_replacement_timer_alone() {
++        let events = calloop::EventLoop::<()>::try_new().unwrap();
++        let handle = events.handle();
++        let old = handle
++            .insert_source(Timer::immediate(), |_, _, _| TimeoutAction::Drop)
++            .unwrap();
++        handle.remove(old);
++        let new = handle
++            .insert_source(Timer::immediate(), |_, _, _| TimeoutAction::Drop)
++            .unwrap();
++        let now = Instant::now();
++        let mut state = RefreshState::PeriodicRefresh {
++            refresh_rate: Duration::from_millis(16),
++            event_loop_token: new,
++        };
++        assert!(matches!(
++            state.finish_frame(old, now, now, false, &false.into()),
++            TimeoutAction::Drop
++        ));
++        assert!(
++            matches!(state, RefreshState::PeriodicRefresh { event_loop_token, .. } if event_loop_token == new)
++        );
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -419,5 +524,13 @@
          let compositor_present = check_compositor_present(&xcb_connection, root);
          let gtk_frame_extents_supported =
              check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
@@ -24,7 +135,7 @@
 +                    .and_then(|cookie| cookie.reply().ok())
 +                    .is_some_and(|reply| reply.present));
          log::info!(
-@@ -1717,7 +1725,7 @@
+@@ -1717,7 +1830,7 @@
              .resource_database
              .get_string("Xft.rgba", "Xft.Rgba")
              .is_some_and(|v| v.eq_ignore_ascii_case("bgr"));
@@ -33,90 +144,177 @@
              handle,
              X11ClientStatePtr(Rc::downgrade(&self.0)),
              state.common.borrow().foreground_executor.clone(),
-@@ -1748,6 +1756,21 @@
+@@ -1748,6 +1861,35 @@
          .log_err();
          xcb_flush(&state.xcb_connection);
  
-+        // OpenIDEA: defer the restart. Invalidation can run inside X11 dispatch
-+        // while the client is borrowed. Capture only a weak client and the flag.
 +        let this = state.this.clone();
 +        let pending = window.0.frame_pending.clone();
 +        let handle = state.loop_handle.clone();
++        let signal = state.common.borrow().signal.clone();
 +        window.0.frame_waker = Some(Rc::new(move || {
-+            if !pending.replace(true) {
++            if pending.replace(true) {
++                return;
++            }
++            let Some(client) = this.get_client() else {
++                return;
++            };
++            // A foreground runnable can invalidate from an idle callback.
++            // Another idle alone would then wait for unrelated input.
++            if let Ok(mut state) = client.0.try_borrow_mut() {
++                state.update_refresh_loop(x_window);
++            } else {
++                // X11 dispatch can still hold the client borrow.
 +                let this = this.clone();
++                let pending = pending.clone();
 +                handle.insert_idle(move |_| {
-+                    if let Some(client) = this.get_client() {
++                    if pending.get()
++                        && let Some(client) = this.get_client()
++                    {
 +                        client.0.borrow_mut().update_refresh_loop(x_window);
 +                    }
 +                });
++                signal.wakeup();
 +            }
 +        }));
          let window_ref = WindowRef {
              window: window.0.clone(),
              refresh_state: None,
-@@ -1978,7 +2001,7 @@
+@@ -1978,8 +2120,13 @@
          };
          let is_visible = window_ref.visibility().is_visible();
          match (is_visible, window_ref.refresh_state.take()) {
 -            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
-+            (false, refresh_state @ Some(RefreshState::Parked { .. }))
-             | (false, refresh_state @ None)
+-            | (false, refresh_state @ None)
++            (false, Some(RefreshState::Parked { refresh_rate, .. })) => {
++                window_ref.refresh_state = Some(RefreshState::Parked {
++                    refresh_rate,
++                    earliest: None,
++                });
++            }
++            (false, refresh_state @ None)
              | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
                  window_ref.refresh_state = refresh_state;
-@@ -1991,9 +2014,9 @@
+             }
+@@ -1991,10 +2138,19 @@
                  }),
              ) => {
                  self.loop_handle.remove(event_loop_token);
 -                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
 -            }
 -            (true, Some(RefreshState::Hidden { refresh_rate })) => {
-+                window_ref.refresh_state = Some(RefreshState::Parked { refresh_rate });
+-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
++                window_ref.refresh_state = Some(RefreshState::Parked {
++                    refresh_rate,
++                    earliest: None,
++                });
 +            }
-+            (true, Some(RefreshState::Parked { refresh_rate })) => {
-                 let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
++            (
++                true,
++                Some(RefreshState::Parked {
++                    refresh_rate,
++                    earliest,
++                }),
++            ) => {
++                let event_loop_token = self.start_refresh_loop(x_window, earliest);
                  let Some(window_ref) = self.windows.get_mut(&x_window) else {
                      return;
-@@ -2058,6 +2081,8 @@
+                 };
+@@ -2040,7 +2196,7 @@
+                     }
+                 };
+ 
+-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
++                let event_loop_token = self.start_refresh_loop(x_window, None);
+                 let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                     return;
+                 };
+@@ -2056,38 +2212,61 @@
+     fn start_refresh_loop(
+         &self,
          x_window: xproto::Window,
-         refresh_rate: Duration,
+-        refresh_rate: Duration,
++        earliest: Option<Instant>,
      ) -> RegistrationToken {
 +        // Always paint on map, including a window invalidated while hidden.
 +        self.windows[&x_window].frame_pending.set(true);
++        let now = Instant::now();
++        let timer = calloop::timer::Timer::from_deadline(earliest.unwrap_or(now).max(now));
          self.loop_handle
-             .insert_source(calloop::timer::Timer::immediate(), {
+-            .insert_source(calloop::timer::Timer::immediate(), {
++            .insert_source(timer, {
                  let this = self.this.clone();
-@@ -2069,6 +2094,12 @@
-                         let mut state = client.0.borrow_mut();
-                         let xcb_connection = state.xcb_connection.clone();
-                         if let Some(window) = state.windows.get_mut(&x_window) {
-+                            // Keep the next tick as a deadline, not a busy loop.
-+                            // Drop its token before calloop can reuse it.
-+                            if !window.frame_pending.replace(false) {
-+                                window.refresh_state = Some(RefreshState::Parked { refresh_rate });
-+                                return calloop::timer::TimeoutAction::Drop;
-+                            }
-                             let window = window.window.clone();
-                             drop(state);
-                             window.refresh(RequestFrameOptions {
-@@ -2083,6 +2114,16 @@
-                     client.process_x11_events(&xcb_connection).log_err();
--
-+
-+                    // A software frame can overrun one refresh interval during a drag.
-+                    // Rebase the next pending frame instead of skipping another tick.
-+                    let dragging = client.0.borrow().windows.get(&x_window).is_some_and(|window| {
-+                        window.drag_motion.replace(false) && window.frame_pending.get()
+-                move |mut instant, (), _| {
++                move |instant, (), _| {
++                    use calloop::timer::TimeoutAction;
+                     let Some(client) = this.get_client() else {
+-                        return calloop::timer::TimeoutAction::Drop;
++                        return TimeoutAction::Drop;
+                     };
+-                    let xcb_connection = {
+-                        let mut state = client.0.borrow_mut();
+-                        let xcb_connection = state.xcb_connection.clone();
+-                        if let Some(window) = state.windows.get_mut(&x_window) {
+-                            let window = window.window.clone();
+-                            drop(state);
+-                            window.refresh(RequestFrameOptions {
+-                                require_presentation: false,
+-                                force_render: false,
+-                                signal_at: PlatformFrameSignal::capture(|| instant),
+-                                signal_source: FrameRequestSource::LocalSchedule,
+-                            });
+-                        }
+-                        xcb_connection
++                    let (window, xcb_connection, token) = {
++                        let state = client.0.borrow();
++                        let Some(window) = state.windows.get(&x_window) else {
++                            return TimeoutAction::Drop;
++                        };
++                        let Some(RefreshState::PeriodicRefresh {
++                            event_loop_token, ..
++                        }) = window.refresh_state
++                        else {
++                            return TimeoutAction::Drop;
++                        };
++                        window.frame_pending.set(false);
++                        (
++                            window.window.clone(),
++                            state.xcb_connection.clone(),
++                            event_loop_token,
++                        )
+                     };
++                    window.refresh(RequestFrameOptions {
++                        require_presentation: false,
++                        force_render: false,
++                        signal_at: PlatformFrameSignal::capture(|| instant),
++                        signal_source: FrameRequestSource::LocalSchedule,
 +                    });
-+                    if dragging {
-+                        let next = instant + refresh_rate;
-+                        let yield_until = Instant::now() + Duration::from_millis(1);
-+                        return calloop::timer::TimeoutAction::ToInstant(next.max(yield_until));
-+                    }
-                     // Take into account that some frames have been skipped
-                     let now = Instant::now();
-                     while instant < now {
-                         instant += refresh_rate;
++                    drop(window);
+                     client.process_x11_events(&xcb_connection).log_err();
+ 
+-                    // Take into account that some frames have been skipped
+-                    let now = Instant::now();
+-                    while instant < now {
+-                        instant += refresh_rate;
+-                    }
+-                    calloop::timer::TimeoutAction::ToInstant(instant)
++                    let mut state = client.0.borrow_mut();
++                    let Some(window) = state.windows.get_mut(&x_window) else {
++                        return TimeoutAction::Drop;
++                    };
++                    let Some(refresh) = window.refresh_state.as_mut() else {
++                        return TimeoutAction::Drop;
++                    };
++                    refresh.finish_frame(
++                        token,
++                        instant,
++                        Instant::now(),
++                        window.window.frame_pending.get(),
++                        &window.window.drag_motion,
++                    )
+                 }
+             })
+             .expect("Failed to initialize window refresh timer")
 --- a/src/linux/x11/window.rs
 +++ b/src/linux/x11/window.rs
 @@ -271,6 +271,9 @@
