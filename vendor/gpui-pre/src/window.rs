@@ -1978,8 +1978,8 @@ impl Window {
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
                 let pacing = crate::frame_trace::stage("pacing");
-                let power_state = handle
-                    .update(&mut cx, |_, _, cx| (cx.thermal_state(), cx.power_mode()))
+                let power_state = cx
+                    .frame_power_state(handle)
                     .with_context(|| {
                         format!(
                             "reading power state for frame request for window {:?}",
@@ -2135,32 +2135,21 @@ impl Window {
                         .log_err();
                 }
 
-                handle
-                    .update(&mut cx, |_, window, _| {
-                        if window.invalidator.is_dirty()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                            || window.scene_animation_interval.get().is_some()
-                        {
-                            window.platform_window.schedule_frame();
-                        }
-                    })
-                    .with_context(|| {
-                        format!(
-                            "scheduling follow-up frame for window {:?}",
-                            handle.window_id()
-                        )
-                    })
-                    .log_err();
-
-                // Platforms that stop requesting frames for idle windows only
-                // deliver another request after a wakeup. If demand remains
-                // after this frame (the window was re-invalidated mid-draw, or
-                // animations scheduled next-frame callbacks), re-arm the frame
-                // source explicitly.
+                // Check the shared demand flags before starting another window
+                // update. Even a no-op update flushes app effects.
                 if invalidator.is_dirty()
                     || !next_frame_callbacks.borrow().is_empty()
                     || scene_animation_interval.get().is_some()
                 {
+                    handle
+                        .update(&mut cx, |_, window, _| window.platform_window.schedule_frame())
+                        .with_context(|| {
+                            format!(
+                                "scheduling follow-up frame for window {:?}",
+                                handle.window_id()
+                            )
+                        })
+                        .log_err();
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
@@ -9714,6 +9703,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn one_shot_callback_does_not_schedule_an_empty_frame(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx.add_window(|_, _| EmptyView);
+        let test_window = cx.test_window(window.into());
+        cx.update_window(window.into(), |_, window, _| window.active.set(true))
+            .unwrap();
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(!test_window.frame_scheduled());
+
+        let ran = Rc::new(Cell::new(false));
+        cx.update_window(window.into(), |_, window, _| {
+            let ran = ran.clone();
+            window.on_next_frame(move |_, _| ran.set(true));
+        })
+        .unwrap();
+        assert!(test_window.simulate_scheduled_frame());
+        assert!(ran.get());
+        assert!(!test_window.frame_scheduled());
+    }
+
+    #[gpui::test]
     fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
         let test_window = cx.test_window(window.into());
@@ -9724,7 +9735,8 @@ mod tests {
 
         cx.update_window(window.into(), |_, window, _| {
             window.active.set(true);
-            window.on_next_frame(|_, _| {});
+            // Request a real presentation so the compositor owes us a callback.
+            window.on_next_frame(|window, _| window.refresh());
         })
         .unwrap();
         assert!(

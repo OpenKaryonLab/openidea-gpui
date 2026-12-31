@@ -146,6 +146,23 @@ impl AppContext for AsyncApp {
 }
 
 impl AsyncApp {
+    /// Read pacing inputs without flushing effects. A window update would
+    /// re-arm the frame source for demand this very frame is about to serve.
+    pub(crate) fn frame_power_state(
+        &self,
+        window: AnyWindowHandle,
+    ) -> Result<(crate::ThermalState, crate::PowerMode)> {
+        let app = self.app.upgrade().context("app was released")?;
+        let cx = app.try_borrow_mut()?;
+        if cx.quitting {
+            bail!("app is quitting");
+        }
+        if !matches!(cx.windows.get(window.window_id()), Some(Some(_))) {
+            bail!("window not found");
+        }
+        Ok((cx.thermal_state(), cx.power_mode()))
+    }
+
     /// Schedules all windows in the application to be redrawn.
     pub fn refresh(&self) {
         let app = self.app();
