@@ -87,7 +87,9 @@ readback or transport failures switch that window back to the swapchain.
 The last region and readback copies share one queue submission. Earlier
 regions are submitted before the next writes to the instance buffer.
 An unchanged, exposed window only needs a copy. The readback still waits
-for the device. Separate rectangles and large transfers
+for the device. Rows with padding are packed in consecutive strips using
+at most 512 KiB of staging space. Tightly packed rows bypass this copy.
+Separate rectangles and large transfers
 can become visible at different times. Use Standard if you see tearing.
 
 ### Checking a rendering change

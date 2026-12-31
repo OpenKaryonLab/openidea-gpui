@@ -426,7 +426,7 @@
          // The acquired texture is the authority on frame dimensions; the surface
          // configuration is only a request.
          let size = Size {
-@@ -1160,13 +1245,180 @@
+@@ -1160,13 +1245,205 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -496,6 +496,35 @@
 +        }
 +        result
 +    }
++}
++
++// X11 expects tightly packed scanlines. Keep a bounded staging area even
++// after a full exposure or resize. The common narrow damage fits in one put.
++const PACKED_BATCH_BYTES: usize = 512 * 1024;
++
++fn put_padded_rows(
++    packed: &mut Vec<u8>,
++    (x, y, width): (u32, u32, u32),
++    pitch: usize,
++    data: &[u8],
++    put: &mut impl FnMut(u32, u32, u32, u32, &[u8]) -> Result<()>,
++) -> Result<()> {
++    let stride = width as usize * 4;
++    anyhow::ensure!(stride > 0 && stride <= pitch && stride <= PACKED_BATCH_BYTES);
++    anyhow::ensure!(data.len().is_multiple_of(pitch));
++    let rows = PACKED_BATCH_BYTES / stride;
++    let mut top = y;
++    for strip in data.chunks(rows * pitch) {
++        let count = strip.len() / pitch;
++        packed.clear();
++        packed.reserve_exact(count * stride);
++        for row in strip.chunks_exact(pitch) {
++            packed.extend_from_slice(&row[..stride]);
++        }
++        put(x, top, width, count as u32, packed)?;
++        top += count as u32;
++    }
++    Ok(())
 +}
 +
 +impl WgpuRendererCore {
@@ -593,11 +622,7 @@
 +                if w * 4 == pitch {
 +                    put(x, y, w, h, data)?;
 +                } else {
-+                    self.packed.clear();
-+                    for row in data.chunks_exact(pitch as usize) {
-+                        self.packed.extend_from_slice(&row[..(w * 4) as usize]);
-+                    }
-+                    put(x, y, w, h, &self.packed)?;
++                    put_padded_rows(&mut self.packed, (x, y, w), pitch as usize, data, put)?;
 +                }
 +            }
 +            anyhow::Ok(())
@@ -608,7 +633,7 @@
      }
  }
  
-@@ -1282,18 +1534,25 @@
+@@ -1282,18 +1559,25 @@
                  globals_buffer,
                  globals_bind_group,
                  instance_data,
@@ -634,7 +659,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1592,7 @@
+@@ -1333,6 +1617,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -642,7 +667,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,8 +1605,17 @@
+@@ -1345,8 +1630,17 @@
              self.max_texture_size
          );
  
@@ -662,7 +687,7 @@
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
              grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-@@ -1359,12 +1628,6 @@
+@@ -1359,12 +1653,6 @@
              self.gamma_offset,
              bytemuck::bytes_of(&gamma_params),
          );
@@ -675,7 +700,7 @@
      }
  
      fn record_frame(
-@@ -1373,11 +1636,86 @@
+@@ -1373,11 +1661,86 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -765,7 +790,7 @@
                  format!(
                      "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                      scene.paths.len(),
-@@ -1405,6 +1743,8 @@
+@@ -1405,6 +1768,8 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -774,7 +799,7 @@
          self.ensure_depth_texture(size);
          let depth_view = &self
              .depth_texture
-@@ -1423,14 +1763,27 @@
+@@ -1423,14 +1788,27 @@
                      label: Some("main_encoder"),
                  });
  
@@ -803,7 +828,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1445,6 +1798,9 @@
+@@ -1445,6 +1823,9 @@
                  }),
                  ..Default::default()
              });
@@ -813,7 +838,7 @@
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
              self.draw_instances(
-@@ -1552,11 +1908,15 @@
+@@ -1552,11 +1933,15 @@
              }
          }
  
@@ -834,7 +859,7 @@
      }
  
      fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
-@@ -1820,20 +2180,57 @@
+@@ -1820,20 +2205,57 @@
              0
          };
  
@@ -899,7 +924,7 @@
      }
  
      fn instance_binding_resource(
-@@ -1857,6 +2254,15 @@
+@@ -1857,6 +2279,15 @@
          instances: &[T],
      ) -> Result<InstanceBinding> {
          let allocation = self.write_instance_data(instance_offset, instances)?;
@@ -915,7 +940,7 @@
          let resources = self.resources();
          let bind_group = resources
              .device
-@@ -1868,6 +2274,9 @@
+@@ -1868,6 +2299,9 @@
                      resource: self.instance_binding_resource(&allocation),
                  }],
              });
@@ -925,7 +950,7 @@
          Ok(InstanceBinding {
              bind_group,
              first_instance: allocation.first_instance,
-@@ -1897,39 +2306,54 @@
+@@ -1897,39 +2331,54 @@
          let curves = self.write_instance_data(instance_offset, &curve_data)?;
          let tiles = self.write_instance_data(instance_offset, &tile_data)?;
  
@@ -1010,7 +1035,7 @@
          };
          Ok(PathTileBinding {
              tiles: InstanceBinding {
-@@ -2047,8 +2471,10 @@
+@@ -2047,8 +2496,10 @@
          // Bind groups created earlier in the frame keep the previous buffer or
          // texture alive, so allocations written before the grow remain valid;
          // only subsequent writes land in the new allocation.
@@ -1021,7 +1046,7 @@
          if uses_texture_instance_data {
              let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
              let (instance_data, actual_capacity) =
-@@ -2376,7 +2802,7 @@
+@@ -2376,7 +2827,7 @@
              .view
              .clone();
          self.core
@@ -1030,7 +1055,7 @@
          Ok(())
      }
  
-@@ -2575,6 +3001,7 @@
+@@ -2575,6 +3026,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -1038,12 +1063,10 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2613,6 +3040,200 @@
-             corner_radii: Corners::default(),
-             border_widths: Edges::default(),
+@@ -2615,6 +3067,200 @@
          }
-+    }
-+
+     }
+ 
 +
 +    #[cfg(target_os = "linux")]
 +    #[test]
@@ -1236,10 +1259,12 @@
 +            cached.check_gpu_errors()?;
 +        }
 +        Ok(())
-     }
- 
++    }
++
      /// Channels are compared with a small tolerance so the assertions hold across
-@@ -2635,6 +3256,180 @@
+     /// drivers without pinning exact rasterizer output.
+     #[cfg(target_os = "linux")]
+@@ -2635,6 +3281,225 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -1314,6 +1339,51 @@
 +        Ok(())
 +    }
 +
++    #[test]
++    fn padded_readback_bounds_memory_and_preserves_every_row() -> anyhow::Result<()> {
++        let mut packed = Vec::new();
++        for (width, height) in [(1200, 700), (229, 545), (1, 1), (4095, 2160), (445, 545)] {
++            let stride = width as usize * 4;
++            let pitch = stride.next_multiple_of(256);
++            let mut input = vec![0xFF; height * pitch];
++            for (i, row) in input.chunks_exact_mut(pitch).enumerate() {
++                row[..stride].fill((i % 251) as u8);
++            }
++            let mut next = 0;
++            put_padded_rows(&mut packed, (7, 3, width), pitch, &input, &mut |x, y, w, h, data| {
++                assert_eq!((x, y, w), (7, 3 + next as u32, width));
++                assert_eq!(data.len(), stride * h as usize);
++                assert!(h > 0 && data.len() <= PACKED_BATCH_BYTES);
++                for row in data.chunks_exact(stride) {
++                    assert_eq!(row, &input[next * pitch..next * pitch + stride]);
++                    next += 1;
++                }
++                Ok(())
++            })?;
++            assert_eq!(next, height);
++            assert!(packed.capacity() <= PACKED_BATCH_BYTES);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn padded_readback_propagates_transport_failure() {
++        let mut calls = 0;
++        let result = put_padded_rows(
++            &mut Vec::new(),
++            (0, 0, 1200),
++            4864,
++            &vec![0; 4864 * 700],
++            &mut |_, _, _, _, _| {
++                calls += 1;
++                anyhow::ensure!(calls != 2, "transport failed");
++                Ok(())
++            },
++        );
++        assert!(result.is_err());
++        assert_eq!(calls, 2);
++    }
++
 +    #[cfg(target_os = "linux")]
 +    #[test]
 +    fn retained_readback_matches_full_frames_and_exposure() -> anyhow::Result<()> {
@@ -1321,12 +1391,12 @@
 +        let mut cached = WgpuHeadlessRenderer::new()?;
 +        let mut pixels = Vec::new();
 +        // Both rectangles move, then only one, then neither. Re-expose a
-+        // stationary window and finally grow the readback buffer.
++        // stationary window and finally grow the buffer past one packed strip.
 +        for (i, (y, right)) in [(4., 1.), (9., 7.), (15., 7.), (15., 7.), (15., 7.), (5., 8.)]
 +            .into_iter()
 +            .enumerate()
 +        {
-+            let width = if i == 5 { 385 } else { 243 };
++            let width = if i == 5 { 1921 } else { 243 };
 +            let size = device_size(width, 70);
 +            let mut scene = Scene::default();
 +            scene.insert_primitive(solid_quad(0., 0., width as f32, 70., gpui::blue()));
@@ -1365,7 +1435,7 @@
 +                }
 +                Ok(())
 +            })?;
-+            assert_eq!(puts, [1, 2, 1, 0, 1, 1][i]);
++            assert_eq!(puts, [1, 2, 1, 0, 1, 2][i]);
 +            cached.check_gpu_errors()?;
 +            assert!(&pixels == expected.as_raw(), "readback mismatch at frame {i}");
 +        }
