@@ -119,3 +119,40 @@ fn masked_non_ascii_carets_keep_blinking(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(changes.get() > 0, "document and masked display byte offsets differ, but the caret is visible");
 }
+
+#[gpui_kit::test]
+fn scrolling_past_the_caret_only_requests_ime_coordinates_when_its_row_returns(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut editor = None;
+    let window = cx.open_window(size(px(240.), px(140.)), |window, cx| {
+        let state = cx.new(|cx| EditorState::new(window, cx).default_value("αβγ\n".repeat(300)));
+        editor = Some(state.clone());
+        Harness(state)
+    });
+    let editor = editor.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.update(|window, cx| {
+        // Isolate caret callbacks from scrollbar animations.
+        cx.set_reduce_motion(true);
+        editor.update(cx, |state, cx| state.focus(window, cx));
+        let frame = |window: &mut Window, cx: &mut gpui_kit::App| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx)
+        };
+        assert_eq!(frame(window, cx), 1, "initial caret");
+        assert_eq!(frame(window, cx), 0);
+        let height = editor.read(cx).cursor_layout().unwrap().1;
+        for row in [50., 53., 56., 53.] {
+            editor.update(cx, |state, cx| state.set_scroll_offset(point(px(0.), -(height * row)), cx));
+            let requests = frame(window, cx);
+            assert!(editor.read(cx).scroll_y_f64() < -100.);
+            assert_eq!(editor.read(cx).cursor(), 0);
+            assert_eq!(requests, 0, "offscreen at row {row}");
+        }
+        editor.update(cx, |state, cx| state.set_scroll_offset(point(px(0.), px(0.)), cx));
+        assert_eq!(frame(window, cx), 1, "same caret visible again");
+        assert_eq!(frame(window, cx), 0);
+        editor.update(cx, |state, cx| state.set_selected_range(2..2, cx));
+        assert_eq!(frame(window, cx), 1, "caret moved in UTF-8 text");
+    });
+}

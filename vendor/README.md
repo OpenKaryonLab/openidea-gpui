@@ -29,6 +29,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 
 | file | what | why |
 |---|---|---|
+| input/base/element.rs | skip IME coordinate requests while the sole unmarked caret has no laid-out row | restore the anchor when scrolling back without waking the next frame for invisible coordinates |
 | input/base/state.rs | notify and track blink state only while a caret can be painted; keep masked layouts conservative | avoid empty redraws during scrolling while preserving visible and masked carets |
 | input/base/element.rs | reuse ordered highlight runs and clip a single visible group in place | avoid sorting and copying unchanged syntax layers during scroll |
 | input/base/element.rs | use existing byte offsets and unmasked line lengths, skip unneeded wrap lookups | reduce work in highlighting and layout on scroll |

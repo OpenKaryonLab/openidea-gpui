@@ -4111,8 +4111,23 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.state.clone()), cx);
         // The platform's IME panel opens at the caret; tell it when that moves.
         if focused {
-            let anchor = (bounds.origin, prepaint.last_layout.cursor_bounds);
-            let moved = self.state.update(cx, |state, _| state.ime_anchor.replace(anchor) != Some(anchor));
+            let layout = &prepaint.last_layout;
+            let moved = self.state.update(cx, |state, _| {
+                // A plain caret outside the laid-out buffer rows has no IME
+                // bounds. Forget its anchor so returning to the same pixel
+                // still reports it, without scheduling a frame on each scroll.
+                if !state.masked
+                    && state.ime_marked_range.is_none()
+                    && state.selections.len() == 1
+                    && state.selected_range().is_empty()
+                    && prepaint.current_row.is_some_and(|row| !layout.visible_buffer_lines.contains(&row))
+                {
+                    state.ime_anchor = None;
+                    return false;
+                }
+                let anchor = (bounds.origin, layout.cursor_bounds);
+                state.ime_anchor.replace(anchor) != Some(anchor)
+            });
             if moved {
                 window.invalidate_character_coordinates();
             }
