@@ -236,6 +236,27 @@ impl Shift {
         area(self.x, self.dst, self.w, self.h)
     }
 
+    /// The validated target is always contained in its original clip.
+    pub(crate) fn uncovered(
+        self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+        let right = self.x + self.w;
+        let bottom = self.dst + self.h;
+        debug_assert!(x <= self.x && right <= x + w && y <= self.dst && bottom <= y + h);
+        [
+            (x, y, w, self.dst - y),
+            (x, bottom, w, y + h - bottom),
+            (x, self.dst, self.x - x, self.h),
+            (right, self.dst, x + w - right, self.h),
+        ]
+        .into_iter()
+        .filter(|&(_, _, width, height)| width > 0 && height > 0)
+    }
+
     pub(crate) fn capture(
         self,
         device: &wgpu::Device,
@@ -344,6 +365,29 @@ mod tests {
         let mut out = Scene::default();
         CLIP.filter(&b, &mut out, Some(up));
         assert_eq!(out.monochrome_sprites, b.monochrome_sprites[72..]);
+    }
+
+    #[test]
+    fn uncovered_strips_partition_the_clip_around_the_destination() {
+        for (x, dst, w, h) in [(5, 9, 8, 6), (3, 7, 12, 8), (6, 8, 9, 7), (3, 7, 12, 6)] {
+            let band = Shift { x, src: 8, dst, w, h };
+            let mut visits = [[0; 12]; 8];
+            for (left, top, width, height) in band.uncovered(3, 7, 12, 8) {
+                assert!(width > 0 && height > 0);
+                for row in top..top + height {
+                    for col in left..left + width {
+                        visits[(row - 7) as usize][(col - 3) as usize] += 1;
+                    }
+                }
+            }
+            for (row, line) in visits.iter().enumerate() {
+                for (col, &count) in line.iter().enumerate() {
+                    let copied = (x..x + w).contains(&(col as u32 + 3))
+                        && (dst..dst + h).contains(&(row as u32 + 7));
+                    assert_eq!(count, i32::from(!copied));
+                }
+            }
+        }
     }
 
     #[test]

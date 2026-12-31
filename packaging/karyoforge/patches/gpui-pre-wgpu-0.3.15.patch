@@ -864,7 +864,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1438,13 +1829,34 @@
+@@ -1438,21 +1829,56 @@
                  depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                      view: depth_view,
                      depth_ops: Some(wgpu::Operations {
@@ -900,8 +900,36 @@
 +            }
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
-             self.draw_instances(
-@@ -1462,9 +1874,9 @@
+-            self.draw_instances(
+-                &instance_bindings.quads,
+-                &self.resources().pipelines.opaque_quads,
+-                instance_range(0..scene.quads.len()),
+-                &mut pass,
+-            );
++            let draw_opaque = |pass: &mut wgpu::RenderPass<'_>| {
++                self.draw_instances(
++                    &instance_bindings.quads,
++                    &self.resources().pipelines.opaque_quads,
++                    instance_range(0..scene.quads.len()),
++                    pass,
++                );
++            };
++            // The final copy replaces every pixel inside the validated band.
++            // Avoid filling it with background first. Keep the original clip
++            // for the remaining batches, including glyphs crossing the edges.
++            if let (Some(band), Redraw::Clip(x, y, w, h)) = (shift, redraw) {
++                for (left, top, width, height) in band.uncovered(x, y, w, h) {
++                    pass.set_scissor_rect(left, top, width, height);
++                    draw_opaque(&mut pass);
++                }
++                pass.set_scissor_rect(x, y, w, h);
++            } else {
++                draw_opaque(&mut pass);
++            }
+ 
+             let viewport_width = size.width.0 as f32;
+             let viewport_height = size.height.0 as f32;
+@@ -1462,9 +1888,9 @@
                  // Quad shaders assign each quad its own depth.
                  // In every other batch type, the depth is fixed to the position of the quad cursor.
                  let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -913,7 +941,7 @@
                      (depth, depth)
                  };
                  pass.set_viewport(
-@@ -1552,11 +1964,20 @@
+@@ -1552,11 +1978,20 @@
              }
          }
  
@@ -939,7 +967,7 @@
      }
  
      fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
-@@ -1568,7 +1989,7 @@
+@@ -1568,7 +2003,7 @@
          {
              return;
          }
@@ -948,7 +976,7 @@
              wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
          } else {
              wgpu::TextureUsages::RENDER_ATTACHMENT
-@@ -1591,7 +2012,11 @@
+@@ -1591,7 +2026,11 @@
                  view_formats: &[],
              });
          let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -961,7 +989,7 @@
      }
  
      fn write_instances(
-@@ -1820,20 +2245,57 @@
+@@ -1820,20 +2259,57 @@
              0
          };
  
@@ -1026,7 +1054,7 @@
      }
  
      fn instance_binding_resource(
-@@ -1857,6 +2319,15 @@
+@@ -1857,6 +2333,15 @@
          instances: &[T],
      ) -> Result<InstanceBinding> {
          let allocation = self.write_instance_data(instance_offset, instances)?;
@@ -1042,7 +1070,7 @@
          let resources = self.resources();
          let bind_group = resources
              .device
-@@ -1868,6 +2339,9 @@
+@@ -1868,6 +2353,9 @@
                      resource: self.instance_binding_resource(&allocation),
                  }],
              });
@@ -1052,7 +1080,7 @@
          Ok(InstanceBinding {
              bind_group,
              first_instance: allocation.first_instance,
-@@ -1897,39 +2371,54 @@
+@@ -1897,39 +2385,54 @@
          let curves = self.write_instance_data(instance_offset, &curve_data)?;
          let tiles = self.write_instance_data(instance_offset, &tile_data)?;
  
@@ -1137,7 +1165,7 @@
          };
          Ok(PathTileBinding {
              tiles: InstanceBinding {
-@@ -2047,8 +2536,10 @@
+@@ -2047,8 +2550,10 @@
          // Bind groups created earlier in the frame keep the previous buffer or
          // texture alive, so allocations written before the grow remain valid;
          // only subsequent writes land in the new allocation.
@@ -1148,7 +1176,7 @@
          if uses_texture_instance_data {
              let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
              let (instance_data, actual_capacity) =
-@@ -2376,7 +2867,7 @@
+@@ -2376,7 +2881,7 @@
              .view
              .clone();
          self.core
@@ -1157,7 +1185,7 @@
          Ok(())
      }
  
-@@ -2575,6 +3066,7 @@
+@@ -2575,6 +3080,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -1165,7 +1193,7 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2615,6 +3107,200 @@
+@@ -2615,6 +3121,200 @@
          }
      }
  
@@ -1366,7 +1394,7 @@
      /// Channels are compared with a small tolerance so the assertions hold across
      /// drivers without pinning exact rasterizer output.
      #[cfg(target_os = "linux")]
-@@ -2635,6 +3321,317 @@
+@@ -2635,6 +3335,317 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
