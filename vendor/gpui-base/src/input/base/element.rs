@@ -117,11 +117,16 @@ const FOLD_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 /// a later style always wins, which is the order the editor's decoration
 /// layers document.
 pub(super) fn combine_highlights(
-    base: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    mut highlights: Vec<(Range<usize>, HighlightStyle)>,
     overrides: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let highlights: Vec<(Range<usize>, HighlightStyle)> =
-        base.into_iter().chain(overrides).filter(|(range, _)| !range.is_empty()).collect::<Vec<_>>();
+    // OpenIDEA: reuse the syntax buffer when the runs already form a single ordered layer.
+    // Keep adjacent runs distinct, just as the endpoint sweep does.
+    highlights.extend(overrides);
+    highlights.retain(|(range, _)| !range.is_empty());
+    if highlights.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start) {
+        return highlights;
+    }
 
     let mut endpoints = Vec::with_capacity(highlights.len() * 2);
     for (ix, (range, _)) in highlights.iter().enumerate() {
@@ -3107,7 +3112,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .flatten();
         };
 
-        let mut styles = Vec::with_capacity(visible_buffer_lines.len());
+        let mut styles = Vec::new();
         // Byte ranges of the flushed line groups; the composed styles are
         // clipped to these at the end so the resulting runs cover exactly the
         // visible (non-folded) lines' bytes.
@@ -3130,7 +3135,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             };
 
             group_ranges.push(byte_start..byte_end);
-            styles.extend(range_styles);
+            // OpenIDEA: most viewports have only one contiguous group.
+            if styles.is_empty() {
+                *styles = range_styles;
+            } else {
+                styles.extend(range_styles);
+            }
         };
 
         // Group contiguous visible lines into ranges and call styles() once per range
@@ -3205,7 +3215,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             )
             .unwrap_or_default();
         }
-        styles = combine_highlights(styles, diagnostic_styles);
+        // OpenIDEA: decoration composition preserves ordered, disjoint runs.
+        if !diagnostic_styles.is_empty() {
+            styles = combine_highlights(styles, diagnostic_styles);
+        }
 
         // Some sources reach outside the flushed groups — a diagnostic
         // straddling the viewport edge, or any range inside a folded region —
@@ -4477,6 +4490,17 @@ fn clip_styles_to_ranges(
     styles: Vec<(Range<usize>, HighlightStyle)>,
     ranges: &[Range<usize>],
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    // OpenIDEA: one visible group can only shorten or drop a run, never split it.
+    if let [group] = ranges {
+        let mut styles = styles;
+        styles.retain_mut(|(range, _)| {
+            range.start = range.start.max(group.start);
+            range.end = range.end.min(group.end);
+            range.start < range.end
+        });
+        return styles;
+    }
+
     let mut result = Vec::with_capacity(styles.len());
     let mut range_ix = 0;
 
@@ -8149,6 +8173,27 @@ mod tests {
     }
 
     #[test]
+    fn ordered_highlights_keep_boundaries_and_use_the_viewport_buffer() {
+        let style = HighlightStyle { color: Some(gpui::blue()), fade_out: Some(0.25), ..Default::default() };
+        let syntax = vec![(0..3, style), (3..5, style), (5..5, style), (7..11, style)];
+        let buffer = syntax.as_ptr();
+        let runs = combine_highlights(syntax, []);
+        assert_eq!(runs, [(0..3, style), (3..5, style), (7..11, style)]);
+        let clipped = clip_styles_to_ranges(runs, std::slice::from_ref(&(2..9)));
+        assert_eq!(clipped, [(2..3, style), (3..5, style), (7..9, style)]);
+        assert_eq!(clipped.as_ptr(), buffer);
+    }
+
+    #[test]
+    fn unordered_syntax_and_nested_overrides_still_use_layer_order() {
+        let syntax = HighlightStyle { color: Some(gpui::blue()), ..Default::default() };
+        let overlay = HighlightStyle { fade_out: Some(0.5), ..Default::default() };
+        let runs = combine_highlights(vec![(6..9, syntax), (0..3, syntax)], [(1..8, overlay)]);
+        let mixed = syntax.highlight(overlay);
+        assert_eq!(runs, [(0..1, syntax), (1..3, mixed), (3..6, overlay), (6..8, mixed), (8..9, syntax)]);
+    }
+
+    #[test]
     fn later_highlight_layer_wins_over_earlier_one() {
         let syntax = HighlightStyle {
             color: Some(gpui::blue()),
@@ -8157,7 +8202,7 @@ mod tests {
         };
         let decoration = HighlightStyle { color: Some(gpui::red()), ..Default::default() };
 
-        let styles = combine_highlights([(0..8, syntax)], [(2..6, decoration)]);
+        let styles = combine_highlights(vec![(0..8, syntax)], [(2..6, decoration)]);
 
         assert_eq!(styles.len(), 3);
         assert_eq!(styles[0], (0..2, syntax));
@@ -8169,7 +8214,7 @@ mod tests {
         // Precedence follows the order layers are passed in, not where a
         // layer starts: the later, wider layer wins over the earlier one.
         let wider = HighlightStyle { color: Some(gpui::green()), ..Default::default() };
-        let styles = combine_highlights([], [(2..6, decoration), (0..8, wider)]);
+        let styles = combine_highlights(Vec::new(), [(2..6, decoration), (0..8, wider)]);
         assert!(styles.iter().all(|(_, style)| style.color == Some(gpui::green())));
     }
 

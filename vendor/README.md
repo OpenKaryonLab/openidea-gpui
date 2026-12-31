@@ -30,6 +30,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | file | what | why |
 |---|---|---|
 | input/base/state.rs | notify and track blink state only while a caret can be painted; keep masked layouts conservative | avoid empty redraws during scrolling while preserving visible and masked carets |
+| input/base/element.rs | reuse ordered highlight runs and clip a single visible group in place | avoid sorting and copying unchanged syntax layers during scroll |
 | input/base/element.rs | use existing byte offsets and unmasked line lengths, skip unneeded wrap lookups | reduce work in highlighting and layout on scroll |
 | input/base/row_cache.rs, input state, element, inline line and gpui-pre/src/text_system.rs | cache exact styled rows by text, runs, tab stops, size and font generation | share expanded layouts on vertical code editor scroll |
 | `src/input/editor/lsp/completions.rs`, `gpui-component/src/input/popovers/{completion_menu,caret_anchored}.rs` | `CompletionMenuOptions::kind_icon` (the host draws the kind icon, the Lucide ones were not served); no empty documentation panel; the popup is shifted left to fit the window instead of squeezed | completion popup look (B28) |
