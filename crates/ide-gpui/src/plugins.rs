@@ -21,6 +21,7 @@ pub mod tabtitles;
 pub mod ui;
 pub mod view;
 pub mod when;
+mod schedule;
 mod window;
 
 use crate::backend::{Backend, BackendEvent, EVERY_WINDOW, Tagged};
@@ -109,30 +110,20 @@ pub fn start_host(data: &Path, host: &Arc<Host>, tx: UnboundedSender<Tagged>) ->
 fn pump(plugins: &Weak<PluginHost>, flush: Duration) {
     let Some(wake) = plugins.upgrade().map(|host| host.event_wake()) else { return };
     let supervision = flush * TICKS_PER_SUPERVISION;
-    let mut tick_due = Instant::now() + supervision;
-    let mut market_due = Instant::now() + Duration::from_secs(60);
+    let mut schedule = schedule::Schedule::new(Instant::now(), supervision, MARKET_REFRESH);
     loop {
         // EventWake retains a registration that races the empty check.
         let Some(loaded) = plugins.upgrade().map(|host| host.has_plugins()) else { return };
-        let now = Instant::now();
-        let timeout = if loaded {
-            flush.min(tick_due.saturating_duration_since(now))
-        } else {
-            market_due.saturating_duration_since(now)
-        };
+        let timeout = schedule.wait(Instant::now(), loaded, flush);
         wake.wait(timeout);
         let Some(host) = plugins.upgrade() else { return };
-        if !loaded {
-            tick_due = Instant::now() + supervision;
-        }
-        if Instant::now() >= tick_due {
-            tick_due = Instant::now() + supervision;
+        let due = schedule.wake(Instant::now(), loaded, host.has_plugins());
+        if due.tick {
             host.tick(); // Includes flush_events.
         } else {
             host.flush_events();
         }
-        if Instant::now() >= market_due {
-            market_due = Instant::now() + MARKET_REFRESH;
+        if due.market {
             if host.market_url().is_some()
                 && let Err(e) = host.refresh_market()
             {
