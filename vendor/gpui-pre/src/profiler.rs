@@ -2269,20 +2269,21 @@ mod tests {
 
 #[cfg(all(test, not(feature = "profiler")))]
 mod inactive_task_profiling {
-use super::{GLOBAL_THREAD_TIMINGS, TaskTiming, update_running_task, save_task_timing};
-#[test]
-fn task_hooks_without_profiling_do_not_register_the_thread() {
-    std::thread::spawn(|| {
-        let id = std::thread::current().id();
-        let registered = || GLOBAL_THREAD_TIMINGS.lock().iter().any(|entry| entry.thread_id == id);
-        assert!(!registered());
-        let spawned = TaskTiming::placeholder().spawned;
-        for _ in 0..1000 {
-            update_running_task(spawned, std::panic::Location::caller());
-            save_task_timing();
-        }
-        assert!(!registered(), "disabled task profiling initialized its per-thread registry");
-    }).join().unwrap();
-}
-
+    use super::{GLOBAL_THREAD_TIMINGS, TaskTiming, save_task_timing, update_running_task};
+    #[test]
+    fn task_hooks_without_profiling_do_not_register_the_thread() {
+        std::thread::spawn(|| {
+            let id = std::thread::current().id();
+            let registered = || GLOBAL_THREAD_TIMINGS.lock().iter().any(|entry| entry.thread_id == id);
+            assert!(!registered());
+            let spawned = TaskTiming::placeholder().spawned;
+            for _ in 0..1000 {
+                update_running_task(spawned, std::panic::Location::caller());
+                save_task_timing();
+            }
+            assert!(!registered(), "disabled task profiling initialized its per-thread registry");
+        })
+        .join()
+        .unwrap();
+    }
 }

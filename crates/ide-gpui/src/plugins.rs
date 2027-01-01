@@ -14,6 +14,7 @@ pub mod merge;
 pub mod navigation;
 pub mod prompts;
 pub mod requests;
+mod schedule;
 pub mod screenshots;
 pub mod settings;
 pub mod status;
@@ -21,7 +22,6 @@ pub mod tabtitles;
 pub mod ui;
 pub mod view;
 pub mod when;
-mod schedule;
 mod window;
 
 use crate::backend::{Backend, BackendEvent, EVERY_WINDOW, Tagged};
