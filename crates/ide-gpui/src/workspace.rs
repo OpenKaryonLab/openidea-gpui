@@ -7665,6 +7665,8 @@ impl Render for Workspace {
                 cx.notify();
             }
         }
+        // Read visibility here to keep the window subscribed without laying out
+        // empty popups. The conflicts view also handles pending resolutions while closed.
         if self.view_mode.hides_chrome() {
             let name = project.root.file_name().map(|n| n.to_string_lossy().into_owned());
             // The layout state is left alone, so leaving the mode brings back what it hid.
@@ -7699,10 +7701,10 @@ impl Render for Workspace {
                 )
                 .children(crate::look::background(&self.background_image(cx), window.viewport_size()))
                 .children(self.quick_list_popup(window, cx))
-                .child(self.quick.clone())
-                .child(self.everywhere.clone())
-                .child(self.find_popup.clone())
-                .child(self.sync_dialog.clone())
+                .when(self.quick.read(cx).is_open(), |d| d.child(self.quick.clone()))
+                .when(self.everywhere.read(cx).is_open(), |d| d.child(self.everywhere.clone()))
+                .when(self.find_popup.read(cx).is_open(), |d| d.child(self.find_popup.clone()))
+                .when(self.sync_dialog.read(cx).mode().is_some(), |d| d.child(self.sync_dialog.clone()))
                 .children(self.gitlab_dialogs.views())
                 .child(self.conflicts.clone())
                 .children(self.assistant_popup(cx))
@@ -7759,11 +7761,11 @@ impl Render for Workspace {
             .children(options_menu)
             .children(stripe_menu)
             .children(self.quick_list_popup(window, cx))
-            .child(self.quick.clone())
-            .child(self.everywhere.clone())
-            .child(self.find_popup.clone())
-            .child(over_dialogs(self.chooser.clone(), window, cx))
-            .child(self.sync_dialog.clone())
+            .when(self.quick.read(cx).is_open(), |d| d.child(self.quick.clone()))
+            .when(self.everywhere.read(cx).is_open(), |d| d.child(self.everywhere.clone()))
+            .when(self.find_popup.read(cx).is_open(), |d| d.child(self.find_popup.clone()))
+            .when(self.chooser.read(cx).is_open(), |d| d.child(over_dialogs(self.chooser.clone(), window, cx)))
+            .when(self.sync_dialog.read(cx).mode().is_some(), |d| d.child(self.sync_dialog.clone()))
             .children(self.gitlab_dialogs.views())
             .child(self.conflicts.clone())
             .children(self.trust_dialog.clone())

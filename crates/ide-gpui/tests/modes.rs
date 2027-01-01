@@ -95,3 +95,27 @@ fn zen_mode_hides_the_chrome_and_switching_modes_keeps_one_on(cx: &mut TestAppCo
     assert_eq!(rig.ws.read_with(&rig.cx, |w, _| w.view_mode()), Mode::Normal);
     assert!(shown(&mut rig, "status-bar"));
 }
+
+#[gpui_kit::test]
+fn search_reopens_from_its_own_notification_in_both_layouts(cx: &mut TestAppContext) {
+    let mut rig = setup(cx);
+    let search = rig.ws.read_with(&rig.cx, |w, _| w.everywhere().clone());
+    for narrow in [false, true] {
+        if narrow {
+            toggle(&mut rig, Mode::DistractionFree);
+        }
+        // Open the entity directly, without refreshing the workspace or the window.
+        for _ in 0..2 {
+            assert!(rig.cx.debug_bounds("se-preview").is_none());
+            rig.cx.update(|window, cx| {
+                search.update(cx, |s, cx| s.show(ide_gpui::everywhere::Tab::Files, None, window, cx))
+            });
+            rig.cx.run_until_parked();
+            assert!(rig.cx.debug_bounds("se-preview").is_some());
+            rig.cx.update(|window, cx| search.update(cx, |s, cx| s.close(window, cx)));
+            rig.cx.run_until_parked();
+            assert!(rig.cx.debug_bounds("se-preview").is_none());
+        }
+    }
+    toggle(&mut rig, Mode::DistractionFree);
+}
