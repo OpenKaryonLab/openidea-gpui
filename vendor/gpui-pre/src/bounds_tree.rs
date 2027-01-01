@@ -342,6 +342,21 @@ where
 
             self.insert_path.push(current_idx);
 
+            // A child only splits when its parent is full. Until then all children
+            // are leaves, so every descent would append to this same node.
+            if children.len() < MAX_CHILDREN {
+                let node = &mut self.nodes[current_idx];
+                let NodeKind::Internal { children } = &mut node.kind else {
+                    unreachable!("The insertion path only visits internal nodes");
+                };
+                let last = children.len();
+                children.push(new_leaf_idx);
+                if key <= node.max_key {
+                    children.indices.swap(last - 1, last);
+                }
+                break;
+            }
+
             // Find the best child to descend into
             let mut best_child_idx = children.as_slice()[0];
             let mut best_child_pos = 0;
@@ -360,63 +375,43 @@ where
 
             // Check if best child is a leaf or internal
             if matches!(self.nodes[best_child_idx].kind, NodeKind::Leaf { .. }) {
-                // Best child is a leaf. Check if current node has room for another child.
-                if children.len() < MAX_CHILDREN {
-                    // Add new leaf directly to this node
-                    let node = &mut self.nodes[current_idx];
-
-                    if let NodeKind::Internal { children } = &mut node.kind {
-                        children.push(new_leaf_idx);
-                        // Swap new leaf only if it has the highest max_key
-                        if key <= node.max_key {
-                            let last = children.len() - 1;
-                            children.indices.swap(last - 1, last);
-                        }
-                    }
-
-                    node.bounds = node.bounds.union(&bounds);
-                    node.max_key = cmp::max(node.max_key, key);
-                    break;
+                // Node is full, create new internal with [best_leaf, new_leaf]
+                let sibling_bounds = self.nodes[best_child_idx].bounds.clone();
+                let sibling_key = self.nodes[best_child_idx].max_key;
+                let mut new_children = NodeChildren::new();
+                // Max end invariant
+                if key > sibling_key {
+                    new_children.push(best_child_idx);
+                    new_children.push(new_leaf_idx);
                 } else {
-                    // Node is full, create new internal with [best_leaf, new_leaf]
-                    let sibling_bounds = self.nodes[best_child_idx].bounds.clone();
-                    let sibling_key = self.nodes[best_child_idx].max_key;
-
-                    let mut new_children = NodeChildren::new();
-                    // Max end invariant
-                    if key > sibling_key {
-                        new_children.push(best_child_idx);
-                        new_children.push(new_leaf_idx);
-                    } else {
-                        new_children.push(new_leaf_idx);
-                        new_children.push(best_child_idx);
-                    }
-
-                    let new_internal_idx = self.nodes.len();
-                    let new_internal_max_key = cmp::max(sibling_key, key);
-                    self.nodes.push(Node {
-                        bounds: sibling_bounds.union(&bounds),
-                        max_key: new_internal_max_key,
-                        kind: NodeKind::Internal {
-                            children: new_children,
-                        },
-                    });
-
-                    // Replace the leaf with the new internal in parent
-                    let parent = &mut self.nodes[current_idx];
-                    if let NodeKind::Internal { children } = &mut parent.kind {
-                        let children_len = children.len();
-
-                        children.indices[best_child_pos] = new_internal_idx;
-
-                        // If new internal has highest max_key, swap it to the end
-                        // to maintain sorting invariant
-                        if new_internal_max_key > parent.max_key {
-                            children.indices.swap(best_child_pos, children_len - 1);
-                        }
-                    }
-                    break;
+                    new_children.push(new_leaf_idx);
+                    new_children.push(best_child_idx);
                 }
+
+                let new_internal_idx = self.nodes.len();
+                let new_internal_max_key = cmp::max(sibling_key, key);
+                self.nodes.push(Node {
+                    bounds: sibling_bounds.union(&bounds),
+                    max_key: new_internal_max_key,
+                    kind: NodeKind::Internal {
+                        children: new_children,
+                    },
+                });
+
+                // Replace the leaf with the new internal in parent
+                let parent = &mut self.nodes[current_idx];
+                if let NodeKind::Internal { children } = &mut parent.kind {
+                    let children_len = children.len();
+
+                    children.indices[best_child_pos] = new_internal_idx;
+
+                    // If new internal has highest max_key, swap it to the end
+                    // to maintain sorting invariant
+                    if new_internal_max_key > parent.max_key {
+                        children.indices.swap(best_child_pos, children_len - 1);
+                    }
+                }
+                break;
             } else {
                 // Best child is internal, continue descent
                 current_idx = best_child_idx;
@@ -728,6 +723,11 @@ mod tests {
                     let mut children_max_key = None;
                     for &child_index in children {
                         let child = &tree.nodes[child_index];
+                        assert!(
+                            children.len() == MAX_CHILDREN
+                                || matches!(child.kind, NodeKind::Leaf { .. }),
+                            "{label}: node {node_index} split a child before filling up"
+                        );
                         assert!(
                             covers(&node.bounds, &child.bounds),
                             "{label}: node {node_index} {:?} does not cover child {child_index} {:?}",
