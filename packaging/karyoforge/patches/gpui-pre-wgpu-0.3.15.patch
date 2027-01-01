@@ -434,7 +434,7 @@
          // The acquired texture is the authority on frame dimensions; the surface
          // configuration is only a request.
          let size = Size {
-@@ -1160,13 +1246,205 @@
+@@ -1160,13 +1246,297 @@
          let frame_view = frame
              .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
@@ -535,6 +535,19 @@
 +    Ok(())
 +}
 +
++// Only retain a tight primary clip when both regions fit the existing
++// staging budget. The tail can then pack a second, disjoint scrollbar.
++fn packed_clip(plan: [Redraw; 2]) -> Option<Redraw> {
++    let Redraw::Clip(_, _, w, h) = plan[0] else { return None };
++    let other = match plan[1] {
++        Redraw::Clip(_, _, w, h) => u64::from(w) * u64::from(h),
++        Redraw::Reuse => 0,
++        Redraw::Full => return None,
++    };
++    (u64::from(w) * u64::from(h) + other <= (PACKED_BATCH_BYTES / 4) as u64)
++        .then_some(plan[0])
++}
++
 +impl WgpuRendererCore {
 +    fn render_and_read(
 +        &mut self,
@@ -544,28 +557,79 @@
 +        expose: bool,
 +        put: &mut impl FnMut(u32, u32, u32, u32, &[u8]) -> Result<()>,
 +    ) -> Result<()> {
-+        let history = self.history.as_ref().context("missing retained frame")?;
++        let history = self.history.as_mut().context("missing retained frame")?;
++        if !expose && plan == [Redraw::Reuse; 2] {
++            return Ok(());
++        }
 +        let texture = history.texture.clone();
 +        let regions = if expose {
 +            [Redraw::Full, Redraw::Reuse]
 +        } else {
 +            plan
 +        };
++        let previous = history.packed_clip.take();
++        let cache = if history.scroll && history.shift.is_some() {
++            packed_clip(regions)
++        } else {
++            None
++        };
++        // A validated shift checks both scenes. Require identical geometry
++        // as well before using last frame's tightly packed source pixels.
++        let band = history.shift.filter(|_| cache.is_some() && cache == previous);
++        if history.packed_dirty && band.is_none() && plan[0] != Redraw::Full {
++            // Repair the complete previous clip before changing regions,
++            // falling back to texture copies or resending an exposed window.
++            let Some(Redraw::Clip(x, y, width, height)) = previous else {
++                anyhow::bail!("missing software scroll source");
++            };
++            self.resources.queue.write_texture(
++                wgpu::TexelCopyTextureInfo {
++                    origin: wgpu::Origin3d { x, y, z: 0 },
++                    ..texture.as_image_copy()
++                },
++                &self.packed,
++                wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(width * 4),
++                    rows_per_image: None,
++                },
++                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
++            );
++        }
++        history.packed_dirty = band.is_some();
++        let view = history.view.clone();
 +        // Finish the final region and copy its pixels in the same submission.
 +        // Exposure may need a full copy without any drawing.
 +        let mut encoder = if plan != [Redraw::Reuse; 2] {
-+            let view = history.view.clone();
 +            self.write_gamma();
 +            self.encode_plan(scene, &view, size, wgpu::Color::TRANSPARENT, None, plan)?
-+        } else if expose {
-+            self.resources.device.create_command_encoder(&Default::default())
 +        } else {
-+            return Ok(());
++            self.resources.device.create_command_encoder(&Default::default())
 +        };
 +        let _read = gpui::frame_trace::stage("readback");
-+        let mut spans = SmallVec::<[_; 2]>::new();
++        let mut pieces = SmallVec::<[_; 5]>::new();
++        if let (Some(band), Some(Redraw::Clip(x, y, w, h))) = (band, cache) {
++            // Move complete rows in one overlapping copy. The strips below
++            // replace every pixel outside the validated destination.
++            let stride = w as usize * 4;
++            let delta = band.delta();
++            let offset = delta.unsigned_abs() as usize * stride;
++            let len = h as usize * stride;
++            anyhow::ensure!(self.packed.len() == len && offset < len);
++            if delta < 0 {
++                self.packed.copy_within(offset.., 0);
++            } else {
++                self.packed.copy_within(..len - offset, offset);
++            }
++            pieces.extend(band.uncovered(x, y, w, h).map(|(x, y, w, h)| Redraw::Clip(x, y, w, h)));
++        } else {
++            pieces.push(regions[0]);
++        }
++        let primary = pieces.len();
++        pieces.push(regions[1]);
++        let mut spans = SmallVec::<[_; 5]>::new();
 +        let mut bytes = 0;
-+        for region in regions {
++        for region in pieces {
 +            let (x, y, w, h) = match region {
 +                Redraw::Full => (0, 0, texture.width(), texture.height()),
 +                Redraw::Clip(x, y, w, h) => (x, y, w, h),
@@ -624,14 +688,42 @@
 +        let _present = gpui::frame_trace::stage("present");
 +        let mapped = slice.get_mapped_range()?;
 +        let result = (|| {
-+            for (x, y, w, h, pitch, offset) in spans {
++            for (index, (x, y, w, h, pitch, offset)) in spans.into_iter().enumerate() {
 +                let start = offset as usize;
 +                let data = &mapped[start..start + (pitch * h) as usize];
-+                if w * 4 == pitch {
++                if let Some(Redraw::Clip(left, top, width, height)) = cache {
++                    let stride = width as usize * 4;
++                    if index < primary && band.is_some() {
++                        let mut at = ((y - top) * width + (x - left)) as usize * 4;
++                        for row in data.chunks_exact(pitch as usize) {
++                            self.packed[at..at + w as usize * 4].copy_from_slice(&row[..w as usize * 4]);
++                            at += stride;
++                        }
++                    } else {
++                        if index == 0 {
++                            self.packed.clear();
++                        }
++                        let base = self.packed.len();
++                        self.packed.reserve_exact((w * h) as usize * 4);
++                        for row in data.chunks_exact(pitch as usize) {
++                            self.packed.extend_from_slice(&row[..w as usize * 4]);
++                        }
++                        if index >= primary {
++                            put(x, y, w, h, &self.packed[base..])?;
++                            self.packed.truncate(base);
++                        }
++                    }
++                    if index + 1 == primary {
++                        put(left, top, width, height, &self.packed)?;
++                    }
++                } else if w * 4 == pitch {
 +                    put(x, y, w, h, data)?;
 +                } else {
 +                    put_padded_rows(&mut self.packed, (x, y, w), pitch as usize, data, put)?;
 +                }
++            }
++            if let Some(history) = &mut self.history {
++                history.packed_clip = cache;
 +            }
 +            anyhow::Ok(())
 +        })();
@@ -641,7 +733,7 @@
      }
  }
  
-@@ -1282,18 +1560,25 @@
+@@ -1282,18 +1652,25 @@
                  globals_buffer,
                  globals_bind_group,
                  instance_data,
@@ -667,7 +759,7 @@
              depth_texture: None,
              #[cfg(all(
                  not(target_family = "wasm"),
-@@ -1333,6 +1618,7 @@
+@@ -1333,6 +1710,7 @@
          target_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -675,7 +767,7 @@
      ) -> Result<wgpu::SubmissionIndex> {
          anyhow::ensure!(
              size.width.0 > 0 && size.height.0 > 0,
-@@ -1345,8 +1631,17 @@
+@@ -1345,8 +1723,17 @@
              self.max_texture_size
          );
  
@@ -695,7 +787,7 @@
          let gamma_params = GammaParams {
              gamma_ratios: self.rendering_params.gamma_ratios,
              grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-@@ -1359,12 +1654,6 @@
+@@ -1359,12 +1746,6 @@
              self.gamma_offset,
              bytemuck::bytes_of(&gamma_params),
          );
@@ -708,7 +800,7 @@
      }
  
      fn record_frame(
-@@ -1373,11 +1662,86 @@
+@@ -1373,11 +1754,86 @@
          frame_view: &wgpu::TextureView,
          size: Size<DevicePixels>,
          clear_color: wgpu::Color,
@@ -798,7 +890,7 @@
                  format!(
                      "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                      scene.paths.len(),
-@@ -1405,32 +1769,59 @@
+@@ -1405,32 +1861,61 @@
              bytemuck::bytes_of(&globals),
          );
          self.prepare_texture_bind_groups(scene);
@@ -842,9 +934,11 @@
 +        // Preserve the old pixels before any part of the window is repainted.
 +        let shift = self.history.as_mut().and_then(|history| {
 +            let shift = history.shift.take()?;
-+            shift.capture(
-+                &self.resources.device, &mut encoder, &history.texture, &mut history.scratch,
-+            );
++            if !history.packed_dirty {
++                shift.capture(
++                    &self.resources.device, &mut encoder, &history.texture, &mut history.scratch,
++                );
++            }
 +            Some(shift)
 +        });
          {
@@ -864,7 +958,7 @@
                          store: wgpu::StoreOp::Store,
                      },
                      depth_slice: None,
-@@ -1438,21 +1829,56 @@
+@@ -1438,21 +1923,56 @@
                  depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                      view: depth_view,
                      depth_ops: Some(wgpu::Operations {
@@ -929,7 +1023,7 @@
  
              let viewport_width = size.width.0 as f32;
              let viewport_height = size.height.0 as f32;
-@@ -1462,9 +1888,9 @@
+@@ -1462,9 +1982,9 @@
                  // Quad shaders assign each quad its own depth.
                  // In every other batch type, the depth is fixed to the position of the quad cursor.
                  let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -941,7 +1035,7 @@
                      (depth, depth)
                  };
                  pass.set_viewport(
-@@ -1552,11 +1978,20 @@
+@@ -1552,11 +2072,22 @@
              }
          }
  
@@ -950,7 +1044,9 @@
 -            .queue
 -            .submit(std::iter::once(encoder.finish()));
 -        Ok(submission)
-+        if let (Some(shift), Some(history)) = (shift, &self.history) {
++        if let (Some(shift), Some(history)) = (shift, &self.history)
++            && !history.packed_dirty
++        {
 +            shift.restore(&mut encoder, &history.texture, history.scratch.as_ref().unwrap());
 +        }
 +        if let (Some(history), Some(output)) = (&self.history, output) {
@@ -967,7 +1063,7 @@
      }
  
      fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
-@@ -1568,7 +2003,7 @@
+@@ -1568,7 +2099,7 @@
          {
              return;
          }
@@ -976,7 +1072,7 @@
              wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
          } else {
              wgpu::TextureUsages::RENDER_ATTACHMENT
-@@ -1591,7 +2026,11 @@
+@@ -1591,7 +2122,11 @@
                  view_formats: &[],
              });
          let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -989,7 +1085,7 @@
      }
  
      fn write_instances(
-@@ -1820,20 +2259,57 @@
+@@ -1820,20 +2355,57 @@
              0
          };
  
@@ -1054,7 +1150,7 @@
      }
  
      fn instance_binding_resource(
-@@ -1857,6 +2333,15 @@
+@@ -1857,6 +2429,15 @@
          instances: &[T],
      ) -> Result<InstanceBinding> {
          let allocation = self.write_instance_data(instance_offset, instances)?;
@@ -1070,7 +1166,7 @@
          let resources = self.resources();
          let bind_group = resources
              .device
-@@ -1868,6 +2353,9 @@
+@@ -1868,6 +2449,9 @@
                      resource: self.instance_binding_resource(&allocation),
                  }],
              });
@@ -1080,7 +1176,7 @@
          Ok(InstanceBinding {
              bind_group,
              first_instance: allocation.first_instance,
-@@ -1897,39 +2385,54 @@
+@@ -1897,39 +2481,54 @@
          let curves = self.write_instance_data(instance_offset, &curve_data)?;
          let tiles = self.write_instance_data(instance_offset, &tile_data)?;
  
@@ -1165,7 +1261,7 @@
          };
          Ok(PathTileBinding {
              tiles: InstanceBinding {
-@@ -2047,8 +2550,10 @@
+@@ -2047,8 +2646,10 @@
          // Bind groups created earlier in the frame keep the previous buffer or
          // texture alive, so allocations written before the grow remain valid;
          // only subsequent writes land in the new allocation.
@@ -1176,7 +1272,7 @@
          if uses_texture_instance_data {
              let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
              let (instance_data, actual_capacity) =
-@@ -2376,7 +2881,7 @@
+@@ -2376,7 +2977,7 @@
              .view
              .clone();
          self.core
@@ -1185,7 +1281,7 @@
          Ok(())
      }
  
-@@ -2575,6 +3080,7 @@
+@@ -2575,6 +3176,7 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -1193,7 +1289,7 @@
      use gpui::{
          BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
          PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-@@ -2615,6 +3121,200 @@
+@@ -2615,6 +3217,200 @@
          }
      }
  
@@ -1394,10 +1490,107 @@
      /// Channels are compared with a small tolerance so the assertions hold across
      /// drivers without pinning exact rasterizer output.
      #[cfg(target_os = "linux")]
-@@ -2635,6 +3335,317 @@
+@@ -2635,6 +3431,414 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn packed_scroll_survives_direction_changes_and_exposure() -> anyhow::Result<()> {
++        use gpui::{AtlasKey, MonochromeSprite, PlatformAtlas, RenderSvgParams};
++        let mut reference = WgpuHeadlessRenderer::new()?;
++        let mut cached = WgpuHeadlessRenderer::new()?;
++        let size = device_size(128, 192);
++        let mut tiles = Vec::new();
++        for renderer in [&reference, &cached] {
++            let size = device_size(8, 10);
++            let key = AtlasKey::Svg(RenderSvgParams { path: "mask".into(), size });
++            let mask = (0..80).map(|p| (p * 19) as u8).collect::<Vec<_>>();
++            let tile = renderer.core.atlas.get_or_insert_with(key, &mut || {
++                Ok(Some((size, std::borrow::Cow::Borrowed(&mask))))
++            })?.unwrap();
++            tiles.push(tile);
++        }
++        assert_eq!(tiles[0], tiles[1]);
++        let mut pixels = vec![0; 128 * 192 * 4];
++        for (i, first) in [0, 3, 1, 0, 0, 0, 2, 1, 2, 0, 1].into_iter().enumerate() {
++            let mut scene = Scene::default();
++            let bg = solid_quad(0., 0., 128., 192., gpui::blue());
++            scene.insert_primitive(bg);
++            for row in 0..12 {
++                for col in 0..9 {
++                    let x = (col * 10 + 3) as f32;
++                    let y = (row * 16 + 4) as f32;
++                    let mut color = gpui::red();
++                    color.a = (row + first + 1) as f32 / 16.;
++                    scene.insert_primitive(MonochromeSprite {
++                        order: 0,
++                        animation: Default::default(),
++                        bounds: solid_quad(x, y, 8., 10., color).bounds,
++                        content_mask: bg.content_mask,
++                        color,
++                        transformation: Default::default(),
++                        tile: tiles[0],
++                    });
++                }
++            }
++            if i == 8 {
++                scene.insert_primitive(solid_quad(32., 44., 5., 8., gpui::green()));
++            }
++            if i < 6 {
++                scene.insert_primitive(solid_quad(121., i.min(3) as f32 + 5., 3., 18., gpui::red()));
++            }
++            scene.finish();
++            let expected = reference.render_scene_to_image(&scene, size)?;
++            let core = &mut cached.core;
++            if let Some(history) = &mut core.history {
++                history.scroll = true;
++            }
++            let plan = damage::History::plan(
++                &mut core.history, &core.resources.device,
++                wgpu::Extent3d { width: 128, height: 192, depth_or_array_layers: 1 },
++                core.target_format, &scene, core.atlas.flush_and_revision(),
++            );
++            let expose = i == 5;
++            if expose {
++                pixels.fill(0);
++            }
++            let bgra = core.target_format == wgpu::TextureFormat::Bgra8Unorm;
++            core.render_and_read(&scene, size, plan, expose, &mut |x, y, w, _, data| {
++                for (line, row) in data.chunks_exact(w as usize * 4).enumerate() {
++                    let at = ((y as usize + line) * 128 + x as usize) * 4;
++                    let dest = &mut pixels[at..at + row.len()];
++                    dest.copy_from_slice(row);
++                    if bgra {
++                        for pixel in dest.chunks_exact_mut(4) {
++                            pixel.swap(0, 2);
++                        }
++                    }
++                }
++                Ok(())
++            })?;
++            let history = core.history.as_ref().unwrap();
++            if (2..=4).contains(&i) {
++                assert!(history.packed_dirty, "expected host reuse at frame {i}");
++            }
++            if expose || i == 8 {
++                assert!(!history.packed_dirty);
++            }
++            assert!(core.packed.capacity() <= PACKED_BATCH_BYTES);
++            assert!(&pixels == expected.as_raw(), "packed scroll mismatch at frame {i}");
++            cached.check_gpu_errors()?;
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn packed_scroll_limits_combined_region_size() {
++        let clip = Redraw::Clip(10, 20, 256, 512);
++        assert_eq!(packed_clip([clip, Redraw::Reuse]), Some(clip));
++        assert_eq!(packed_clip([clip, Redraw::Clip(390, 80, 1, 1)]), None);
++        assert_eq!(packed_clip([Redraw::Full, Redraw::Reuse]), None);
++    }
 +
 +    #[cfg(target_os = "linux")]
 +    #[test]

@@ -173,6 +173,9 @@ impl Redraw {
 pub(super) struct History {
     pub(super) shift: Option<Shift>,
     previous_delta: Option<i32>,
+    // The tight staging buffer belongs to this particular retained texture.
+    pub(super) packed_clip: Option<Redraw>,
+    pub(super) packed_dirty: bool,
     pub(super) scratch: Option<wgpu::Texture>,
     pub(super) scroll: bool,
     pub texture: wgpu::Texture,
@@ -190,6 +193,14 @@ impl History {
         scene: &Scene,
         revision: u64,
     ) -> [Redraw; 2] {
+        // The swapchain path needs all the pixels in the texture, even when
+        // the direct presenter last sent a band assembled in host memory.
+        if let Some(history) = slot {
+            history.packed_clip = None;
+            if history.packed_dirty {
+                *slot = None;
+            }
+        }
         if !frame.usage().contains(wgpu::TextureUsages::COPY_DST) {
             *slot = None;
             return [Redraw::Full, Redraw::Reuse];
@@ -231,6 +242,8 @@ impl History {
                 previous: Scene::default(),
                 shift: None,
                 previous_delta: None,
+                packed_clip: None,
+                packed_dirty: false,
                 scratch: None,
                 scroll: gpui::software_rendering::scroll_copy(),
                 atlas_revision: revision,
