@@ -628,6 +628,10 @@ impl TextWrapper {
 
         let width_only = self.wrap_width.is_some() && wrap_width.is_some();
         self.wrap_width = wrap_width;
+        if wrap_width.is_none() && !self.inlay_metrics.is_empty() {
+            // Hint offsets may change before wrapping is enabled and measured again.
+            self.inlay_metrics = Rc::from([]);
+        }
         let text = self.text.clone();
         let Some(width) = wrap_width.filter(|_| width_only) else {
             self.update_wrapped(&text, &(0..text.len()), &text, Reuse::Nothing, cx);

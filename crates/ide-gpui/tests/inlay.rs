@@ -138,11 +138,24 @@ fn a_line_with_hints_wraps_by_the_width_it_is_drawn(cx: &mut TestAppContext) {
         })
     };
     assert!(rows(&mut rig) < 0.5, "the plain line fits one row");
-    let hints = (0..13)
+    let hints: Vec<_> = (0..13)
         .map(|i| gpui_kit::component::input::InlayHint { offset: 6 * i, label: "parameter:".into(), color: None })
         .collect();
-    state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(hints, cx));
+    state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(hints.clone(), cx));
     assert!(rows(&mut rig) > 0.5, "the hints push the end of the line to a second row");
+
+    state.update_in(&mut rig.cx, |s, window, cx| s.set_soft_wrap(false, window, cx));
+    assert!(rows(&mut rig) < 0.5);
+    state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(Vec::new(), cx));
+    assert!(rows(&mut rig) < 0.5);
+    state.update_in(&mut rig.cx, |s, window, cx| s.set_soft_wrap(true, window, cx));
+    assert!(rows(&mut rig) < 0.5, "old labels must not break the line after wrapping resumes");
+
+    state.update_in(&mut rig.cx, |s, window, cx| s.set_soft_wrap(false, window, cx));
+    state.update(&mut rig.cx, |s, cx| s.set_inlay_hints(hints, cx));
+    assert!(rows(&mut rig) < 0.5);
+    state.update_in(&mut rig.cx, |s, window, cx| s.set_soft_wrap(true, window, cx));
+    assert!(rows(&mut rig) > 0.5, "labels added while wrapping was off must be measured");
 }
 
 #[gpui_kit::test]

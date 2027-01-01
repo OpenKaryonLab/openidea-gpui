@@ -3549,11 +3549,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         }
 
         let line_height = window.line_height();
-        // OpenIDEA: a hint takes room in its row, so the wrap counts it as drawn (same shaping as the row).
-        let hint_widths: Vec<(Range<usize>, Pixels)> = {
+        // Visible rows shape their own labels. Only wrapping needs widths for offscreen hints.
+        if wrap_width.is_some() {
             let font_size = window.text_style().font_size.to_pixels(window.rem_size());
             let font = window.text_style().font();
-            self.state
+            let hint_widths: Vec<_> = self
+                .state
                 .read(cx)
                 .inlay_hints
                 .iter()
@@ -3570,9 +3571,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     let width = window.text_system().shape_line(label, font_size - px(1.), &[run], None).width;
                     (hint.offset..hint.offset, width)
                 })
-                .collect()
-        };
-        self.state.update(cx, |state, cx| state.display_map.set_inlay_metrics(hint_widths.into(), cx));
+                .collect();
+            self.state.update(cx, |state, cx| state.display_map.set_inlay_metrics(hint_widths.into(), cx));
+        }
         let token_elements =
             self.measure_tokens((text_width - RIGHT_MARGIN).max(px(1.)), line_height, bounds.size.height, window, cx);
         // Spacers move every row below them, so they are placed once the text
