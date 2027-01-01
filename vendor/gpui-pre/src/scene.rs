@@ -1109,10 +1109,20 @@ impl TransformationMatrix {
 
     /// The smallest bounds that contain `bounds` once it is transformed.
     /// OpenIDEA: conservative sprite coverage for retained frame damage.
+    #[inline]
     pub fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-        if *self == Self::unit() {
+        // Most glyphs use the identity. Comparing the tiny nested arrays can
+        // emit several out-of-line slice comparisons per glyph without LTO.
+        let [[xx, xy], [yx, yy]] = self.rotation_scale;
+        let [tx, ty] = self.translation;
+        if (xx == 1.) & (xy == 0.) & (yx == 0.) & (yy == 1.) & (tx == 0.) & (ty == 0.) {
             return bounds;
         }
+        self.transformed_corners(bounds)
+    }
+
+    #[inline(never)]
+    fn transformed_corners(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
         let [[xx, xy], [yx, yy]] = self.rotation_scale;
         let [translate_x, translate_y] = self.translation;
         let corners = [
@@ -1417,6 +1427,26 @@ mod tests {
         Bounds {
             origin: point(ScaledPixels(x), ScaledPixels(0.)),
             size: size(ScaledPixels(10.), ScaledPixels(10.)),
+        }
+    }
+
+    #[test]
+    fn identity_bounds_match_the_matrix_including_signed_zero() {
+        let bounds = square(-2.);
+        for index in 0..6 {
+            for value in [0., -0., 1., -1., f32::EPSILON, 1. + f32::EPSILON, f32::NAN, f32::INFINITY] {
+                let mut m = TransformationMatrix::unit();
+                if index < 4 {
+                    m.rotation_scale[index / 2][index % 2] = value;
+                } else {
+                    m.translation[index - 4] = value;
+                }
+                let expected = if m == TransformationMatrix::unit() { bounds } else { m.transformed_corners(bounds) };
+                let components = |b: Bounds<ScaledPixels>| {
+                    [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0].map(f32::to_bits)
+                };
+                assert_eq!(components(m.transform_bounds(bounds)), components(expected));
+            }
         }
     }
 
