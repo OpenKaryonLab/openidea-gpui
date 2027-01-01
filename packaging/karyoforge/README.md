@@ -211,13 +211,12 @@ to the build container for a baseline or a toolchain change. Other
 architectures and builds without the LLD flag skip the extra link.
 
 Each ID is the first 16 hex digits of SHA-256 of a mangled Rust v0 name.
-The profile orders functions by earliest first entry across two runs
-opening a Python workspace and scrolling in the editor on Wayland.
-When updating the desktop baseline, we retained 37,036 of 38,636 entries
-in their original order. Each symbol either matched exactly or matched after
-mapping a changed Rust crate disambiguator to its unique counterpart in the
-new executable. The full current symbol must exist. No fuzzy matches or
-runtime instrumentation are involved in applying the profile.
+The first 42,890 IDs follow the earliest first call across three XWayland
+runs that opened a Python workspace and scrolled in the editor. One run
+also opened Settings. We then appended the 1,334 remaining matches from
+the previous Wayland profile in their original order. This keeps functions
+specific to the other display backend in the layout. The linker resolves
+each ID against the exact symbol name in the current build.
 
 It contains no source text or paths. The build rejects ambiguous IDs and
 a match rate below 90%. Check the reported page counts and compare actual
