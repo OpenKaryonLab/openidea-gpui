@@ -1,15 +1,17 @@
-//! Optional, inclusive stage timings. Only enable for diagnostic runs.
+//! Optional frame boundary events and inclusive timings. Only enable for diagnostic runs.
 use std::{cell::RefCell, io::Write, sync::LazyLock, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Off,
+    Counts,
     Details,
     Summary,
 }
 
 static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var_os("KARYOFORGE_TRACE_FRAME") {
     None => Mode::Off,
+    Some(v) if v == "counts" => Mode::Counts,
     Some(v) if v == "summary" => Mode::Summary,
     Some(_) => Mode::Details,
 });
@@ -98,7 +100,25 @@ impl Drop for Stage {
 /// Return a guard only if frame tracing was requested at startup.
 #[inline]
 pub fn stage(name: &'static str) -> Option<Stage> {
-    (*MODE != Mode::Off).then(|| Stage(name, Instant::now(), thread_ns()))
+    let mode = *MODE;
+    if mode == Mode::Off {
+        return None;
+    }
+    if mode == Mode::Counts {
+        if let Some(line) = count_line(name) {
+            let _ = std::io::stderr().lock().write_all(line);
+        }
+        return None;
+    }
+    Some(Stage(name, Instant::now(), thread_ns()))
+}
+
+fn count_line(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "draw" => Some(b"kf-count draw\n"),
+        "present" => Some(b"kf-count present\n"),
+        _ => None,
+    }
 }
 
 // The detailed trace times every stateful view, including nested layout work.
@@ -110,6 +130,24 @@ pub(crate) fn view(name: &'static str) -> Option<Stage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn count_records_only_draw_and_present_attempts() {
+        let out: Vec<_> = ["input", "draw", "paint", "present", "platform", "draw", "finish"]
+            .into_iter()
+            .filter_map(count_line)
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(out, b"kf-count draw\nkf-count present\nkf-count draw\n");
+    }
+
+    #[test]
+    fn count_mode_skips_nested_stage_and_view_names() {
+        for name in ["request", "syntax", "input", "submit", "SampleEditor", "arbitrary-view"] {
+            assert!(count_line(name).is_none());
+        }
+    }
 
     #[test]
     fn totals_reset_on_present_and_propagate_missing_cpu_samples() {

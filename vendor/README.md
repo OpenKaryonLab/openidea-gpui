@@ -86,7 +86,7 @@ marked with `OpenIDEA:` in the code and listed here, one line per purpose (file,
 | file | what | why |
 |---|---|---|
 | `src/app/test_context.rs` | `VisualTestContext::frame_wake_count` exposes the test window's existing counter | regression checks cover window invalidation as well as widget notifications |
-| src/frame_trace.rs, window.rs and gpui-base input/base/element.rs | opt-in inclusive frame and editor timings | separate main-thread work from driver waits in the Linux pilot |
+| src/frame_trace.rs, window.rs and gpui-base input/base/element.rs | opt-in frame boundary events and inclusive editor timings | count draw attempts without stage clocks, or separate main-thread work from driver waits in the Linux pilot |
 | src/window/editor_row.rs, window.rs, platform.rs, scene.rs | replay immutable row glyphs with the current draw order | avoid repeated atlas lookups when shifting visible text |
 | `src/scene.rs`, `src/path_winding.rs` | compare ordered primitives and expose painted bounds | invalidate both old and new pixels during software rendering |
 | `src/window.rs` | `Window::set_ui_zoom` / `ui_zoom`: `scale_factor` = platform scale x zoom, `viewport_size`, `bounds().size`, `visual_viewport_bounds` and the tracked mouse position are divided by the zoom; `resize`, `show_window_menu`, `set_traffic_light_position` and the IME rectangle are multiplied by it; `window_bounds` (saved frame) stays in OS points | whole-window IDE zoom (View > Zoom IDE), every px size scales |

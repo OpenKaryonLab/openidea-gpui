@@ -118,6 +118,13 @@ Remove tracing before collecting timing and memory samples.
 
 ### Profiling a scroll
 
+Use `KARYOFORGE_TRACE_FRAME=counts` to check for extra draw attempts without
+per-stage clocks. It writes `kf-count draw` and `kf-count present` on entry
+to those scopes and skips nested stages and view timings. These are attempts,
+not confirmation that a frame reached the screen. Count the two events
+separately over the measured interval. Keep this diagnostic run separate
+from uninstrumented performance comparisons.
+
 For lower overhead, `KARYOFORGE_TRACE_FRAME=summary` skips per-view timers
 and emits one `kf-frame` line when platform drawing returns. Each field is
 `NAME=CALLS,WALL_NS,THREAD_CPU_NS`, summed across calls on the current thread
