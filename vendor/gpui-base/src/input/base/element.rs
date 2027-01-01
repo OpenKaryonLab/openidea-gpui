@@ -3678,12 +3678,19 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     run.color = run.color.opacity(0.5);
                 }
 
-                runs.extend(split_run_for_ime_underline(
-                    run,
-                    range.clone(),
-                    ime_marked_range.clone(),
-                    marked_run.underline,
-                ));
+                // Ordinary scrolling needs no temporary split buffer for each highlighted token.
+                if ime_marked_range.is_none() {
+                    if run.len != 0 {
+                        runs.push(run);
+                    }
+                } else {
+                    runs.extend(split_run_for_ime_underline(
+                        run,
+                        range.clone(),
+                        ime_marked_range.clone(),
+                        marked_run.underline,
+                    ));
+                }
             }
             runs
         } else {
