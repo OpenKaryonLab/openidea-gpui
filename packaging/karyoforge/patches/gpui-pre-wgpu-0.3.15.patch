@@ -506,8 +506,8 @@
 +    }
 +}
 +
-+// X11 expects tightly packed scanlines. Keep a bounded staging area even
-+// after a full exposure or resize. The common narrow damage fits in one put.
++// Share one buffer. Only validated scrolls can retain more than one batch.
++const PACKED_SCROLL_BYTES: usize = 1024 * 1024;
 +const PACKED_BATCH_BYTES: usize = 512 * 1024;
 +
 +fn put_padded_rows(
@@ -544,7 +544,7 @@
 +        Redraw::Reuse => 0,
 +        Redraw::Full => return None,
 +    };
-+    (u64::from(w) * u64::from(h) + other <= (PACKED_BATCH_BYTES / 4) as u64)
++    (u64::from(w) * u64::from(h) + other <= (PACKED_SCROLL_BYTES / 4) as u64)
 +        .then_some(plan[0])
 +}
 +
@@ -1501,7 +1501,7 @@
 +        use gpui::{AtlasKey, MonochromeSprite, PlatformAtlas, RenderSvgParams};
 +        let mut reference = WgpuHeadlessRenderer::new()?;
 +        let mut cached = WgpuHeadlessRenderer::new()?;
-+        let size = device_size(128, 192);
++        let size = device_size(960, 192);
 +        let mut tiles = Vec::new();
 +        for renderer in [&reference, &cached] {
 +            let size = device_size(8, 10);
@@ -1513,14 +1513,14 @@
 +            tiles.push(tile);
 +        }
 +        assert_eq!(tiles[0], tiles[1]);
-+        let mut pixels = vec![0; 128 * 192 * 4];
++        let mut pixels = vec![0; 960 * 192 * 4];
 +        for (i, first) in [0, 3, 1, 0, 0, 0, 2, 1, 2, 0, 1].into_iter().enumerate() {
 +            let mut scene = Scene::default();
-+            let bg = solid_quad(0., 0., 128., 192., gpui::blue());
++            let bg = solid_quad(0., 0., 960., 192., gpui::blue());
 +            scene.insert_primitive(bg);
 +            for row in 0..12 {
 +                for col in 0..9 {
-+                    let x = (col * 10 + 3) as f32;
++                    let x = (col * 94 + 3) as f32;
 +                    let y = (row * 16 + 4) as f32;
 +                    let mut color = gpui::red();
 +                    color.a = (row + first + 1) as f32 / 16.;
@@ -1539,7 +1539,7 @@
 +                scene.insert_primitive(solid_quad(32., 44., 5., 8., gpui::green()));
 +            }
 +            if i < 6 {
-+                scene.insert_primitive(solid_quad(121., i.min(3) as f32 + 5., 3., 18., gpui::red()));
++                scene.insert_primitive(solid_quad(950., i.min(3) as f32 + 5., 3., 18., gpui::red()));
 +            }
 +            scene.finish();
 +            let expected = reference.render_scene_to_image(&scene, size)?;
@@ -1549,7 +1549,7 @@
 +            }
 +            let plan = damage::History::plan(
 +                &mut core.history, &core.resources.device,
-+                wgpu::Extent3d { width: 128, height: 192, depth_or_array_layers: 1 },
++                wgpu::Extent3d { width: 960, height: 192, depth_or_array_layers: 1 },
 +                core.target_format, &scene, core.atlas.flush_and_revision(),
 +            );
 +            let expose = i == 5;
@@ -1559,7 +1559,7 @@
 +            let bgra = core.target_format == wgpu::TextureFormat::Bgra8Unorm;
 +            core.render_and_read(&scene, size, plan, expose, &mut |x, y, w, _, data| {
 +                for (line, row) in data.chunks_exact(w as usize * 4).enumerate() {
-+                    let at = ((y as usize + line) * 128 + x as usize) * 4;
++                    let at = ((y as usize + line) * 960 + x as usize) * 4;
 +                    let dest = &mut pixels[at..at + row.len()];
 +                    dest.copy_from_slice(row);
 +                    if bgra {
@@ -1577,7 +1577,7 @@
 +            if expose || i == 8 {
 +                assert!(!history.packed_dirty);
 +            }
-+            assert!(core.packed.capacity() <= PACKED_BATCH_BYTES);
++            assert!(core.packed.capacity() <= PACKED_SCROLL_BYTES);
 +            assert!(&pixels == expected.as_raw(), "packed scroll mismatch at frame {i}");
 +            cached.check_gpu_errors()?;
 +        }
@@ -1586,9 +1586,9 @@
 +
 +    #[test]
 +    fn packed_scroll_limits_combined_region_size() {
-+        let clip = Redraw::Clip(10, 20, 256, 512);
++        let clip = Redraw::Clip(10, 20, 512, 512);
 +        assert_eq!(packed_clip([clip, Redraw::Reuse]), Some(clip));
-+        assert_eq!(packed_clip([clip, Redraw::Clip(390, 80, 1, 1)]), None);
++        assert_eq!(packed_clip([clip, Redraw::Clip(600, 80, 1, 1)]), None);
 +        assert_eq!(packed_clip([Redraw::Full, Redraw::Reuse]), None);
 +    }
 +

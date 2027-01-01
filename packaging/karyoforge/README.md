@@ -86,10 +86,11 @@ Exposure resends the full retained image. Unsupported scenes and detected
 readback or transport failures switch that window back to the swapchain.
 The last region and readback copies share one queue submission. Earlier
 regions are submitted before the next writes to the instance buffer.
-The readback waits for the device. A 512 KiB staging buffer packs padded
-rows in strips. For repeated validated scrolls with the same primary clip,
-the presenter can shift rows inside that buffer and read only the uncovered
-strips. This requires both regions to fit the budget. The presenter sends
+The readback waits for the device. Padded rows are packed in batches of at
+most 512 KiB. For repeated validated scrolls with the same primary clip,
+the presenter can shift rows inside the same buffer and read only the
+uncovered strips. The buffer may grow to 1 MiB for this path, including
+the second region. It retains that capacity for reuse. The presenter sends
 the same complete rectangles to X11. It restores the retained texture
 before exposure or a change of regions and discards incomplete history
 when switching to the swapchain. Other tightly packed rows bypass staging.
