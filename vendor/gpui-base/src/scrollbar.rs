@@ -1426,7 +1426,8 @@ impl Element for Scrollbar {
             window.request_animation_frame();
         }
 
-        if !is_hovered && !is_dragging {
+        // The idle deadline only changes visibility. Hover and drag still drive thumb width.
+        if !mode.is_always() && !is_hovered && !is_dragging {
             if let Some(last_time) = inner.last_scroll_time {
                 let elapsed = now.saturating_duration_since(last_time);
                 if elapsed < motion.idle() && !inner.idle_timer_scheduled {

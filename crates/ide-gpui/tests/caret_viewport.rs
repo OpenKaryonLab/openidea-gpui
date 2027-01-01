@@ -1,3 +1,4 @@
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, VisualTestContext,
@@ -155,4 +156,40 @@ fn scrolling_past_the_caret_only_requests_ime_coordinates_when_its_row_returns(c
         editor.update(cx, |state, cx| state.set_selected_range(2..2, cx));
         assert_eq!(frame(window, cx), 1, "caret moved in UTF-8 text");
     });
+}
+
+fn wakes_after_scroll(cx: &mut TestAppContext, mode: ScrollbarMode) -> usize {
+    let mut editor = None;
+    let window = cx.open_window(size(px(240.), px(140.)), |window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx).default_value("row\n".repeat(300));
+            state.set_scrollbar_renderer(Some(Rc::new(move |context, _, _| {
+                Scrollbar::vertical(&context).mode(mode).into_any_element()
+            })));
+            state
+        });
+        editor = Some(state.clone());
+        Harness(state)
+    });
+    let editor = editor.unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        editor.update(cx, |state, cx| state.set_scroll_offset(point(px(0.), px(-500.)), cx));
+        window.draw(cx).clear(cx);
+        assert!(editor.read(cx).scroll_y_f64() < -100.);
+    });
+    cx.run_until_parked();
+    let wakes = cx.frame_wake_count();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.frame_wake_count() - wakes
+}
+
+#[gpui_kit::test]
+fn the_idle_deadline_only_wakes_scrollbars_that_can_fade(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    assert!(wakes_after_scroll(cx, ScrollbarMode::Scrolling) > 0);
+    assert!(wakes_after_scroll(cx, ScrollbarMode::Hover) > 0);
+    assert_eq!(wakes_after_scroll(cx, ScrollbarMode::Always), 0);
 }
