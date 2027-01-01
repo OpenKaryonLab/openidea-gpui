@@ -19,8 +19,6 @@ fn area(x: u32, y: u32, w: u32, h: u32) -> Area {
     )
 }
 
-// A stationary panel may be wider than the text. Require all intersecting
-// backgrounds to stay identical and uniform along the entire vertical span.
 fn plain(scene: &Scene, rect: Area) -> bool {
     let hits = |r: Area| !r.is_empty() && r.intersects(&rect);
     !scene
@@ -36,29 +34,53 @@ fn plain(scene: &Scene, rect: Area) -> bool {
             .iter()
             .any(|u| hits(u.bounds.intersect(&u.content_mask.bounds)))
         && !scene.paths.iter().any(|p| hits(p.painted_bounds()))
-        && scene.quads.iter().all(|q| {
-            let b = q.bounds.intersect(&q.content_mask.bounds);
-            !hits(b)
-                || (b.top() <= rect.top()
-                    && b.bottom() >= rect.bottom()
-                    && q.border_widths == Default::default()
-                    && q.corner_radii == Default::default()
-                    && q.background.as_solid().is_some())
-        })
 }
 
-fn same_background(old: &Scene, new: &Scene, rect: Area) -> bool {
-    let hits = |q: &&gpui::Quad| {
-        let b = q.bounds.intersect(&q.content_mask.bounds);
-        !b.is_empty() && b.intersects(&rect)
+// Compare ordered paint operations over the source and destination, including
+// their masks and depth. Only a fill spanning the whole band may stand still.
+// A partial vertical mask can clip different rows after the translation.
+fn same_background(
+    old: &Scene,
+    new: &Scene,
+    band: Area,
+    source: Area,
+    target: Area,
+    dy: i32,
+) -> bool {
+    if !plain(old, band) || !plain(new, band) {
+        return false;
+    }
+    let hits = |rect: Area| {
+        move |q: &&gpui::Quad| {
+            let b = q.bounds.intersect(&q.content_mask.bounds);
+            !b.is_empty() && b.intersects(&rect)
+        }
     };
-    plain(old, rect)
-        && plain(new, rect)
-        && old
-            .quads
-            .iter()
-            .filter(hits)
-            .eq(new.quads.iter().filter(hits))
+    let mut before = old.quads.iter().filter(hits(source));
+    for b in new.quads.iter().filter(hits(target)) {
+        let Some(mut a) = before.next().copied() else {
+            return false;
+        };
+        if a.border_widths != Default::default()
+            || a.corner_radii != Default::default()
+            || a.background.as_solid().is_none()
+            || a.content_mask.bounds.top() > band.top()
+            || a.content_mask.bounds.bottom() < band.bottom()
+        {
+            return false;
+        }
+        if a.bounds.top() <= band.top() && a.bounds.bottom() >= band.bottom() && a == *b {
+            continue;
+        }
+        if a.bounds.top().0.fract() != 0. || a.bounds.size.height.0.fract() != 0. {
+            return false;
+        }
+        a.bounds.origin.y.0 += dy as f32;
+        if a != *b {
+            return false;
+        }
+    }
+    before.next().is_none()
 }
 
 // Compare whole runs to distinguish a real displacement from individual
@@ -187,12 +209,12 @@ impl Shift {
         let src = if dy > 0 { y } else { y + distance };
         let dst = if dy > 0 { y + distance } else { y };
         let band = area(x, y, w, h);
-        if !same_background(old, new, band) {
-            return None;
-        }
         let h = h.checked_sub(distance)?;
         let source = area(x, src, w, h);
         let target = area(x, dst, w, h);
+        if !same_background(old, new, band, source, target, dy) {
+            return None;
+        }
         let mut matched = 0;
         macro_rules! check {
             ($items:ident) => {{
@@ -370,7 +392,13 @@ mod tests {
     #[test]
     fn uncovered_strips_partition_the_clip_around_the_destination() {
         for (x, dst, w, h) in [(5, 9, 8, 6), (3, 7, 12, 8), (6, 8, 9, 7), (3, 7, 12, 6)] {
-            let band = Shift { x, src: 8, dst, w, h };
+            let band = Shift {
+                x,
+                src: 8,
+                dst,
+                w,
+                h,
+            };
             let mut visits = [[0; 12]; 8];
             for (left, top, width, height) in band.uncovered(3, 7, 12, 8) {
                 assert!(width > 0 && height > 0);
@@ -388,6 +416,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn inline_fills_move_with_text_in_both_directions() {
+        let with_hints = |first| {
+            let mut s = rows(first);
+            for row in 0..12 {
+                s.quads.push(gpui::Quad {
+                    bounds: area(8, row * 16, 23, 16),
+                    content_mask: gpui::ContentMask {
+                        bounds: area(0, 0, 80, 192),
+                    },
+                    background: gpui::rgba(0x45456720).into(),
+                    ..Default::default()
+                });
+            }
+            s
+        };
+        let a = with_hints(0);
+        let b = with_hints(2);
+        for (old, new, delta) in [(&a, &b, -32), (&b, &a, 32)] {
+            assert_eq!(Shift::detect(old, new, CLIP, None).unwrap().delta(), delta);
+        }
+        for change in 0..7 {
+            let mut changed = with_hints(2);
+            let item = &mut changed.quads[4];
+            match change {
+                0 => item.order = 2,
+                1 => item.bounds.origin.x.0 += 1.,
+                2 => item.background = gpui::red().into(),
+                3 => item.content_mask.bounds = area(0, 70, 80, 122),
+                4 => item.bounds.origin.y.0 += 0.25,
+                5 => item.border_widths.top = ScaledPixels(1.),
+                _ => {
+                    changed.quads.remove(4);
+                }
+            }
+            assert!(Shift::detect(&a, &changed, CLIP, Some(-32)).is_none());
+        }
+    }
+
+    #[test]
+    fn matching_partial_masks_can_clip_different_parts_of_an_inline_fill() {
+        let mut a = rows(0);
+        let mut b = rows(2);
+        for (scene, top) in [(&mut a, 96), (&mut b, 64)] {
+            scene.quads.push(gpui::Quad {
+                bounds: area(8, top, 23, 16),
+                content_mask: gpui::ContentMask {
+                    bounds: area(0, 70, 80, 122),
+                },
+                background: gpui::rgba(0x45456720).into(),
+                ..Default::default()
+            });
+        }
+        assert!(Shift::detect(&a, &b, CLIP, Some(-32)).is_none());
     }
 
     #[test]

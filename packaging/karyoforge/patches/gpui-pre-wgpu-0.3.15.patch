@@ -1490,7 +1490,7 @@
      /// Channels are compared with a small tolerance so the assertions hold across
      /// drivers without pinning exact rasterizer output.
      #[cfg(target_os = "linux")]
-@@ -2635,6 +3431,414 @@
+@@ -2635,6 +3431,441 @@
      const BLUE: [u8; 4] = [0, 0, 255, 255];
      #[cfg(target_os = "linux")]
      const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -1498,6 +1498,17 @@
 +    #[cfg(target_os = "linux")]
 +    #[test]
 +    fn packed_scroll_survives_direction_changes_and_exposure() -> anyhow::Result<()> {
++        check_packed_scroll(false)
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn inline_fills_survive_direction_and_damage_bounds_changes() -> anyhow::Result<()> {
++        check_packed_scroll(true)
++    }
++
++    #[cfg(target_os = "linux")]
++    fn check_packed_scroll(inline_fills: bool) -> anyhow::Result<()> {
 +        use gpui::{AtlasKey, MonochromeSprite, PlatformAtlas, RenderSvgParams};
 +        let mut reference = WgpuHeadlessRenderer::new()?;
 +        let mut cached = WgpuHeadlessRenderer::new()?;
@@ -1514,11 +1525,24 @@
 +        }
 +        assert_eq!(tiles[0], tiles[1]);
 +        let mut pixels = vec![0; 960 * 192 * 4];
-+        for (i, first) in [0, 3, 1, 0, 0, 0, 2, 1, 2, 0, 1].into_iter().enumerate() {
++        let rows = [0, 3, 1, 0, 0, 0, 2, if inline_fills { 0 } else { 1 }, 2, 0, 1];
++        for (i, first) in rows.into_iter().enumerate() {
 +            let mut scene = Scene::default();
 +            let bg = solid_quad(0., 0., 960., 192., gpui::blue());
 +            scene.insert_primitive(bg);
 +            for row in 0..12 {
++                if inline_fills {
++                    let mut tint = gpui::green();
++                    // A change of pattern also changes the tight damage bounds.
++                    tint.a = if i < 6 {
++                        (1 + row + first) as f32 / 64.
++                    } else {
++                        (1 + (row + first) % 2) as f32 / 8.
++                    };
++                    let mut fill = solid_quad(80., (row * 16) as f32, 150., 16., tint);
++                    fill.content_mask = bg.content_mask;
++                    scene.insert_primitive(fill);
++                }
 +                for col in 0..9 {
 +                    let x = (col * 94 + 3) as f32;
 +                    let y = (row * 16 + 4) as f32;
@@ -1552,6 +1576,9 @@
 +                wgpu::Extent3d { width: 960, height: 192, depth_or_array_layers: 1 },
 +                core.target_format, &scene, core.atlas.flush_and_revision(),
 +            );
++            if inline_fills && i == 7 {
++                assert!(core.history.as_ref().unwrap().shift.is_some());
++            }
 +            let expose = i == 5;
 +            if expose {
 +                pixels.fill(0);
@@ -1574,7 +1601,7 @@
 +            if (2..=4).contains(&i) {
 +                assert!(history.packed_dirty, "expected host reuse at frame {i}");
 +            }
-+            if expose || i == 8 {
++            if expose || i == 8 || (inline_fills && i == 7) {
 +                assert!(!history.packed_dirty);
 +            }
 +            assert!(core.packed.capacity() <= PACKED_SCROLL_BYTES);
